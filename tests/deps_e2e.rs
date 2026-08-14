@@ -1824,3 +1824,20 @@ fn a_paths_import_finds_each_file_form_the_probe_tries() {
     assert!(has_edge(&edges, "app/main.ts", target), "{target}: {edges}");
   }
 }
+
+// ---- Kotlin ----
+
+/// A doc comment between an import and the declaration it documents is
+/// folded into the grammar's `import_header` node. The extractor used to
+/// take the header's raw text as the import path, so the edge pointed at
+/// `org.example.api.Widget\n\n/** … */` and resolved to nothing — every
+/// Kotlin file whose last import is followed by a comment lost that edge.
+#[test]
+fn kotlin_import_survives_a_following_comment() {
+    let s = run_ok(&[
+        "deps",
+        "tests/fixtures/deps/kotlin_comment_after_import/app/Main.kt",
+        "--rebuild",
+    ]);
+    assert!(s.contains("Widget.kt"), "expected the import edge:\n{s}");
+}
