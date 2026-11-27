@@ -22,7 +22,7 @@ pub struct ResolveCtx<'a> {
   pub lang: Lang,
   /// Manifest path-alias mappings (TS `tsconfig.json` `paths` field).
   /// Keys are bare prefixes (`@app/`); values are the substitution paths
-  /// (`src/app/`) that the prefix expands to before suffix lookup.
+  /// (`src/app/`), relative to the root, that the prefix expands to.
   pub path_aliases: &'a [(String, String)],
   /// TS `tsconfig.json` `compilerOptions.baseUrl`, relative to the root: a
   /// bare specifier no `paths` entry maps resolves under it.
@@ -107,28 +107,33 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
   // tsconfig path aliases, then `baseUrl`. Any other bare specifier
   // names a package: it is not whichever project file's path happens to
   // end in it (#127).
+  //
+  // Both name a path under the root, so both probe that path exactly: a
+  // file nearer the importer that ends in the same path is not it. The
+  // index answers from memory: a bare specifier is most often a
+  // package, and each miss would stat every extension and index file;
+  // `may_name_an_indexed_file` rules most misses out first.
+  // It holds what a cold build walks, which is all these imports can
+  // reach without the fallback they replaced.
+  // The index keys are normalised: `lib/../util` is `util`.
   if matches!(ctx.lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript) {
+    use crate::deps::manifest::join_in_root;
+    // `target` is normalised and root-relative.
+    let under_root = |target: String| {
+      if !may_name_an_indexed_file(idx, &target) {
+        return None;
+      }
+      probe_path(&idx.root.join(target), ctx, |p| idx.by_file.contains_key(p))
+    };
     for (prefix, replacement) in ctx.path_aliases {
       if let Some(rest) = spec.strip_prefix(prefix.as_str()) {
-        let combined = format!("{}{}", replacement, rest);
-        let key = combined.trim_start_matches("./").to_string();
-        if let Some(p) = pick_closest(idx.lookup(&key), ctx.from_file) {
+        if let Some(p) = join_in_root("", &format!("{replacement}{rest}")).and_then(under_root) {
           return Some(p);
         }
       }
     }
-    // The index answers from memory: a bare specifier is most often a
-    // package, and each miss would stat every extension and index file;
-    // `may_name_an_indexed_file` rules most misses out first.
-    // It holds what a cold build walks, which is all a `baseUrl` import
-    // can reach without the fallback it replaced.
-    // The index keys are normalised: `lib/../util` is `util`.
     let base = ctx.base_url?;
-    let target = crate::deps::manifest::join_in_root(base, spec)?;
-    if !may_name_an_indexed_file(idx, &target) {
-      return None;
-    }
-    return probe_path(&idx.root.join(target), ctx, |p| idx.by_file.contains_key(p));
+    return under_root(join_in_root(base, spec)?);
   }
 
   // Go `import "mymod/pkg/foo"` — strip the module prefix. The module may

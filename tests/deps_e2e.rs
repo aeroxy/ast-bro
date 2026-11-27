@@ -1498,6 +1498,42 @@ fn a_null_base_url_leaves_the_inherited_paths_under_their_own_config() {
 }
 
 #[test]
+fn a_paths_target_names_the_file_under_its_base_not_one_nearer_the_importer() {
+  // `@app/*` maps to the root's `src/*`. A `src/util.ts` beside the
+  // importer ends in the same path, but `tsc` resolves the target
+  // under its base only.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "src/util.ts", "export const u = 1;\n");
+  write_in(root, "packages/client/src/util.ts", "export const u = 2;\n");
+  write_in(
+    root,
+    "packages/client/main.ts",
+    "import { u } from \"@app/util\";\n",
+  );
+  write_in(
+    root,
+    "tsconfig.json",
+    r#"{ "compilerOptions": { "paths": { "@app/*": ["src/*"] } } }"#,
+  );
+  let edges = incremental_matches_cold(root, |root| write_in(root, "src/d.ts", "\n"));
+  assert!(
+    has_edge(&edges, "packages/client/main.ts", "src/util.ts"),
+    "{}",
+    edges
+  );
+  assert!(
+    !has_edge(
+      &edges,
+      "packages/client/main.ts",
+      "packages/client/src/util.ts"
+    ),
+    "{}",
+    edges
+  );
+}
+
+#[test]
 fn a_non_ascii_base_url_names_its_directory() {
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path();
@@ -1744,5 +1780,31 @@ fn a_base_url_import_finds_each_file_form_the_probe_tries() {
       has_edge(&edges, "src/app/main.ts", target),
       "{target}: {edges}"
     );
+  }
+}
+
+#[test]
+fn a_paths_import_finds_each_file_form_the_probe_tries() {
+  // A `paths` target is probed as a `baseUrl` candidate is: a spec with
+  // its own extension, an exact target with one, and a directory's
+  // `index.ts`.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "src/util.ts", "export const u = 1;\n");
+  write_in(root, "src/config.ts", "export const c = 1;\n");
+  write_in(root, "src/ui/index.ts", "export const i = 1;\n");
+  write_in(
+    root,
+    "app/main.ts",
+    "import { u } from \"@app/util.ts\";\nimport { c } from \"@cfg\";\nimport { i } from \"@app/ui\";\n",
+  );
+  write_in(
+    root,
+    "tsconfig.json",
+    r#"{ "compilerOptions": { "paths": { "@app/*": ["src/*"], "@cfg": ["src/config.ts"] } } }"#,
+  );
+  let edges = incremental_matches_cold(root, |root| write_in(root, "src/d.ts", "\n"));
+  for target in ["src/util.ts", "src/config.ts", "src/ui/index.ts"] {
+    assert!(has_edge(&edges, "app/main.ts", target), "{target}: {edges}");
   }
 }
