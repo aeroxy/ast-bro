@@ -373,6 +373,23 @@ pub fn apply_delta_to_calls(
       if crate::calls::elixir::reresolve(e, tables) {
         continue;
       }
+      // A Go literal re-resolves by package from its type's name, as a
+      // delta can add, move or remove the type; see `calls::go`.
+      let lang = crate::deps::resolver::Lang::from_path(&e.file);
+      if crate::calls::go::is_literal(lang, e.kind) {
+        let name = e.target.name_or_raw();
+        (e.target, e.confidence, e.candidates) = crate::calls::go::resolve_literal(
+          root,
+          deps,
+          &root.join(&e.file),
+          &e.source,
+          e.receiver.as_deref(),
+          &name,
+          &calls.type_by_name,
+          &calls.callable_meta,
+        );
+        continue;
+      }
       let CallTarget::Bare(name) = &e.target else {
         continue;
       };
