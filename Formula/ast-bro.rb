@@ -2,7 +2,7 @@ class AstBro < Formula
   desc "Fast AST-based code navigation, search, rewrite, and log squeezing"
   homepage "https://github.com/aeroxy/ast-bro"
   url "https://github.com/aeroxy/ast-bro/releases/download/4.7.2/ast-bro-macos-arm64.zip"
-  sha256 "d05b903db67c82ca50faec63168c01b2bd26ffc7881d7943e16b46e2ee01626f"
+  sha256 "edcb1e2aec60b505f56b32e225b77cd3139566d671ff12a1cca07664b47641ba"
   license "MIT"
 
   def install
