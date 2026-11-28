@@ -33,14 +33,24 @@
         ...
       }: let
         craneLib = crane.mkLib pkgs;
-        # Only keeps markdown files and regular cargo source files (e.g. .rs, Cargo.toml, Cargo.lock)
-        markdownFilter = path: _type: lib.hasSuffix ".md" path;
-        markdownOrCargo = path: type:
-          type == "directory" || (markdownFilter path type) || (craneLib.filterCargoSources path type);
-        src = pkgs.lib.cleanSourceWith {
-          src = ./.;
-          filter = markdownOrCargo;
-          name = "source";
+        # Include every .rs/.toml and the cargo manifests via crane's
+        # commonCargoSources (so a future root build.rs, benches/ or
+        # clippy.toml is not silently dropped), plus the whole of src/ (Rust
+        # sources and assets embedded at compile time via include_str!, e.g.
+        # src/installers/pi_extension.ts), the agent skill the prompt module
+        # embeds, and the test fixtures. Enumerating directories instead of
+        # file extensions means a new embedded asset or fixture type is never
+        # silently dropped from the source archive. README.md is read at test
+        # time by tests/show_markdown.rs via a cwd-relative path.
+        src = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            (craneLib.fileset.commonCargoSources ./.)
+            ./src
+            ./tests
+            ./skills
+            ./README.md
+          ];
         };
 
         # Read package metadata from Cargo.toml so we don't have to
