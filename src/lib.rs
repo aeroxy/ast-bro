@@ -727,7 +727,7 @@ pub(crate) fn parse_file(path: &Path) -> Option<ParseResult> {
 
 /// A 1-indexed, inclusive line range for `squeeze`. Either bound may be open:
 /// `start` defaults to line 1, `end` defaults to EOF. Maps cleanly to the
-/// `Option<(usize, usize)>` the squeeze renderer expects via [`LineRange::resolve`].
+/// `Option<(usize, usize)>` the squeeze renderer expects via `LineRange::resolve`.
 #[derive(Clone, Debug)]
 pub struct LineRange {
   pub start: Option<usize>,

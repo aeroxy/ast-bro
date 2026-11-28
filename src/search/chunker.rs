@@ -1612,7 +1612,7 @@ content c
 
   #[test]
   fn rust_impl_block_splits_per_method() {
-    let body = filler(20, "x").replace("//", "//");
+    let body = filler(20, "x");
     let src = format!(
             "pub struct S;\nimpl S {{\n  pub fn one(&self) {{\n{body}  }}\n  pub fn two(&self) {{\n{body}  }}\n}}\n"
         );
