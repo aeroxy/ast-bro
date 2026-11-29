@@ -125,10 +125,12 @@ pub fn run_with_table(
 
     let lang = Lang::from_path(&fp.file);
     // The names this file imports, for `receiver_is_object`: the import
-    // bindings, plus the aliases the dep graph records (a Go
-    // `import x "example.com/m/util"` has no binding).
+    // bindings, plus the aliases of its imports before resolution (a Go
+    // `import x "example.com/m/util"` has no binding). Resolved edges would
+    // lack the alias of a package added later, which the update, reading
+    // the flag, would then never see.
     let dep_aliases: HashSet<&str> = deps
-      .forward
+      .imports
       .get(&fp.file)
       .into_iter()
       .flatten()
@@ -578,11 +580,17 @@ pub(crate) fn receiver_is_object(recv: Option<&str>, imports: impl Fn(&str) -> b
   if receiver_is_self_like(Some(recv)) || recv.contains("::") || recv.contains('\\') {
     return false;
   }
-  let head = recv
+  let head = receiver_head(recv);
+  head.is_empty() || !imports(head)
+}
+
+/// The first name in a receiver: `this` in `this.socket`, `os` in
+/// `os.path`; empty for `(expr)` or `[a, b]`.
+fn receiver_head(recv: &str) -> &str {
+  recv
     .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
     .next()
-    .unwrap_or("");
-  head.is_empty() || !imports(head)
+    .unwrap_or("")
 }
 
 /// `cands` without the free functions a call on the object `recv` cannot
@@ -607,11 +615,7 @@ pub(crate) fn drop_free_functions(
   ) {
     return cands;
   }
-  let head = recv
-    .unwrap_or_default()
-    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-    .next()
-    .unwrap_or("");
+  let head = receiver_head(recv.unwrap_or_default());
   cands
     .into_iter()
     .filter(|qn| {
@@ -630,10 +634,11 @@ fn names_module_of(head: &str, qn: &Qn) -> bool {
     .strip_prefix(file)
     .unwrap_or_default()
     .trim_start_matches("::");
-  let mut segments: Vec<&str> = scope.split("::").collect();
-  segments.pop();
-  if segments.contains(&head) {
-    return true;
+  // The scope segments before the name.
+  if let Some((scopes, _name)) = scope.rsplit_once("::") {
+    if scopes.split("::").any(|s| s == head) {
+      return true;
+    }
   }
   let path = Path::new(file);
   let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");

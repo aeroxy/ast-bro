@@ -6928,3 +6928,31 @@ fn a_free_function_added_by_an_update_does_not_take_a_call_on_an_object() {
     "{cold:?}"
   );
 }
+
+#[test]
+fn go_an_alias_whose_package_is_added_later_matches_a_cold_build() {
+  // The alias `x` names a package no file declares yet. The update that
+  // adds it does not extract `main.go` again, so the flag stored on the
+  // edge must already treat `x` as an import.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  std::fs::create_dir_all(root.join(".git")).unwrap();
+  write(&root.join("go.mod"), "module example.com/m\n");
+  write(
+    &root.join("main.go"),
+    "package main\n\nimport x \"example.com/m/util\"\n\nfunc Start() {\n\tx.Helper()\n}\n",
+  );
+  write(
+    &root.join("other.go"),
+    "package other\n\nfunc Helper() {}\n",
+  );
+  let _ = callee_targets(root, "Start", true);
+  write(
+    &root.join("util/u.go"),
+    "package util\n\nfunc Helper() {}\n",
+  );
+  let incremental = callee_targets(root, "Start", false);
+  let cold = callee_targets(root, "Start", true);
+  assert_eq!(incremental, cold);
+  assert_eq!(cold, vec![pair("util/u.go::util::Helper", "Inferred")]);
+}
