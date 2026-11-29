@@ -30,7 +30,6 @@ use crate::deps::manifest::detect_aliases;
 use crate::deps::resolver::{
   build_suffix_index, resolve as resolve_spec, resolve_from_import, Lang, ResolveCtx,
 };
-use crate::deps::traverse;
 use crate::deps::DepGraph;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1062,11 +1061,28 @@ pub(crate) fn disambiguate(
   }
 }
 
+/// `from` and every file it reaches in at most 8 imports: the files of
+/// `traverse::forward(deps, from, 8)`, read by reference. That walk clones
+/// each file's edge list and builds a hit per file, and resolved barrel
+/// imports put whole packages in a closure.
 fn forward_closure_files(deps: &DepGraph, from: &Path) -> HashSet<PathBuf> {
-  let hits = traverse::forward(deps, from, 8);
-  let mut out: HashSet<PathBuf> = hits.into_iter().map(|h| h.file).collect();
-  out.insert(from.to_path_buf());
-  out
+  let mut seen: HashSet<PathBuf> = HashSet::from([from.to_path_buf()]);
+  let mut frontier: Vec<&Path> = vec![from];
+  for _ in 0..8 {
+    let mut next = Vec::new();
+    for file in frontier {
+      for e in deps.forward.get(file).into_iter().flatten() {
+        if seen.insert(e.target.clone()) {
+          next.push(e.target.as_path());
+        }
+      }
+    }
+    if next.is_empty() {
+      break;
+    }
+    frontier = next;
+  }
+  seen
 }
 
 fn rel_path(root: &Path, file: &Path) -> PathBuf {
