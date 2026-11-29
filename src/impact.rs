@@ -316,6 +316,7 @@ fn compute_impact(
             arity: None,
             nesting: Vec::new(),
             import: None,
+            object_receiver: false,
           },
         });
       }
@@ -438,6 +439,7 @@ fn compute_impact(
               arity: None,
               nesting: Vec::new(),
               import: None,
+              object_receiver: false,
             },
           });
         }
@@ -721,6 +723,7 @@ fn build_callers_section(
               arity: None,
               nesting: Vec::new(),
               import: None,
+              object_receiver: false,
             },
           });
         }

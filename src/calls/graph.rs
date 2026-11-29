@@ -147,6 +147,15 @@ pub struct CallEdge {
   /// caller is not extracted again. Same no-skip rule as `receiver`.
   #[serde(default)]
   pub import: Option<crate::core::ImportBinding>,
+  /// Whether the call is on an object: a receiver that is not a scope
+  /// keyword, not a path, and not a name the file imports. Such a call
+  /// goes to a method, so passes B and C drop the free functions among its
+  /// candidates (see `resolve::drop_free_functions`). The cold build sets
+  /// it from the file's imports, so the incremental update needs no
+  /// imports of a file it does not extract again. Same no-skip rule as
+  /// `receiver`.
+  #[serde(default)]
+  pub object_receiver: bool,
 }
 
 // `CallEdge::target.name_or_raw()` is the only consumer surface — kept on
