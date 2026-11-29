@@ -26,6 +26,7 @@
 use crate::calls::graph::{CallEdge, CallTarget, CallableMeta, Confidence, Qn};
 use crate::calls::pass::{file_rel, raw_to_edge, FilePass, RawEdge};
 use crate::core::{ImportBinding, ImportOnly, ReceiverScope};
+use crate::deps::graph::ImportKind;
 use crate::deps::manifest::detect_aliases;
 use crate::deps::resolver::{
   build_suffix_index, resolve as resolve_spec, resolve_from_import, Lang, ResolveCtx,
@@ -125,9 +126,10 @@ pub fn run_with_table(
 
     let lang = Lang::from_path(&fp.file);
     // The flag reads only the file's import bindings, which no other file
-    // changes. An alias without a binding (Go's `import x "…/util"`) is
-    // checked against the dep graph when the candidates are dropped, so an
-    // update sees an alias whose package it adds.
+    // changes. An import name without a binding (Go's `import x "…/util"`,
+    // `pkg` in Python's `import pkg.sub`) is checked against the dep graph
+    // when the candidates are dropped, so an update sees an import whose
+    // package it adds, and an external package never counts.
     let imports_name = |n: &str| import_lookup.contains_key(n);
     let resolved_alias = |n: &str| names_a_resolved_alias(deps, &fp.file, n);
 
@@ -583,24 +585,42 @@ pub(crate) fn receiver_is_object(recv: Option<&str>, imports: impl Fn(&str) -> b
   head.is_empty() || !imports(head)
 }
 
-/// Whether `head` is the alias of an import of `file` that resolves to a
-/// project file: Go's `import x "example.com/m/util"`, which has no import
-/// binding. An alias of an external package (`import e "errors"`) is not
-/// one, so `e.New()` cannot take a project `New`.
+/// Whether `head` names an import of `file` that resolves to a project
+/// file but has no import binding of that name: a Go alias
+/// (`import x "example.com/m/util"`), or the first name of a Python dotted
+/// import (`import pkg.sub` binds `pkg`; its binding records `sub`). An
+/// import of an external package (`import e "errors"`,
+/// `import werkzeug.utils`) is not one, so `e.New()` cannot take a project
+/// `New`.
 pub(crate) fn names_a_resolved_alias(deps: &DepGraph, file: &Path, head: &str) -> bool {
-  deps
-    .forward
-    .get(file)
-    .is_some_and(|edges| edges.iter().any(|e| e.local_name.as_deref() == Some(head)))
+  let python = Lang::from_path(file) == Some(Lang::Python);
+  deps.forward.get(file).is_some_and(|edges| {
+    edges.iter().any(|e| match e.local_name.as_deref() {
+      Some(alias) => alias == head,
+      None => {
+        python
+          && e.kind == ImportKind::Bare
+          && e
+            .raw_path
+            .as_deref()
+            .and_then(|p| p.split_once('.'))
+            .is_some_and(|(first, _)| first == head)
+      }
+    })
+  })
 }
 
 /// The first name in a receiver: `this` in `this.socket`, `os` in
-/// `os.path`; empty for `(expr)` or `[a, b]`.
+/// `os.path`, `utils` in `(utils)`; empty for `(a + b)` or `[a, b]`.
 fn receiver_head(recv: &str) -> &str {
-  recv
-    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-    .next()
-    .unwrap_or("")
+  let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+  // Parentheses around a name or a dotted name do not change it.
+  let recv = recv
+    .strip_prefix('(')
+    .and_then(|r| r.strip_suffix(')'))
+    .filter(|r| r.chars().all(|c| is_name(c) || c == '.'))
+    .unwrap_or(recv);
+  recv.split(|c: char| !is_name(c)).next().unwrap_or("")
 }
 
 /// `cands` without the free functions a call on the object `recv` cannot

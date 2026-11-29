@@ -6984,18 +6984,42 @@ fn go_an_alias_of_an_external_package_does_not_take_a_package_function() {
 
 #[test]
 fn python_a_dotted_module_call_keeps_its_free_function() {
-  // `import pkg.mod` binds `pkg`, so `pkg.mod.helper()` is a call through
-  // a module, not on an object.
+  // `import pkg.sub` binds `pkg`, so `pkg.sub.helper()` is a call through
+  // a module, not on an object. `import ext.utils` names no project file. The file is not `mod.py`, whose folder
+  // would name the module anyway.
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path();
   write(&root.join("pkg/__init__.py"), "");
-  write(&root.join("pkg/mod.py"), "def helper():\n    pass\n");
+  write(&root.join("pkg/sub.py"), "def helper():\n    pass\n");
+  write(&root.join("other.py"), "def helper():\n    pass\n");
   write(
     &root.join("main.py"),
-    "import pkg.mod\n\ndef go():\n    pkg.mod.helper()\n",
+    "import pkg.sub\nimport ext.utils\n\ndef go():\n    pkg.sub.helper()\n    ext.utils.helper()\n",
+  );
+  assert_eq!(
+    call_targets_on_line(root, 5),
+    vec![pair("pkg/sub.py::helper", "Inferred")]
+  );
+  // `ext` is not a project package, so its call takes no project function.
+  assert_eq!(
+    call_targets_on_line(root, 6),
+    vec![pair("[unresolved] helper", "Ambiguous")]
+  );
+}
+
+#[test]
+fn python_a_module_in_parentheses_keeps_its_free_function() {
+  // `(utils).run()` is `utils.run()`.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("utils.py"), "def run():\n    pass\n");
+  write(&root.join("other.py"), "def run():\n    pass\n");
+  write(
+    &root.join("main.py"),
+    "import utils\n\ndef go():\n    (utils).run()\n",
   );
   assert_eq!(
     call_targets_on_line(root, 4),
-    vec![pair("pkg/mod.py::helper", "Inferred")]
+    vec![pair("utils.py::run", "Inferred")]
   );
 }
