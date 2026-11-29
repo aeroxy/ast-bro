@@ -124,19 +124,12 @@ pub fn run_with_table(
       .collect();
 
     let lang = Lang::from_path(&fp.file);
-    // The names this file imports, for `receiver_is_object`: the import
-    // bindings, plus the aliases of its imports before resolution (a Go
-    // `import x "example.com/m/util"` has no binding). Resolved edges would
-    // lack the alias of a package added later, which the update, reading
-    // the flag, would then never see.
-    let dep_aliases: HashSet<&str> = deps
-      .imports
-      .get(&fp.file)
-      .into_iter()
-      .flatten()
-      .filter_map(|e| e.local_name.as_deref())
-      .collect();
-    let imports_name = |n: &str| import_lookup.contains_key(n) || dep_aliases.contains(n);
+    // The flag reads only the file's import bindings, which no other file
+    // changes. An alias without a binding (Go's `import x "…/util"`) is
+    // checked against the dep graph when the candidates are dropped, so an
+    // update sees an alias whose package it adds.
+    let imports_name = |n: &str| import_lookup.contains_key(n);
+    let resolved_alias = |n: &str| names_a_resolved_alias(deps, &fp.file, n);
 
     for mut raw in fp.raw_edges {
       raw.object_receiver = receiver_is_object(raw.receiver.as_deref(), imports_name);
@@ -455,7 +448,13 @@ pub fn run_with_table(
           .map_or(&[][..], Vec::as_slice),
       );
       let cands = if raw.object_receiver {
-        drop_free_functions(lang, raw.receiver.as_deref(), cands, callable_meta)
+        drop_free_functions(
+          lang,
+          raw.receiver.as_deref(),
+          cands,
+          callable_meta,
+          resolved_alias,
+        )
       } else {
         cands
       };
@@ -584,6 +583,17 @@ pub(crate) fn receiver_is_object(recv: Option<&str>, imports: impl Fn(&str) -> b
   head.is_empty() || !imports(head)
 }
 
+/// Whether `head` is the alias of an import of `file` that resolves to a
+/// project file: Go's `import x "example.com/m/util"`, which has no import
+/// binding. An alias of an external package (`import e "errors"`) is not
+/// one, so `e.New()` cannot take a project `New`.
+pub(crate) fn names_a_resolved_alias(deps: &DepGraph, file: &Path, head: &str) -> bool {
+  deps
+    .forward
+    .get(file)
+    .is_some_and(|edges| edges.iter().any(|e| e.local_name.as_deref() == Some(head)))
+}
+
 /// The first name in a receiver: `this` in `this.socket`, `os` in
 /// `os.path`; empty for `(expr)` or `[a, b]`.
 fn receiver_head(recv: &str) -> &str {
@@ -598,7 +608,9 @@ fn receiver_head(recv: &str) -> &str {
 /// `add`. A free function stays when the receiver's head names its module:
 /// a scope segment of its qn (Go's package `util` in `util.Helper()`, Rust's
 /// `inner::real()`) or its file (`utils.helper()` for `utils.py`, the
-/// folder for `mod.rs`, `__init__.py` or `index.ts`). Kotlin and Scala
+/// folder for `mod.rs`, `__init__.py` or `index.ts`). Every candidate stays
+/// when the head is the alias of a resolved import (`resolved_alias`, see
+/// `names_a_resolved_alias`). Kotlin and Scala
 /// extension functions are free functions called on an object, Elixir
 /// has no methods, and a C++ method defined outside its class
 /// (`void Redirector::Close() {}`) is a `function` in the IR, so their
@@ -608,6 +620,7 @@ pub(crate) fn drop_free_functions(
   recv: Option<&str>,
   cands: Vec<Qn>,
   callable_meta: &HashMap<Qn, CallableMeta>,
+  resolved_alias: impl Fn(&str) -> bool,
 ) -> Vec<Qn> {
   if matches!(
     lang,
@@ -616,6 +629,9 @@ pub(crate) fn drop_free_functions(
     return cands;
   }
   let head = receiver_head(recv.unwrap_or_default());
+  if resolved_alias(head) {
+    return cands;
+  }
   cands
     .into_iter()
     .filter(|qn| {

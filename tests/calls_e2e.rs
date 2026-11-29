@@ -6958,6 +6958,31 @@ fn go_an_alias_whose_package_is_added_later_matches_a_cold_build() {
 }
 
 #[test]
+fn go_an_alias_of_an_external_package_does_not_take_a_package_function() {
+  // `e` names the standard library's `errors`, not a project package, so
+  // `e.New()` is not `store.New` from the other import.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("go.mod"), "module example.com/m\n");
+  write(
+    &root.join("store/s.go"),
+    "package store\n\nfunc New() {}\n\nfunc Open() {}\n",
+  );
+  write(
+    &root.join("main.go"),
+    "package main\n\nimport (\n\te \"errors\"\n\t\"example.com/m/store\"\n)\n\nfunc Start() {\n\te.New(\"x\")\n\tstore.Open()\n}\n",
+  );
+  assert_eq!(
+    call_targets_of_on_line(root, "Start", 9),
+    vec![pair("[unresolved] New", "Ambiguous")]
+  );
+  assert_eq!(
+    call_targets_of_on_line(root, "Start", 10),
+    vec![pair("store/s.go::store::Open", "Inferred")]
+  );
+}
+
+#[test]
 fn python_a_dotted_module_call_keeps_its_free_function() {
   // `import pkg.mod` binds `pkg`, so `pkg.mod.helper()` is a call through
   // a module, not on an object.

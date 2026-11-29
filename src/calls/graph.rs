@@ -151,9 +151,11 @@ pub struct CallEdge {
   /// keyword, not a path, and not a name the file imports. Such a call
   /// goes to a method, so passes B and C drop the free functions among its
   /// candidates (see `resolve::drop_free_functions`). The cold build sets
-  /// it from the file's imports, so the incremental update needs no
-  /// imports of a file it does not extract again. Same no-skip rule as
-  /// `receiver`.
+  /// it from the file's import bindings, so the incremental update needs
+  /// no imports of a file it does not extract again. An alias without a
+  /// binding (Go's `import x "…/util"`) depends on the dep graph, so both
+  /// read it from the current graph when they drop the candidates. Same
+  /// no-skip rule as `receiver`.
   #[serde(default)]
   pub object_receiver: bool,
 }
