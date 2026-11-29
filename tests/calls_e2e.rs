@@ -6956,3 +6956,21 @@ fn go_an_alias_whose_package_is_added_later_matches_a_cold_build() {
   assert_eq!(incremental, cold);
   assert_eq!(cold, vec![pair("util/u.go::util::Helper", "Inferred")]);
 }
+
+#[test]
+fn python_a_dotted_module_call_keeps_its_free_function() {
+  // `import pkg.mod` binds `pkg`, so `pkg.mod.helper()` is a call through
+  // a module, not on an object.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("pkg/__init__.py"), "");
+  write(&root.join("pkg/mod.py"), "def helper():\n    pass\n");
+  write(
+    &root.join("main.py"),
+    "import pkg.mod\n\ndef go():\n    pkg.mod.helper()\n",
+  );
+  assert_eq!(
+    call_targets_on_line(root, 4),
+    vec![pair("pkg/mod.py::helper", "Inferred")]
+  );
+}
