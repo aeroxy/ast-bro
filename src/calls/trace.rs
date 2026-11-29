@@ -570,6 +570,7 @@ mod tests {
       arity: None,
       nesting: Vec::new(),
       import: None,
+      object_receiver: false,
     }
   }
 

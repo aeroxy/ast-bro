@@ -6739,3 +6739,192 @@ fn rust_an_import_through_a_nested_module_is_not_a_top_level_declaration() {
     vec![pair("src/a.rs::real", "Exact")]
   );
 }
+
+/// The targets of `go`'s calls on `line`, cold and after an unrelated
+/// edit (the two must agree).
+fn call_targets_on_line(root: &std::path::Path, line: u64) -> Vec<(String, String)> {
+  call_targets_of_on_line(root, "go", line)
+}
+
+/// `call_targets_on_line` for the caller `symbol`.
+fn call_targets_of_on_line(
+  root: &std::path::Path,
+  symbol: &str,
+  line: u64,
+) -> Vec<(String, String)> {
+  std::fs::create_dir_all(root.join(".git")).unwrap();
+  let read = |rebuild: bool| {
+    let mut args = vec!["callees", symbol, ".", "--json", "--compact"];
+    if rebuild {
+      args.push("--rebuild");
+    }
+    let (out, code) = run_in(root, &args);
+    assert_eq!(code, 0, "{out}");
+    let doc: serde_json::Value = serde_json::from_str(out.trim()).expect("valid json");
+    let mut v: Vec<(String, String)> = doc["matches"]
+      .as_array()
+      .expect("matches array")
+      .iter()
+      .filter(|m| m["line"].as_u64() == Some(line))
+      .map(|m| {
+        (
+          m["target"].as_str().unwrap_or_default().to_string(),
+          m["confidence"].as_str().unwrap_or_default().to_string(),
+        )
+      })
+      .collect();
+    v.sort();
+    v
+  };
+  let cold = read(true);
+  write(&root.join("unrelated.txt"), "\n");
+  write(&root.join("zz_unrelated.ts"), "export const z = 1;\n");
+  let incremental = read(false);
+  assert_eq!(
+    incremental, cold,
+    "a partial update and a cold build diverged"
+  );
+  cold
+}
+
+#[test]
+fn typescript_a_call_on_an_object_is_not_a_call_to_a_free_function() {
+  // `seen.add(x)` on a `Set` is not the project's free function `add`,
+  // which the dep graph reaches. `ns.add(x)` through `import * as ns`
+  // is. `scene.mutate()` is the one method of that name once the free
+  // function `mutate` is out of the way.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(
+    &root.join("src/math.ts"),
+    "export function add(a: number) { return a; }\nexport function mutate() {}\n",
+  );
+  write(
+    &root.join("src/scene.ts"),
+    "export class Scene {\n  mutate() {}\n}\n",
+  );
+  write(
+    &root.join("src/main.ts"),
+    "import * as ns from \"./math\";\nimport { Scene } from \"./scene\";\n\nexport function go(scene: Scene) {\n  const seen = new Set<number>();\n  seen.add(1);\n  ns.add(2);\n  scene.mutate();\n}\n",
+  );
+  assert_eq!(
+    call_targets_on_line(root, 6),
+    vec![pair("[unresolved] add", "Ambiguous")]
+  );
+  assert_eq!(
+    call_targets_on_line(root, 7),
+    vec![pair("src/math.ts::add", "Inferred")]
+  );
+  assert_eq!(
+    call_targets_on_line(root, 8),
+    vec![pair("src/scene.ts::Scene::mutate", "Inferred")]
+  );
+}
+
+#[test]
+fn python_a_call_on_an_object_is_not_a_call_to_a_free_function() {
+  // `s.helper()` is not `utils.helper`; `utils.helper()` and `u.helper()`
+  // (`import utils as u`) are.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("utils.py"), "def helper():\n    pass\n");
+  write(
+    &root.join("main.py"),
+    "import utils\nimport utils as u\n\ndef go(s):\n    s.helper()\n    utils.helper()\n    u.helper()\n",
+  );
+  assert_eq!(
+    call_targets_on_line(root, 5),
+    vec![pair("[unresolved] helper", "Ambiguous")]
+  );
+  for line in [6, 7] {
+    assert_eq!(
+      call_targets_on_line(root, line),
+      vec![pair("utils.py::helper", "Inferred")],
+      "line {line}"
+    );
+  }
+}
+
+#[test]
+fn go_a_call_on_an_object_is_not_a_call_to_a_package_function() {
+  // `s.Helper()` is not `util.Helper`. `x.Helper()` through the alias
+  // `x` is, and so is `foo.Run()` from the folder `go-foo`, whose package
+  // is `foo`.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("go.mod"), "module example.com/m\n");
+  write(
+    &root.join("util/u.go"),
+    "package util\n\nfunc Helper() {}\n",
+  );
+  write(&root.join("go-foo/f.go"), "package foo\n\nfunc Run() {}\n");
+  write(
+    &root.join("main.go"),
+    "package main\n\nimport x \"example.com/m/util\"\nimport \"example.com/m/go-foo\"\n\ntype T struct{}\n\nfunc Start(s T) {\n\ts.Helper()\n\tx.Helper()\n\tfoo.Run()\n}\n",
+  );
+  assert_eq!(
+    call_targets_of_on_line(root, "Start", 9),
+    vec![pair("[unresolved] Helper", "Ambiguous")]
+  );
+  assert_eq!(
+    call_targets_of_on_line(root, "Start", 10),
+    vec![pair("util/u.go::util::Helper", "Inferred")]
+  );
+  assert_eq!(
+    call_targets_of_on_line(root, "Start", 11),
+    vec![pair("go-foo/f.go::foo::Run", "Inferred")]
+  );
+}
+
+#[test]
+fn rust_a_method_call_is_not_a_call_to_a_free_function() {
+  // `v.reverse()` is not the free function `walk::reverse`.
+  // `walk::reverse()` names the module `walk`, so it is that one of the
+  // two free functions of that name.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("Cargo.toml"), "[package]\nname = \"x\"\n");
+  write(
+    &root.join("src/lib.rs"),
+    "mod walk;\nmod other;\n\npub fn go(mut v: Vec<u8>) {\n    v.reverse();\n    walk::reverse();\n}\n",
+  );
+  write(&root.join("src/walk.rs"), "pub fn reverse() {}\n");
+  write(&root.join("src/other.rs"), "pub fn reverse() {}\n");
+  let on5 = call_targets_on_line(root, 5);
+  assert!(
+    on5
+      .iter()
+      .all(|(t, c)| c == "Ambiguous" && t.starts_with("[unresolved]")),
+    "{on5:?}"
+  );
+  assert_eq!(
+    call_targets_on_line(root, 6),
+    vec![pair("src/walk.rs::reverse", "Inferred")]
+  );
+}
+
+#[test]
+fn a_free_function_added_by_an_update_does_not_take_a_call_on_an_object() {
+  // The caller is not extracted again, so the update reads the flag the
+  // cold build stored on the edge.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  std::fs::create_dir_all(root.join(".git")).unwrap();
+  write(
+    &root.join("src/scene.ts"),
+    "export class Scene {\n  mutate() {}\n}\n",
+  );
+  write(
+    &root.join("src/main.ts"),
+    "import { Scene } from \"./scene\";\nimport { mutate as m } from \"./math\";\n\nexport function go(scene: Scene) {\n  scene.mutate();\n}\n",
+  );
+  let _ = callee_targets(root, "go", true);
+  write(&root.join("src/math.ts"), "export function mutate() {}\n");
+  let incremental = callee_targets(root, "go", false);
+  let cold = callee_targets(root, "go", true);
+  assert_eq!(incremental, cold);
+  assert!(
+    !cold.iter().any(|(t, _)| t == "src/math.ts::mutate"),
+    "{cold:?}"
+  );
+}

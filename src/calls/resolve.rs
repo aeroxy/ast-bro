@@ -125,8 +125,20 @@ pub fn run_with_table(
       .collect();
 
     let lang = Lang::from_path(&fp.file);
+    // The names this file imports, for `receiver_is_object`: the import
+    // bindings, plus the aliases the dep graph records (a Go
+    // `import x "example.com/m/util"` has no binding).
+    let dep_aliases: HashSet<&str> = deps
+      .forward
+      .get(&fp.file)
+      .into_iter()
+      .flatten()
+      .filter_map(|e| e.local_name.as_deref())
+      .collect();
+    let imports_name = |n: &str| import_lookup.contains_key(n) || dep_aliases.contains(n);
 
     for mut raw in fp.raw_edges {
+      raw.object_receiver = receiver_is_object(raw.receiver.as_deref(), imports_name);
       // -------- Scope receiver -------- //
       // The receiver says where the callee lives: the scope it names,
       // in this file or another, decides the target. The name-based
@@ -441,6 +453,11 @@ pub fn run_with_table(
           .get(&raw.bare_name)
           .map_or(&[][..], Vec::as_slice),
       );
+      let cands = if raw.object_receiver {
+        drop_free_functions(lang, raw.receiver.as_deref(), cands, callable_meta)
+      } else {
+        cands
+      };
       if cands.len() == 1 && !has_receiver {
         let edge = raw_to_edge(
           raw.clone(),
@@ -549,6 +566,88 @@ pub(crate) fn receiver_is_self_like(recv: Option<&str>) -> bool {
 /// place, so both passes already treat them as receiver-bearing.
 pub(crate) fn receiver_is_scope_shifting(recv: Option<&str>) -> bool {
   matches!(recv, Some("crate") | Some("super"))
+}
+
+/// Whether `recv` is an object (`CallEdge::object_receiver`): not absent,
+/// not a self or scope keyword, not a path (`a::b`, `A\\B`), and its head
+/// is not a name the file imports (`imports`). `this.socket` is an object;
+/// `utils` in `utils.helper()` after `import utils` is a module.
+pub(crate) fn receiver_is_object(recv: Option<&str>, imports: impl Fn(&str) -> bool) -> bool {
+  let Some(recv) = recv else {
+    return false;
+  };
+  if receiver_is_self_like(Some(recv)) || recv.contains("::") || recv.contains('\\') {
+    return false;
+  }
+  let head = recv
+    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+    .next()
+    .unwrap_or("");
+  head.is_empty() || !imports(head)
+}
+
+/// `cands` without the free functions a call on the object `recv` cannot
+/// reach: `groupsToKeep.add(id)` is not a call to a project function
+/// `add`. A free function stays when the receiver's head names its module:
+/// a scope segment of its qn (Go's package `util` in `util.Helper()`, Rust's
+/// `inner::real()`) or its file (`utils.helper()` for `utils.py`, the
+/// folder for `mod.rs`, `__init__.py` or `index.ts`). Kotlin and Scala
+/// extension functions are free functions called on an object, Elixir
+/// has no methods, and a C++ method defined outside its class
+/// (`void Redirector::Close() {}`) is a `function` in the IR, so their
+/// candidates stay as they are.
+pub(crate) fn drop_free_functions(
+  lang: Option<Lang>,
+  recv: Option<&str>,
+  cands: Vec<Qn>,
+  callable_meta: &HashMap<Qn, CallableMeta>,
+) -> Vec<Qn> {
+  if matches!(
+    lang,
+    Some(Lang::Kotlin | Lang::Scala | Lang::Elixir | Lang::Cpp)
+  ) {
+    return cands;
+  }
+  let head = recv
+    .unwrap_or_default()
+    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+    .next()
+    .unwrap_or("");
+  cands
+    .into_iter()
+    .filter(|qn| {
+      let is_free = callable_meta.get(qn).is_some_and(|m| m.kind == "function");
+      !is_free || names_module_of(head, qn)
+    })
+    .collect()
+}
+
+/// Whether `head` names the module that declares `qn`; see
+/// `drop_free_functions`.
+fn names_module_of(head: &str, qn: &Qn) -> bool {
+  let file = qn.file();
+  let scope = qn
+    .as_str()
+    .strip_prefix(file)
+    .unwrap_or_default()
+    .trim_start_matches("::");
+  let mut segments: Vec<&str> = scope.split("::").collect();
+  segments.pop();
+  if segments.contains(&head) {
+    return true;
+  }
+  let path = Path::new(file);
+  let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+  let module = if matches!(stem, "mod" | "__init__" | "index") {
+    path
+      .parent()
+      .and_then(|d| d.file_name())
+      .and_then(|s| s.to_str())
+      .unwrap_or("")
+  } else {
+    stem
+  };
+  module == head
 }
 
 /// The scopes a scope receiver can name, keyed by the declaring language.

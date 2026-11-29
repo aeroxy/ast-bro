@@ -344,10 +344,22 @@ pub fn apply_delta_to_calls(
       };
       // Pass B's language rule: only a function the caller's language
       // can call is a candidate (issue #96).
+      let lang = crate::deps::resolver::Lang::from_path(&e.file);
       let cands = crate::calls::resolve::reachable_from(
-        crate::deps::resolver::Lang::from_path(&e.file),
+        lang,
         calls.symbol_table.get(name).map_or(&[][..], Vec::as_slice),
       );
+      // Pass B's object-receiver rule, from the flag the cold build set.
+      let cands = if e.object_receiver {
+        crate::calls::resolve::drop_free_functions(
+          lang,
+          e.receiver.as_deref(),
+          cands,
+          &calls.callable_meta,
+        )
+      } else {
+        cands
+      };
       if cands.is_empty() {
         // What a cold build leaves: bare, with no candidates. Leaving
         // the edge as it was would keep candidates that may since
