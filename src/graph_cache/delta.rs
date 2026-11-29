@@ -356,6 +356,7 @@ pub fn apply_delta_to_calls(
           e.receiver.as_deref(),
           cands,
           &calls.callable_meta,
+          |n| crate::calls::resolve::names_a_resolved_alias(deps, &root.join(&e.file), n),
         )
       } else {
         cands
