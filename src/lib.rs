@@ -13,6 +13,7 @@ mod deps;
 mod file_filter;
 mod git;
 mod graph_cache;
+mod history;
 mod hook;
 mod impact;
 mod installers;
@@ -125,6 +126,55 @@ enum Commands {
   },
   /// One-page module map — alias for `map --preset digest`.
   Digest(MapArgs),
+  /// The commits that changed one declaration, newest first.
+  ///
+  /// Each commit that touched the file is read as two versions matched
+  /// declaration by declaration, so the history follows the declaration
+  /// itself, through renames and a move from another file, and stops at
+  /// the commit that added it. Each row says which part changed (`sig`,
+  /// `body`, `docs`, `format`, …); `-p` adds the declaration's own hunk.
+  Log {
+    /// The declaration: a name, or `Type.method` when the name alone
+    /// matches more than one.
+    symbol: String,
+    /// The file or directory it is in. The whole repository when omitted.
+    path: Option<PathBuf>,
+    /// The commit to start from.
+    #[arg(long, default_value = crate::defaults::HEAD)]
+    rev: String,
+    /// Add each commit's hunk for this declaration alone, on real file
+    /// line numbers.
+    #[arg(short = 'p', long)]
+    patch: bool,
+    /// Cap on commits listed. A walk the cap stopped says so.
+    #[arg(long, default_value_t = crate::defaults::LIMIT)]
+    limit: usize,
+    /// Emit output as JSON (`ast-bro.log.v1`) instead of text.
+    #[arg(long)]
+    json: bool,
+    /// With --json: emit compact (single-line) JSON
+    #[arg(long)]
+    compact: bool,
+  },
+  /// Each declaration in a file, with the last commit that changed it in
+  /// more than formatting.
+  ///
+  /// A commit that only re-indented or re-commented a declaration is passed
+  /// over, and so is one `.git-blame-ignore-revs` lists, so a repository-wide
+  /// reformat does not take the credit.
+  Blame {
+    /// The file.
+    path: PathBuf,
+    /// The commit to read the file at.
+    #[arg(long, default_value = crate::defaults::HEAD)]
+    rev: String,
+    /// Emit output as JSON (`ast-bro.blame.v1`) instead of text.
+    #[arg(long)]
+    json: bool,
+    /// With --json: emit compact (single-line) JSON
+    #[arg(long)]
+    compact: bool,
+  },
   /// The brief to read before the diff: what a change touches beyond the
   /// lines it edits.
   ///
@@ -2070,6 +2120,39 @@ pub fn run() {
       compact,
     } => {
       let code = crate::changes::cli::run(args, paths, *staged, *limit, *json, *compact);
+      if code != 0 {
+        std::process::exit(code);
+      }
+    }
+    Commands::Log {
+      symbol,
+      path,
+      rev,
+      patch,
+      limit,
+      json,
+      compact,
+    } => {
+      let code = crate::history::run_log(
+        symbol,
+        path.as_deref(),
+        rev,
+        *limit,
+        *patch,
+        *json,
+        *compact,
+      );
+      if code != 0 {
+        std::process::exit(code);
+      }
+    }
+    Commands::Blame {
+      path,
+      rev,
+      json,
+      compact,
+    } => {
+      let code = crate::history::run_blame(path, rev, *json, *compact);
       if code != 0 {
         std::process::exit(code);
       }
