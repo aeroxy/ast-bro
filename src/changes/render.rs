@@ -6,11 +6,30 @@ use super::compare::Part;
 use super::range::FileStatus;
 use super::{Change, ChangeSet, FileDiff, Section, Status};
 
-/// A row whose only change is whitespace or comments. Text output counts
-/// these per file instead of listing them, so a reformatting sweep cannot
-/// push the real changes past the cap; JSON keeps every row.
+/// A row whose only change is whitespace or comments, in place. Text output
+/// counts these per file instead of listing them, so a reformatting sweep
+/// cannot push the real changes past the cap; JSON keeps every row. A
+/// moved or renamed one is listed: where it went is the change.
 pub fn format_only(r: &Change) -> bool {
-  r.parts == [Part::Format]
+  r.status == Status::Modified && r.parts == [Part::Format]
+}
+
+/// Text a repository supplies (a path, an author, a commit subject) made
+/// safe to print: a control character is shown as its escape instead of
+/// being sent to the terminal, which would act on it.
+pub fn printable(s: &str) -> String {
+  if !s.chars().any(char::is_control) {
+    return s.to_string();
+  }
+  s.chars()
+    .map(|c| {
+      if c.is_control() {
+        c.escape_default().to_string()
+      } else {
+        c.to_string()
+      }
+    })
+    .collect()
 }
 
 pub const JSON_SCHEMA_DIFF: &str = "ast-bro.diff.v1";
@@ -19,13 +38,13 @@ pub const JSON_SCHEMA_DIFF: &str = "ast-bro.diff.v1";
 /// directory the command ran in (`prefix`, repository-relative).
 pub fn display_path(prefix: &str, path: &str) -> String {
   if prefix.is_empty() {
-    return path.to_string();
+    return printable(path);
   }
   if let Some(rest) = path.strip_prefix(prefix) {
-    return rest.to_string();
+    return printable(rest);
   }
   let depth = prefix.split('/').filter(|s| !s.is_empty()).count();
-  format!("{}{}", "../".repeat(depth), path)
+  printable(&format!("{}{}", "../".repeat(depth), path))
 }
 
 /// `# diff 4.7.1..4.7.2 (578264a..1bc6eb1)`, or the default range's label.
@@ -277,7 +296,11 @@ fn file_note(prefix: &str, f: &FileDiff) -> String {
       }
     }
     FileStatus::TypeChanged => s.push_str(" (type changed)"),
+    FileStatus::Unmerged => s.push_str(" (unmerged)"),
     FileStatus::Modified => {}
+  }
+  if let Some(kind) = f.change.special() {
+    s.push_str(&format!(" ({kind}, not read)"));
   }
   s
 }
@@ -431,6 +454,12 @@ pub fn json(cs: &ChangeSet, limit: usize, pretty: bool) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn printable_escapes_control_characters() {
+    assert_eq!(printable("plain/path.rs"), "plain/path.rs");
+    assert_eq!(printable("evil\u{1b}[2Jname"), "evil\\u{1b}[2Jname");
+  }
 
   #[test]
   fn display_path_is_relative_to_where_the_command_ran() {

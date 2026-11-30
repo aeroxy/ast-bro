@@ -416,11 +416,7 @@ pub fn fingerprint(v: &Version, d: &Declaration) -> Option<String> {
   if d.name.is_empty() {
     return None;
   }
-  let span = (d.start_byte, d.end_byte);
-  let text = match &v.tree {
-    Some(g) => tokens(g.root(), span, &[]),
-    None => String::from_utf8_lossy(&v.src()[span.0..span.1]).into_owned(),
-  };
+  let text = raw_fingerprint(v, d);
   let substance = match &v.tree {
     Some(_) => text.matches('\u{2}').count(),
     None => text.split_whitespace().count(),
@@ -428,11 +424,37 @@ pub fn fingerprint(v: &Version, d: &Declaration) -> Option<String> {
   if substance < MIN_FINGERPRINT_TOKENS {
     return None;
   }
+  // The declared name only, its first occurrence: blanking every token
+  // spelled like it would also erase `obj.old` in `fn old()`, and pair
+  // `function old() { return obj.old }` with an unrelated
+  // `function newer() { return obj.newer }`.
   let blank = match &v.tree {
-    Some(_) => text.replace(&format!("\u{2}{}\u{1}", d.name), "\u{2}\u{1}"),
-    None => text.replace(&d.name, ""),
+    Some(_) => text.replacen(&format!("\u{2}{}\u{1}", d.name), "\u{2}\u{1}", 1),
+    None => text.replacen(&d.name, "", 1),
   };
   Some(blank)
+}
+
+/// A declaration's text, comments dropped, followed by each member's: a
+/// type is recognised by what it holds, and a Rust type's methods live in
+/// an `impl` outside its own span.
+fn raw_fingerprint(v: &Version, d: &Declaration) -> String {
+  let span = (d.start_byte, d.end_byte.min(v.src().len()));
+  let mut text = match &v.tree {
+    Some(g) => tokens(g.root(), span, &[]),
+    None => String::from_utf8_lossy(&v.src()[span.0.min(span.1)..span.1]).into_owned(),
+  };
+  for c in &d.children {
+    if c.start_byte >= d.start_byte && c.end_byte <= d.end_byte {
+      // Inside the span already.
+      continue;
+    }
+    text.push('\u{3}');
+    text.push_str(&c.kind.to_string());
+    text.push(' ');
+    text.push_str(&raw_fingerprint(v, c));
+  }
+  text
 }
 
 /// What changed between two versions of one declaration.
@@ -605,7 +627,14 @@ pub fn split_init(text: &str) -> (String, String) {
       continue;
     }
     match c {
-      '"' | '\'' | '`' => quote = Some(c),
+      '"' | '`' => quote = Some(c),
+      // A `'` opens a character literal only when it closes as one (`'x'`,
+      // `'\n'`, `'\u{1F600}'`); otherwise it is a Rust lifetime
+      // (`&'static str`), which a quote would swallow up to the next `'`.
+      '\'' if char_literal_end(&chars, i).is_some() => {
+        i = char_literal_end(&chars, i).unwrap_or(i) + 1;
+        continue;
+      }
       '(' | '[' | '{' => depth += 1,
       ')' | ']' | '}' => depth -= 1,
       '=' if depth == 0 => {
@@ -626,6 +655,19 @@ pub fn split_init(text: &str) -> (String, String) {
     i += 1;
   }
   (squeeze(text), String::new())
+}
+
+/// Where the character literal opening at `chars[i]` closes, if it is one.
+fn char_literal_end(chars: &[char], i: usize) -> Option<usize> {
+  match chars.get(i + 1)? {
+    '\\' => {
+      // `'\n'`, `'\''`, `'\u{…}'`: an escape, then the closing quote.
+      let close = chars[i + 2..].iter().take(12).position(|c| *c == '\'')?;
+      Some(i + 2 + close)
+    }
+    '\'' => None,
+    _ => (chars.get(i + 2) == Some(&'\'')).then_some(i + 2),
+  }
 }
 
 /// Collapse whitespace outside string literals; keep it inside them, where
@@ -781,7 +823,14 @@ fn tokens<D: Doc>(root: Node<D>, span: (usize, usize), exclude: &[(usize, usize)
     Enter(Node<'r, D>),
     Exit,
   }
-  let mut out = String::new();
+  enum Tok {
+    Leaf(String),
+    Open(String),
+    Close,
+    /// A member cut out of the declaration's own text.
+    Cut,
+  }
+  let mut toks: Vec<Tok> = Vec::new();
   // The root starts where the first declaration of a file starts; a marker
   // for it would make the same function read differently at the top of a
   // file and further down.
@@ -791,7 +840,7 @@ fn tokens<D: Doc>(root: Node<D>, span: (usize, usize), exclude: &[(usize, usize)
   while let Some(frame) = stack.pop() {
     let n = match frame {
       Frame::Exit => {
-        out.push(')');
+        toks.push(Tok::Close);
         continue;
       }
       Frame::Enter(n) => n,
@@ -801,6 +850,7 @@ fn tokens<D: Doc>(root: Node<D>, span: (usize, usize), exclude: &[(usize, usize)
       continue;
     }
     if exclude.iter().any(|&(s, e)| r.start >= s && r.end <= e) {
+      toks.push(Tok::Cut);
       continue;
     }
     let kind = n.kind();
@@ -808,30 +858,62 @@ fn tokens<D: Doc>(root: Node<D>, span: (usize, usize), exclude: &[(usize, usize)
       continue;
     }
     if n.is_leaf() {
-      // A separator says nothing the tree's shape does not: a trailing
-      // comma is formatting, and a `;` that changes meaning (Rust's last
-      // expression) changes the nodes around it too.
-      if !n.is_named() && matches!(n.text().as_ref(), "," | ";") {
-        continue;
-      }
       if r.start >= span.0 && r.end <= span.1 {
-        out.push('\u{2}');
-        out.push_str(&n.text());
-        out.push('\u{1}');
+        toks.push(Tok::Leaf(n.text().into_owned()));
       }
       continue;
     }
     let inside = r.start >= span.0 && r.end <= span.1;
     let is_root = r == root_range && kind == root_kind.as_str();
     if n.is_named() && inside && !is_root {
-      out.push('(');
-      out.push_str(&kind);
-      out.push(' ');
+      toks.push(Tok::Open(kind.into_owned()));
       stack.push(Frame::Exit);
     }
     let children: Vec<Node<D>> = n.children().collect();
     for c in children.into_iter().rev() {
       stack.push(Frame::Enter(c));
+    }
+  }
+
+  // A separator is dropped only where it says nothing the rest of the tree
+  // does not: right after a member cut out of the text (the comma between
+  // two fields moves whenever a field comes or goes) and before a closing
+  // bracket (a trailing comma is formatting). Any other one stays — the
+  // comma that is all a JavaScript array hole (`[1, , 3]`) is made of.
+  let closes = |t: Option<&Tok>| matches!(t, Some(Tok::Leaf(x)) if matches!(x.as_str(), ")" | "]" | "}" | ">"));
+  let mut out = String::new();
+  for (i, t) in toks.iter().enumerate() {
+    match t {
+      Tok::Leaf(x) if x == "," || x == ";" => {
+        let after_cut = toks[..i]
+          .iter()
+          .rev()
+          .find(|t| !matches!(t, Tok::Close))
+          .is_some_and(|t| matches!(t, Tok::Cut));
+        let before_close = closes(
+          toks[i + 1..]
+            .iter()
+            .find(|t| !matches!(t, Tok::Close | Tok::Cut)),
+        );
+        if after_cut || before_close {
+          continue;
+        }
+        out.push('\u{2}');
+        out.push_str(x);
+        out.push('\u{1}');
+      }
+      Tok::Leaf(x) => {
+        out.push('\u{2}');
+        out.push_str(x);
+        out.push('\u{1}');
+      }
+      Tok::Open(k) => {
+        out.push('(');
+        out.push_str(k);
+        out.push(' ');
+      }
+      Tok::Close => out.push(')'),
+      Tok::Cut => {}
     }
   }
   out
@@ -1078,6 +1160,57 @@ mod tests {
     );
     assert_eq!(m.added.len(), 1);
     assert!(m.added[0].decl.signature.contains("long"));
+  }
+
+  #[test]
+  fn a_lifetime_is_not_a_quote() {
+    assert_eq!(
+      split_init("pub const NAME: &'static str = \"x\"").1,
+      "= \"x\""
+    );
+    assert_eq!(split_init("const C: char = 'x'").1, "= 'x'");
+    assert_eq!(split_init("const C: char = '\\n'").1, "= '\\n'");
+    assert_eq!(
+      parts_of(
+        "x.rs",
+        "pub const N: &'static str = \"1\";\n",
+        "pub const N: &'static str = \"2\";\n",
+        "N"
+      ),
+      ["value"]
+    );
+  }
+
+  #[test]
+  fn a_javascript_array_hole_is_not_formatting() {
+    assert_eq!(
+      parts_of(
+        "x.js",
+        "function f() {\n  return [1, , 3];\n}\n",
+        "function f() {\n  return [1, 3];\n}\n",
+        "f"
+      ),
+      ["body"]
+    );
+    // A trailing comma still is.
+    assert_eq!(
+      parts_of(
+        "x.js",
+        "function f() {\n  return [1, 3];\n}\n",
+        "function f() {\n  return [\n    1,\n    3,\n  ];\n}\n",
+        "f"
+      ),
+      ["format"]
+    );
+  }
+
+  #[test]
+  fn a_property_spelled_like_the_name_does_not_make_a_rename() {
+    let before = "function old() {\n  return obj.old + 1 + 2 + 3;\n}\n";
+    let after = "function newer() {\n  return obj.newer + 1 + 2 + 3;\n}\n";
+    let (b, h) = (v("x.js", before), v("x.js", after));
+    let m = match_file(Some(&b), Some(&h));
+    assert_eq!((m.removed.len(), m.added.len()), (1, 1));
   }
 
   #[test]

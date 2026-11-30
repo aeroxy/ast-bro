@@ -143,16 +143,26 @@ impl ChangeSet {
 /// Read both sides of every changed file under `paths` and match them.
 pub fn compute(repo: &Repo, range: Range, paths: &[String]) -> Result<ChangeSet, String> {
   let changes = range::changed_files(repo, &range, paths)?;
+  // A symlink's text is a path and a submodule's a commit: neither side of
+  // one is read as source, and a symlink is never followed out of the tree.
   let base_texts = read_all(
     repo,
     &range.base,
-    changes.iter().map(|c| c.old_path.as_deref()),
-  );
+    changes.iter().map(|c| {
+      (c.special().is_none())
+        .then(|| c.old_path.as_deref().map(|p| (p, c.old_oid.as_str())))
+        .flatten()
+    }),
+  )?;
   let head_texts = read_all(
     repo,
     &range.head,
-    changes.iter().map(|c| c.new_path.as_deref()),
-  );
+    changes.iter().map(|c| {
+      (c.special().is_none())
+        .then(|| c.new_path.as_deref().map(|p| (p, c.new_oid.as_str())))
+        .flatten()
+    }),
+  )?;
   let versions: Vec<(Option<Version>, Option<Version>)> = changes
     .iter()
     .zip(base_texts.into_iter().zip(head_texts))
@@ -224,18 +234,25 @@ pub fn compute(repo: &Repo, range: Range, paths: &[String]) -> Result<ChangeSet,
       )
     });
 
+    // Changed lines no declaration covers: at the head, and at the base
+    // where a hunk only removed lines. An added file's imports and a
+    // deleted file's count as much as a modified one's.
     let (mut outside, mut outside_base) = (Vec::new(), Vec::new());
-    if let (Some(bv), Some(hv)) = (bv, hv) {
-      let head_cover = compare::covered_lines(hv);
-      let base_cover = compare::covered_lines(bv);
-      for h in &change.hunks {
-        match (h.head, h.base) {
-          (Some(r), _) => outside.extend(compare::uncovered(&[r], &head_cover, |l| hv.is_blank(l))),
-          (None, Some(r)) => {
-            outside_base.extend(compare::uncovered(&[r], &base_cover, |l| bv.is_blank(l)))
-          }
-          (None, None) => {}
-        }
+    let head_cover = hv.as_ref().map(compare::covered_lines);
+    let base_cover = bv.as_ref().map(compare::covered_lines);
+    for h in &change.hunks {
+      match (h.head, h.base, hv, bv) {
+        (Some(r), _, Some(hv), _) => outside.extend(compare::uncovered(
+          &[r],
+          head_cover.as_deref().unwrap_or_default(),
+          |l| hv.is_blank(l),
+        )),
+        (None, Some(r), _, Some(bv)) => outside_base.extend(compare::uncovered(
+          &[r],
+          base_cover.as_deref().unwrap_or_default(),
+          |l| bv.is_blank(l),
+        )),
+        _ => {}
       }
     }
     files.push(FileDiff {
@@ -250,43 +267,56 @@ pub fn compute(repo: &Repo, range: Range, paths: &[String]) -> Result<ChangeSet,
   Ok(ChangeSet { range, files })
 }
 
-/// One side's bytes for each path, `None` where the path is absent there.
+/// One side's bytes for each `(path, blob id)`, `None` where the file is
+/// absent there. A side git listed by blob id is read by that id, so the
+/// answer is the state git compared; a working-tree file git did not hash
+/// is read from disk, never through a symlink. A failed read fails the
+/// call: an unreadable side must not read as a removed file.
 fn read_all<'p>(
   repo: &Repo,
   side: &Side,
-  paths: impl Iterator<Item = Option<&'p str>>,
-) -> Vec<Option<Vec<u8>>> {
-  let paths: Vec<Option<&str>> = paths.collect();
-  match side {
-    Side::Commit(c) => {
-      let specs: Vec<String> = paths
-        .iter()
-        .map(|p| match p {
-          Some(p) => format!("{c}:{p}"),
-          None => "0".to_string(),
-        })
-        .collect();
-      repo
-        .read_blobs(&specs)
-        .unwrap_or_else(|_| vec![None; paths.len()])
+  files: impl Iterator<Item = Option<(&'p str, &'p str)>>,
+) -> Result<Vec<Option<Vec<u8>>>, String> {
+  let files: Vec<Option<(&str, &str)>> = files.collect();
+  let mut out: Vec<Option<Vec<u8>>> = vec![None; files.len()];
+  let mut specs: Vec<String> = Vec::new();
+  let mut slots: Vec<usize> = Vec::new();
+  for (i, f) in files.iter().enumerate() {
+    let Some((path, oid)) = f else { continue };
+    match side {
+      Side::Empty => {}
+      Side::Worktree if oid.is_empty() || range::is_zero_oid(oid) => {
+        out[i] = read_worktree(repo, path)?;
+      }
+      _ => {
+        specs.push(if oid.is_empty() || range::is_zero_oid(oid) {
+          match side {
+            Side::Commit(c) => format!("{c}:{path}"),
+            _ => format!(":{path}"),
+          }
+        } else {
+          oid.to_string()
+        });
+        slots.push(i);
+      }
     }
-    Side::Index => {
-      let specs: Vec<String> = paths
-        .iter()
-        .map(|p| match p {
-          Some(p) => format!(":{p}"),
-          None => "0".to_string(),
-        })
-        .collect();
-      repo
-        .read_blobs(&specs)
-        .unwrap_or_else(|_| vec![None; paths.len()])
-    }
-    Side::Worktree => paths
-      .iter()
-      .map(|p| p.and_then(|p| std::fs::read(repo.root.join(p)).ok()))
-      .collect(),
-    Side::Empty => vec![None; paths.len()],
+  }
+  repo.read_blobs_with(&specs, |k, blob| {
+    out[slots[k]] = blob.map(<[u8]>::to_vec);
+    Ok(())
+  })?;
+  Ok(out)
+}
+
+/// A working-tree file's bytes, `None` for a symlink or a missing file.
+fn read_worktree(repo: &Repo, path: &str) -> Result<Option<Vec<u8>>, String> {
+  let full = repo.root.join(path);
+  match std::fs::symlink_metadata(&full) {
+    Ok(m) if m.file_type().is_symlink() || !m.is_file() => Ok(None),
+    Ok(_) => std::fs::read(&full)
+      .map(Some)
+      .map_err(|e| format!("{}: {e}", full.display())),
+    Err(_) => Ok(None),
   }
 }
 

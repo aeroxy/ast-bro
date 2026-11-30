@@ -1,6 +1,6 @@
 //! The two sides of a comparison and what git says changed between them.
 
-use crate::git::{Repo, EMPTY_TREE};
+use crate::git::Repo;
 
 /// One side of a comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,28 +29,24 @@ pub struct Range {
 }
 
 impl Range {
-  /// The base as git names it in a diff.
-  fn base_ref(&self) -> &str {
-    match &self.base {
-      Side::Commit(c) => c,
-      _ => EMPTY_TREE,
-    }
-  }
-
   /// `git diff` arguments selecting the two sides.
-  fn diff_sides(&self) -> Vec<String> {
+  fn diff_sides(&self, repo: &Repo) -> Vec<String> {
+    let base = match &self.base {
+      Side::Commit(c) => c.clone(),
+      // A root commit's base, in the repository's own object format.
+      _ => repo.empty_tree(),
+    };
     let mut v = Vec::new();
     match &self.head {
       Side::Index => {
         v.push("--cached".to_string());
-        v.push(self.base_ref().to_string());
+        v.push(base);
       }
-      Side::Worktree => v.push(self.base_ref().to_string()),
       Side::Commit(h) => {
-        v.push(self.base_ref().to_string());
+        v.push(base);
         v.push(h.clone());
       }
-      Side::Empty => v.push(self.base_ref().to_string()),
+      Side::Worktree | Side::Empty => v.push(base),
     }
     v
   }
@@ -139,6 +135,8 @@ pub enum FileStatus {
   Copied,
   /// A file became a symlink or the other way round.
   TypeChanged,
+  /// A path with an unresolved merge conflict.
+  Unmerged,
 }
 
 impl FileStatus {
@@ -150,6 +148,7 @@ impl FileStatus {
       Self::Renamed => "renamed",
       Self::Copied => "copied",
       Self::TypeChanged => "typechanged",
+      Self::Unmerged => "unmerged",
     }
   }
 }
@@ -158,6 +157,15 @@ impl FileStatus {
 #[derive(Debug, Clone)]
 pub struct FileChange {
   pub status: FileStatus,
+  /// Git's file modes at the base and the head (`100644`, `120000` for a
+  /// symlink, `160000` for a submodule); empty where the file is absent.
+  pub old_mode: String,
+  pub new_mode: String,
+  /// The blob ids git listed, so each side is read as listed rather than
+  /// as it may be a moment later. All zeros for a working-tree file git
+  /// has not hashed, which is then read from disk.
+  pub old_oid: String,
+  pub new_oid: String,
   /// The path at the base, for a file that existed there.
   pub old_path: Option<String>,
   /// The path at the head, for a file that exists there.
@@ -178,6 +186,17 @@ pub struct Hunk {
 }
 
 impl FileChange {
+  /// What the file is on one side, when it is not a file to parse: a
+  /// symlink's text is a path, and a submodule's is a commit.
+  pub fn special(&self) -> Option<&'static str> {
+    let kind = |m: &str| match m {
+      "120000" => Some("symlink"),
+      "160000" => Some("submodule"),
+      _ => None,
+    };
+    kind(&self.new_mode).or_else(|| kind(&self.old_mode))
+  }
+
   /// The path the file is known by: the head's, or the base's when deleted.
   pub fn path(&self) -> &str {
     self
@@ -195,9 +214,32 @@ pub fn changed_files(
   range: &Range,
   paths: &[String],
 ) -> Result<Vec<FileChange>, String> {
-  let sides = range.diff_sides();
-  let mut common: Vec<String> = vec!["-M".into(), "--no-ext-diff".into(), "--no-textconv".into()];
-  common.extend(sides);
+  // The listing and the hunks are two calls, matched up by position: the
+  // patch's file headers are never parsed, which is what a path with a
+  // space or a removed line reading `--- x` would otherwise break. The two
+  // only line up when the tree did not change between them, so a listing
+  // that disagrees with its hunks is read again.
+  for _ in 0..3 {
+    if let Some(files) = listing(repo, range, paths)? {
+      return Ok(files);
+    }
+  }
+  Err("the files changed while they were being compared; run it again".to_string())
+}
+
+/// One consistent listing, or `None` when the hunks do not line up with it.
+fn listing(
+  repo: &Repo,
+  range: &Range,
+  paths: &[String],
+) -> Result<Option<Vec<FileChange>>, String> {
+  let mut common: Vec<String> = vec![
+    "-M".into(),
+    "--no-ext-diff".into(),
+    "--no-textconv".into(),
+    "--no-abbrev".into(),
+  ];
+  common.extend(range.diff_sides(repo));
   let with = |extra: &[&str]| -> Vec<String> {
     let mut a: Vec<String> = vec!["diff".into()];
     a.extend(extra.iter().map(|s| s.to_string()));
@@ -211,25 +253,41 @@ pub fn changed_files(
     repo.run(&refs)
   };
 
-  // The three listings come out of one diff queue in one order, so they
-  // are matched up by position: the patch's file headers are never parsed,
-  // which is what a path with a space or a removed line reading `--- x`
-  // would otherwise break.
-  let status = run(with(&["-z", "--name-status"]))?;
-  let mut files = parse_name_status(&status);
-  let numstat = run(with(&["-z", "--numstat"]))?;
-  let counts = parse_numstat(&numstat);
-  let hunks = run(with(&["-U0", "--no-color"]))?;
-  let lines = parse_hunks(&hunks);
-  if counts.len() == files.len() {
-    for (f, (ins, del)) in files.iter_mut().zip(counts) {
-      f.insertions = ins;
-      f.deletions = del;
-    }
+  // Status, modes and blob ids, and the line counts, from one call.
+  let raw = run(with(&["-z", "--raw", "--numstat"]))?;
+  let (mut files, counts) = parse_raw_numstat(&raw);
+  if counts.len() != files.len() {
+    return Ok(None);
   }
-  if lines.len() == files.len() {
-    for (f, hunks) in files.iter_mut().zip(lines) {
-      f.hunks = hunks;
+  for (f, (ins, del)) in files.iter_mut().zip(counts) {
+    f.insertions = ins;
+    f.deletions = del;
+  }
+  let patch = run(with(&["-U0", "--inter-hunk-context=0", "--no-color"]))?;
+  let blocks = parse_hunks(&patch);
+  // A file that changed type prints as two patches (the old file deleted,
+  // the new one added) and an unmerged one as none.
+  let expected: usize = files
+    .iter()
+    .map(|f| match f.status {
+      FileStatus::TypeChanged => 2,
+      FileStatus::Unmerged => 0,
+      _ => 1,
+    })
+    .sum();
+  if blocks.len() != expected {
+    return Ok(None);
+  }
+  let mut blocks = blocks.into_iter();
+  for f in &mut files {
+    match f.status {
+      FileStatus::TypeChanged => {
+        let gone = blocks.next().unwrap_or_default();
+        let came = blocks.next().unwrap_or_default();
+        f.hunks = gone.into_iter().chain(came).collect();
+      }
+      FileStatus::Unmerged => {}
+      _ => f.hunks = blocks.next().unwrap_or_default(),
     }
   }
 
@@ -240,13 +298,27 @@ pub fn changed_files(
     args.extend(paths.iter().map(String::as_str));
     let out = repo.run(&args)?;
     for p in out.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-      let path = String::from_utf8_lossy(p).into_owned();
-      let n = std::fs::read(repo.root.join(&path))
-        .ok()
-        .filter(|b| !b.contains(&0))
-        .map(|b| line_count(&b));
+      let Ok(path) = String::from_utf8(p.to_vec()) else {
+        continue;
+      };
+      let full = repo.root.join(&path);
+      let link = std::fs::symlink_metadata(&full)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+      let n = if link {
+        None
+      } else {
+        std::fs::read(&full)
+          .ok()
+          .filter(|b| !b.contains(&0))
+          .map(|b| line_count(&b))
+      };
       files.push(FileChange {
         status: FileStatus::Added,
+        old_mode: String::new(),
+        new_mode: if link { "120000" } else { "100644" }.to_string(),
+        old_oid: String::new(),
+        new_oid: ZERO_OID.to_string(),
         old_path: None,
         new_path: Some(path),
         insertions: n,
@@ -264,7 +336,15 @@ pub fn changed_files(
     }
   }
   files.sort_by(|a, b| a.path().cmp(b.path()));
-  Ok(files)
+  Ok(Some(files))
+}
+
+/// The id git gives a working-tree file it has not hashed.
+pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+/// Whether `oid` is git's placeholder for "not hashed" (any length).
+pub fn is_zero_oid(oid: &str) -> bool {
+  !oid.is_empty() && oid.bytes().all(|b| b == b'0')
 }
 
 fn line_count(bytes: &[u8]) -> usize {
@@ -274,81 +354,94 @@ fn line_count(bytes: &[u8]) -> usize {
   bytes.iter().filter(|b| **b == b'\n').count() + usize::from(!bytes.ends_with(b"\n"))
 }
 
-/// `git diff -z --name-status`: `M\0path\0`, or `R100\0old\0new\0`.
-fn parse_name_status(out: &[u8]) -> Vec<FileChange> {
+/// Lines added and removed per file, `None` for a binary one.
+type LineCounts = Vec<(Option<usize>, Option<usize>)>;
+
+/// `git diff -z --raw --numstat`: the raw records (`:<old mode> <new mode>
+/// <old id> <new id> <status>\0<path>\0`, two paths for a rename or copy)
+/// and then the numstat ones (`<add>\t<del>\t<path>\0`, or for a rename
+/// `<add>\t<del>\t\0<old>\0<new>\0`; a binary file counts as `-`), both in
+/// diff order.
+fn parse_raw_numstat(out: &[u8]) -> (Vec<FileChange>, LineCounts) {
   let fields: Vec<String> = out
     .split(|b| *b == 0)
     .map(|f| String::from_utf8_lossy(f).into_owned())
     .collect();
   let mut files = Vec::new();
-  let mut i = 0;
-  while i < fields.len() {
-    let code = &fields[i];
-    if code.is_empty() {
-      i += 1;
-      continue;
-    }
-    let letter = code.chars().next().unwrap_or('M');
-    let two_paths = matches!(letter, 'R' | 'C');
-    let (old, new) = if two_paths {
-      let o = fields.get(i + 1).cloned();
-      let n = fields.get(i + 2).cloned();
-      i += 3;
-      (o, n)
-    } else {
-      let p = fields.get(i + 1).cloned();
-      i += 2;
-      (p.clone(), p)
-    };
-    let status = match letter {
-      'A' => FileStatus::Added,
-      'D' => FileStatus::Deleted,
-      'R' => FileStatus::Renamed,
-      'C' => FileStatus::Copied,
-      'T' => FileStatus::TypeChanged,
-      _ => FileStatus::Modified,
-    };
-    files.push(FileChange {
-      status,
-      old_path: if status == FileStatus::Added {
-        None
-      } else {
-        old
-      },
-      new_path: if status == FileStatus::Deleted {
-        None
-      } else {
-        new
-      },
-      insertions: None,
-      deletions: None,
-      hunks: Vec::new(),
-    });
-  }
-  files
-}
-
-/// `git diff -z --numstat`, one entry per file in diff order: `add\tdel\tpath\0`,
-/// or for a rename `add\tdel\t\0old\0new\0`. A binary file counts as `-`.
-fn parse_numstat(out: &[u8]) -> Vec<(Option<usize>, Option<usize>)> {
-  let fields: Vec<String> = out
-    .split(|b| *b == 0)
-    .map(|f| String::from_utf8_lossy(f).into_owned())
-    .collect();
   let mut counts = Vec::new();
   let mut i = 0;
   while i < fields.len() {
-    let mut parts = fields[i].splitn(3, '\t');
-    let (Some(add), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
-      i += 1;
+    let f = fields[i].trim_start_matches('\n');
+    if let Some(meta) = f.strip_prefix(':') {
+      let m: Vec<&str> = meta.split(' ').collect();
+      if m.len() < 5 {
+        i += 1;
+        continue;
+      }
+      let code = m[4];
+      let letter = code.chars().next().unwrap_or('M');
+      let two_paths = matches!(letter, 'R' | 'C');
+      let (old, new) = if two_paths {
+        let o = fields.get(i + 1).cloned();
+        let n = fields.get(i + 2).cloned();
+        i += 3;
+        (o, n)
+      } else {
+        let p = fields.get(i + 1).cloned();
+        i += 2;
+        (p.clone(), p)
+      };
+      let status = match letter {
+        'A' => FileStatus::Added,
+        'D' => FileStatus::Deleted,
+        'R' => FileStatus::Renamed,
+        'C' => FileStatus::Copied,
+        'T' => FileStatus::TypeChanged,
+        'U' => FileStatus::Unmerged,
+        _ => FileStatus::Modified,
+      };
+      let absent = |mode: &str| mode.bytes().all(|b| b == b'0');
+      files.push(FileChange {
+        status,
+        old_mode: if absent(m[0]) {
+          String::new()
+        } else {
+          m[0].to_string()
+        },
+        new_mode: if absent(m[1]) {
+          String::new()
+        } else {
+          m[1].to_string()
+        },
+        old_oid: m[2].to_string(),
+        new_oid: m[3].to_string(),
+        old_path: if status == FileStatus::Added {
+          None
+        } else {
+          old
+        },
+        new_path: if status == FileStatus::Deleted {
+          None
+        } else {
+          new
+        },
+        insertions: None,
+        deletions: None,
+        hunks: Vec::new(),
+      });
       continue;
-    };
-    let n = |s: &str| s.parse::<usize>().ok();
-    counts.push((n(add), n(del)));
-    // A rename's paths follow as two fields of their own.
-    i += if path.is_empty() { 3 } else { 1 };
+    }
+    let mut parts = f.splitn(3, '\t');
+    if let (Some(add), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) {
+      let n = |s: &str| s.parse::<usize>().ok();
+      counts.push((n(add), n(del)));
+      // A rename's paths follow as two fields of their own.
+      i += if path.is_empty() { 3 } else { 1 };
+      continue;
+    }
+    i += 1;
   }
-  counts
+  (files, counts)
 }
 
 /// `git diff -U0`, one entry per `diff --git` block in diff order: the
@@ -394,24 +487,31 @@ mod tests {
   use crate::git::test_repo::TestRepo;
 
   #[test]
-  fn name_status_reads_renames_and_plain_entries() {
-    let out = b"M\0src/a.rs\0R087\0old.rs\0new.rs\0D\0gone.rs\0A\0fresh.rs\0";
-    let files = parse_name_status(out);
+  fn raw_and_numstat_read_together() {
+    let z = "0".repeat(40);
+    let a = "a".repeat(40);
+    let b = "b".repeat(40);
+    let out = format!(
+      ":100644 100644 {a} {b} M\0src/a.rs\0:100644 100644 {a} {b} R087\0old.rs\0new.rs\0:100644 000000 {a} {z} D\0gone.rs\0:000000 120000 {z} {b} A\0link\0\
+       3\t1\tsrc/a.rs\x002\t0\t\0old.rs\0new.rs\x000\t4\tgone.rs\x00-\t-\tlink\0"
+    );
+    let (files, counts) = parse_raw_numstat(out.as_bytes());
     assert_eq!(files.len(), 4);
     assert_eq!(files[1].status, FileStatus::Renamed);
     assert_eq!(files[1].old_path.as_deref(), Some("old.rs"));
     assert_eq!(files[1].new_path.as_deref(), Some("new.rs"));
     assert_eq!(files[2].new_path, None);
-    assert_eq!(files[3].old_path, None);
-  }
-
-  #[test]
-  fn numstat_reads_renames_and_binaries() {
-    let out = b"3\t1\tsrc/a.rs\0-\t-\timg.png\x002\t0\t\0old.rs\0new.rs\0";
-    let c = parse_numstat(out);
+    assert_eq!(files[2].new_mode, "");
+    assert_eq!(files[3].special(), Some("symlink"));
+    assert_eq!(files[0].new_oid, b);
     assert_eq!(
-      c,
-      vec![(Some(3), Some(1)), (None, None), (Some(2), Some(0))]
+      counts,
+      vec![
+        (Some(3), Some(1)),
+        (Some(2), Some(0)),
+        (Some(0), Some(4)),
+        (None, None)
+      ]
     );
   }
 
