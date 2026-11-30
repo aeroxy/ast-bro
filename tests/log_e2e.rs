@@ -750,7 +750,8 @@ fn blame_behind_a_listed_move_reads_no_further_than_its_credit() {
 
 #[test]
 fn log_without_a_path_searches_the_whole_repository() {
-  let r = Repo::new();
+  // A root a glob reading would take apart is still the root.
+  let r = Repo::named("proj[1]");
   r.write("src/a/lib.rs", "pub fn far(a: u32) -> u32 {\n  a + 1\n}\n");
   r.write("src/b/lib.rs", "pub fn near() {}\n");
   let added = r.commit("one");
