@@ -107,6 +107,12 @@ impl Repo {
       .arg("--literal-pathspecs")
       .arg("-c")
       .arg("core.quotePath=false")
+      // The user's configuration must not change what is parsed: colour
+      // codes in a listing, or signature checks in `git log`'s output.
+      .arg("-c")
+      .arg("color.ui=never")
+      .arg("-c")
+      .arg("log.showSignature=false")
       .stdin(Stdio::null())
       // A read-only query must not take the index lock a concurrent
       // `git` command is holding (`git status` refreshes the index).

@@ -63,6 +63,8 @@ fn map_and_digest_at_a_revision_match_a_checkout_of_it() {
   }
 
   let got = stdout(&r.run(&["map", "src", "--rev", &first]));
+  #[cfg(windows)]
+  let got = got.replace('\\', "/");
   assert!(
     got.contains("gone()"),
     "a file deleted since is read:\n{got}"
@@ -100,7 +102,10 @@ fn show_reads_a_symbol_deleted_since() {
 
   // A directory and a glob are read at the revision as well.
   let o = r.run(&["show", "--rev", &first, "src", "moved"]);
-  assert!(stdout(&o).contains("src/renamed.rs"), "{}", stdout(&o));
+  let walked = stdout(&o);
+  #[cfg(windows)]
+  let walked = walked.replace('\\', "/");
+  assert!(walked.contains("src/renamed.rs"), "{walked}");
   let o = r.run(&["show", "--rev", &first, "src/*.rs", "before"]);
   assert!(stdout(&o).contains("pub fn before()"), "{}", stdout(&o));
   r.assert_no_mirror_left();
