@@ -66,7 +66,10 @@ impl TreeEntry {
 impl Repo {
   /// The repository whose working tree holds `dir`.
   pub fn discover(dir: &Path) -> Result<Repo, String> {
-    let out = Command::new("git")
+    let mut c = Command::new("git");
+    #[cfg(test)]
+    test_repo::isolate(&mut c);
+    let out = c
       .arg("-C")
       .arg(dir)
       .args(["rev-parse", "--show-toplevel", "--show-prefix"])
@@ -102,6 +105,8 @@ impl Repo {
 
   fn command(&self) -> Command {
     let mut c = Command::new("git");
+    #[cfg(test)]
+    test_repo::isolate(&mut c);
     c.arg("-C")
       .arg(&self.root)
       .arg("--literal-pathspecs")
@@ -558,6 +563,35 @@ pub(crate) mod test_repo {
   use std::path::{Path, PathBuf};
   use std::process::Command;
 
+  /// Git's repository-locating variables (`git rev-parse --local-env-vars`).
+  /// A test run from a git hook inherits them, and they would point git at
+  /// the hook's repository instead of the fixture: its index included.
+  const LOCAL_ENV: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+  ];
+
+  /// `c` with none of [`LOCAL_ENV`]: git finds the repository from its
+  /// directory, as a test means it to.
+  pub fn isolate(c: &mut Command) {
+    for v in LOCAL_ENV {
+      c.env_remove(v);
+    }
+  }
+
   pub struct TestRepo {
     pub dir: tempfile::TempDir,
     clock: std::cell::Cell<u64>,
@@ -571,6 +605,12 @@ pub(crate) mod test_repo {
         clock: std::cell::Cell::new(1_700_000_000),
       };
       r.git(&["init", "-q", "-b", "main"]);
+      let head = std::fs::read_to_string(r.path().join(".git/HEAD")).unwrap();
+      assert_eq!(
+        head.trim(),
+        "ref: refs/heads/main",
+        "the fixture is its own repository"
+      );
       r
     }
 
@@ -581,7 +621,9 @@ pub(crate) mod test_repo {
     pub fn git(&self, args: &[&str]) -> String {
       let t = self.clock.get();
       let date = format!("{t} +0000");
-      let out = Command::new("git")
+      let mut c = Command::new("git");
+      isolate(&mut c);
+      let out = c
         .current_dir(self.path())
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")

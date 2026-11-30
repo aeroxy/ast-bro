@@ -9,6 +9,39 @@ pub fn bin() -> PathBuf {
   PathBuf::from(env!("CARGO_BIN_EXE_ast-bro"))
 }
 
+/// Git's repository-locating variables (`git rev-parse --local-env-vars`).
+/// A test run from a git hook inherits them, and they would point git, and
+/// `ast-bro` under test, at the hook's repository instead of the fixture.
+const LOCAL_ENV: &[&str] = &[
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_IMPLICIT_WORK_TREE",
+  "GIT_GRAFT_FILE",
+  "GIT_INDEX_FILE",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_REPLACE_REF_BASE",
+  "GIT_PREFIX",
+  "GIT_SHALLOW_FILE",
+  "GIT_COMMON_DIR",
+];
+
+/// `c` reading no system or user git configuration and none of
+/// [`LOCAL_ENV`]: git finds the fixture from the directory it runs in.
+pub fn isolated(c: &mut Command) -> &mut Command {
+  for v in LOCAL_ENV {
+    c.env_remove(v);
+  }
+  c.env("GIT_CONFIG_NOSYSTEM", "1").env(
+    "GIT_CONFIG_GLOBAL",
+    if cfg!(windows) { "NUL" } else { "/dev/null" },
+  )
+}
+
 /// A repository with a fixed author and clock and no user configuration.
 pub struct Repo {
   pub dir: tempfile::TempDir,
@@ -23,6 +56,14 @@ impl Repo {
       tmp: tempfile::tempdir().unwrap(),
     };
     r.git(&["init", "-q", "-b", "main"]);
+    let head = std::fs::read_to_string(r.path().join(".git/HEAD")).unwrap();
+    assert_eq!(
+      head.trim(),
+      "ref: refs/heads/main",
+      "the fixture is its own repository"
+    );
+    // Tests read seven-character abbreviations; git's default, pinned.
+    r.git(&["config", "core.abbrev", "7"]);
     r
   }
 
@@ -31,14 +72,9 @@ impl Repo {
   }
 
   pub fn git(&self, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = isolated(&mut Command::new("git"))
       .current_dir(self.path())
       .args(args)
-      .env("GIT_CONFIG_NOSYSTEM", "1")
-      .env(
-        "GIT_CONFIG_GLOBAL",
-        if cfg!(windows) { "NUL" } else { "/dev/null" },
-      )
       .env("GIT_AUTHOR_NAME", "Ada")
       .env("GIT_AUTHOR_EMAIL", "ada@example.com")
       .env("GIT_COMMITTER_NAME", "Ada")
@@ -70,18 +106,13 @@ impl Repo {
   /// Run `ast-bro` in `dir`, with the git it runs reading no system or
   /// user configuration, as the fixture's own git does.
   pub fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
-    Command::new(bin())
+    isolated(&mut Command::new(bin()))
       .current_dir(dir)
       .args(args)
       .env("NO_COLOR", "1")
       .env("TMPDIR", self.tmp.path())
       .env("TMP", self.tmp.path())
       .env("TEMP", self.tmp.path())
-      .env("GIT_CONFIG_NOSYSTEM", "1")
-      .env(
-        "GIT_CONFIG_GLOBAL",
-        if cfg!(windows) { "NUL" } else { "/dev/null" },
-      )
       .output()
       .unwrap()
   }
@@ -112,13 +143,8 @@ pub fn stderr(o: &Output) -> String {
 /// One `tools/call` through `ast-bro mcp`, run in the repository.
 pub fn mcp_call(r: &Repo, tool: &str, args: serde_json::Value) -> serde_json::Value {
   use std::io::Write;
-  let mut child = Command::new(bin())
+  let mut child = isolated(&mut Command::new(bin()))
     .current_dir(r.path())
-    .env("GIT_CONFIG_NOSYSTEM", "1")
-    .env(
-      "GIT_CONFIG_GLOBAL",
-      if cfg!(windows) { "NUL" } else { "/dev/null" },
-    )
     .env("TMPDIR", r.tmp.path())
     .env("TMP", r.tmp.path())
     .env("TEMP", r.tmp.path())
