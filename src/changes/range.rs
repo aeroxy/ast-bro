@@ -298,17 +298,18 @@ fn listing(
     args.extend(paths.iter().map(String::as_str));
     let out = repo.run(&args)?;
     // A file HEAD has and the index dropped (`git rm --cached`) is listed
-    // by both: git's own `diff HEAD` calls it deleted, and so does this.
-    let listed: std::collections::HashSet<String> = files
+    // by both: git's own `diff HEAD` calls it deleted, and so does this. A
+    // rename's old path is not such a file: a new one there is new.
+    let deleted: std::collections::HashSet<String> = files
       .iter()
-      .flat_map(|f| [f.old_path.clone(), f.new_path.clone()])
-      .flatten()
+      .filter(|f| f.status == FileStatus::Deleted)
+      .map(|f| f.path().to_string())
       .collect();
     for p in out.split(|b| *b == 0).filter(|p| !p.is_empty()) {
       let Ok(path) = String::from_utf8(p.to_vec()) else {
         continue;
       };
-      if listed.contains(&path) {
+      if deleted.contains(&path) {
         continue;
       }
       let full = repo.root.join(&path);
@@ -621,5 +622,22 @@ mod tests {
     let files = changed_files(&repo, &rg, &[]).unwrap();
     let got: Vec<(&str, FileStatus)> = files.iter().map(|f| (f.path(), f.status)).collect();
     assert_eq!(got, [("a.rs", FileStatus::Deleted)]);
+  }
+
+  #[test]
+  fn a_new_file_where_a_renamed_one_was_is_added() {
+    let r = TestRepo::new();
+    r.write("a.rs", "fn a() {\n  let x = 1;\n  let y = 2;\n}\n");
+    r.commit("one");
+    r.git(&["mv", "a.rs", "b.rs"]);
+    r.write("a.rs", "fn replacement() {}\n");
+    let repo = Repo::discover(r.path()).unwrap();
+    let rg = resolve(&repo, None, false).unwrap();
+    let files = changed_files(&repo, &rg, &[]).unwrap();
+    let got: Vec<(&str, FileStatus)> = files.iter().map(|f| (f.path(), f.status)).collect();
+    assert_eq!(
+      got,
+      [("a.rs", FileStatus::Added), ("b.rs", FileStatus::Renamed)]
+    );
   }
 }

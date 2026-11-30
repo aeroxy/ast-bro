@@ -80,6 +80,15 @@ impl Version {
   fn has_tree(&self) -> bool {
     self.tree.is_some()
   }
+
+  /// Whether a `'` here can be a Rust lifetime (`&'static str`) rather than
+  /// the start of a quoted literal.
+  fn lifetimes(&self) -> bool {
+    self
+      .tree
+      .as_ref()
+      .is_some_and(|g| matches!(g.lang(), SupportLang::Rust))
+  }
 }
 
 /// What part of a declaration changed.
@@ -276,6 +285,7 @@ fn match_level<'a>(
   let mut used_base = vec![false; base.len()];
   let mut pairs: Vec<(usize, usize, bool)> = Vec::new();
   let mut unmatched_head: Vec<usize> = Vec::new();
+  let lifetimes = hv.or(bv).is_some_and(Version::lifetimes);
 
   // Same name and kind. Overloads share both, so every same-signature pair
   // is made first, across the whole level, and only what is left pairs up
@@ -290,7 +300,7 @@ fn match_level<'a>(
       let pick = (0..base.len()).find(|&bi| {
         !used_base[bi]
           && same_identity(base[bi].decl, h.decl)
-          && (!exact || sig_key(base[bi].decl) == sig_key(h.decl))
+          && (!exact || sig_key(base[bi].decl, lifetimes) == sig_key(h.decl, lifetimes))
       });
       if let Some(bi) = pick {
         used_base[bi] = true;
@@ -465,12 +475,13 @@ pub fn compare(bv: &Version, b: &Declaration, hv: &Version, h: &Declaration) -> 
   }
   // A rename is reported as one; the name inside the signature is not a
   // second change.
+  let (bk, hk) = (sig_key(b, bv.lifetimes()), sig_key(h, hv.lifetimes()));
   let (bs, hs) = if b.name == h.name {
-    (sig_key(b), sig_key(h))
+    (bk, hk)
   } else {
     (
-      replace_word(&sig_key(b), &b.name, "\u{0}"),
-      replace_word(&sig_key(h), &h.name, "\u{0}"),
+      replace_word(&bk, &b.name, "\u{0}"),
+      replace_word(&hk, &h.name, "\u{0}"),
     )
   };
   if bs != hs {
@@ -507,7 +518,8 @@ pub fn compare(bv: &Version, b: &Declaration, hv: &Version, h: &Declaration) -> 
   if field_like(b.kind) {
     // The initializer, read with whitespace outside string literals
     // squeezed: a change to visibility alone must not read as a new value.
-    let init = |v: &Version, d: &Declaration| split_init(&own_text(v, &own_ranges(v, d))).1;
+    let init =
+      |v: &Version, d: &Declaration| split_init(&own_text(v, &own_ranges(v, d)), v.lifetimes()).1;
     if init(bv, b) != init(hv, h) {
       parts.push(Part::Value);
     }
@@ -555,8 +567,9 @@ pub fn field_like(k: DeclarationKind) -> bool {
 
 /// The signature as an API: whitespace collapsed, the visibility keyword
 /// left to its own part, and for a field-like declaration the initializer
-/// left to `value` — a version bump is not a new signature.
-pub fn sig_key(d: &Declaration) -> String {
+/// left to `value` — a version bump is not a new signature. `lifetimes`:
+/// the file is Rust, see [`split_init`].
+pub fn sig_key(d: &Declaration, lifetimes: bool) -> String {
   let mut sig = collapse(&d.signature);
   if !d.visibility.is_empty() {
     let vis = collapse(&d.visibility);
@@ -567,7 +580,7 @@ pub fn sig_key(d: &Declaration) -> String {
     }
   }
   if field_like(d.kind) {
-    sig = split_init(&sig).0;
+    sig = split_init(&sig, lifetimes).0;
   }
   sig
 }
@@ -608,7 +621,11 @@ pub fn collapse(s: &str) -> String {
 /// `=` outside brackets and string literals that is an assignment rather
 /// than part of `==`, `=>`, `<=`, `>=` or `!=`. Both halves come back with
 /// whitespace outside string literals squeezed.
-pub fn split_init(text: &str) -> (String, String) {
+///
+/// `lifetimes` says the text is Rust, where a `'` that does not close as a
+/// character literal is a lifetime; everywhere else a `'` opens a string
+/// (`'a=b'` is a TypeScript type).
+pub fn split_init(text: &str, lifetimes: bool) -> (String, String) {
   let chars: Vec<char> = text.chars().collect();
   let mut depth = 0i32;
   let mut quote: Option<char> = None;
@@ -628,8 +645,9 @@ pub fn split_init(text: &str) -> (String, String) {
     }
     match c {
       '"' | '`' => quote = Some(c),
-      // A `'` opens a character literal only when it closes as one (`'x'`,
-      // `'\n'`, `'\u{1F600}'`); otherwise it is a Rust lifetime
+      '\'' if !lifetimes => quote = Some(c),
+      // In Rust a `'` opens a character literal only when it closes as one
+      // (`'x'`, `'\n'`, `'\u{1F600}'`); otherwise it is a lifetime
       // (`&'static str`), which a quote would swallow up to the next `'`.
       '\'' if char_literal_end(&chars, i).is_some() => {
         i = char_literal_end(&chars, i).unwrap_or(i) + 1;
@@ -647,14 +665,14 @@ pub fn split_init(text: &str) -> (String, String) {
         {
           let head: String = chars[..i].iter().collect();
           let tail: String = chars[i..].iter().collect();
-          return (squeeze(&head), squeeze(&tail));
+          return (squeeze(&head, lifetimes), squeeze(&tail, lifetimes));
         }
       }
       _ => {}
     }
     i += 1;
   }
-  (squeeze(text), String::new())
+  (squeeze(text, lifetimes), String::new())
 }
 
 /// Where the character literal opening at `chars[i]` closes, if it is one.
@@ -671,18 +689,22 @@ fn char_literal_end(chars: &[char], i: usize) -> Option<usize> {
 }
 
 /// Collapse whitespace outside string literals; keep it inside them, where
-/// it is part of the value.
-fn squeeze(s: &str) -> String {
+/// it is part of the value. `lifetimes` as for [`split_init`].
+fn squeeze(s: &str, lifetimes: bool) -> String {
+  let chars: Vec<char> = s.chars().collect();
   let mut out = String::new();
   let mut quote: Option<char> = None;
   let mut pending_space = false;
-  let mut chars = s.chars().peekable();
-  while let Some(c) = chars.next() {
+  let mut i = 0;
+  while i < chars.len() {
+    let c = chars[i];
+    i += 1;
     if let Some(q) = quote {
       out.push(c);
       if c == '\\' {
-        if let Some(n) = chars.next() {
+        if let Some(&n) = chars.get(i) {
           out.push(n);
+          i += 1;
         }
       } else if c == q {
         quote = None;
@@ -697,7 +719,12 @@ fn squeeze(s: &str) -> String {
       out.push(' ');
       pending_space = false;
     }
-    if matches!(c, '"' | '\'' | '`') {
+    let opens = match c {
+      '"' | '`' => true,
+      '\'' => !lifetimes || char_literal_end(&chars, i - 1).is_some(),
+      _ => false,
+    };
+    if opens {
       quote = Some(c);
     }
     out.push(c);
@@ -1201,11 +1228,11 @@ mod tests {
   #[test]
   fn a_lifetime_is_not_a_quote() {
     assert_eq!(
-      split_init("pub const NAME: &'static str = \"x\"").1,
+      split_init("pub const NAME: &'static str = \"x\"", true).1,
       "= \"x\""
     );
-    assert_eq!(split_init("const C: char = 'x'").1, "= 'x'");
-    assert_eq!(split_init("const C: char = '\\n'").1, "= '\\n'");
+    assert_eq!(split_init("const C: char = 'x'", true).1, "= 'x'");
+    assert_eq!(split_init("const C: char = '\\n'", true).1, "= '\\n'");
     assert_eq!(
       parts_of(
         "x.rs",
@@ -1250,14 +1277,35 @@ mod tests {
   }
 
   #[test]
-  fn split_init_finds_the_assignment() {
-    assert_eq!(split_init("pub const X: u32 = 3").0, "pub const X: u32");
+  fn a_quoted_type_outside_rust_is_a_signature() {
+    // A TypeScript string literal type holding `=`: a changed type, not a
+    // changed value.
     assert_eq!(
-      split_init("x: Map<A, B> = make(a == b)").1,
+      parts_of(
+        "x.ts",
+        "class A {\n  x: 'a=b';\n}\n",
+        "class A {\n  x: 'a=c';\n}\n",
+        "x"
+      ),
+      ["sig"]
+    );
+  }
+
+  #[test]
+  fn split_init_finds_the_assignment() {
+    assert_eq!(
+      split_init("pub const X: u32 = 3", true).0,
+      "pub const X: u32"
+    );
+    assert_eq!(
+      split_init("x: Map<A, B> = make(a == b)", false).1,
       "= make(a == b)"
     );
-    assert_eq!(split_init("const S = \"a = b\"").1, "= \"a = b\"");
-    assert_eq!(split_init("pub x: u32").1, "");
+    assert_eq!(split_init("const S = \"a = b\"", false).1, "= \"a = b\"");
+    assert_eq!(split_init("pub x: u32", true).1, "");
+    // Outside Rust a `'` always opens a string, however long.
+    assert_eq!(split_init("x: 'a=b' = 'a=b'", false).1, "= 'a=b'");
+    assert_eq!(split_init("x: 'a  b'", false).0, "x: 'a  b'");
   }
 
   #[test]
