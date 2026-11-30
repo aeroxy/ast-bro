@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 use crate::changes::compare::{self, Located, Part, Version};
 use crate::changes::range::{Range, Side};
+use crate::changes::render::printable;
 use crate::cli_error::ErrorKind;
 use crate::git::Repo;
 
@@ -46,6 +47,10 @@ pub fn file_history(repo: &Repo, start: &str, path: &str) -> Result<Vec<FileComm
     "-z",
     "--follow",
     "-M",
+    // A merge whose result differs from every parent resolved something by
+    // hand, which can change a declaration; a clean merge only repeats its
+    // parents' commits, which are listed themselves.
+    "--diff-merges=dense-combined",
     "--name-status",
     "--format=%x1e%H%x1f%h%x1f%as%x1f%an%x1f%s",
     start,
@@ -340,16 +345,26 @@ pub fn log(
   let mut events: Vec<Event> = Vec::new();
   let mut truncated = false;
   let mut cur_path = rel.clone();
-  let mut cur_trail = trail_of(&qualified);
+  // Overloads share a name, so the declaration is followed by its name and
+  // its place among the declarations that share it.
+  // `locate` refused a name more than one declaration answers to, so the
+  // one it found is the first and only declaration of that name.
+  let mut cur: Ident = (trail_of(&qualified), 0);
   let mut from = start_commit.clone();
 
   'files: loop {
     let commits =
       file_history(repo, &from, &cur_path).map_err(|e| reject(ErrorKind::IndexError, e))?;
     for c in commits {
+      if events.len() >= limit {
+        truncated = true;
+        break 'files;
+      }
       let head = versions.at(&c.sha, &c.path);
       let base = versions.before(&c);
       let m = compare::match_file(base.as_deref(), head.as_deref());
+      let head_ids = head.as_deref().map(idents);
+      let base_ids = base.as_deref().map(idents);
       let event = |what: &'static str,
                    parts: Vec<Part>,
                    h: &Located,
@@ -374,7 +389,11 @@ pub fn log(
           patch: patch_text,
         }
       };
-      if let Some(p) = m.pairs.iter().find(|p| p.head.trail == cur_trail) {
+      let pair = m
+        .pairs
+        .iter()
+        .find(|p| head_ids.as_ref().and_then(|ids| ids.of(p.head.decl)) == Some(&cur));
+      if let Some(p) = pair {
         // A file git followed through a rename or copy took the declaration
         // with it: a move, even when nothing else about it changed.
         let from_file = c.old_path.clone().filter(|o| *o != c.path);
@@ -394,37 +413,33 @@ pub fn log(
             from_file,
           ));
         }
-        cur_trail = p.base.trail.clone();
-      } else if m.added.iter().any(|a| holds(&a.trail, &cur_trail)) {
+        cur = base_ids
+          .as_ref()
+          .and_then(|ids| ids.of(p.base.decl).cloned())
+          .unwrap_or_else(|| (p.base.trail.clone(), 0));
+      } else if m.added.iter().any(|a| holds(&a.trail, &cur.0)) {
         // Added here, on its own or inside something added: unless it
-        // moved in from another file in the same commit.
-        if let Some((old_path, old_trail, row_parts)) = moved_in(repo, &c, &cur_trail) {
-          let h = located_in(head.as_deref(), &cur_trail);
-          if let Some(h) = h {
-            let mut e = event("moved", row_parts, &h, None, Some(old_path.clone()));
+        // moved in, from another file or from another parent in this one.
+        let h = head_ids.as_ref().and_then(|ids| ids.at.get(&cur).cloned());
+        if let Some((old_path, old_trail, row_parts)) = moved_in(repo, &c, &cur.0) {
+          if let Some(h) = &h {
+            let from_file = (old_path != c.path).then(|| old_path.clone());
+            let mut e = event("moved", row_parts, h, None, from_file);
             e.old_name = Some(old_trail.join(".")).filter(|n| *n != h.qualified_name());
             events.push(e);
           }
           cur_path = old_path;
-          cur_trail = old_trail;
+          cur = (old_trail, 0);
           from = format!("{}^", c.sha);
-          if events.len() >= limit {
-            truncated = true;
-            break 'files;
-          }
           continue 'files;
         }
-        if let Some(h) = located_in(head.as_deref(), &cur_trail) {
+        if let Some(h) = h {
           events.push(event("added", Vec::new(), &h, None, None));
         }
         break 'files;
       } else {
         // The declaration is not in this version of the file under the
         // name being followed: nothing further can be said about it.
-        break 'files;
-      }
-      if events.len() >= limit {
-        truncated = true;
         break 'files;
       }
     }
@@ -440,22 +455,48 @@ pub fn log(
   })
 }
 
-/// The declaration at `trail` in `v`.
-fn located_in<'v>(v: Option<&'v Version>, trail: &[String]) -> Option<Located<'v>> {
-  let v = v?;
-  let mut level = compare::top_level(v);
-  loop {
-    let pos = level.iter().position(|l| holds(&l.trail, trail))?;
-    let l = level.swap_remove(pos);
-    if l.trail == trail {
-      return Some(l);
-    }
-    level = compare::members(v, &l);
+/// A declaration's identity within one version of a file: its dotted name,
+/// and which of the declarations sharing that name it is (an overload), in
+/// file order.
+type Ident = (Vec<String>, usize);
+
+/// Every declaration of a version, by identity.
+struct Idents<'v> {
+  /// Identity by declaration (its address in the parsed version).
+  by_decl: HashMap<*const crate::core::Declaration, Ident>,
+  at: HashMap<Ident, Located<'v>>,
+}
+
+impl<'v> Idents<'v> {
+  fn of(&self, d: &crate::core::Declaration) -> Option<&Ident> {
+    self.by_decl.get(&(d as *const _))
   }
 }
 
-/// When commit `c` moved the declaration at `trail` (in `c.path`) in from
-/// another file: that file and the declaration's name there.
+/// The identities of every declaration in `v`, outermost first, in order.
+fn idents(v: &Version) -> Idents<'_> {
+  let mut ids = Idents {
+    by_decl: HashMap::new(),
+    at: HashMap::new(),
+  };
+  let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
+  let mut stack: Vec<Located> = compare::top_level(v).into_iter().rev().collect();
+  while let Some(l) = stack.pop() {
+    let n = seen.entry(l.trail.clone()).or_insert(0);
+    let id = (l.trail.clone(), *n);
+    *n += 1;
+    ids.by_decl.insert(l.decl as *const _, id.clone());
+    for m in compare::members(v, &l).into_iter().rev() {
+      stack.push(m);
+    }
+    ids.at.insert(id, l);
+  }
+  ids
+}
+
+/// When commit `c` moved the declaration at `trail` (in `c.path`) in — from
+/// another file, or from another parent in this one, on its own or inside
+/// a type that moved: where it was, and its name there.
 fn moved_in(
   repo: &Repo,
   c: &FileCommit,
@@ -469,15 +510,26 @@ fn moved_in(
     label: String::new(),
   };
   let cs = crate::changes::compute(repo, range, &[]).ok()?;
-  let name = trail.join(".");
   let found = cs.rows().find_map(|(f, r)| {
-    (f.path() == c.path && r.qualified_name == name && r.old_path.is_some()).then(|| {
-      (
-        r.old_path.clone().unwrap_or_default(),
-        trail_of(r.old_qualified_name.as_deref().unwrap_or(&name)),
-        r.parts.clone(),
-      )
-    })
+    let moved = r.old_path.is_some() || r.old_qualified_name.is_some();
+    let row_trail = trail_of(&r.qualified_name);
+    if f.path() != c.path || !moved || !holds(&row_trail, trail) {
+      return None;
+    }
+    // The row is the declaration or a type holding it: its old name, with
+    // the rest of the declaration's name under it.
+    let old_container = trail_of(r.old_qualified_name.as_deref().unwrap_or(&r.qualified_name));
+    let mut old_trail = old_container;
+    old_trail.extend(trail[row_trail.len()..].iter().cloned());
+    Some((
+      r.old_path.clone().unwrap_or_else(|| c.path.clone()),
+      old_trail,
+      if row_trail.len() == trail.len() {
+        r.parts.clone()
+      } else {
+        Vec::new()
+      },
+    ))
   });
   found
 }
@@ -502,6 +554,28 @@ pub struct Blame {
   /// repository lists them in `.git-blame-ignore-revs`.
   pub ignored: usize,
   pub listed_ignored: usize,
+}
+
+/// The names, in `c.path`, of the declarations commit `c` moved there.
+fn moved_trails(repo: &Repo, c: &FileCommit) -> Vec<Vec<String>> {
+  let Some(parent) = repo.parent(&c.sha) else {
+    return Vec::new();
+  };
+  let range = Range {
+    base: Side::Commit(parent),
+    head: Side::Commit(c.sha.clone()),
+    spec: format!("{}^!", c.short),
+    label: String::new(),
+  };
+  let Ok(cs) = crate::changes::compute(repo, range, &[]) else {
+    return Vec::new();
+  };
+  let trails: Vec<Vec<String>> = cs
+    .rows()
+    .filter(|(f, r)| f.path() == c.path && r.status == crate::changes::Status::Moved)
+    .map(|(_, r)| trail_of(&r.qualified_name))
+    .collect();
+  trails
 }
 
 /// Commit ids `.git-blame-ignore-revs` lists, in the working tree or at
@@ -543,9 +617,10 @@ pub fn blame(repo: &Repo, path: &Path, at: &str) -> Result<Blame, Rejected> {
     ));
   };
 
-  // Every declaration, outermost first, with its name being followed.
+  // Every declaration, outermost first, with its identity being followed.
+  let top_ids = idents(&top);
   let mut rows: Vec<Blamed> = Vec::new();
-  let mut follow: Vec<Vec<String>> = Vec::new();
+  let mut follow: Vec<Ident> = Vec::new();
   let mut stack: Vec<(Located, usize)> = compare::top_level(&top)
     .into_iter()
     .rev()
@@ -560,7 +635,12 @@ pub fn blame(repo: &Repo, path: &Path, at: &str) -> Result<Blame, Rejected> {
       commit: None,
       what: "added",
     });
-    follow.push(l.trail.clone());
+    follow.push(
+      top_ids
+        .of(l.decl)
+        .cloned()
+        .unwrap_or_else(|| (l.trail.clone(), 0)),
+    );
     for m in compare::members(&top, &l).into_iter().rev() {
       stack.push((m, depth + 1));
     }
@@ -578,12 +658,20 @@ pub fn blame(repo: &Repo, path: &Path, at: &str) -> Result<Blame, Rejected> {
     let head = versions.at(&c.sha, &c.path);
     let base = versions.before(&c);
     let m = compare::match_file(base.as_deref(), head.as_deref());
+    let head_ids = head.as_deref().map(idents);
+    let base_ids = base.as_deref().map(idents);
     let listed = ignored_revs.contains(&c.sha);
-    let mut only_format = true;
+    // Whether this commit was passed over for some declaration it touched.
+    let mut passed_over = false;
+    // Moves in this commit, read once if any declaration needs them.
+    let mut moves: Option<HashMap<Vec<String>, ()>> = None;
     let mut still_open = Vec::new();
     for i in open {
-      let trail = follow[i].clone();
-      if let Some(p) = m.pairs.iter().find(|p| p.head.trail == trail) {
+      let pair = m
+        .pairs
+        .iter()
+        .find(|p| head_ids.as_ref().and_then(|ids| ids.of(p.head.decl)) == Some(&follow[i]));
+      if let Some(p) = pair {
         let renamed = p.base.trail != p.head.trail;
         let real = renamed || p.parts.iter().any(|x| *x != Part::Format);
         if real && !listed {
@@ -591,21 +679,34 @@ pub fn blame(repo: &Repo, path: &Path, at: &str) -> Result<Blame, Rejected> {
           rows[i].what = if renamed { "renamed" } else { "modified" };
           continue;
         }
-        if real {
-          only_format = false;
-        }
-        follow[i] = p.base.trail.clone();
+        passed_over |= real || !p.parts.is_empty();
+        follow[i] = base_ids
+          .as_ref()
+          .and_then(|ids| ids.of(p.base.decl).cloned())
+          .unwrap_or_else(|| (p.base.trail.clone(), 0));
         still_open.push(i);
       } else {
-        // Added here (or moved in from another file): this commit made it.
+        // Added here, or moved in from elsewhere: this commit made it what
+        // it is here.
+        let moved = moves
+          .get_or_insert_with(|| {
+            moved_trails(repo, &c)
+              .into_iter()
+              .map(|t| (t, ()))
+              .collect()
+          })
+          .keys()
+          .any(|t| holds(t, &follow[i].0));
         rows[i].commit = Some(c.clone());
-        rows[i].what = "added";
+        rows[i].what = if moved { "moved" } else { "added" };
       }
     }
-    if listed {
-      listed_ignored += 1;
-    } else if only_format && m.pairs.iter().any(|p| p.parts == [Part::Format]) {
-      ignored += 1;
+    if passed_over {
+      if listed {
+        listed_ignored += 1;
+      } else {
+        ignored += 1;
+      }
     }
     open = still_open;
   }
@@ -633,7 +734,7 @@ pub fn log_text(l: &Log) -> String {
     "# log {} {} in {} from {}: {} commit(s){}\n",
     l.kind,
     l.symbol,
-    l.path,
+    printable(&l.path),
     l.start,
     l.events.len(),
     if l.truncated {
@@ -656,17 +757,17 @@ pub fn log_text(l: &Log) -> String {
       what.push_str(&format!(" (was {n})"));
     }
     if let Some(p) = &e.old_path {
-      what.push_str(&format!(" (from {p})"));
+      what.push_str(&format!(" (from {})", printable(p)));
     }
     out.push_str(&format!(
       "{} {} {}  {}  {}:{}  {}\n",
       e.commit.short,
       e.commit.date,
-      e.commit.author,
+      printable(&e.commit.author),
       what,
-      e.path,
+      printable(&e.path),
       lines(e.lines),
-      e.commit.subject
+      printable(&e.commit.subject)
     ));
     if let Some(p) = &e.patch {
       out.push_str(p);
@@ -733,7 +834,7 @@ pub fn blame_text(b: &Blame) -> String {
   }
   let mut out = format!(
     "# blame {} at {}: {} declaration(s){}\n",
-    b.path,
+    printable(&b.path),
     b.at,
     b.rows.len(),
     if skipped.is_empty() {
@@ -744,7 +845,7 @@ pub fn blame_text(b: &Blame) -> String {
   );
   for r in &b.rows {
     let who = match &r.commit {
-      Some(c) => format!("{} {} {}", c.short, c.date, c.author),
+      Some(c) => format!("{} {} {}", c.short, c.date, printable(&c.author)),
       None => "(not committed)".to_string(),
     };
     let what = if r.what == "modified" {
@@ -760,7 +861,7 @@ pub fn blame_text(b: &Blame) -> String {
       lines(r.lines),
       who,
       what,
-      r.commit.as_ref().map(|c| c.subject.as_str()).unwrap_or("")
+      printable(r.commit.as_ref().map(|c| c.subject.as_str()).unwrap_or(""))
     ));
   }
   out
