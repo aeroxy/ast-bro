@@ -32,7 +32,7 @@ const IGNORE_FILES: &[&str] = &[
 
 /// Bytes of pathspecs one `git ls-tree` call may carry before the mirror
 /// lists the whole tree instead (see [`Repo::materialize`]).
-const PATHSPEC_BUDGET: usize = 8 * 1024;
+pub const PATHSPEC_BUDGET: usize = 8 * 1024;
 
 /// A repository, located from a directory inside its working tree.
 #[derive(Debug, Clone)]
@@ -209,7 +209,11 @@ impl Repo {
         continue;
       };
       let meta = String::from_utf8_lossy(&record[..tab]);
-      let path = String::from_utf8_lossy(&record[tab + 1..]).into_owned();
+      // A name that is not UTF-8 has no faithful spelling in the paths this
+      // crate passes around; a lossy one could merge it with another file.
+      let Ok(path) = String::from_utf8(record[tab + 1..].to_vec()) else {
+        continue;
+      };
       let mut parts = meta.split(' ');
       let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
         continue;
@@ -229,8 +233,28 @@ impl Repo {
   /// `None` for a name that resolves to nothing or to something other than
   /// a blob.
   pub fn read_blobs(&self, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+    let mut blobs = Vec::with_capacity(specs.len());
+    self.read_blobs_with(specs, |_, blob| {
+      blobs.push(blob.map(<[u8]>::to_vec));
+      Ok(())
+    })?;
+    Ok(blobs)
+  }
+
+  /// [`Repo::read_blobs`], one answer at a time: `each(i, blob)` runs once
+  /// per spec, in order, while git is still answering, so a caller that
+  /// writes the bytes out never holds them all at once.
+  ///
+  /// An answer git cut short, or a git that exits with an error, fails the
+  /// call — a missing answer must not read as a missing file — and git is
+  /// stopped and reaped on every path out, `each` failing included.
+  pub fn read_blobs_with(
+    &self,
+    specs: &[String],
+    mut each: impl FnMut(usize, Option<&[u8]>) -> Result<(), String>,
+  ) -> Result<(), String> {
     if specs.is_empty() {
-      return Ok(Vec::new());
+      return Ok(());
     }
     let mut child = self
       .command()
@@ -240,10 +264,11 @@ impl Repo {
       .stderr(Stdio::null())
       .spawn()
       .map_err(|e| format!("cannot run git cat-file: {e}"))?;
-    let mut stdin = child
-      .stdin
-      .take()
-      .ok_or_else(|| "git cat-file: no stdin".to_string())?;
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+      let _ = child.kill();
+      let _ = child.wait();
+      return Err("git cat-file: no pipes".to_string());
+    };
     // A name with a newline in it would split into two requests and
     // desynchronise every answer after it; ask for something that cannot
     // exist instead, so the answers stay one per spec.
@@ -259,41 +284,64 @@ impl Repo {
     let writer = std::thread::spawn(move || {
       let _ = stdin.write_all(&input);
     });
-    let stdout = child
-      .stdout
-      .take()
-      .ok_or_else(|| "git cat-file: no stdout".to_string())?;
     let mut out = BufReader::new(stdout);
-    let mut blobs = Vec::with_capacity(specs.len());
-    for _ in specs {
-      let mut header = Vec::new();
-      out
-        .read_until(b'\n', &mut header)
-        .map_err(|e| format!("git cat-file: {e}"))?;
-      let header = String::from_utf8_lossy(&header);
-      let header = header.trim_end_matches('\n');
-      let fields: Vec<&str> = header.split(' ').collect();
-      // Found: `<oid> <type> <size>`. Not found: `<name> missing` or
-      // `<name> ambiguous`, where the name may itself hold spaces.
-      let found = fields.len() == 3
-        && fields[0].chars().all(|c| c.is_ascii_hexdigit())
-        && fields[2].parse::<usize>().is_ok();
-      if !found {
-        blobs.push(None);
-        continue;
+    let mut answer = || -> Result<(), String> {
+      for i in 0..specs.len() {
+        let mut header = Vec::new();
+        let n = out
+          .read_until(b'\n', &mut header)
+          .map_err(|e| format!("git cat-file: {e}"))?;
+        if n == 0 {
+          return Err(format!(
+            "git cat-file stopped after {i} of {} answers",
+            specs.len()
+          ));
+        }
+        let header = String::from_utf8_lossy(&header);
+        let header = header.trim_end_matches('\n');
+        let fields: Vec<&str> = header.split(' ').collect();
+        // Found: `<oid> <type> <size>`. Not found: `<name> missing` or
+        // `<name> ambiguous`, where the name may itself hold spaces.
+        let found = fields.len() == 3
+          && fields[0].chars().all(|c| c.is_ascii_hexdigit())
+          && fields[2].parse::<usize>().is_ok();
+        if !found {
+          each(i, None)?;
+          continue;
+        }
+        let size: usize = fields[2].parse().unwrap_or(0);
+        let mut buf = vec![0u8; size];
+        out
+          .read_exact(&mut buf)
+          .map_err(|e| format!("git cat-file: {e}"))?;
+        let mut newline = [0u8; 1];
+        out
+          .read_exact(&mut newline)
+          .map_err(|e| format!("git cat-file: {e}"))?;
+        each(i, (fields[1] == "blob").then_some(buf.as_slice()))?;
       }
-      let size: usize = fields[2].parse().unwrap_or(0);
-      let mut buf = vec![0u8; size];
-      out
-        .read_exact(&mut buf)
-        .map_err(|e| format!("git cat-file: {e}"))?;
-      let mut newline = [0u8; 1];
-      let _ = out.read_exact(&mut newline);
-      blobs.push(if fields[1] == "blob" { Some(buf) } else { None });
+      Ok(())
+    };
+    let result = answer();
+    if result.is_err() {
+      let _ = child.kill();
     }
     let _ = writer.join();
-    let _ = child.wait();
-    Ok(blobs)
+    let status = child.wait();
+    result?;
+    match status {
+      Ok(s) if s.success() => Ok(()),
+      Ok(s) => Err(format!("git cat-file failed: {s}")),
+      Err(e) => Err(format!("git cat-file: {e}")),
+    }
+  }
+
+  /// The empty tree's id in this repository's object format (SHA-1 or
+  /// SHA-256): the base of a range that starts at a root commit.
+  pub fn empty_tree(&self) -> String {
+    self
+      .run_str(&["hash-object", "-t", "tree", "--stdin"])
+      .unwrap_or_else(|_| EMPTY_TREE.to_string())
   }
 
   /// One blob, `<commit>:<path>`. `None` when the path holds no file there.
@@ -315,23 +363,7 @@ impl Repo {
   pub fn repo_rel(&self, path: &Path) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     let rest: Vec<Component> = if path.is_absolute() {
-      // An absolute path is related to the top level through the longest
-      // part of it that exists, canonicalised the way the top level is.
-      let root = std::fs::canonicalize(&self.root).ok()?;
-      let mut existing = path.to_path_buf();
-      let mut tail: Vec<std::ffi::OsString> = Vec::new();
-      while !existing.exists() {
-        let name = existing.file_name()?.to_os_string();
-        tail.push(name);
-        existing = existing.parent()?.to_path_buf();
-      }
-      let canon = std::fs::canonicalize(&existing).ok()?;
-      let inside = canon.strip_prefix(&root).ok()?.to_path_buf();
-      let mut joined = inside;
-      for t in tail.iter().rev() {
-        joined.push(t);
-      }
-      return Some(normalise_components(joined.components()).ok()?.join("/"));
+      return self.repo_rel_absolute(path);
     } else {
       parts.extend(
         self
@@ -353,6 +385,39 @@ impl Repo {
       }
     }
     Some(parts.join("/"))
+  }
+
+  /// [`Repo::repo_rel`] for an absolute path. It is related to the top level
+  /// through its own spelling first, then through the one ancestor that is
+  /// the top level once canonicalised (a symlinked spelling of the root,
+  /// such as `/var` for `/private/var`) — never by canonicalising anything
+  /// inside the repository, where a symlink in today's checkout says
+  /// nothing about the revision being read.
+  fn repo_rel_absolute(&self, path: &Path) -> Option<String> {
+    let mut lexical = PathBuf::new();
+    for c in path.components() {
+      match c {
+        Component::CurDir => {}
+        Component::ParentDir => {
+          lexical.pop();
+        }
+        other => lexical.push(other),
+      }
+    }
+    let root = std::fs::canonicalize(&self.root).ok()?;
+    for base in [&self.root, &root] {
+      if let Ok(rest) = lexical.strip_prefix(base) {
+        return Some(normalise_components(rest.components()).ok()?.join("/"));
+      }
+    }
+    let mut ancestor = lexical.as_path();
+    loop {
+      if ancestor.exists() && std::fs::canonicalize(ancestor).ok().as_ref() == Some(&root) {
+        let rest = lexical.strip_prefix(ancestor).ok()?;
+        return Some(normalise_components(rest.components()).ok()?.join("/"));
+      }
+      ancestor = ancestor.parent()?;
+    }
   }
 
   /// Write the files under `paths` at `commit` into `dest`, keeping their
@@ -403,19 +468,20 @@ impl Repo {
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     entries.dedup_by(|a, b| a.path == b.path);
     let oids: Vec<String> = entries.iter().map(|e| e.oid.clone()).collect();
-    let blobs = self.read_blobs(&oids)?;
+    // Each file is written as git hands it over: a revision of a large tree
+    // is never held in memory whole.
     let mut written = 0;
-    for (entry, blob) in entries.iter().zip(blobs) {
-      let Some(bytes) = blob else { continue };
-      let Some(target) = safe_join(dest, &entry.path) else {
-        continue;
+    self.read_blobs_with(&oids, |i, blob| {
+      let (Some(bytes), Some(target)) = (blob, safe_join(dest, &entries[i].path)) else {
+        return Ok(());
       };
       if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
       }
       std::fs::write(&target, bytes).map_err(|e| format!("{}: {e}", target.display()))?;
       written += 1;
-    }
+      Ok(())
+    })?;
     // The `ignore` crate applies `.gitignore` only inside a repository,
     // which it recognises by a `.git` entry; without one the mirror would
     // walk files a checkout's walk skips.
