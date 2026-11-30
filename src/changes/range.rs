@@ -37,22 +37,6 @@ impl Range {
     }
   }
 
-  /// The head commit, when the head is one.
-  pub fn head_commit(&self) -> Option<&str> {
-    match &self.head {
-      Side::Commit(c) => Some(c),
-      _ => None,
-    }
-  }
-
-  /// The base commit, when the base is one.
-  pub fn base_commit(&self) -> Option<&str> {
-    match &self.base {
-      Side::Commit(c) => Some(c),
-      _ => None,
-    }
-  }
-
   /// `git diff` arguments selecting the two sides.
   fn diff_sides(&self) -> Vec<String> {
     let mut v = Vec::new();
@@ -288,16 +272,6 @@ fn line_count(bytes: &[u8]) -> usize {
     return 0;
   }
   bytes.iter().filter(|b| **b == b'\n').count() + usize::from(!bytes.ends_with(b"\n"))
-}
-
-/// The content of `path` on one side, or `None` where it does not exist.
-pub fn read_side(repo: &Repo, side: &Side, path: &str) -> Option<Vec<u8>> {
-  match side {
-    Side::Commit(c) => repo.read_file(c, path),
-    Side::Index => repo.read_blobs(&[format!(":{path}")]).ok()?.pop().flatten(),
-    Side::Worktree => std::fs::read(repo.root.join(path)).ok(),
-    Side::Empty => None,
-  }
 }
 
 /// `git diff -z --name-status`: `M\0path\0`, or `R100\0old\0new\0`.

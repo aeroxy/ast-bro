@@ -93,6 +93,21 @@ pub fn list() -> Value {
               }
           },
           {
+              "name": "review",
+              "description": "The brief to read before the diff: what a change touches beyond the lines it edits. Each signature or visibility change with every call site at the head and whether the change updated it; removed declarations still named at the head; types whose members changed, with the code that builds or implements them; the calls each function started or stopped making; and which tests statically reach what changed. Unresolved call sites are labelled as possible, never counted as callers, and a test walk the depth cut short says so. Returns text by default; set `json: true` for `ast-bro.review.v1`.",
+              "inputSchema": {
+                  "type": "object",
+                  "properties": {
+                      "range":  { "type": "string", "description": "What to compare, as for `diff`. Omitted: the working tree against HEAD. `A..B`, `A...B` (from their merge base) and `R^!` (one commit) read as git reads them; one ref `R` means `R...HEAD`." },
+                      "paths":  { "type": "array", "items": { "type": "string" }, "description": "Limit the comparison to these files or directories." },
+                      "staged": { "type": "boolean", "description": "Compare the index with HEAD instead of the working tree. Not with `range`." },
+                      "depth":  { "type": "integer", "minimum": 0, "description": format!("How many call-graph edges up to look for a test that reaches a changed function (default {}).", crate::defaults::IMPACT_DEPTH) },
+                      "limit":  { "type": "integer", "minimum": 0, "description": format!("Cap on entries per section and on sites per entry (default {}). Totals stay exact.", crate::defaults::LIMIT) },
+                      "json":   { "type": "boolean", "description": "Return JSON (schema `ast-bro.review.v1`) instead of text." }
+                  }
+              }
+          },
+          {
               "name": "implements",
               "description": "Find subclasses / implementations of a type using AST matching. Transitive by default — set `direct: true` for level-1 only. Returns text by default; set `json: true` for `ast-bro.implements.v1`.",
               "inputSchema": {
@@ -358,6 +373,10 @@ pub fn call(name: &str, args: Value) -> CallResult {
     "show" => run_show(args),
     "implements" => run_implements(args),
     "diff" => match crate::changes::cli::run_mcp(args) {
+      Ok(text) => CallResult::Text(text),
+      Err(e) => CallResult::Error(e),
+    },
+    "review" => match crate::review::run_mcp(args) {
       Ok(text) => CallResult::Text(text),
       Err(e) => CallResult::Error(e),
     },

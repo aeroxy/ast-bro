@@ -1,0 +1,197 @@
+//! `review`: what a change touches beyond the lines it edits.
+
+mod common;
+
+use common::{mcp_call, stderr, stdout, tool_text, Repo};
+
+/// A repository whose second commit changes a signature and adds a field,
+/// updating one caller and one construction of each and leaving the others.
+fn half_updated() -> Repo {
+  let r = Repo::new();
+  r.write(
+    "src/lib.rs",
+    "pub struct Config {\n  pub name: String,\n}\n\n\
+     pub fn build(name: &str) -> Config {\n  Config { name: name.to_string() }\n}\n\n\
+     pub fn load(path: &str) -> String {\n  path.to_string()\n}\n\n\
+     pub fn obsolete() -> u32 {\n  1\n}\n",
+  );
+  r.write(
+    "src/app.rs",
+    "use crate::{build, load, obsolete, Config};\n\n\
+     pub fn updated_caller() -> String {\n  load(\"a\")\n}\n\n\
+     pub fn stale_caller() -> String {\n  load(\"b\")\n}\n\n\
+     pub fn stale_builder() -> Config {\n  Config { name: String::new() }\n}\n\n\
+     pub fn uses_obsolete() -> u32 {\n  obsolete()\n}\n",
+  );
+  r.write(
+    "tests/lib_test.rs",
+    "#[test]\nfn loads() {\n  let _ = ast::app::updated_caller();\n}\n",
+  );
+  r.commit("one");
+  r.write(
+    "src/lib.rs",
+    "pub struct Config {\n  pub name: String,\n  pub strict: bool,\n}\n\n\
+     pub fn build(name: &str) -> Config {\n  Config { name: name.to_string(), strict: false }\n}\n\n\
+     pub fn load(path: &str, strict: bool) -> String {\n  if strict { path.trim().to_string() } else { path.to_string() }\n}\n",
+  );
+  r.write(
+    "src/app.rs",
+    "use crate::{build, load, obsolete, Config};\n\n\
+     pub fn updated_caller() -> String {\n  load(\"a\", true)\n}\n\n\
+     pub fn stale_caller() -> String {\n  load(\"b\")\n}\n\n\
+     pub fn stale_builder() -> Config {\n  Config { name: String::new() }\n}\n\n\
+     pub fn uses_obsolete() -> u32 {\n  obsolete()\n}\n",
+  );
+  r.commit("two");
+  r
+}
+
+#[test]
+fn the_brief_names_the_call_sites_and_constructions_a_change_left_behind() {
+  let r = half_updated();
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(s.starts_with("# review HEAD~1..HEAD ("), "{s}");
+
+  // The signature change, both versions, and its two callers: one updated,
+  // one not.
+  let api = s
+    .split("## signature and visibility changes: 1\n")
+    .nth(1)
+    .expect(&s);
+  assert!(
+    api.starts_with("~ function load  src/lib.rs:10  sig,body\n"),
+    "{api}"
+  );
+  assert!(
+    api.contains("    - pub fn load(path: &str) -> String\n"),
+    "{api}"
+  );
+  assert!(
+    api.contains("callers at the head: 2 (1 in declarations this change did not touch)"),
+    "{api}"
+  );
+  assert!(
+    api.contains("src/app.rs:8  stale_caller  (unchanged)"),
+    "{api}"
+  );
+  assert!(api.contains("src/app.rs:4  updated_caller\n"), "{api}");
+
+  // The new field, and the construction nobody updated.
+  let members = s
+    .split("## types whose members changed: 1\n")
+    .nth(1)
+    .expect(&s);
+  assert!(
+    members.starts_with("~ struct Config  src/lib.rs:1  +strict\n"),
+    "{members}"
+  );
+  assert!(
+    members.contains("constructions at the head: 2 (1 in declarations this change did not touch)"),
+    "{members}"
+  );
+  assert!(
+    members.contains("src/app.rs:12  stale_builder  (unchanged)"),
+    "{members}"
+  );
+
+  // A removed function something still calls.
+  let gone = s
+    .split("## removed, still named at the head: 1\n")
+    .nth(1)
+    .expect(&s);
+  assert!(
+    gone.starts_with("- function obsolete  (was src/lib.rs:13)"),
+    "{gone}"
+  );
+  assert!(gone.contains("src/app.rs:16  uses_obsolete"), "{gone}");
+}
+
+#[test]
+fn json_keeps_every_count() {
+  let r = half_updated();
+  let o = r.run(&["review", "HEAD^!", "--json"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+  assert_eq!(v["schema"], "ast-bro.review.v1");
+  let load = &v["api"]["items"][0];
+  assert_eq!(load["name"], "load");
+  assert_eq!(load["sites"]["total"], 2);
+  assert_eq!(load["sites"]["unchanged"], 1);
+  assert_eq!(
+    v["members"]["items"][0]["added"],
+    serde_json::json!(["strict"])
+  );
+  assert_eq!(v["still_named"]["total"], 1);
+  assert!(v["tests"]["depth"].is_number());
+}
+
+#[test]
+fn a_change_with_nothing_to_flag_leaves_its_sections_out() {
+  let r = Repo::new();
+  r.write("src/lib.rs", "pub fn f() -> u32 {\n  1\n}\n");
+  r.commit("one");
+  r.write("src/lib.rs", "pub fn f() -> u32 {\n  2\n}\n");
+  let o = r.run(&["review"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(s.contains("→ the working tree"), "{s}");
+  assert!(s.contains("call graph of the working tree"), "{s}");
+  for absent in ["## signature", "## removed", "## types", "## calls"] {
+    assert!(!s.contains(absent), "an empty section is left out:\n{s}");
+  }
+  assert!(s.contains("no static test path within depth 2: 1"), "{s}");
+}
+
+#[test]
+fn a_visibility_change_alone_is_listed_with_its_callers() {
+  let r = Repo::new();
+  r.write(
+    "src/lib.rs",
+    "fn helper() -> u32 {\n  1\n}\n\npub fn api() -> u32 {\n  helper()\n}\n",
+  );
+  r.commit("one");
+  r.write(
+    "src/lib.rs",
+    "pub fn helper() -> u32 {\n  1\n}\n\npub fn api() -> u32 {\n  helper()\n}\n",
+  );
+  r.commit("two");
+  let s = stdout(&r.run(&["review", "HEAD^!"]));
+  assert!(s.contains("~ function helper  src/lib.rs:1  vis\n"), "{s}");
+  assert!(
+    s.contains("callers at the head: 1 (1 in declarations this change did not touch)"),
+    "{s}"
+  );
+}
+
+#[test]
+fn a_field_that_changes_type_is_a_member_change() {
+  let r = Repo::new();
+  r.write(
+    "src/lib.rs",
+    "pub struct P {\n  pub x: u32,\n}\n\npub fn make() -> P {\n  P { x: 1 }\n}\n",
+  );
+  r.commit("one");
+  r.write(
+    "src/lib.rs",
+    "pub struct P {\n  pub x: u64,\n}\n\npub fn make() -> P {\n  P { x: 1 }\n}\n",
+  );
+  r.commit("two");
+  let s = stdout(&r.run(&["review", "HEAD^!"]));
+  assert!(s.contains("~ struct P  src/lib.rs:1  ~x\n"), "{s}");
+  assert!(s.contains("src/lib.rs:6  make  (unchanged)"), "{s}");
+}
+
+#[test]
+fn mcp_review_answers_the_same() {
+  let r = half_updated();
+  let cli = stdout(&r.run(&["review", "HEAD~1..HEAD"]));
+  let (err, text) = tool_text(&mcp_call(
+    &r,
+    "review",
+    serde_json::json!({"range": "HEAD~1..HEAD"}),
+  ));
+  assert!(!err, "{text}");
+  assert_eq!(text, cli);
+}

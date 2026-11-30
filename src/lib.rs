@@ -23,6 +23,7 @@ mod path_repair;
 mod project_root;
 mod prompt;
 mod rev;
+mod review;
 mod run;
 mod search;
 mod show;
@@ -124,6 +125,43 @@ enum Commands {
   },
   /// One-page module map — alias for `map --preset digest`.
   Digest(MapArgs),
+  /// The brief to read before the diff: what a change touches beyond the
+  /// lines it edits.
+  ///
+  /// `diff` read against the call graph at the head of the range: each
+  /// signature or visibility change with every call site and whether the
+  /// change updated it, removed declarations still named at the head, types
+  /// whose members changed with the code that builds or implements them,
+  /// the calls each function started or stopped making, and which tests
+  /// statically reach what changed. Sections with nothing to say are left
+  /// out; each is capped on its own and keeps its true total.
+  Review {
+    /// What to compare, then paths to limit it to, as for `diff`: nothing
+    /// (the working tree against HEAD), `A..B`, `A...B`, `R^!`, or one ref
+    /// `R` (`R...HEAD`). Write `RANGE -- PATHS` when a name could be either.
+    #[arg(num_args = 0..)]
+    args: Vec<String>,
+    /// Paths to limit the comparison to, after `--`.
+    #[arg(last = true)]
+    paths: Vec<PathBuf>,
+    /// Compare the index with HEAD instead of the working tree.
+    #[arg(long)]
+    staged: bool,
+    /// How many call-graph edges up to look for a test that reaches a
+    /// changed function. A walk the depth cut short says so.
+    #[arg(long, default_value_t = crate::defaults::IMPACT_DEPTH)]
+    depth: usize,
+    /// Cap on entries per section, and on sites per entry. The headers keep
+    /// the true totals.
+    #[arg(long, default_value_t = crate::defaults::LIMIT)]
+    limit: usize,
+    /// Emit output as JSON (`ast-bro.review.v1`) instead of text.
+    #[arg(long)]
+    json: bool,
+    /// With --json: emit compact (single-line) JSON
+    #[arg(long)]
+    compact: bool,
+  },
   /// The declarations a change added, removed, modified, moved or renamed,
   /// and what changed about each: `sig`, `vis`, `docs`, `attrs`, `bases`,
   /// `body`, `value`, or `format` (whitespace or comments only).
@@ -2032,6 +2070,20 @@ pub fn run() {
       compact,
     } => {
       let code = crate::changes::cli::run(args, paths, *staged, *limit, *json, *compact);
+      if code != 0 {
+        std::process::exit(code);
+      }
+    }
+    Commands::Review {
+      args,
+      paths,
+      staged,
+      depth,
+      limit,
+      json,
+      compact,
+    } => {
+      let code = crate::review::run(args, paths, *staged, *depth, *limit, *json, *compact);
       if code != 0 {
         std::process::exit(code);
       }
