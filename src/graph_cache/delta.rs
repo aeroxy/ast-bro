@@ -282,8 +282,12 @@ pub fn apply_delta_to_calls(
             // resolves (`pkg.sub.helper()` after `pkg/sub.py` is deleted,
             // where `helper` is a re-export of another file's). A cold
             // build would not reach it, so step 9 resolves it again.
-            || (e.object_receiver
-              && e.receiver_scope == crate::core::ReceiverScope::None
+            || (resolve::on_object(
+              e.object_receiver,
+              e.receiver_import.as_ref(),
+              deps,
+        &root.join(&e.file),
+            ) && e.receiver_scope == crate::core::ReceiverScope::None
               && resolve::drop_free_functions(
                 crate::deps::resolver::Lang::from_path(&e.file),
                 e.receiver.as_deref(),
@@ -370,7 +374,12 @@ pub fn apply_delta_to_calls(
         calls.symbol_table.get(name).map_or(&[][..], Vec::as_slice),
       );
       // Pass B's object-receiver rule, from the flag the cold build set.
-      let cands = if e.object_receiver {
+      let cands = if crate::calls::resolve::on_object(
+        e.object_receiver,
+        e.receiver_import.as_ref(),
+        deps,
+        &root.join(&e.file),
+      ) {
         crate::calls::resolve::drop_free_functions(
           lang,
           e.receiver.as_deref(),

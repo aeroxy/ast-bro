@@ -571,6 +571,7 @@ mod tests {
       nesting: Vec::new(),
       import: None,
       object_receiver: false,
+      receiver_import: None,
     }
   }
 

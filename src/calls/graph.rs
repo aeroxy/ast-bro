@@ -154,10 +154,19 @@ pub struct CallEdge {
   /// it from the file's import bindings, so the incremental update needs
   /// no imports of a file it does not extract again. An alias without a
   /// binding (Go's `import x "…/util"`) depends on the dep graph, so both
-  /// read it from the current graph when they drop the candidates. Same
-  /// no-skip rule as `receiver`.
+  /// read it from the current graph when they drop the candidates, and so
+  /// is a binding whose module is not a project file (`receiver_import`).
+  /// Same no-skip rule as `receiver`.
   #[serde(default)]
   pub object_receiver: bool,
+  /// The import binding a receiver's head names, when the call would be on
+  /// an object but for that name (`client` in `client.get()` after
+  /// `from vendor import client`). Whether its module is external depends
+  /// on the project, so the cold build and the update both look it up in
+  /// the current dep graph when they drop the candidates (see
+  /// `resolve::on_object`). Same no-skip rule as `receiver`.
+  #[serde(default)]
+  pub receiver_import: Option<crate::core::ImportBinding>,
 }
 
 // `CallEdge::target.name_or_raw()` is the only consumer surface — kept on
