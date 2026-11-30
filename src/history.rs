@@ -248,9 +248,10 @@ fn locate(
   start: &str,
 ) -> Result<(String, String, String), Rejected> {
   let mut tree = crate::rev::RevTree::open(start).map_err(|e| reject(ErrorKind::BadArgument, e))?;
+  // No path is the whole repository, wherever the command runs from.
   let target = path
     .map(Path::to_path_buf)
-    .unwrap_or_else(|| PathBuf::from("."));
+    .unwrap_or_else(|| repo.root.clone());
   let resolved = tree
     .resolve_paths(std::slice::from_ref(&target))
     .map_err(|e| reject(ErrorKind::IndexError, e))?;

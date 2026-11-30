@@ -747,3 +747,22 @@ fn blame_behind_a_listed_move_reads_no_further_than_its_credit() {
   let row = s.lines().find(|l| l.contains(" mover ")).expect(&s);
   assert!(row.contains(&credited[..7]), "{s}");
 }
+
+#[test]
+fn log_without_a_path_searches_the_whole_repository() {
+  let r = Repo::new();
+  r.write("src/a/lib.rs", "pub fn far(a: u32) -> u32 {\n  a + 1\n}\n");
+  r.write("src/b/lib.rs", "pub fn near() {}\n");
+  let added = r.commit("one");
+  // Run from a sibling directory: the declaration is not under it.
+  let o = r.run_in(&r.path().join("src/b"), &["log", "far"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.lines()
+      .nth(1)
+      .unwrap_or_default()
+      .starts_with(&added[..7]),
+    "{s}"
+  );
+}
