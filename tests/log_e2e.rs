@@ -508,3 +508,126 @@ fn a_version_git_cannot_read_fails_the_history() {
     stderr(&o)
   );
 }
+
+/// `f` and `g` with numbers that mark each version, spacers between.
+fn two_fns(f: u32, g: u32) -> String {
+  format!(
+    "pub fn f(x: u32) -> u32 {{\n  let y = x * {f};\n  y + 1\n}}\n\n\
+     pub fn s1() {{}}\npub fn s2() {{}}\npub fn s3() {{}}\npub fn s4() {{}}\n\n\
+     pub fn g(x: u32) -> u32 {{\n  let y = x * {g};\n  y + 1\n}}\n"
+  )
+}
+
+#[test]
+fn a_change_a_merge_did_not_keep_gets_no_credit_kept_from_the_side() {
+  let r = Repo::new();
+  r.write("src/a.rs", &two_fns(2, 3));
+  r.commit_at("one", 1_700_000_000);
+  r.git(&["checkout", "-q", "-b", "side"]);
+  r.write("src/a.rs", &two_fns(20, 3));
+  let side = r.commit_at("side edits f", 1_700_000_100);
+  r.git(&["checkout", "-q", "main"]);
+  r.write("src/a.rs", &two_fns(200, 3));
+  let main_f = r.commit_at("main edits f", 1_700_000_200);
+  r.write("src/a.rs", &two_fns(200, 30));
+  r.commit_at("main edits g", 1_700_000_300);
+  // `f` conflicts; the merge keeps the side's `f` and main's `g`.
+  let o = r.git_at(&["merge", "-q", "side"], 1_700_000_400);
+  assert!(!o.status.success(), "the merge was meant to conflict");
+  r.write("src/a.rs", &two_fns(20, 30));
+  r.commit_at("merge side, keeping its f", 1_700_000_400);
+  let b = stdout(&r.run(&["blame", "src/a.rs"]));
+  let f = b.lines().find(|l| l.contains(" f ")).expect(&b);
+  assert!(f.contains(&side[..7]), "{b}");
+  let s = stdout(&r.run(&["log", "f", "src/a.rs"]));
+  let rows: Vec<&str> = s.lines().filter(|l| !l.starts_with('#')).collect();
+  assert!(!rows.iter().any(|l| l.starts_with(&main_f[..7])), "{s}");
+  assert!(rows[0].starts_with(&side[..7]), "{s}");
+}
+
+#[test]
+fn a_change_a_merge_did_not_keep_gets_no_credit_kept_from_main() {
+  let r = Repo::new();
+  r.write("src/a.rs", &two_fns(2, 3));
+  r.commit_at("one", 1_700_000_000);
+  r.git(&["checkout", "-q", "-b", "side"]);
+  r.write("src/a.rs", &two_fns(20, 3));
+  let side_f = r.commit_at("side edits f", 1_700_000_200);
+  r.write("src/a.rs", &two_fns(20, 30));
+  r.commit_at("side edits g", 1_700_000_300);
+  r.git(&["checkout", "-q", "main"]);
+  r.write("src/a.rs", &two_fns(200, 3));
+  let main_f = r.commit_at("main edits f", 1_700_000_100);
+  // `f` conflicts; the merge keeps main's `f` and the side's `g`.
+  let o = r.git_at(&["merge", "-q", "side"], 1_700_000_400);
+  assert!(!o.status.success(), "the merge was meant to conflict");
+  r.write("src/a.rs", &two_fns(200, 30));
+  r.commit_at("merge side, keeping main's f", 1_700_000_400);
+  let b = stdout(&r.run(&["blame", "src/a.rs"]));
+  let f = b.lines().find(|l| l.contains(" f ")).expect(&b);
+  assert!(f.contains(&main_f[..7]), "{b}");
+  let s = stdout(&r.run(&["log", "f", "src/a.rs"]));
+  let rows: Vec<&str> = s.lines().filter(|l| !l.starts_with('#')).collect();
+  assert!(!rows.iter().any(|l| l.starts_with(&side_f[..7])), "{s}");
+  assert!(rows[0].starts_with(&main_f[..7]), "{s}");
+}
+
+#[test]
+fn a_declaration_a_side_branch_added_is_credited_to_its_commit() {
+  let r = Repo::new();
+  let file = |f: u32, with_g: bool| {
+    let g = if with_g {
+      "\npub fn g(x: u32) -> u32 {\n  let y = x * 7;\n  y - 1\n}\n"
+    } else {
+      ""
+    };
+    format!(
+      "pub fn f(x: u32) -> u32 {{\n  let y = x * {f};\n  y + 1\n}}\n\n\
+       pub fn s1() {{}}\npub fn s2() {{}}\npub fn s3() {{}}\npub fn s4() {{}}\n{g}"
+    )
+  };
+  r.write("src/a.rs", &file(2, false));
+  r.commit_at("one", 1_700_000_000);
+  r.git(&["checkout", "-q", "-b", "side"]);
+  r.write("src/a.rs", &file(2, true));
+  let added = r.commit_at("side adds g", 1_700_000_100);
+  r.git(&["checkout", "-q", "main"]);
+  r.write("src/a.rs", &file(3, false));
+  r.commit_at("main edits f", 1_700_000_200);
+  let o = r.git_at(&["merge", "-q", "--no-edit", "side"], 1_700_000_300);
+  assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+  let b = stdout(&r.run(&["blame", "src/a.rs"]));
+  let g = b.lines().find(|l| l.contains(" g ")).expect(&b);
+  assert!(g.contains(&added[..7]) && g.contains("(added)"), "{b}");
+  let s = stdout(&r.run(&["log", "g", "src/a.rs"]));
+  let rows: Vec<&str> = s.lines().filter(|l| !l.starts_with('#')).collect();
+  assert_eq!(rows.len(), 1, "{s}");
+  assert!(rows[0].starts_with(&added[..7]), "{s}");
+}
+
+#[test]
+fn a_declaration_copied_into_two_files_did_not_move() {
+  let r = Repo::new();
+  let mover = "pub fn mover(a: u32, b: u32) -> u32 {\n  let c = a * b;\n  c + a + b\n}\n";
+  let filler = |p: &str| {
+    (0..6)
+      .map(|i| format!("pub fn {p}{i}() -> u32 {{\n  {i}\n}}\n\n"))
+      .collect::<String>()
+  };
+  r.write("src/old.rs", &format!("pub fn stays() {{}}\n\n{mover}"));
+  r.write("src/a.rs", &filler("a"));
+  r.write("src/b.rs", &filler("b"));
+  r.commit("one");
+  // Two copies: no one of them is where the removed function went.
+  r.write("src/old.rs", "pub fn stays() {}\n");
+  r.write("src/a.rs", &format!("{}{mover}", filler("a")));
+  r.write("src/b.rs", &format!("{}{mover}", filler("b")));
+  let copied = r.commit("copy mover into a and b");
+  let s = stdout(&r.run(&["log", "mover", "src/a.rs"]));
+  let rows: Vec<&str> = s.lines().filter(|l| !l.starts_with('#')).collect();
+  assert_eq!(rows.len(), 1, "{s}");
+  assert!(
+    rows[0].starts_with(&copied[..7]) && rows[0].contains("added"),
+    "{s}"
+  );
+}

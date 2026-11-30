@@ -457,11 +457,24 @@ fn walk_back(
         // A file git followed through a rename or copy took the declaration
         // with it: a move, even when nothing else about it changed.
         let from_file = c.old_path.clone().filter(|o| *o != c.path);
-        if !p.parts.is_empty() || p.renamed || p.base.trail != p.head.trail || from_file.is_some() {
-          if let Some(id) = taken_from(versions, &c, head.as_deref(), &cur).map_err(index_error)? {
+        let changed =
+          !p.parts.is_empty() || p.renamed || p.base.trail != p.head.trail || from_file.is_some();
+        // A merge lists the commits of every parent after it. The
+        // declaration's history goes on along the parent it came from —
+        // one that already had it as the merge has it, else the first — and
+        // a change another parent made that the merge did not keep is no
+        // part of it, so the walk starts again from that parent alone.
+        if c.parents.len() > 1 && changed {
+          if let Some((id, k)) =
+            taken_from(versions, &c, head.as_deref(), &cur).map_err(index_error)?
+          {
             cur = id;
-            continue;
+            cur_path = c.path.clone();
+            from = c.parents[k].clone();
+            continue 'files;
           }
+        }
+        if changed {
           let what = if from_file.is_some() {
             "moved"
           } else if p.base.trail != p.head.trail {
@@ -481,7 +494,23 @@ fn walk_back(
           .as_ref()
           .and_then(|ids| ids.of(p.base.decl).cloned())
           .unwrap_or_else(|| (p.base.trail.clone(), 0));
+        if c.parents.len() > 1 {
+          cur_path = c.old_path.clone().unwrap_or_else(|| c.path.clone());
+          from = c.parents[0].clone();
+          continue 'files;
+        }
       } else if m.added.iter().any(|a| holds(&a.trail, &cur.0)) {
+        // New against the first parent of a merge: it can come from another.
+        if c.parents.len() > 1 {
+          if let Some((id, k)) =
+            taken_from(versions, &c, head.as_deref(), &cur).map_err(index_error)?
+          {
+            cur = id;
+            cur_path = c.path.clone();
+            from = c.parents[k].clone();
+            continue 'files;
+          }
+        }
         // Added here, on its own or inside something added: unless it
         // moved in, from another file or from another parent in this one.
         let h = head_ids.as_ref().and_then(|ids| ids.at.get(&cur).cloned());
@@ -513,21 +542,21 @@ fn walk_back(
 }
 
 /// When `c` is a merge and a parent other than the first already had the
-/// declaration (`cur` in `head`) as the merge has it, that parent's
-/// identity for it: the merge took it from there, and the commits that
-/// made it so are in the history themselves. A declaration the merge left
-/// different from every parent (a conflict resolved by hand) is the
-/// merge's own change.
+/// declaration (`cur` in `head`) as the merge has it, which parent (its
+/// index in `c.parents`) and its identity there: the merge took it from
+/// there, and the commits that made it so are that parent's history. A
+/// declaration the merge left different from every parent (a conflict
+/// resolved by hand) is the merge's own change.
 fn taken_from(
   versions: &mut Versions,
   c: &FileCommit,
   head: Option<&Version>,
   cur: &Ident,
-) -> Result<Option<Ident>, String> {
+) -> Result<Option<(Ident, usize)>, String> {
   let Some(head) = head else {
     return Ok(None);
   };
-  for parent in c.parents.iter().skip(1) {
+  for (k, parent) in c.parents.iter().enumerate().skip(1) {
     let Some(pv) = versions.at(parent, &c.path)? else {
       continue;
     };
@@ -540,15 +569,42 @@ fn taken_from(
         && p.base.trail == p.head.trail
     });
     if let Some(p) = same {
-      return Ok(Some(
-        pv_ids
-          .of(p.base.decl)
-          .cloned()
-          .unwrap_or_else(|| (p.base.trail.clone(), 0)),
-      ));
+      let id = pv_ids
+        .of(p.base.decl)
+        .cloned()
+        .unwrap_or_else(|| (p.base.trail.clone(), 0));
+      return Ok(Some((id, k)));
     }
   }
   Ok(None)
+}
+
+/// The commits only the parents of merge `c` other than `parents[k]`
+/// reach: what a declaration that came through `parents[k]` must not be
+/// credited to. Read once per merge and parent.
+fn only_other_parents(
+  repo: &Repo,
+  c: &FileCommit,
+  k: usize,
+  cache: &mut HashMap<(String, usize), Rc<HashSet<String>>>,
+) -> Result<Rc<HashSet<String>>, String> {
+  if let Some(set) = cache.get(&(c.sha.clone(), k)) {
+    return Ok(set.clone());
+  }
+  let mut args: Vec<String> = vec!["rev-list".into()];
+  args.extend(
+    c.parents
+      .iter()
+      .enumerate()
+      .filter(|(j, _)| *j != k)
+      .map(|(_, p)| p.clone()),
+  );
+  args.push(format!("^{}", c.parents[k]));
+  let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+  let set: HashSet<String> = repo.run_str(&refs)?.lines().map(str::to_string).collect();
+  let set = Rc::new(set);
+  cache.insert((c.sha.clone(), k), set.clone());
+  Ok(set)
 }
 
 /// A declaration's identity within one version of a file: its dotted name,
@@ -633,9 +689,9 @@ fn moved_in(repo: &Repo, c: &FileCommit, trail: &[String]) -> Result<Option<Move
   Ok(found)
 }
 
-/// What `c` changed against its first parent in `c.path` and in every file
-/// a declaration can have moved in from, which is a file that lost lines:
-/// the rest of a large commit (a new module of fifty files) is not read.
+/// What `c` changed against its first parent, every file of it: a move is
+/// a declaration whose text matches exactly one removed and one added
+/// declaration, so every file that could hold a copy has to be read.
 /// `None` for a root commit.
 fn commit_changes(
   repo: &Repo,
@@ -644,41 +700,13 @@ fn commit_changes(
   let Some(parent) = repo.parent(&c.sha) else {
     return Ok(None);
   };
-  let counts = repo.run(&[
-    "diff",
-    "-z",
-    "--numstat",
-    "--no-renames",
-    &parent,
-    &c.sha,
-    "--",
-  ])?;
-  let mut paths = vec![c.path.clone()];
-  for record in counts.split(|b| *b == 0) {
-    let mut f = record.splitn(3, |b| *b == b'\t');
-    let (Some(_), Some(del), Some(path)) = (f.next(), f.next(), f.next()) else {
-      continue;
-    };
-    if del != b"0" && del != b"-" {
-      if let Ok(path) = std::str::from_utf8(path) {
-        paths.push(path.trim_start_matches('\n').to_string());
-      }
-    }
-  }
-  paths.sort();
-  paths.dedup();
-  // Past the pathspec budget, the whole commit is cheaper than failing.
-  let budget: usize = paths.iter().map(|p| p.len() + 1).sum();
-  if budget > crate::git::PATHSPEC_BUDGET {
-    paths.clear();
-  }
   let range = Range {
     base: Side::Commit(parent),
     head: Side::Commit(c.sha.clone()),
     spec: format!("{}^!", c.short),
     label: String::new(),
   };
-  crate::changes::compute(repo, range, &paths).map(Some)
+  crate::changes::compute(repo, range, &[]).map(Some)
 }
 
 /// The identity, in the file it came from, of a declaration `c` moved in:
@@ -822,6 +850,11 @@ pub fn blame(repo: &Repo, path: &Path, at: &str) -> Result<Blame, Rejected> {
   let mut listed_passed: HashSet<String> = HashSet::new();
   let commits = file_history(repo, &at_commit, &rel).map_err(index_error)?;
   let mut open: Vec<usize> = (0..rows.len()).collect();
+  // Per declaration, the commits it came past a merge without: those only
+  // the parents it did not come through reach. The history lists them all,
+  // and a change a merge did not keep must not take the credit.
+  let mut excluded: Vec<Vec<Rc<HashSet<String>>>> = vec![Vec::new(); rows.len()];
+  let mut side_only: HashMap<(String, usize), Rc<HashSet<String>>> = HashMap::new();
   for c in commits {
     if open.is_empty() {
       break;
@@ -837,28 +870,38 @@ pub fn blame(repo: &Repo, path: &Path, at: &str) -> Result<Blame, Rejected> {
     // Moves in this commit, read once if any declaration needs them.
     let mut moves: Option<Vec<Vec<String>>> = None;
     let mut still_open = Vec::new();
+    let merge = c.parents.len() > 1;
     for i in open {
+      if excluded[i].iter().any(|set| set.contains(&c.sha)) {
+        still_open.push(i);
+        continue;
+      }
       let pair = m
         .pairs
         .iter()
         .find(|p| head_ids.as_ref().and_then(|ids| ids.of(p.head.decl)) == Some(&follow[i]));
+      // At a merge, a declaration another parent already had as the merge
+      // has it came from there: no credit for the merge, and the history it
+      // follows is that parent's.
+      let taken = if merge
+        && pair.is_none_or(|p| !p.parts.is_empty() || p.renamed || p.base.trail != p.head.trail)
+      {
+        taken_from(&mut versions, &c, head.as_deref(), &follow[i]).map_err(index_error)?
+      } else {
+        None
+      };
+      if let Some((id, k)) = taken {
+        follow[i] = id;
+        excluded[i].push(only_other_parents(repo, &c, k, &mut side_only).map_err(index_error)?);
+        still_open.push(i);
+        continue;
+      }
       if let Some(p) = pair {
         let renamed = p.base.trail != p.head.trail;
         // A file git followed through a rename took the declaration with
         // it: a move, as `log` reports it, even with nothing else changed.
         let moved = c.old_path.as_deref().is_some_and(|o| o != c.path);
         let real = renamed || moved || p.parts.iter().any(|x| *x != Part::Format);
-        if real {
-          // A merge that took the declaration from another parent did not
-          // change it; the commits that did are in the history too.
-          if let Some(id) =
-            taken_from(&mut versions, &c, head.as_deref(), &follow[i]).map_err(index_error)?
-          {
-            follow[i] = id;
-            still_open.push(i);
-            continue;
-          }
-        }
         if real && !listed {
           rows[i].commit = Some(c.clone());
           rows[i].what = if moved {
@@ -875,6 +918,9 @@ pub fn blame(repo: &Repo, path: &Path, at: &str) -> Result<Blame, Rejected> {
           .as_ref()
           .and_then(|ids| ids.of(p.base.decl).cloned())
           .unwrap_or_else(|| (p.base.trail.clone(), 0));
+        if merge {
+          excluded[i].push(only_other_parents(repo, &c, 0, &mut side_only).map_err(index_error)?);
+        }
         still_open.push(i);
       } else {
         // Added here, or moved in from elsewhere: this commit made it what
