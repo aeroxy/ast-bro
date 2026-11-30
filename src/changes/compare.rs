@@ -207,20 +207,20 @@ fn level<'a>(
   decls
     .iter()
     .map(|d| {
-      let parents: Vec<String> = scope.to_vec();
-      // The same naming `show` (`core::_search_walk`) and the call graph
-      // (`calls::build::walk`) apply, so a row's name can be handed to
-      // either.
-      let qualified = crate::core::qualified_path(language, &parents, d);
-      let next_scope = qualified.clone().unwrap_or_else(|| {
-        let mut p = parents.clone();
+      // Each name the way its reader computes it, so a row's name can be
+      // handed to either: the call graph's scope as `calls::build::walk`
+      // builds it, from the enclosing scope, and `show`'s dotted trail as
+      // `core::_search_walk` builds it, from the enclosing trail. The two
+      // differ where a name holds a dot (an Elixir `defmodule A.B`).
+      let next_scope = crate::core::qualified_path(language, scope, d).unwrap_or_else(|| {
+        let mut p = scope.to_vec();
         if !d.name.is_empty() {
           p.push(d.name.clone());
         }
         p
       });
       let mut next_trail = trail.to_vec();
-      if let Some(path) = qualified {
+      if let Some(path) = crate::core::qualified_path(language, trail, d) {
         next_trail = path
           .iter()
           .flat_map(|p| p.split('.').filter(|s| !s.is_empty()))
