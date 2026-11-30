@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{bin, mcp_call, stderr, stdout, tool_text, Repo};
+use common::{bin, isolated, mcp_call, stderr, stdout, tool_text, Repo};
 use std::process::Command;
 
 /// A history where, after the first commit, one file changes, one is
@@ -173,7 +173,7 @@ fn outside_a_repository_is_a_bad_argument() {
   std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
   // Discovery stops at the directory itself, so a temporary directory that
   // happens to sit inside some repository cannot change the answer.
-  let o = Command::new(bin())
+  let o = isolated(&mut Command::new(bin()))
     .current_dir(dir.path())
     .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
     .args(["map", "a.rs", "--rev", "HEAD"])
