@@ -647,17 +647,26 @@ fn initializer(v: &Version, d: &Declaration) -> Init {
   };
   let r = item.range();
   let eq = item.children().find(|c| c.kind() == "=");
-  let head_end = eq.as_ref().map_or(r.end, |e| e.range().start);
+  // The head ends at `=`, or at the closing `;` of a declaration without
+  // one, so `A` and `A = 0` have the same head.
+  let semi = item.children().filter(|c| c.kind() == ";").last();
+  let head_end = eq
+    .as_ref()
+    .or(semi.as_ref())
+    .map_or(r.end, |c| c.range().start);
   let visibility: Vec<(usize, usize)> = item
     .children()
     .filter(|c| c.kind() == "visibility_modifier")
     .map(|c| (c.range().start, c.range().end))
     .collect();
+  let value = eq
+    .and_then(|_| item.field("value"))
+    .map(|value| value.text().into_owned());
   Init::Tree {
-    head: tokens_in(v, (r.start, head_end), &visibility),
-    value: eq
-      .and_then(|_| item.field("value"))
-      .map(|value| value.text().into_owned()),
+    // The item is the root of its own tokens: no marker for it on either
+    // side, whether or not the head spans all of it.
+    head: tokens(item, (r.start, head_end), &visibility),
+    value,
   }
 }
 
@@ -1514,6 +1523,14 @@ mod tests {
       ),
       ["vis"]
     );
+  }
+
+  #[test]
+  fn a_rust_value_added_or_dropped_is_a_value() {
+    let without = "enum E {\n  A,\n  B,\n}\n";
+    let with = "enum E {\n  A = 0,\n  B,\n}\n";
+    assert_eq!(parts_of("x.rs", without, with, "A"), ["value"]);
+    assert_eq!(parts_of("x.rs", with, without, "A"), ["value"]);
   }
 
   #[test]
