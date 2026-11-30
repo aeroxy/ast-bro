@@ -2,105 +2,10 @@
 //! of the object store, must be the answer the same command gives in a
 //! checkout of that commit.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+mod common;
 
-fn bin() -> PathBuf {
-  PathBuf::from(env!("CARGO_BIN_EXE_ast-bro"))
-}
-
-/// A repository with a fixed author and clock and no user configuration.
-struct Repo {
-  dir: tempfile::TempDir,
-  /// Where `--rev` runs put their mirrors, so a test can see none is left.
-  tmp: tempfile::TempDir,
-}
-
-impl Repo {
-  fn new() -> Self {
-    let r = Repo {
-      dir: tempfile::tempdir().unwrap(),
-      tmp: tempfile::tempdir().unwrap(),
-    };
-    r.git(&["init", "-q", "-b", "main"]);
-    r
-  }
-
-  fn path(&self) -> &Path {
-    self.dir.path()
-  }
-
-  fn git(&self, args: &[&str]) -> String {
-    let out = Command::new("git")
-      .current_dir(self.path())
-      .args(args)
-      .env("GIT_CONFIG_NOSYSTEM", "1")
-      .env(
-        "GIT_CONFIG_GLOBAL",
-        if cfg!(windows) { "NUL" } else { "/dev/null" },
-      )
-      .env("GIT_AUTHOR_NAME", "Ada")
-      .env("GIT_AUTHOR_EMAIL", "ada@example.com")
-      .env("GIT_COMMITTER_NAME", "Ada")
-      .env("GIT_COMMITTER_EMAIL", "ada@example.com")
-      .env("GIT_AUTHOR_DATE", "1700000000 +0000")
-      .env("GIT_COMMITTER_DATE", "1700000000 +0000")
-      .output()
-      .unwrap();
-    assert!(
-      out.status.success(),
-      "git {args:?}: {}",
-      String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-  }
-
-  fn write(&self, rel: &str, text: &str) {
-    let p = self.path().join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, text).unwrap();
-  }
-
-  fn commit(&self, message: &str) -> String {
-    self.git(&["add", "-A"]);
-    self.git(&["commit", "-q", "-m", message]);
-    self.git(&["rev-parse", "HEAD"])
-  }
-
-  fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
-    Command::new(bin())
-      .current_dir(dir)
-      .args(args)
-      .env("NO_COLOR", "1")
-      .env("TMPDIR", self.tmp.path())
-      .env("TMP", self.tmp.path())
-      .env("TEMP", self.tmp.path())
-      .output()
-      .unwrap()
-  }
-
-  fn run(&self, args: &[&str]) -> Output {
-    self.run_in(self.path(), args)
-  }
-
-  /// No mirror outlives the command that made it.
-  fn assert_no_mirror_left(&self) {
-    let left: Vec<_> = std::fs::read_dir(self.tmp.path())
-      .unwrap()
-      .filter_map(Result::ok)
-      .filter(|e| e.file_name().to_string_lossy().starts_with("ast-bro-rev-"))
-      .collect();
-    assert!(left.is_empty(), "mirror left behind: {left:?}");
-  }
-}
-
-fn stdout(o: &Output) -> String {
-  String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn stderr(o: &Output) -> String {
-  String::from_utf8_lossy(&o.stderr).into_owned()
-}
+use common::{bin, mcp_call, stderr, stdout, tool_text, Repo};
+use std::process::Command;
 
 /// A history where, after the first commit, one file changes, one is
 /// renamed and one is deleted — and a committed file the `.gitignore`
@@ -272,46 +177,6 @@ fn outside_a_repository_is_a_bad_argument() {
     "{}",
     stderr(&o)
   );
-}
-
-/// One `tools/call` through `ast-bro mcp`, run in the repository.
-fn mcp_call(r: &Repo, tool: &str, args: serde_json::Value) -> serde_json::Value {
-  use std::io::Write;
-  let mut child = Command::new(bin())
-    .current_dir(r.path())
-    .env("TMPDIR", r.tmp.path())
-    .env("TMP", r.tmp.path())
-    .env("TEMP", r.tmp.path())
-    .arg("mcp")
-    .stdin(std::process::Stdio::piped())
-    .stdout(std::process::Stdio::piped())
-    .spawn()
-    .unwrap();
-  let mut stdin = child.stdin.take().unwrap();
-  for msg in [
-    serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
-    serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": args}}),
-  ] {
-    writeln!(stdin, "{msg}").unwrap();
-  }
-  drop(stdin);
-  let out = child.wait_with_output().unwrap();
-  String::from_utf8_lossy(&out.stdout)
-    .lines()
-    .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-    .find(|v| v["id"] == 2)
-    .expect("no tools/call response")
-}
-
-fn tool_text(resp: &serde_json::Value) -> (bool, String) {
-  let r = &resp["result"];
-  (
-    r["isError"].as_bool().unwrap_or(false),
-    r["content"][0]["text"]
-      .as_str()
-      .unwrap_or_default()
-      .to_string(),
-  )
 }
 
 #[test]
