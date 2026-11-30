@@ -51,8 +51,14 @@ pub struct Repo {
 
 impl Repo {
   pub fn new() -> Self {
+    Self::named(".tmp")
+  }
+
+  /// [`Repo::new`] in a directory whose name starts with `prefix`, for a
+  /// test about what the repository's own path holds.
+  pub fn named(prefix: &str) -> Self {
     let r = Repo {
-      dir: tempfile::tempdir().unwrap(),
+      dir: tempfile::Builder::new().prefix(prefix).tempdir().unwrap(),
       tmp: tempfile::tempdir().unwrap(),
     };
     // `--template=`: none of the developer's template hooks in the fixture.

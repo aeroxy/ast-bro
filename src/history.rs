@@ -248,10 +248,15 @@ fn locate(
   start: &str,
 ) -> Result<(String, String, String), Rejected> {
   let mut tree = crate::rev::RevTree::open(start).map_err(|e| reject(ErrorKind::BadArgument, e))?;
-  // No path is the whole repository, wherever the command runs from.
-  let target = path
-    .map(Path::to_path_buf)
-    .unwrap_or_else(|| repo.root.clone());
+  // No path is the whole repository, wherever the command runs from: its
+  // top level spelled from here (`.`, `../..`), which no glob reading can
+  // take apart the way it would an absolute root holding a `[`.
+  let target = path.map(Path::to_path_buf).unwrap_or_else(|| {
+    match repo.prefix.split('/').filter(|s| !s.is_empty()).count() {
+      0 => PathBuf::from("."),
+      up => (0..up).map(|_| "..").collect(),
+    }
+  });
   let resolved = tree
     .resolve_paths(std::slice::from_ref(&target))
     .map_err(|e| reject(ErrorKind::IndexError, e))?;
