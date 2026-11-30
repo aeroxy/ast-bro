@@ -7083,12 +7083,16 @@ fn python_a_call_on_a_literal_is_not_a_call_to_an_imported_free_function() {
   write(&root.join("util.py"), "def upper(s):\n    pass\n");
   write(
     &root.join("main.py"),
-    "from util import upper\n\ndef go():\n    \"x\".upper()\n",
+    "from util import upper\n\ndef go():\n    \"x\".upper()\n    \"a::b\".upper()\n    'a\\\\b'.upper()\n",
   );
-  assert_eq!(
-    call_targets_on_line(root, 4),
-    vec![pair("[unresolved] upper", "Ambiguous")]
-  );
+  // A literal is no path, whatever it holds.
+  for line in [4, 5, 6] {
+    assert_eq!(
+      call_targets_on_line(root, line),
+      vec![pair("[unresolved] upper", "Ambiguous")],
+      "line {line}"
+    );
+  }
 }
 
 /// A project whose `main.py` calls `get` on `client`, imported from

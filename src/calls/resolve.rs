@@ -593,7 +593,10 @@ pub(crate) fn receiver_is_object(recv: Option<&str>, imports: impl Fn(&str) -> b
   let Some(recv) = recv else {
     return false;
   };
-  if receiver_is_self_like(Some(recv)) || recv.contains("::") || recv.contains('\\') {
+  // A string literal is no path, whatever it holds (`"a::b".upper()`).
+  let literal = recv.starts_with(['"', '\'', '`']);
+  if receiver_is_self_like(Some(recv)) || (!literal && (recv.contains("::") || recv.contains('\\')))
+  {
     return false;
   }
   let head = receiver_head(recv);
