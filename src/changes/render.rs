@@ -299,8 +299,17 @@ fn file_note(prefix: &str, f: &FileDiff) -> String {
     FileStatus::Unmerged => s.push_str(" (unmerged)"),
     FileStatus::Modified => {}
   }
-  if let Some(kind) = f.change.special() {
-    s.push_str(&format!(" ({kind}, not read)"));
+  let c = &f.change;
+  match (c.base_special(), c.head_special()) {
+    (None, None) => {}
+    // A file on the other side, read as one: its declarations are rows.
+    (Some(k), None) if c.new_path.is_some() && c.old_path.is_some() => {
+      s.push_str(&format!(" (was a {k})"))
+    }
+    (None, Some(k)) if c.new_path.is_some() && c.old_path.is_some() => {
+      s.push_str(&format!(" (now a {k})"))
+    }
+    (Some(k), _) | (_, Some(k)) => s.push_str(&format!(" ({k}, not read)")),
   }
   s
 }

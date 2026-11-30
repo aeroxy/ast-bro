@@ -351,6 +351,20 @@ fn a_symlink_is_never_followed() {
   );
   assert!(s.contains("src/link.rs"), "{s}");
   assert!(s.contains("(symlink, not read)"), "{s}");
+
+  // A file that becomes a symlink loses its declarations; the link's
+  // target is still not read.
+  std::fs::remove_file(r.path().join("src/other.rs")).unwrap();
+  std::os::unix::fs::symlink(
+    outside.path().join("secret.rs"),
+    r.path().join("src/other.rs"),
+  )
+  .unwrap();
+  r.git(&["add", "-A"]);
+  let s = stdout(&r.run(&["diff", "--staged"]));
+  assert!(row(&s, "wanderer").starts_with('-'), "{s}");
+  assert!(s.contains("(now a symlink)"), "{s}");
+  assert!(!s.contains("secret"), "{s}");
 }
 
 #[test]
@@ -369,4 +383,43 @@ fn a_moved_declaration_that_was_also_reformatted_stays_listed() {
     "{s}"
   );
   assert!(!s.contains("reformatted only"), "{s}");
+}
+
+#[test]
+fn a_blob_git_cannot_read_fails_the_diff() {
+  let r = base();
+  change(&r);
+  r.commit("two");
+  let oid = r.git(&["rev-parse", "HEAD:src/lib.rs"]);
+  let loose = r
+    .path()
+    .join(".git/objects")
+    .join(&oid[..2])
+    .join(&oid[2..]);
+  std::fs::remove_file(loose).unwrap();
+  // Never a success that reads the file as removed: git's own listing
+  // fails on it first, or the read after it does.
+  let o = r.run(&["diff", "HEAD~1..HEAD"]);
+  assert!(!o.status.success(), "{}", stdout(&o));
+  assert!(stdout(&o).is_empty(), "{}", stdout(&o));
+  assert!(stderr(&o).contains(&oid), "{}", stderr(&o));
+}
+
+#[test]
+fn a_file_named_like_a_range_is_a_path() {
+  let r = base();
+  r.write("src/config..old.rs", "pub fn legacy() -> u32 {\n  1\n}\n");
+  r.commit("two");
+  r.write("src/config..old.rs", "pub fn legacy() -> u32 {\n  2\n}\n");
+  let o = r.run(&["diff", "src/config..old.rs"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  assert!(
+    row(&stdout(&o), "legacy").starts_with('~'),
+    "{}",
+    stdout(&o)
+  );
+  // A range that names no file is still a range.
+  let o = r.run(&["diff", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  assert!(stdout(&o).contains("src/config..old.rs"), "{}", stdout(&o));
 }

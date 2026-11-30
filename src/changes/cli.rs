@@ -52,9 +52,10 @@ fn looks_like_range(s: &str) -> bool {
 }
 
 /// Split `diff`'s positionals into a range and paths: `[RANGE] [PATH…]`,
-/// or `RANGE -- PATH…` when a name could be either. A first argument with
-/// range syntax is a range; one that exists on disk is a path; anything
-/// else has to name a commit.
+/// or `RANGE -- PATH…` when a name could be either. A first argument that
+/// exists on disk (or in HEAD or the index) is a path, even one named like
+/// a range (`config..old.rs`); otherwise range syntax is a range, and
+/// anything else has to name a commit.
 pub fn split_args(
   repo: &Repo,
   args: &[String],
@@ -73,19 +74,25 @@ pub fn split_args(
     return Ok((None, Vec::new()));
   };
   let rest: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
-  if looks_like_range(first) {
-    return Ok((Some(first.clone()), rest));
-  }
+  let range_like = looks_like_range(first);
   // A path is one that exists on disk, or that HEAD or the index still has:
   // `diff deleted.rs` asks about a file the working tree no longer holds.
   if Path::new(first).exists() || tracked(repo, Path::new(first)) {
-    if repo.resolve_commit(first).is_some() {
+    let also_revision = if range_like {
+      range::resolve(repo, Some(first), false).is_ok()
+    } else {
+      repo.resolve_commit(first).is_some()
+    };
+    if also_revision {
       eprintln!(
         "# note: '{first}' names both a path and a revision; read as a path. \
          For the revision, write `diff {first} -- <paths>`."
       );
     }
     return Ok((None, args.iter().map(PathBuf::from).collect()));
+  }
+  if range_like {
+    return Ok((Some(first.clone()), rest));
   }
   if repo.resolve_commit(first).is_some() {
     return Ok((Some(first.clone()), rest));

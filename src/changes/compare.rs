@@ -81,9 +81,9 @@ impl Version {
     self.tree.is_some()
   }
 
-  /// Whether a `'` here can be a Rust lifetime (`&'static str`) rather than
-  /// the start of a quoted literal.
-  fn lifetimes(&self) -> bool {
+  /// Whether this side is Rust, whose `'` can be a lifetime and whose `<`
+  /// opens generics that can bind a name (see [`split_init`]).
+  fn is_rust(&self) -> bool {
     self
       .tree
       .as_ref()
@@ -265,14 +265,36 @@ fn level<'a>(
 /// A test module (`mod tests`, `#[cfg(test)]`) or a test (`#[test]`,
 /// `@Test`, `#[tokio::test]`).
 fn marks_test(d: &Declaration) -> bool {
-  let attr_says = d.attrs.iter().any(|a| {
-    let a = a.to_ascii_lowercase();
-    a.contains("cfg(test)")
-      || a
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|w| w == "test")
-  });
-  attr_says || (d.kind == DeclarationKind::Namespace && d.name == "tests")
+  d.attrs.iter().any(|a| attr_marks_test(a))
+    || (d.kind == DeclarationKind::Namespace && d.name == "tests")
+}
+
+/// Whether one attribute makes a test: its path ends in `test` (`#[test]`,
+/// `#[tokio::test]`, `@Test`, `[Test]`), or it compiles the item only under
+/// test (`cfg(test)`, `cfg(all(test, …))`). A condition that also holds
+/// outside tests — `cfg(not(test))`, `cfg(any(test, …))`, `cfg_attr(test,
+/// …)` — does not, nor does the word in a string (`#[doc = "a test"]`).
+fn attr_marks_test(attr: &str) -> bool {
+  let a: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
+  let a = a.trim_start_matches(['#', '!', '@']);
+  let a = match a.strip_prefix('[') {
+    Some(inner) => inner.strip_suffix(']').unwrap_or(inner),
+    None => a,
+  };
+  let (path, args) = a.split_at(a.find('(').unwrap_or(a.len()));
+  if path
+    .rsplit([':', '.'])
+    .next()
+    .is_some_and(|last| last.eq_ignore_ascii_case("test"))
+  {
+    return true;
+  }
+  path == "cfg"
+    && (args == "(test)"
+      || args
+        .strip_prefix("(all(")
+        .and_then(|list| list.strip_suffix("))"))
+        .is_some_and(|list| list.split(',').any(|p| p == "test")))
 }
 
 fn match_level<'a>(
@@ -285,7 +307,7 @@ fn match_level<'a>(
   let mut used_base = vec![false; base.len()];
   let mut pairs: Vec<(usize, usize, bool)> = Vec::new();
   let mut unmatched_head: Vec<usize> = Vec::new();
-  let lifetimes = hv.or(bv).is_some_and(Version::lifetimes);
+  let rust = hv.or(bv).is_some_and(Version::is_rust);
 
   // Same name and kind. Overloads share both, so every same-signature pair
   // is made first, across the whole level, and only what is left pairs up
@@ -300,7 +322,7 @@ fn match_level<'a>(
       let pick = (0..base.len()).find(|&bi| {
         !used_base[bi]
           && same_identity(base[bi].decl, h.decl)
-          && (!exact || sig_key(base[bi].decl, lifetimes) == sig_key(h.decl, lifetimes))
+          && (!exact || sig_key(base[bi].decl, rust) == sig_key(h.decl, rust))
       });
       if let Some(bi) = pick {
         used_base[bi] = true;
@@ -426,7 +448,12 @@ pub fn fingerprint(v: &Version, d: &Declaration) -> Option<String> {
   if d.name.is_empty() {
     return None;
   }
-  let text = raw_fingerprint(v, d);
+  // The declared name only: blanking every token spelled like it would also
+  // erase `obj.old` in `fn old()`, and pair `function old() { return
+  // obj.old }` with an unrelated `function newer() { return obj.newer }`.
+  // The tree says which token it is (in `Widget Widget(int n)` the first
+  // `Widget` is the return type); without one, it is the first occurrence.
+  let (text, blanked) = raw_fingerprint(v, d, name_range(v, d));
   let substance = match &v.tree {
     Some(_) => text.matches('\u{2}').count(),
     None => text.split_whitespace().count(),
@@ -434,11 +461,8 @@ pub fn fingerprint(v: &Version, d: &Declaration) -> Option<String> {
   if substance < MIN_FINGERPRINT_TOKENS {
     return None;
   }
-  // The declared name only, its first occurrence: blanking every token
-  // spelled like it would also erase `obj.old` in `fn old()`, and pair
-  // `function old() { return obj.old }` with an unrelated
-  // `function newer() { return obj.newer }`.
   let blank = match &v.tree {
+    Some(_) if blanked => text,
     Some(_) => text.replacen(&format!("\u{2}{}\u{1}", d.name), "\u{2}\u{1}", 1),
     None => text.replacen(&d.name, "", 1),
   };
@@ -447,12 +471,16 @@ pub fn fingerprint(v: &Version, d: &Declaration) -> Option<String> {
 
 /// A declaration's text, comments dropped, followed by each member's: a
 /// type is recognised by what it holds, and a Rust type's methods live in
-/// an `impl` outside its own span.
-fn raw_fingerprint(v: &Version, d: &Declaration) -> String {
+/// an `impl` outside its own span. The token at `blank` is left empty;
+/// the flag says whether there was one to blank.
+fn raw_fingerprint(v: &Version, d: &Declaration, blank: Option<(usize, usize)>) -> (String, bool) {
   let span = (d.start_byte, d.end_byte.min(v.src().len()));
-  let mut text = match &v.tree {
-    Some(g) => tokens(g.root(), span, &[]),
-    None => String::from_utf8_lossy(&v.src()[span.0.min(span.1)..span.1]).into_owned(),
+  let (mut text, blanked) = match &v.tree {
+    Some(g) => tokens_blanking(g.root(), span, &[], blank),
+    None => (
+      String::from_utf8_lossy(&v.src()[span.0.min(span.1)..span.1]).into_owned(),
+      false,
+    ),
   };
   for c in &d.children {
     if c.start_byte >= d.start_byte && c.end_byte <= d.end_byte {
@@ -462,9 +490,9 @@ fn raw_fingerprint(v: &Version, d: &Declaration) -> String {
     text.push('\u{3}');
     text.push_str(&c.kind.to_string());
     text.push(' ');
-    text.push_str(&raw_fingerprint(v, c));
+    text.push_str(&raw_fingerprint(v, c, None).0);
   }
-  text
+  (text, blanked)
 }
 
 /// What changed between two versions of one declaration.
@@ -475,14 +503,11 @@ pub fn compare(bv: &Version, b: &Declaration, hv: &Version, h: &Declaration) -> 
   }
   // A rename is reported as one; the name inside the signature is not a
   // second change.
-  let (bk, hk) = (sig_key(b, bv.lifetimes()), sig_key(h, hv.lifetimes()));
+  let (bk, hk) = (sig_key(b, bv.is_rust()), sig_key(h, hv.is_rust()));
   let (bs, hs) = if b.name == h.name {
     (bk, hk)
   } else {
-    (
-      replace_word(&bk, &b.name, "\u{0}"),
-      replace_word(&hk, &h.name, "\u{0}"),
-    )
+    (blank_name(&bk, &b.name), blank_name(&hk, &h.name))
   };
   if bs != hs {
     parts.push(Part::Sig);
@@ -519,7 +544,7 @@ pub fn compare(bv: &Version, b: &Declaration, hv: &Version, h: &Declaration) -> 
     // The initializer, read with whitespace outside string literals
     // squeezed: a change to visibility alone must not read as a new value.
     let init =
-      |v: &Version, d: &Declaration| split_init(&own_text(v, &own_ranges(v, d)), v.lifetimes()).1;
+      |v: &Version, d: &Declaration| split_init(&own_text(v, &own_ranges(v, d)), v.is_rust()).1;
     if init(bv, b) != init(hv, h) {
       parts.push(Part::Value);
     }
@@ -567,9 +592,9 @@ pub fn field_like(k: DeclarationKind) -> bool {
 
 /// The signature as an API: whitespace collapsed, the visibility keyword
 /// left to its own part, and for a field-like declaration the initializer
-/// left to `value` — a version bump is not a new signature. `lifetimes`:
-/// the file is Rust, see [`split_init`].
-pub fn sig_key(d: &Declaration, lifetimes: bool) -> String {
+/// left to `value` — a version bump is not a new signature. `rust`: the
+/// file is Rust, see [`split_init`].
+pub fn sig_key(d: &Declaration, rust: bool) -> String {
   let mut sig = collapse(&d.signature);
   if !d.visibility.is_empty() {
     let vis = collapse(&d.visibility);
@@ -580,7 +605,7 @@ pub fn sig_key(d: &Declaration, lifetimes: bool) -> String {
     }
   }
   if field_like(d.kind) {
-    sig = split_init(&sig, lifetimes).0;
+    sig = split_init(&sig, rust).0;
   }
   sig
 }
@@ -590,27 +615,35 @@ pub fn signature(d: &Declaration) -> String {
   collapse(&d.signature)
 }
 
-/// `s` with whole-word occurrences of `word` replaced.
-fn replace_word(s: &str, word: &str, with: &str) -> String {
-  if word.is_empty() {
-    return s.to_string();
+/// A signature with its declared name blanked and every other word kept:
+/// the name is the last whole-word occurrence before the parameters, the
+/// generics, a type or a value begin (`Widget \0(int n)` for `Widget
+/// Widget(int n)`, `def \0(f)` for `def f(f)`), or else the first one.
+fn blank_name(sig: &str, name: &str) -> String {
+  if name.is_empty() {
+    return sig.to_string();
   }
   let ident = |c: char| c.is_alphanumeric() || c == '_';
-  let mut out = String::new();
-  let mut rest = s;
-  while let Some(i) = rest.find(word) {
-    let before = rest[..i].chars().next_back();
-    let after = rest[i + word.len()..].chars().next();
-    out.push_str(&rest[..i]);
-    if before.is_some_and(ident) || after.is_some_and(ident) {
-      out.push_str(word);
-    } else {
-      out.push_str(with);
-    }
-    rest = &rest[i + word.len()..];
-  }
-  out.push_str(rest);
-  out
+  let words: Vec<usize> = sig
+    .match_indices(name)
+    .map(|(i, _)| i)
+    .filter(|&i| {
+      !sig[..i].chars().next_back().is_some_and(ident)
+        && !sig[i + name.len()..].chars().next().is_some_and(ident)
+    })
+    .collect();
+  let head_end = sig
+    .find(['(', '<', '[', ':', '=', '{'])
+    .unwrap_or(sig.len());
+  let Some(&at) = words
+    .iter()
+    .rev()
+    .find(|&&i| i + name.len() <= head_end)
+    .or(words.first())
+  else {
+    return sig.to_string();
+  };
+  format!("{}\u{0}{}", &sig[..at], &sig[at + name.len()..])
 }
 
 pub fn collapse(s: &str) -> String {
@@ -622,10 +655,11 @@ pub fn collapse(s: &str) -> String {
 /// than part of `==`, `=>`, `<=`, `>=` or `!=`. Both halves come back with
 /// whitespace outside string literals squeezed.
 ///
-/// `lifetimes` says the text is Rust, where a `'` that does not close as a
-/// character literal is a lifetime; everywhere else a `'` opens a string
-/// (`'a=b'` is a TypeScript type).
-pub fn split_init(text: &str, lifetimes: bool) -> (String, String) {
+/// `rust` says the text is Rust, where a `'` that does not close as a
+/// character literal is a lifetime, and `<` … `>` are brackets, since a
+/// type's generics can bind a name (`Iterator<Item = u32>`); everywhere
+/// else a `'` opens a string (`'a=b'` is a TypeScript type).
+pub fn split_init(text: &str, rust: bool) -> (String, String) {
   let chars: Vec<char> = text.chars().collect();
   let mut depth = 0i32;
   let mut quote: Option<char> = None;
@@ -645,7 +679,7 @@ pub fn split_init(text: &str, lifetimes: bool) -> (String, String) {
     }
     match c {
       '"' | '`' => quote = Some(c),
-      '\'' if !lifetimes => quote = Some(c),
+      '\'' if !rust => quote = Some(c),
       // In Rust a `'` opens a character literal only when it closes as one
       // (`'x'`, `'\n'`, `'\u{1F600}'`); otherwise it is a lifetime
       // (`&'static str`), which a quote would swallow up to the next `'`.
@@ -655,6 +689,9 @@ pub fn split_init(text: &str, lifetimes: bool) -> (String, String) {
       }
       '(' | '[' | '{' => depth += 1,
       ')' | ']' | '}' => depth -= 1,
+      '<' if rust => depth += 1,
+      // `->` closes nothing.
+      '>' if rust && i > 0 && chars[i - 1] != '-' => depth -= 1,
       '=' if depth == 0 => {
         let prev = if i > 0 { chars[i - 1] } else { ' ' };
         let next = chars.get(i + 1).copied().unwrap_or(' ');
@@ -665,14 +702,14 @@ pub fn split_init(text: &str, lifetimes: bool) -> (String, String) {
         {
           let head: String = chars[..i].iter().collect();
           let tail: String = chars[i..].iter().collect();
-          return (squeeze(&head, lifetimes), squeeze(&tail, lifetimes));
+          return (squeeze(&head, rust), squeeze(&tail, rust));
         }
       }
       _ => {}
     }
     i += 1;
   }
-  (squeeze(text, lifetimes), String::new())
+  (squeeze(text, rust), String::new())
 }
 
 /// Where the character literal opening at `chars[i]` closes, if it is one.
@@ -689,8 +726,8 @@ fn char_literal_end(chars: &[char], i: usize) -> Option<usize> {
 }
 
 /// Collapse whitespace outside string literals; keep it inside them, where
-/// it is part of the value. `lifetimes` as for [`split_init`].
-fn squeeze(s: &str, lifetimes: bool) -> String {
+/// it is part of the value. `rust` as for [`split_init`].
+fn squeeze(s: &str, rust: bool) -> String {
   let chars: Vec<char> = s.chars().collect();
   let mut out = String::new();
   let mut quote: Option<char> = None;
@@ -721,7 +758,7 @@ fn squeeze(s: &str, lifetimes: bool) -> String {
     }
     let opens = match c {
       '"' | '`' => true,
-      '\'' => !lifetimes || char_literal_end(&chars, i - 1).is_some(),
+      '\'' => !rust || char_literal_end(&chars, i - 1).is_some(),
       _ => false,
     };
     if opens {
@@ -821,6 +858,19 @@ fn tokens_in(v: &Version, span: (usize, usize), exclude: &[(usize, usize)]) -> S
 /// The byte range of a declaration's `body` field, when the syntax tree
 /// node the declaration was read from has one.
 fn body_range(v: &Version, d: &Declaration) -> Option<(usize, usize)> {
+  decl_field(v, d, "body")
+}
+
+/// The byte range of the token that is a declaration's name, when the tree
+/// has one that spells it.
+fn name_range(v: &Version, d: &Declaration) -> Option<(usize, usize)> {
+  let (s, e) = decl_field(v, d, "name")?;
+  (v.src().get(s..e) == Some(d.name.as_bytes())).then_some((s, e))
+}
+
+/// The byte range of `field` on the syntax tree node a declaration was
+/// read from.
+fn decl_field(v: &Version, d: &Declaration, field: &str) -> Option<(usize, usize)> {
   let g = v.tree.as_ref()?;
   let mut node = g.root();
   loop {
@@ -835,11 +885,11 @@ fn body_range(v: &Version, d: &Declaration) -> Option<(usize, usize)> {
   }
   // The outermost node with the declaration's span can be a wrapper — a
   // decorated definition, an export, a file holding nothing else — and the
-  // body is on the definition inside it, which ends where it ends.
+  // field is on the definition inside it, which ends where it ends.
   loop {
-    if let Some(body) = node.field("body") {
-      let br = body.range();
-      return Some((br.start, br.end));
+    if let Some(f) = node.field(field) {
+      let r = f.range();
+      return Some((r.start, r.end));
     }
     let next = node
       .children()
@@ -857,6 +907,18 @@ fn body_range(v: &Version, d: &Declaration) -> Option<(usize, usize)> {
 /// An explicit stack, not recursion: a generated file can nest deeper than
 /// the call stack goes.
 fn tokens<D: Doc>(root: Node<D>, span: (usize, usize), exclude: &[(usize, usize)]) -> String {
+  tokens_blanking(root, span, exclude, None).0
+}
+
+/// [`tokens`], with the leaf at `blank` left empty; the flag says whether
+/// a leaf sat exactly there.
+fn tokens_blanking<D: Doc>(
+  root: Node<D>,
+  span: (usize, usize),
+  exclude: &[(usize, usize)],
+  blank: Option<(usize, usize)>,
+) -> (String, bool) {
+  let mut blanked = false;
   enum Frame<'r, D: Doc> {
     Enter(Node<'r, D>),
     Exit,
@@ -897,7 +959,12 @@ fn tokens<D: Doc>(root: Node<D>, span: (usize, usize), exclude: &[(usize, usize)
     }
     if n.is_leaf() {
       if r.start >= span.0 && r.end <= span.1 {
-        toks.push(Tok::Leaf(n.text().into_owned()));
+        if blank == Some((r.start, r.end)) {
+          blanked = true;
+          toks.push(Tok::Leaf(String::new()));
+        } else {
+          toks.push(Tok::Leaf(n.text().into_owned()));
+        }
       }
       continue;
     }
@@ -954,7 +1021,7 @@ fn tokens<D: Doc>(root: Node<D>, span: (usize, usize), exclude: &[(usize, usize)
       Tok::Cut => {}
     }
   }
-  out
+  (out, blanked)
 }
 
 /// Lines (inclusive, 1-based) some declaration covers, its doc comment and
@@ -1274,6 +1341,88 @@ mod tests {
     let (b, h) = (v("x.js", before), v("x.js", after));
     let m = match_file(Some(&b), Some(&h));
     assert_eq!((m.removed.len(), m.added.len()), (1, 1));
+  }
+
+  #[test]
+  fn an_associated_type_binding_is_part_of_the_type() {
+    let c =
+      |ty: &str, init: &str| format!("const N: Option<Box<dyn Iterator<Item = {ty}>>> = {init};\n");
+    assert_eq!(
+      parts_of("x.rs", &c("u32", "None"), &c("u64", "None"), "N"),
+      ["sig"]
+    );
+    assert_eq!(
+      parts_of(
+        "x.rs",
+        &c("u32", "None"),
+        &c("u32", "Some(Box::new(None.into_iter()))"),
+        "N"
+      ),
+      ["value"]
+    );
+    assert_eq!(split_init("const F: fn(u32) -> u32 = f", true).1, "= f");
+  }
+
+  #[test]
+  fn a_rename_blanks_the_name_and_nothing_spelled_like_it() {
+    let pair = |path: &str, before: &str, after: &str, name: &str| {
+      let (b, h) = (v(path, before), v(path, after));
+      let m = match_file(Some(&b), Some(&h));
+      let p = m
+        .pairs
+        .iter()
+        .find(|p| p.head.decl.name == name)
+        .unwrap_or_else(|| panic!("{name} not paired: {:?}", m.added.len()));
+      (
+        p.renamed,
+        p.parts.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+      )
+    };
+    // The first `Widget` is the return type, not the name.
+    assert_eq!(
+      pair(
+        "A.java",
+        "class A {\n  Widget Widget(int n) {\n    return new Widget(n + 1);\n  }\n}\n",
+        "class A {\n  Widget build(int n) {\n    return new Widget(n + 1);\n  }\n}\n",
+        "build"
+      ),
+      (true, vec![])
+    );
+    // The parameter shares the function's name; only the name is blanked.
+    assert_eq!(
+      pair(
+        "x.py",
+        "def f(f):\n    return f + f * 2 - 7\n",
+        "def g(f):\n    return f + f * 2 - 7\n",
+        "g"
+      ),
+      (true, vec![])
+    );
+  }
+
+  #[test]
+  fn a_test_attribute_is_one_that_makes_a_test() {
+    for yes in [
+      "#[test]",
+      "#[tokio::test(flavor = \"multi_thread\")]",
+      "#[cfg(test)]",
+      "#[cfg(all(test, unix))]",
+      "@Test",
+      "@org.junit.jupiter.api.Test",
+      "[Test]",
+    ] {
+      assert!(attr_marks_test(yes), "{yes}");
+    }
+    for no in [
+      "#[cfg(not(test))]",
+      "#[cfg(any(test, feature = \"x\"))]",
+      "#[cfg_attr(test, derive(Debug))]",
+      "#[doc = \"a test helper\"]",
+      "#[test_case(1)]",
+      "@pytest.fixture",
+    ] {
+      assert!(!attr_marks_test(no), "{no}");
+    }
   }
 
   #[test]

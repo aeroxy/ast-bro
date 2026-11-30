@@ -56,8 +56,9 @@ impl Range {
 ///
 /// No range compares the working tree with `HEAD` (what an agent checks
 /// after its own edit), `staged` the index with `HEAD`. A range is read the
-/// way git reads one: `A..B`, `A...B` (from the merge base), `R^!` (the
-/// commit `R` alone); one ref `R` means `R...HEAD`, what a branch changed
+/// way git reads one: `A..B`, `A...B` (from the merge base). `R^!` is the
+/// commit `R` against its first parent, a merge too (git would show a
+/// combined diff); one ref `R` means `R...HEAD`, what a branch changed
 /// since it left `R`.
 pub fn resolve(repo: &Repo, spec: Option<&str>, staged: bool) -> Result<Range, String> {
   let head_now = repo.resolve_commit("HEAD");
@@ -185,16 +186,25 @@ pub struct Hunk {
   pub head: Option<(usize, usize)>,
 }
 
+/// What a mode makes a file, when it is not a file to parse: a symlink's
+/// text is a path, and a submodule's is a commit.
+fn special_kind(mode: &str) -> Option<&'static str> {
+  match mode {
+    "120000" => Some("symlink"),
+    "160000" => Some("submodule"),
+    _ => None,
+  }
+}
+
 impl FileChange {
-  /// What the file is on one side, when it is not a file to parse: a
-  /// symlink's text is a path, and a submodule's is a commit.
-  pub fn special(&self) -> Option<&'static str> {
-    let kind = |m: &str| match m {
-      "120000" => Some("symlink"),
-      "160000" => Some("submodule"),
-      _ => None,
-    };
-    kind(&self.new_mode).or_else(|| kind(&self.old_mode))
+  /// What the file is at the base, when not a file to parse there.
+  pub fn base_special(&self) -> Option<&'static str> {
+    special_kind(&self.old_mode)
+  }
+
+  /// What the file is at the head, when not a file to parse there.
+  pub fn head_special(&self) -> Option<&'static str> {
+    special_kind(&self.new_mode)
   }
 
   /// The path the file is known by: the head's, or the base's when deleted.
@@ -238,6 +248,10 @@ fn listing(
     "--no-ext-diff".into(),
     "--no-textconv".into(),
     "--no-abbrev".into(),
+    // `diff.submodule=log` would print a submodule as a summary rather
+    // than a `diff --git` block, and every listing would disagree with
+    // its hunks.
+    "--submodule=short".into(),
   ];
   common.extend(range.diff_sides(repo));
   let with = |extra: &[&str]| -> Vec<String> {
@@ -255,7 +269,7 @@ fn listing(
 
   // Status, modes and blob ids, and the line counts, from one call.
   let raw = run(with(&["-z", "--raw", "--numstat"]))?;
-  let (mut files, counts) = parse_raw_numstat(&raw);
+  let (mut files, counts, representable) = parse_raw_numstat(&raw);
   if counts.len() != files.len() {
     return Ok(None);
   }
@@ -290,6 +304,11 @@ fn listing(
       _ => f.hunks = blocks.next().unwrap_or_default(),
     }
   }
+  // A path that is not UTF-8 has no faithful spelling in the strings this
+  // crate passes around; it is left out only now, once the counts and the
+  // hunks have lined up with every record git listed.
+  let mut keep = representable.into_iter();
+  files.retain(|_| keep.next().unwrap_or(false));
 
   // The working tree holds files git does not track yet; they are part of
   // the change an agent just made.
@@ -373,13 +392,17 @@ type LineCounts = Vec<(Option<usize>, Option<usize>)>;
 /// and then the numstat ones (`<add>\t<del>\t<path>\0`, or for a rename
 /// `<add>\t<del>\t\0<old>\0<new>\0`; a binary file counts as `-`), both in
 /// diff order.
-fn parse_raw_numstat(out: &[u8]) -> (Vec<FileChange>, LineCounts) {
-  let fields: Vec<String> = out
-    .split(|b| *b == 0)
+fn parse_raw_numstat(out: &[u8]) -> (Vec<FileChange>, LineCounts, Vec<bool>) {
+  let raw: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+  let fields: Vec<String> = raw
+    .iter()
     .map(|f| String::from_utf8_lossy(f).into_owned())
     .collect();
+  let utf8 = |i: usize| raw.get(i).is_none_or(|f| std::str::from_utf8(f).is_ok());
   let mut files = Vec::new();
   let mut counts = Vec::new();
+  // Per record: whether its paths are UTF-8.
+  let mut representable = Vec::new();
   let mut i = 0;
   while i < fields.len() {
     let f = fields[i].trim_start_matches('\n');
@@ -395,10 +418,12 @@ fn parse_raw_numstat(out: &[u8]) -> (Vec<FileChange>, LineCounts) {
       let (old, new) = if two_paths {
         let o = fields.get(i + 1).cloned();
         let n = fields.get(i + 2).cloned();
+        representable.push(utf8(i + 1) && utf8(i + 2));
         i += 3;
         (o, n)
       } else {
         let p = fields.get(i + 1).cloned();
+        representable.push(utf8(i + 1));
         i += 2;
         (p.clone(), p)
       };
@@ -452,7 +477,7 @@ fn parse_raw_numstat(out: &[u8]) -> (Vec<FileChange>, LineCounts) {
     }
     i += 1;
   }
-  (files, counts)
+  (files, counts, representable)
 }
 
 /// `git diff -U0`, one entry per `diff --git` block in diff order: the
@@ -506,14 +531,15 @@ mod tests {
       ":100644 100644 {a} {b} M\0src/a.rs\0:100644 100644 {a} {b} R087\0old.rs\0new.rs\0:100644 000000 {a} {z} D\0gone.rs\0:000000 120000 {z} {b} A\0link\0\
        3\t1\tsrc/a.rs\x002\t0\t\0old.rs\0new.rs\x000\t4\tgone.rs\x00-\t-\tlink\0"
     );
-    let (files, counts) = parse_raw_numstat(out.as_bytes());
+    let (files, counts, representable) = parse_raw_numstat(out.as_bytes());
+    assert!(representable.iter().all(|ok| *ok));
     assert_eq!(files.len(), 4);
     assert_eq!(files[1].status, FileStatus::Renamed);
     assert_eq!(files[1].old_path.as_deref(), Some("old.rs"));
     assert_eq!(files[1].new_path.as_deref(), Some("new.rs"));
     assert_eq!(files[2].new_path, None);
     assert_eq!(files[2].new_mode, "");
-    assert_eq!(files[3].special(), Some("symlink"));
+    assert_eq!(files[3].head_special(), Some("symlink"));
     assert_eq!(files[0].new_oid, b);
     assert_eq!(
       counts,
@@ -524,6 +550,50 @@ mod tests {
         (None, None)
       ]
     );
+  }
+
+  #[test]
+  fn a_path_that_is_not_utf8_keeps_its_place_and_is_marked() {
+    let a = "a".repeat(40);
+    let b = "b".repeat(40);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(format!(":100644 100644 {a} {b} M\0bad").as_bytes());
+    out.push(0xff);
+    out.extend_from_slice(format!("\0:100644 100644 {a} {b} M\0ok.rs\0").as_bytes());
+    out.extend_from_slice(b"1\t1\tbad");
+    out.push(0xff);
+    out.extend_from_slice(b"\x001\t0\tok.rs\0");
+    let (files, counts, representable) = parse_raw_numstat(&out);
+    assert_eq!(files.len(), 2);
+    assert_eq!(counts.len(), 2);
+    assert_eq!(representable, [false, true]);
+  }
+
+  #[test]
+  fn a_submodule_summary_setting_does_not_break_the_listing() {
+    let r = TestRepo::new();
+    r.write("a.rs", "fn a() {}\n");
+    let one = r.commit("one");
+    r.write("a.rs", "fn a() {}\nfn b() {}\n");
+    let two = r.commit("two");
+    // A gitlink needs no submodule checked out to be in the tree (and
+    // `add -A` would drop one that is not, so these commit the index).
+    r.git(&[
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      &format!("160000,{one},sub"),
+    ]);
+    r.git(&["commit", "-q", "-m", "three"]);
+    r.git(&["update-index", "--cacheinfo", &format!("160000,{two},sub")]);
+    r.git(&["commit", "-q", "-m", "four"]);
+    r.git(&["config", "diff.submodule", "log"]);
+    let repo = Repo::discover(r.path()).unwrap();
+    let rg = resolve(&repo, Some("HEAD~1..HEAD"), false).unwrap();
+    let files = changed_files(&repo, &rg, &[]).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path(), "sub");
+    assert_eq!(files[0].head_special(), Some("submodule"));
   }
 
   #[test]
