@@ -591,21 +591,28 @@ pub(crate) fn receiver_is_object(recv: Option<&str>, imports: impl Fn(&str) -> b
 /// import (`import pkg.sub` binds `pkg`; its binding records `sub`). An
 /// import of an external package (`import e "errors"`,
 /// `import werkzeug.utils`) is not one, so `e.New()` cannot take a project
-/// `New`.
+/// `New`. The names come from the imports before resolution, which keep
+/// every alias (the dep edges keep one import per target file), and an
+/// import resolves when the dep graph does not list it as external.
 pub(crate) fn names_a_resolved_alias(deps: &DepGraph, file: &Path, head: &str) -> bool {
   let python = Lang::from_path(file) == Some(Lang::Python);
-  deps.forward.get(file).is_some_and(|edges| {
-    edges.iter().any(|e| match e.local_name.as_deref() {
-      Some(alias) => alias == head,
-      None => {
-        python
-          && e.kind == ImportKind::Bare
-          && e
-            .raw_path
-            .as_deref()
-            .and_then(|p| p.split_once('.'))
-            .is_some_and(|(first, _)| first == head)
-      }
+  let external = deps.external.get(file);
+  deps.imports.get(file).is_some_and(|imports| {
+    imports.iter().any(|i| {
+      let names = match i.local_name.as_deref() {
+        Some(alias) => alias == head,
+        None => {
+          python
+            && i.kind == ImportKind::Bare
+            && i
+              .raw_path
+              .as_deref()
+              .and_then(|p| p.split_once('.'))
+              .is_some_and(|(first, _)| first == head)
+        }
+      };
+      let spec = i.raw_path.as_deref().unwrap_or(&i.spec);
+      names && !external.is_some_and(|ext| ext.iter().any(|x| x == spec))
     })
   })
 }
