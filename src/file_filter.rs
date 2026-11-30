@@ -292,11 +292,15 @@ pub fn is_test_file(path: &Path, repo_root: &Path) -> bool {
 pub fn detect_language(path: &Path) -> Option<ast_grep_language::SupportLang> {
   use std::io::Read;
 
-  // Read first 256 bytes to check for shebang
-  let mut file = fs::File::open(path).ok()?;
-  let mut buffer = [0u8; SHEBANG_WINDOW];
-  let bytes_read = file.read(&mut buffer).ok()?;
-  detect_language_from_head(&buffer[..bytes_read])
+  // The first 256 bytes, or the whole file when shorter: one `read` may
+  // return less than is there, which would cut a shebang line short.
+  let file = fs::File::open(path).ok()?;
+  let mut buffer = Vec::with_capacity(SHEBANG_WINDOW);
+  file
+    .take(SHEBANG_WINDOW as u64)
+    .read_to_end(&mut buffer)
+    .ok()?;
+  detect_language_from_head(&buffer)
 }
 
 /// How far into a file [`detect_language`] looks for a shebang line.

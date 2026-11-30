@@ -270,12 +270,21 @@ impl Repo {
       return Err("git cat-file: no pipes".to_string());
     };
     // A name with a newline in it would split into two requests and
-    // desynchronise every answer after it; ask for something that cannot
-    // exist instead, so the answers stay one per spec.
+    // desynchronise every answer after it: it is looked up on its own and
+    // asked for by the id that comes back, or as something that cannot
+    // exist when none does, so the answers stay one per spec.
     let input: Vec<u8> = specs
       .iter()
       .flat_map(|s| {
-        let name = if s.contains('\n') { "0" } else { s.as_str() };
+        let name = if s.contains('\n') {
+          self
+            .run_str(&["rev-parse", "--verify", "--quiet", "--end-of-options", s])
+            .ok()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| "0".to_string())
+        } else {
+          s.clone()
+        };
         format!("{name}\n").into_bytes()
       })
       .collect();
@@ -648,22 +657,28 @@ mod tests {
     let r = TestRepo::new();
     r.write("a b.txt", "spaced\n");
     r.write("c.txt", "plain\n");
+    #[cfg(unix)]
+    r.write("line\nbreak.txt", "broken\n");
     let c = r.commit("one");
     let repo = Repo::discover(r.path()).unwrap();
-    let got = repo
-      .read_blobs(&[
-        format!("{c}:a b.txt"),
-        format!("{c}:nope.txt"),
-        format!("{c}:bad\nname"),
-        format!("{c}:c.txt"),
-        c.clone(),
-      ])
-      .unwrap();
+    #[allow(unused_mut)]
+    let mut specs = vec![
+      format!("{c}:a b.txt"),
+      format!("{c}:nope.txt"),
+      format!("{c}:bad\nname"),
+      format!("{c}:c.txt"),
+      c.clone(),
+    ];
+    #[cfg(unix)]
+    specs.push(format!("{c}:line\nbreak.txt"));
+    let got = repo.read_blobs(&specs).unwrap();
     assert_eq!(got[0].as_deref(), Some(&b"spaced\n"[..]));
     assert!(got[1].is_none());
     assert!(got[2].is_none());
     assert_eq!(got[3].as_deref(), Some(&b"plain\n"[..]));
     assert!(got[4].is_none(), "a commit is not a blob");
+    #[cfg(unix)]
+    assert_eq!(got[5].as_deref(), Some(&b"broken\n"[..]));
   }
 
   #[test]
