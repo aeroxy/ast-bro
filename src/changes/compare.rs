@@ -547,7 +547,7 @@ pub fn compare(bv: &Version, b: &Declaration, hv: &Version, h: &Declaration) -> 
     // The initializer, read with whitespace outside string literals
     // squeezed: a change to visibility alone must not read as a new value.
     let init = |v: &Version, d: &Declaration| match initializer(v, d) {
-      Init::Tree(value) => value.map(|t| squeeze(&t, true)).unwrap_or_default(),
+      Init::Tree { value, .. } => value.map(|t| squeeze(&t, true)).unwrap_or_default(),
       Init::Text => split_init(&own_text(v, &own_ranges(v, d))).1,
     };
     if init(bv, b) != init(hv, h) {
@@ -610,48 +610,55 @@ pub fn sig_key(v: &Version, d: &Declaration) -> String {
   }
   if field_like(d.kind) {
     sig = match initializer(v, d) {
-      // The signature is the declaration's text, which its initializer ends.
-      Init::Tree(Some(value)) => match sig.strip_suffix(collapse(&value).as_str()) {
-        Some(head) => head.trim_end().trim_end_matches('=').trim_end().to_string(),
-        None => split_init(&sig).0,
-      },
-      Init::Tree(None) => sig,
+      Init::Tree { head, .. } => head,
       Init::Text => split_init(&sig).0,
     };
   }
   sig
 }
 
-/// A field-like declaration's initializer, as the syntax tree has it.
+/// A field-like declaration's signature and initializer.
 enum Init {
-  /// Read off the tree: the initializer's text, or none at all.
-  Tree(Option<String>),
+  /// Read off the syntax tree: the declaration's tokens before its `=`,
+  /// comments and visibility left out (visibility is its own part), and
+  /// its initializer's text when it has one.
+  Tree { head: String, value: Option<String> },
   /// To be split off the text ([`split_init`]).
   Text,
 }
 
-/// In Rust, a `const`, `static` or enum variant's `value` field is its
-/// initializer, and a declaration without one has none (a struct field):
-/// no reading of the text has to tell `Iterator <Item = u32>` or
-/// `[u8; 1 << 4]` from an assignment. Elsewhere the text is split, since
-/// an initializer sits under too many shapes of node to name one.
+/// In Rust, the declaration's own node says where its signature ends and
+/// its initializer (`value`, after `=`) begins: a `const`, `static` or
+/// enum variant may have one, a struct field has none, and no reading of
+/// the text has to tell `Iterator <Item = u32>`, `[u8; 1 << 4]` or a
+/// comment after `=` from the assignment. Elsewhere the text is split,
+/// since an initializer sits under too many shapes of node to name one.
 fn initializer(v: &Version, d: &Declaration) -> Init {
   if !v.is_rust() {
     return Init::Text;
   }
-  // Only these carry one: a `value` deeper in another declaration (a
-  // field's type) is not its initializer.
-  let item = decl_node(v, d, |n| {
+  let Some(item) = decl_node(v, d, |n| {
     matches!(
       n.kind().as_ref(),
-      "const_item" | "static_item" | "enum_variant"
+      "const_item" | "static_item" | "enum_variant" | "field_declaration"
     )
-  });
-  Init::Tree(
-    item
-      .and_then(|n| n.field("value"))
+  }) else {
+    return Init::Text;
+  };
+  let r = item.range();
+  let eq = item.children().find(|c| c.kind() == "=");
+  let head_end = eq.as_ref().map_or(r.end, |e| e.range().start);
+  let visibility: Vec<(usize, usize)> = item
+    .children()
+    .filter(|c| c.kind() == "visibility_modifier")
+    .map(|c| (c.range().start, c.range().end))
+    .collect();
+  Init::Tree {
+    head: tokens_in(v, (r.start, head_end), &visibility),
+    value: eq
+      .and_then(|_| item.field("value"))
       .map(|value| value.text().into_owned()),
-  )
+  }
 }
 
 /// The signature as printed: whitespace collapsed.
@@ -1483,6 +1490,30 @@ mod tests {
   fn a_comment_before_a_rust_initializer_leaves_it_a_value() {
     let c = |n: u32| format!("const N: u32 = /* units */ {n};\n");
     assert_eq!(parts_of("x.rs", &c(1), &c(2), "N"), ["value"]);
+    // A comment alone is formatting, wherever it sits.
+    assert_eq!(
+      parts_of("x.rs", "const N: u32 = 1;\n", &c(1), "N"),
+      ["format"]
+    );
+    assert_eq!(
+      parts_of(
+        "x.rs",
+        "const N: u32 = 1;\n",
+        "const N: /* t */ u32 = 1;\n",
+        "N"
+      ),
+      ["format"]
+    );
+    // Visibility is its own part, not a new signature.
+    assert_eq!(
+      parts_of(
+        "x.rs",
+        "const N: u32 = 1;\n",
+        "pub const N: u32 = 1;\n",
+        "N"
+      ),
+      ["vis"]
+    );
   }
 
   #[test]
