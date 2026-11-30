@@ -173,9 +173,12 @@ pub fn compute(repo: &Repo, range: Range, paths: &[String]) -> Result<ChangeSet,
         .flatten()
     }),
   )?;
+  // Parsing is the bulk of the work and each file is its own: in parallel.
+  use rayon::prelude::*;
+  let texts: Vec<_> = base_texts.into_iter().zip(head_texts).collect();
   let versions: Vec<(Option<Version>, Option<Version>)> = changes
-    .iter()
-    .zip(base_texts.into_iter().zip(head_texts))
+    .par_iter()
+    .zip(texts.into_par_iter())
     .map(|(c, (b, h))| {
       let bv = c
         .old_path
