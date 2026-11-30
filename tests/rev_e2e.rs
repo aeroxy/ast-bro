@@ -261,3 +261,25 @@ fn a_directory_holding_only_a_symlink_is_still_a_directory() {
   assert!(stdout(&o).contains("0 parseable file(s)"), "{}", stdout(&o));
   r.assert_no_mirror_left();
 }
+
+#[test]
+fn show_at_a_revision_tells_an_unsupported_file_from_a_missing_path() {
+  let r = Repo::new();
+  r.write("src/a.rs", "pub fn a() {}\n");
+  r.write("data.bin", "x");
+  r.commit("one");
+  // There at the revision, just not a language: no working-tree hint.
+  let o = r.run(&["show", "--rev", "HEAD", "data.bin", "a"]);
+  assert_eq!(o.status.code(), Some(2));
+  assert!(
+    stderr(&o).contains("unsupported file type"),
+    "{}",
+    stderr(&o)
+  );
+  assert!(!stderr(&o).contains("working tree"), "{}", stderr(&o));
+  // A glob that matched nothing there is a path, as it is without --rev.
+  let o = r.run(&["show", "--rev", "HEAD", "src/a.rs", "src/nope-*.rs"]);
+  assert_eq!(o.status.code(), Some(2));
+  assert!(stderr(&o).contains("path not found at"), "{}", stderr(&o));
+  r.assert_no_mirror_left();
+}

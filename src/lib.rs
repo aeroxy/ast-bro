@@ -1923,9 +1923,12 @@ fn run_show(
       )
     };
     let mut err = CliError::new("show", kind, detail);
+    // At a revision, the working tree can only explain a path that is not
+    // there: a file of an unsupported type is there.
     let hint = match &tree {
       None => crate::path_repair::hints(raw),
-      Some(t) => t.in_worktree_hint(path),
+      Some(t) if !exists => t.in_worktree_hint(path),
+      Some(_) => None,
     };
     if let Some(h) = hint {
       err = err.hint(h);
@@ -1956,14 +1959,15 @@ fn run_show(
   }
   // A mistyped path in the symbol slot must be diagnosed as a path,
   // not answered as an absent symbol. At a revision, "mistyped" means
-  // absent there.
+  // absent there, or a glob that matched nothing there (one that matched
+  // would be a target).
   let misread = match &tree {
     None => crate::show::misread_path(&symbols),
     Some(_) => symbols
       .iter()
       .enumerate()
       .find(|(j, s)| {
-        kinds[targets.len() + j] == At::Missing
+        matches!(kinds[targets.len() + j], At::Missing | At::Glob)
           && crate::show::looks_like_path(Path::new(s.as_str()))
       })
       .map(|(_, s)| s.as_str()),
