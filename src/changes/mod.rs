@@ -336,8 +336,8 @@ fn pair_moves<'a>(
       }
     }
   }
-  let mut taken_removed: Vec<(usize, usize)> = Vec::new();
-  let mut taken_added: Vec<(usize, usize)> = Vec::new();
+  let mut taken_removed: std::collections::HashSet<(usize, usize)> = Default::default();
+  let mut taken_added: std::collections::HashSet<(usize, usize)> = Default::default();
   let mut out = Vec::new();
   let mut keys: Vec<&String> = added.keys().collect();
   keys.sort();
@@ -356,8 +356,8 @@ fn pair_moves<'a>(
     let h = matches[a.0].added[a.1].clone();
     let mut sub = FileMatch::default();
     compare::match_pair(bv, hv, b, h, false, &mut sub);
-    taken_removed.push(*r);
-    taken_added.push(*a);
+    taken_removed.insert(*r);
+    taken_added.insert(*a);
     let mut pairs = sub.pairs.into_iter();
     if let Some(first) = pairs.next() {
       out.push((

@@ -14,7 +14,7 @@
 //! what is checked out; otherwise the head is written out of the object
 //! store into a temporary tree and its graph is built there.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -254,6 +254,9 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
   let mut frontier_truncated = false;
   let mut tally = Tally::default();
   let mut members: BTreeMap<(String, String), MembersChanged> = BTreeMap::new();
+  // Built on the first removal that needs it: one pass over the edges
+  // rather than one per removed declaration.
+  let mut unresolved: Option<UnresolvedByName> = None;
 
   for (f, r) in cs.rows() {
     if !code(r) {
@@ -337,7 +340,8 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
     }
 
     if (callable || typ) && r.status == Status::Removed {
-      let sites = named_by(calls, &r.name, typ, &site);
+      let unresolved = unresolved.get_or_insert_with(|| UnresolvedByName::new(calls));
+      let sites = unresolved.sites(&r.name, typ, &site);
       if !sites.is_empty() {
         still_named.push(StillNamed {
           path: path.clone(),
@@ -481,40 +485,60 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
   })
 }
 
-/// Call sites at the head that name `name` without resolving to anything:
-/// what still refers to a declaration the change removed. For a type,
-/// constructions and calls on it as a receiver (`Foo::new()`).
-fn named_by(
-  calls: &CallGraph,
-  name: &str,
-  is_type: bool,
-  site: &dyn Fn(&CallEdge) -> Site,
-) -> Vec<Site> {
-  let tail = |s: &str| {
-    s.rsplit("::")
-      .next()
-      .unwrap_or(s)
-      .rsplit('.')
-      .next()
-      .unwrap_or(s)
-      .to_string()
-  };
-  let mut out: Vec<Site> = Vec::new();
-  for edges in calls.forward.values() {
-    for e in edges {
-      let named = match &e.target {
-        CallTarget::Bare(s) | CallTarget::External(s) => tail(s) == name,
-        CallTarget::Resolved(_) => false,
-      };
-      let on_type = is_type && e.receiver.as_deref().map(tail).as_deref() == Some(name);
-      if named || on_type {
-        out.push(site(e));
+/// The call sites at the head that resolve to nothing, by the name they
+/// use: what still refers to a declaration the change removed. Calls on a
+/// type as a receiver (`Foo::new()`) are kept apart, for a removed type.
+struct UnresolvedByName<'g> {
+  by_name: HashMap<String, Vec<&'g CallEdge>>,
+  by_receiver: HashMap<String, Vec<&'g CallEdge>>,
+}
+
+impl<'g> UnresolvedByName<'g> {
+  fn new(calls: &'g CallGraph) -> Self {
+    let tail = |s: &str| {
+      let s = s.rsplit("::").next().unwrap_or(s);
+      s.rsplit('.').next().unwrap_or(s).to_string()
+    };
+    let mut by_name: HashMap<String, Vec<&CallEdge>> = HashMap::new();
+    let mut by_receiver: HashMap<String, Vec<&CallEdge>> = HashMap::new();
+    for edges in calls.forward.values() {
+      for e in edges {
+        if let CallTarget::Bare(s) | CallTarget::External(s) = &e.target {
+          by_name.entry(tail(s)).or_default().push(e);
+        }
+        if let Some(r) = e.receiver.as_deref() {
+          by_receiver.entry(tail(r)).or_default().push(e);
+        }
       }
     }
+    UnresolvedByName {
+      by_name,
+      by_receiver,
+    }
   }
-  out.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
-  out.dedup_by(|a, b| a.file == b.file && a.line == b.line);
-  out
+
+  fn sites(&self, name: &str, is_type: bool, site: &dyn Fn(&CallEdge) -> Site) -> Vec<Site> {
+    let mut out: Vec<Site> = self
+      .by_name
+      .get(name)
+      .into_iter()
+      .flatten()
+      .map(|e| site(e))
+      .collect();
+    if is_type {
+      out.extend(
+        self
+          .by_receiver
+          .get(name)
+          .into_iter()
+          .flatten()
+          .map(|e| site(e)),
+      );
+    }
+    out.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+    out.dedup_by(|a, b| a.file == b.file && a.line == b.line);
+    out
+  }
 }
 
 // ---------------------------------------------------------------- text
