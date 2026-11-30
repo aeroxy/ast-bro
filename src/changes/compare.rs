@@ -307,7 +307,10 @@ fn match_level<'a>(
   let mut used_base = vec![false; base.len()];
   let mut pairs: Vec<(usize, usize, bool)> = Vec::new();
   let mut unmatched_head: Vec<usize> = Vec::new();
-  let rust = hv.or(bv).is_some_and(Version::is_rust);
+  let key = |v: Option<&Version>, d: &Declaration| match v {
+    Some(v) => sig_key(v, d),
+    None => collapse(&d.signature),
+  };
 
   // Same name and kind. Overloads share both, so every same-signature pair
   // is made first, across the whole level, and only what is left pairs up
@@ -322,7 +325,7 @@ fn match_level<'a>(
       let pick = (0..base.len()).find(|&bi| {
         !used_base[bi]
           && same_identity(base[bi].decl, h.decl)
-          && (!exact || sig_key(base[bi].decl, rust) == sig_key(h.decl, rust))
+          && (!exact || key(bv, base[bi].decl) == key(hv, h.decl))
       });
       if let Some(bi) = pick {
         used_base[bi] = true;
@@ -503,7 +506,7 @@ pub fn compare(bv: &Version, b: &Declaration, hv: &Version, h: &Declaration) -> 
   }
   // A rename is reported as one; the name inside the signature is not a
   // second change.
-  let (bk, hk) = (sig_key(b, bv.is_rust()), sig_key(h, hv.is_rust()));
+  let (bk, hk) = (sig_key(bv, b), sig_key(hv, h));
   let (bs, hs) = if b.name == h.name {
     (bk, hk)
   } else {
@@ -543,8 +546,10 @@ pub fn compare(bv: &Version, b: &Declaration, hv: &Version, h: &Declaration) -> 
   if field_like(b.kind) {
     // The initializer, read with whitespace outside string literals
     // squeezed: a change to visibility alone must not read as a new value.
-    let init =
-      |v: &Version, d: &Declaration| split_init(&own_text(v, &own_ranges(v, d)), v.is_rust()).1;
+    let init = |v: &Version, d: &Declaration| match initializer(v, d) {
+      Init::Tree(value) => value.map(|t| squeeze(&t, true)).unwrap_or_default(),
+      Init::Text => split_init(&own_text(v, &own_ranges(v, d))).1,
+    };
     if init(bv, b) != init(hv, h) {
       parts.push(Part::Value);
     }
@@ -592,9 +597,8 @@ pub fn field_like(k: DeclarationKind) -> bool {
 
 /// The signature as an API: whitespace collapsed, the visibility keyword
 /// left to its own part, and for a field-like declaration the initializer
-/// left to `value` — a version bump is not a new signature. `rust`: the
-/// file is Rust, see [`split_init`].
-pub fn sig_key(d: &Declaration, rust: bool) -> String {
+/// left to `value` — a version bump is not a new signature.
+pub fn sig_key(v: &Version, d: &Declaration) -> String {
   let mut sig = collapse(&d.signature);
   if !d.visibility.is_empty() {
     let vis = collapse(&d.visibility);
@@ -605,9 +609,44 @@ pub fn sig_key(d: &Declaration, rust: bool) -> String {
     }
   }
   if field_like(d.kind) {
-    sig = split_init(&sig, rust).0;
+    sig = match initializer(v, d) {
+      // The signature is the declaration's text, which its initializer ends.
+      Init::Tree(Some(value)) => match sig.strip_suffix(collapse(&value).as_str()) {
+        Some(head) => head.trim_end().trim_end_matches('=').trim_end().to_string(),
+        None => split_init(&sig).0,
+      },
+      Init::Tree(None) => sig,
+      Init::Text => split_init(&sig).0,
+    };
   }
   sig
+}
+
+/// A field-like declaration's initializer, as the syntax tree has it.
+enum Init {
+  /// Read off the tree: the initializer's text, or none at all.
+  Tree(Option<String>),
+  /// To be split off the text ([`split_init`]).
+  Text,
+}
+
+/// In Rust, a `const`, `static` or enum variant's `value` field is its
+/// initializer, and a declaration without one has none (a struct field):
+/// no reading of the text has to tell `Iterator <Item = u32>` or
+/// `[u8; 1 << 4]` from an assignment. Elsewhere the text is split, since
+/// an initializer sits under too many shapes of node to name one.
+fn initializer(v: &Version, d: &Declaration) -> Init {
+  if !v.is_rust() {
+    return Init::Text;
+  }
+  // An initializer follows `=`; a `value` deeper in the declaration (a
+  // field's type) is not one.
+  let src = v.src();
+  Init::Tree(
+    decl_field(v, d, "value")
+      .filter(|&(s, _)| src[d.start_byte.min(s)..s].trim_ascii_end().ends_with(b"="))
+      .map(|(s, e)| String::from_utf8_lossy(&src[s..e]).into_owned()),
+  )
 }
 
 /// The signature as printed: whitespace collapsed.
@@ -650,22 +689,15 @@ pub fn collapse(s: &str) -> String {
   s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `pub const X: u32 = 3` → (`pub const X: u32`, `= 3`): split at the first
-/// `=` outside brackets and string literals that is an assignment rather
-/// than part of `==`, `=>`, `<=`, `>=` or `!=`. Both halves come back with
-/// whitespace outside string literals squeezed.
-///
-/// `rust` says the text is Rust, where a `'` that does not close as a
-/// character literal is a lifetime, and `<` … `>` are brackets, since a
-/// type's generics can bind a name (`Iterator<Item = u32>`); everywhere
-/// else a `'` opens a string (`'a=b'` is a TypeScript type).
-pub fn split_init(text: &str, rust: bool) -> (String, String) {
+/// `const X = 3` → (`const X`, `= 3`): split at the first `=` outside
+/// brackets and string literals that is an assignment rather than part of
+/// `==`, `=>`, `<=`, `>=` or `!=`. Both halves come back with whitespace
+/// outside string literals squeezed. Not for Rust, whose initializer the
+/// tree gives ([`initializer`]): every `'` here opens a string (`'a=b'` is
+/// a TypeScript type).
+pub fn split_init(text: &str) -> (String, String) {
   let chars: Vec<char> = text.chars().collect();
   let mut depth = 0i32;
-  // Generics, apart from the brackets: a `<` opens them only right after
-  // a name or `::` (`Vec<`, `::<`) and not as `<<` or `<=`, and a `>`
-  // closes only what is open, so `[u8; 1 << 4]` and `a > b` count nothing.
-  let mut angle = 0i32;
   let mut quote: Option<char> = None;
   let mut i = 0;
   while i < chars.len() {
@@ -682,28 +714,10 @@ pub fn split_init(text: &str, rust: bool) -> (String, String) {
       continue;
     }
     match c {
-      '"' | '`' => quote = Some(c),
-      '\'' if !rust => quote = Some(c),
-      // In Rust a `'` opens a character literal only when it closes as one
-      // (`'x'`, `'\n'`, `'\u{1F600}'`); otherwise it is a lifetime
-      // (`&'static str`), which a quote would swallow up to the next `'`.
-      '\'' if char_literal_end(&chars, i).is_some() => {
-        i = char_literal_end(&chars, i).unwrap_or(i) + 1;
-        continue;
-      }
+      '"' | '`' | '\'' => quote = Some(c),
       '(' | '[' | '{' => depth += 1,
       ')' | ']' | '}' => depth -= 1,
-      '<'
-        if rust
-          && i > 0
-          && (chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '_' | ':'))
-          && !matches!(chars.get(i + 1), Some('<' | '=')) =>
-      {
-        angle += 1
-      }
-      // `->` closes nothing.
-      '>' if rust && angle > 0 && chars[i - 1] != '-' => angle -= 1,
-      '=' if depth == 0 && angle == 0 => {
+      '=' if depth == 0 => {
         let prev = if i > 0 { chars[i - 1] } else { ' ' };
         let next = chars.get(i + 1).copied().unwrap_or(' ');
         if !matches!(
@@ -713,14 +727,14 @@ pub fn split_init(text: &str, rust: bool) -> (String, String) {
         {
           let head: String = chars[..i].iter().collect();
           let tail: String = chars[i..].iter().collect();
-          return (squeeze(&head, rust), squeeze(&tail, rust));
+          return (squeeze(&head, false), squeeze(&tail, false));
         }
       }
       _ => {}
     }
     i += 1;
   }
-  (squeeze(text, rust), String::new())
+  (squeeze(text, false), String::new())
 }
 
 /// Where the character literal opening at `chars[i]` closes, if it is one.
@@ -737,7 +751,9 @@ fn char_literal_end(chars: &[char], i: usize) -> Option<usize> {
 }
 
 /// Collapse whitespace outside string literals; keep it inside them, where
-/// it is part of the value. `rust` as for [`split_init`].
+/// it is part of the value. In Rust (`rust`) a `'` opens a character
+/// literal only when it closes as one (`'x'`, `'\n'`); otherwise it is a
+/// lifetime (`&'static str`), which a quote would swallow up to the next.
 fn squeeze(s: &str, rust: bool) -> String {
   let chars: Vec<char> = s.chars().collect();
   let mut out = String::new();
@@ -1306,11 +1322,14 @@ mod tests {
   #[test]
   fn a_lifetime_is_not_a_quote() {
     assert_eq!(
-      split_init("pub const NAME: &'static str = \"x\"", true).1,
-      "= \"x\""
+      parts_of(
+        "x.rs",
+        "const C: char = 'x';\n",
+        "const C: char = 'y';\n",
+        "C"
+      ),
+      ["value"]
     );
-    assert_eq!(split_init("const C: char = 'x'", true).1, "= 'x'");
-    assert_eq!(split_init("const C: char = '\\n'", true).1, "= '\\n'");
     assert_eq!(
       parts_of(
         "x.rs",
@@ -1371,7 +1390,15 @@ mod tests {
       ),
       ["value"]
     );
-    assert_eq!(split_init("const F: fn(u32) -> u32 = f", true).1, "= f");
+    assert_eq!(
+      parts_of(
+        "x.rs",
+        "const F: fn(u32) -> u32 = f;\n",
+        "const F: fn(u32) -> u32 = g;\n",
+        "F"
+      ),
+      ["value"]
+    );
   }
 
   #[test]
@@ -1457,10 +1484,14 @@ mod tests {
       ),
       ["sig"]
     );
-    assert_eq!(
-      split_init("const N: Vec<Vec<u8>> = Vec::new()", true).1,
-      "= Vec::new()"
-    );
+    // Spaced generics are generics too, and a field has no initializer.
+    let n =
+      |item: &str| format!("pub const N: Option <Box<dyn Iterator <Item = {item}>>> = None;\n");
+    assert_eq!(parts_of("x.rs", &n("u32"), &n("u64"), "N"), ["sig"]);
+    let s = |item: &str| {
+      format!("pub struct S<'a> {{\n  pub iter: &'a mut dyn Iterator <Item = {item}>,\n}}\n")
+    };
+    assert_eq!(parts_of("x.rs", &s("u32"), &s("u64"), "iter"), ["sig"]);
   }
 
   #[test]
@@ -1480,19 +1511,16 @@ mod tests {
 
   #[test]
   fn split_init_finds_the_assignment() {
+    assert_eq!(split_init("pub const X: u32 = 3").0, "pub const X: u32");
     assert_eq!(
-      split_init("pub const X: u32 = 3", true).0,
-      "pub const X: u32"
-    );
-    assert_eq!(
-      split_init("x: Map<A, B> = make(a == b)", false).1,
+      split_init("x: Map<A, B> = make(a == b)").1,
       "= make(a == b)"
     );
-    assert_eq!(split_init("const S = \"a = b\"", false).1, "= \"a = b\"");
-    assert_eq!(split_init("pub x: u32", true).1, "");
+    assert_eq!(split_init("const S = \"a = b\"").1, "= \"a = b\"");
+    assert_eq!(split_init("pub x: u32").1, "");
     // Outside Rust a `'` always opens a string, however long.
-    assert_eq!(split_init("x: 'a=b' = 'a=b'", false).1, "= 'a=b'");
-    assert_eq!(split_init("x: 'a  b'", false).0, "x: 'a  b'");
+    assert_eq!(split_init("x: 'a=b' = 'a=b'").1, "= 'a=b'");
+    assert_eq!(split_init("x: 'a  b'").0, "x: 'a  b'");
   }
 
   #[test]
