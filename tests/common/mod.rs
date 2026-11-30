@@ -85,6 +85,13 @@ impl Repo {
   /// `git` in the fixture as [`Repo::git`] runs it, without requiring it to
   /// succeed: a merge that conflicts exits non-zero by design.
   pub fn git_unchecked(&self, args: &[&str]) -> Output {
+    self.git_at(args, 1_700_000_000)
+  }
+
+  /// `git` with author and committer dates at `time` (seconds since the
+  /// epoch), where the order git lists commits in matters.
+  pub fn git_at(&self, args: &[&str], time: u64) -> Output {
+    let date = format!("{time} +0000");
     isolated(&mut Command::new("git"))
       .current_dir(self.path())
       .args(args)
@@ -92,10 +99,18 @@ impl Repo {
       .env("GIT_AUTHOR_EMAIL", "ada@example.com")
       .env("GIT_COMMITTER_NAME", "Ada")
       .env("GIT_COMMITTER_EMAIL", "ada@example.com")
-      .env("GIT_AUTHOR_DATE", "1700000000 +0000")
-      .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+      .env("GIT_AUTHOR_DATE", &date)
+      .env("GIT_COMMITTER_DATE", &date)
       .output()
       .unwrap()
+  }
+
+  /// [`Repo::commit`] with its dates at `time`.
+  pub fn commit_at(&self, message: &str, time: u64) -> String {
+    self.git(&["add", "-A"]);
+    let o = self.git_at(&["commit", "-q", "-m", message], time);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    self.git(&["rev-parse", "HEAD"])
   }
 
   pub fn write(&self, rel: &str, text: &str) {
