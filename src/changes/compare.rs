@@ -639,13 +639,18 @@ fn initializer(v: &Version, d: &Declaration) -> Init {
   if !v.is_rust() {
     return Init::Text;
   }
-  // An initializer follows `=`; a `value` deeper in the declaration (a
-  // field's type) is not one.
-  let src = v.src();
+  // Only these carry one: a `value` deeper in another declaration (a
+  // field's type) is not its initializer.
+  let item = decl_node(v, d, |n| {
+    matches!(
+      n.kind().as_ref(),
+      "const_item" | "static_item" | "enum_variant"
+    )
+  });
   Init::Tree(
-    decl_field(v, d, "value")
-      .filter(|&(s, _)| src[d.start_byte.min(s)..s].trim_ascii_end().ends_with(b"="))
-      .map(|(s, e)| String::from_utf8_lossy(&src[s..e]).into_owned()),
+    item
+      .and_then(|n| n.field("value"))
+      .map(|value| value.text().into_owned()),
   )
 }
 
@@ -898,6 +903,21 @@ fn name_range(v: &Version, d: &Declaration) -> Option<(usize, usize)> {
 /// The byte range of `field` on the syntax tree node a declaration was
 /// read from.
 fn decl_field(v: &Version, d: &Declaration, field: &str) -> Option<(usize, usize)> {
+  let r = decl_node(v, d, |n| n.field(field).is_some())?
+    .field(field)?
+    .range();
+  Some((r.start, r.end))
+}
+
+/// The syntax tree node a declaration was read from that `pick` accepts.
+/// The outermost node with the declaration's span can be a wrapper — a
+/// decorated definition, an export, a file holding nothing else — and the
+/// definition is inside it, ending where it ends.
+fn decl_node<'v>(
+  v: &'v Version,
+  d: &Declaration,
+  pick: impl Fn(&Node<'v, StrDoc<SupportLang>>) -> bool,
+) -> Option<Node<'v, StrDoc<SupportLang>>> {
   let g = v.tree.as_ref()?;
   let mut node = g.root();
   loop {
@@ -910,13 +930,9 @@ fn decl_field(v: &Version, d: &Declaration, field: &str) -> Option<(usize, usize
       .find(|c| c.range().start <= d.start_byte && c.range().end >= d.end_byte)?;
     node = next;
   }
-  // The outermost node with the declaration's span can be a wrapper — a
-  // decorated definition, an export, a file holding nothing else — and the
-  // field is on the definition inside it, which ends where it ends.
   loop {
-    if let Some(f) = node.field(field) {
-      let r = f.range();
-      return Some((r.start, r.end));
+    if pick(&node) {
+      return Some(node);
     }
     let next = node
       .children()
@@ -1461,6 +1477,12 @@ mod tests {
     ] {
       assert!(!attr_marks_test(no), "{no}");
     }
+  }
+
+  #[test]
+  fn a_comment_before_a_rust_initializer_leaves_it_a_value() {
+    let c = |n: u32| format!("const N: u32 = /* units */ {n};\n");
+    assert_eq!(parts_of("x.rs", &c(1), &c(2), "N"), ["value"]);
   }
 
   #[test]
