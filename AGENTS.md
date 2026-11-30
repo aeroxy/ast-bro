@@ -12,7 +12,7 @@ See [docs/releasing.md](docs/releasing.md) for local validation and release deta
 
 @wiki/architecture.md
 
-The architecture page links to eight deeper wiki files — read them on-demand when your work touches that subsystem:
+The architecture page links to nine deeper wiki files — read them on-demand when your work touches that subsystem:
 
 - [wiki/deps.md](wiki/deps.md) — dependency-graph internals (deps / reverse-deps / cycles / graph)
 - [wiki/calls.md](wiki/calls.md) — call-graph internals (callers / callees / trace, three-pass resolver, unified graph cache, per-language extraction)
@@ -22,6 +22,7 @@ The architecture page links to eight deeper wiki files — read them on-demand w
 - [wiki/squeeze.md](wiki/squeeze.md) — log/text token compression (squeeze): multi-stage pipeline, reversible legend, degenerate fallback
 - [wiki/network-security.md](wiki/network-security.md) — model download, TLS policy, mirror fallback
 - [wiki/file-filtering.md](wiki/file-filtering.md) — what gets walked, ignore layers, escape hatches, shebang detection, test-file heuristics
+- [wiki/review.md](wiki/review.md) — code across commits (`--rev`, `diff`, `review`, `log`, `blame`): the git layer, the revision mirror, declaration matching, the syntax-tree token streams behind `body` and `format`
 
 ## Keep the CLI and MCP in sync
 

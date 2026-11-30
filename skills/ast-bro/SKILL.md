@@ -1,6 +1,6 @@
 ---
 name: ast-bro
-description: Fast code-navigation toolkit for LLM agents. Use to explore codebases without reading whole files — get file shapes, public APIs, dependency graphs, call graphs, blast-radius analysis, and token-budgeted context.
+description: Fast code-navigation toolkit for LLM agents. Use to explore codebases without reading whole files — get file shapes, public APIs, dependency graphs, call graphs, blast-radius analysis, token-budgeted context, and a change reviewed declaration by declaration across commits.
 user-invocable: true
 ---
 
@@ -12,7 +12,7 @@ Each command accepts `--json` for a stable, versioned schema (e.g. `ast-bro.map.
 
 **Error contract** (uniform across every subcommand): stdout carries results only; every note, hint, and error goes to stderr. Exit `0` = the query ran (even when the answer is legitimately empty), exit `2` = the query could not run as asked (no such path/symbol, unknown flag, missing argument, empty argument list — e.g. a `$(...)` substitution that produced nothing), exit `1` = internal failure. Two deliberate additions: `cycles` exits `3` when cycles exist, and `run` exits `1` when a valid pattern matched nothing (`grep` convention) — a rejected `run` still exits 2 with empty stdout. With `--json`, a rejected call also emits a machine-readable `ast-bro.error.v1` object on stderr. Recovery rule: *stdout empty or exit non-zero → the call was wrong; read stderr; fix the call.* Never silence stderr with `2>/dev/null` — for some commands it carries the only copy of the diagnostic.
 
-**Result caps** (defaults; truncation is always reported, never silent): `--limit 200` on `callers` / `callees` / `impact` / `reverse-deps`, `--limit 20` on a multi-file `show` (a single explicit file is never capped), `--max-members 50` under the digest preset, `--budget 8000` on `context`, `-k 10` on `search`; `--depth` defaults are 1 (`callers`/`callees`), 2 (`impact`), 3 (`deps`), 12 (`trace`); `context` exposes no `--depth` — it walks to depth 2 internally under its `--budget`. When a cap is hit the header on **stdout** carries the true total (`# 113 caller(s) … (showing 3; raise --limit to see the rest)`) — for every section, including `callees` ancestor groups and `callers` type groups — and JSON carries `total` / `truncated`; `map --max-members` reports its cut as `truncated` and `dropped_members` per file. `--limit` caps the display, not the walk: `callers` / `impact` / `reverse-deps` traverse the full cone to make the total exact, so `--depth` is what costs time.
+**Result caps** (defaults; truncation is always reported, never silent): `--limit 200` on `callers` / `callees` / `impact` / `reverse-deps`, `--limit 20` on a multi-file `show` (a single explicit file is never capped), `--max-members 50` under the digest preset, `--budget 8000` on `context`, `-k 10` on `search`; `--limit 200` per section on `diff` / `review` and per walk on `log`; `--depth` defaults are 1 (`callers`/`callees`), 2 (`impact`, and the test walk of `review`), 3 (`deps`), 12 (`trace`); `context` exposes no `--depth` — it walks to depth 2 internally under its `--budget`. When a cap is hit the header on **stdout** carries the true total (`# 113 caller(s) … (showing 3; raise --limit to see the rest)`) — for every section, including `callees` ancestor groups and `callers` type groups — and JSON carries `total` / `truncated`; `map --max-members` reports its cut as `truncated` and `dropped_members` per file. `--limit` caps the display, not the walk: `callers` / `impact` / `reverse-deps` traverse the full cone to make the total exact, so `--depth` is what costs time.
 
 **`--depth` truncates too, and differently.** A walk that ran out of depth and one that ran out of graph both end quietly, so every depth-bounded command reports which happened: JSON carries `frontier_truncated` — on `callers`, `callees`, `deps`, `reverse-deps`, and `trace` at the top level, and on each `impact` report — and text mode says so on stderr (`# note: --depth 2 reached with unexplored edges beyond it`). Read it before treating a result as exhaustive, because the `--limit` fields will not tell you: `truncated: false` with `frontier_truncated: true` means nothing was cut from the display and `total` itself counts only the part of the cone inside `--depth`. `callers` / `callees` / `impact` print no note at `--depth 1`, where "the callers have callers" is the norm rather than a qualification — the JSON flag is set regardless. On `trace`, `found: false` with `frontier_truncated: true` means "no path within `--depth`", not "no path".
 
@@ -134,6 +134,31 @@ Stop at the step that answers the question:
     sb squeeze app.log
     ```
 
+17. **What a change touched, by declaration** — `sb diff [RANGE] [-- PATHS]`: each declaration added (`+`), removed (`-`), modified (`~`), moved or renamed (`>`), with lines on both sides and the parts that changed — `sig` (both signatures printed in full), `vis`, `docs`, `attrs`, `bases`, `body`, `value` (an initializer: a version bump is not a new signature), `format` (whitespace or comments only, proven on the syntax tree; counted per file in text, listed in JSON). Sections: code, tests, docs, other files (one line each with `+N -M`); lines changed outside every declaration (imports) are listed, never dropped. No range = your uncommitted work, untracked files included, vs HEAD; `--staged` = the index; `A..B`, `A...B`, `<sha>^!` read as git reads them; one ref `R` = `R...HEAD`, what the branch changed since it left `R`. The table of contents of a change at a fraction of `git diff`'s size — read the code it points at with `git diff` or `sb show --rev`. Schema: `ast-bro.diff.v1`.
+    ```bash
+    sb diff                     # check your own edit
+    sb diff main                # this branch since it left main
+    sb diff v1.2..v1.3 -- src/
+    ```
+
+18. **Review a change before reading the diff** — `sb review [RANGE] [-- PATHS]`: `diff` read against the call graph at the head of the range — each `sig`/`vis` change with every call site, marked `(unchanged)` when it sits in a declaration the change did not touch (a caller the change left behind); removed declarations call sites still name; types whose members came, went or changed type, with the constructions (or implementations) that build them; project calls each function started or stopped making; tests that statically reach each changed function within `--depth`, and whether the depth cut a walk short. Unresolved call sites are labelled as possible, never counted. Empty sections are left out. **Start a code review here.** Schema: `ast-bro.review.v1`.
+    ```bash
+    sb review main
+    sb review HEAD^! --depth 3
+    ```
+
+19. **One declaration's history / who last changed it** — `sb log <Symbol> [<path>] [-p]`: the commits that changed it, newest first, each with the part that changed; follows it through renames and moves and stops at the commit that added it (`git log -L :name:file` follows a line range into whatever code held those lines before). `-p` adds its own hunk on real file lines; a name that matches several declarations is refused with the candidates listed. `sb blame <file>`: each declaration with the last commit that changed it in more than formatting — reformat-only commits and `.git-blame-ignore-revs` are passed over. Schemas: `ast-bro.log.v1`, `ast-bro.blame.v1`.
+    ```bash
+    sb log load_config -p
+    sb blame src/config.rs
+    ```
+
+20. **Code as it was at another commit** — `--rev <REV>` on `map`, `digest`, and `show` reads the paths at that commit with nothing checked out; the answer starts with `# at <rev> (<commit>)` and JSON carries a `rev` object. A path missing at the revision is reported missing there even when it exists in the working tree.
+    ```bash
+    sb show --rev main src/config.rs load_config
+    sb map --rev HEAD~5 src/
+    ```
+
 **Wrong-path recovery**: a path that isn't where you said it was is rejected with exit 2, and the stderr hint offers a repair when one is verifiable on disk — the same file name found elsewhere in the tree, or the quoted form when an unquoted path with spaces got split into several arguments. No hint means nothing on disk corroborated a guess, so re-read the path rather than retrying blind.
 
 Path / argument expectations:
@@ -144,6 +169,8 @@ Path / argument expectations:
 - `trace` → expects two symbol names (FROM then TO), optional repo root
 - `run` → expects a `-p <pattern>` flag, optionally `-r <rewrite>` and `--write`
 - `squeeze` → expects a file path, optionally a `from:to` line range
+- `diff`, `review` → expect an optional range (`main`, `A..B`, `<sha>^!`), then paths; `RANGE -- PATHS` when a name could be either
+- `log` → expects a symbol name, optionally a file or directory; `blame` → expects a file path
 
 Maintenance commands (not usually called directly — use `sb install` once and rely on `sb prompt` / `sb mcp` for ongoing integration):
 

@@ -1,6 +1,6 @@
 # ast-bro
 
-Fast, AST-based **code-navigation toolkit** for source files — surface the *shape* of a file (signatures with line numbers, no method bodies), the *true public API* of a package, the *dependency graph* between files, the *call graph* between symbols, search the repo by *symbol* or *behaviour*, the *blast radius* of touching a symbol, a *token-budgeted context pack* for any symbol, and *squeeze* repetitive logs into a smaller, reversible form. Nineteen analysis subcommands, one binary, built for LLM coding agents and humans who’d rather not waste tokens reading every file just to understand a codebase.
+Fast, AST-based **code-navigation toolkit** for source files — surface the *shape* of a file (signatures with line numbers, no method bodies), the *true public API* of a package, the *dependency graph* between files, the *call graph* between symbols, search the repo by *symbol* or *behaviour*, the *blast radius* of touching a symbol, a *token-budgeted context pack* for any symbol, *what a change touched* between two commits and the history of one declaration, and *squeeze* repetitive logs into a smaller, reversible form. Twenty-three analysis subcommands, one binary, built for LLM coding agents and humans who’d rather not waste tokens reading every file just to understand a codebase.
 
 [ast-bro](https://github.com/aeroxy/ast-bro) is written in Rust and uses [ast-grep](https://github.com/ast-grep/ast-grep)’s incredibly fast [tree-sitter](https://github.com/tree-sitter/tree-sitter) bindings. Thanks to [rayon](https://github.com/rayon-rs/rayon), it parses your entire workspace concurrently—often in milliseconds. For Google- or ByteDance-scale monorepos, [ast-bro](https://github.com/aeroxy/ast-bro) benefits from the additional abstraction layer provided by [repolayer](https://github.com/zhousiyao03-cyber/repolayer).
 
@@ -33,7 +33,8 @@ Modern agentic coding tools explore codebases by reading files directly. That's 
 6. **Blast radius in one shot.** `impact <symbol>` combines callers, callees, file-level deps, file-level reverse-deps, transitive callers at `--depth N`, and test-file detection into one "what would break?" report — replaces a chain of four round-trips with a single call. Four `--mode` variants: `all` (default), `deps`, `dependents`, `tests`. `--tests` / `--exclude-tests` narrow the filter. Works for both callables and types.
 7. **Token-budgeted context.** `context <symbol> --budget N` packs "everything an LLM needs to understand this symbol" into a caller-supplied token budget: target body first, then direct callees (bodies while budget permits, signatures otherwise), direct callers (signatures), transitive callees/callers at depth 2 (signatures only). For types: type body, implementors, methods, callers-of-methods. Flags `truncated` when budget ran short and `target_omitted` when even the target body didn't fit. Same data as four or five `show`/`callers`/`callees` calls, one round-trip, budget-bounded.
 8. **Squeeze logs, not just code.** `squeeze` compresses a repetitive log/text file into a smaller, reversible form (a legend plus short tags) so a noisy log costs far fewer tokens to hand to an agent — and falls back to the raw text when squeezing wouldn't help. This is for *logs/text*, not code (for code, `map` / `digest` / `show` are the token win).
-9. **Nineteen native MCP tools.** Every analysis command is also exposed as an MCP tool — `ast-bro install --target <agent> --mcp` wires it into Claude Code, Cursor, Gemini, Codex, OpenCode, Pi, or VS Code Copilot in one line.
+9. **Review a change by declaration.** `diff` lists the declarations a commit range (or your uncommitted work) added, removed, modified, moved or renamed, and which part of each changed — `sig`, `vis`, `docs`, `attrs`, `bases`, `body`, `value`, or `format` (whitespace or comments only) — with both signatures when one changed: the table of contents of a change at a fraction of `git diff`'s size. `review` reads that against the call graph: every call site of a changed signature and whether the change updated it, removed declarations still named, types whose members changed with their construction sites, and which tests statically reach what changed. `log` follows one declaration through history by syntax tree (through renames and moves, where `git log -L` follows a line range), `blame` credits each declaration to the last commit that changed it in more than formatting, and `--rev` reads `map` / `digest` / `show` at any commit without checking it out.
+10. **Twenty-three native MCP tools.** Every analysis command is also exposed as an MCP tool — `ast-bro install --target <agent> --mcp` wires it into Claude Code, Cursor, Gemini, Codex, OpenCode, Pi, or VS Code Copilot in one line.
 
 ### The workflow
 
@@ -61,6 +62,7 @@ Agent: ast-bro callees Player.TakeDamage  # what TakeDamage itself calls
 Agent: ast-bro impact Player.TakeDamage   # callers + callees + file deps + tests, one call
 Agent: ast-bro context Player.TakeDamage --budget 2000  # everything an LLM needs, token-bounded
 Agent: ast-bro cycles src/                # find import cycles via Tarjan SCC
+Agent: ast-bro review main                # what this branch changed, and what that touches
 ```
 
 Result: **same understanding, a fraction of the tokens, a fraction of the round-trips.**
@@ -255,6 +257,16 @@ ast-bro find-related src/auth/login.rs:42
 ast-bro index            # build or refresh
 ast-bro index --stats    # show chunk count, model, etc.
 ast-bro index --rebuild  # drop cache and rebuild
+
+# Review a change, declaration by declaration
+ast-bro diff                            # your uncommitted work (untracked files included) vs HEAD
+ast-bro diff main                       # what this branch changed since it left main (main...HEAD)
+ast-bro diff v1.2..v1.3 -- src/         # a range, limited to paths
+ast-bro review main                     # callers left behind, constructions, tests that reach it
+ast-bro log load_config                 # every commit that changed one declaration
+ast-bro log Player.TakeDamage -p        # with its own hunk on each commit
+ast-bro blame src/player.rs             # last real change per declaration (skips reformats)
+ast-bro show --rev v1.2 src/player.rs TakeDamage  # a symbol as it was, no checkout
 
 # Squeeze a repetitive log/text file into a smaller, reversible form (logs, not code)
 ast-bro squeeze app.log                 # compress; falls back to raw if it wouldn't help
@@ -582,14 +594,18 @@ as native tools — no shell parsing required:
 ast-bro mcp
 ```
 
-The server speaks line-delimited JSON-RPC 2.0 on stdin/stdout and exposes nineteen
+The server speaks line-delimited JSON-RPC 2.0 on stdin/stdout and exposes twenty-three
 tools that map 1:1 to the CLI commands:
 
 | Tool | Equivalent CLI | Returns |
 | ------ | ---------------- | --------- |
-| `map` | `ast-bro map <paths>` | text, or `ast-bro.map.v1` with `json: true` |
-| `digest` | `ast-bro digest <paths>` | text, or `ast-bro.map.v1` with `json: true` |
-| `show` | `ast-bro show <target> <syms>` | text, or `ast-bro.show.v2` with `json: true`; target may be a file, directory, or glob |
+| `map` | `ast-bro map <paths>` | text, or `ast-bro.map.v1` with `json: true`; `rev` reads the paths at a commit |
+| `digest` | `ast-bro digest <paths>` | text, or `ast-bro.map.v1` with `json: true`; `rev` reads the paths at a commit |
+| `show` | `ast-bro show <target> <syms>` | text, or `ast-bro.show.v2` with `json: true`; target may be a file, directory, or glob; `rev` reads it at a commit |
+| `diff` | `ast-bro diff [range] [-- paths]` | text, or `ast-bro.diff.v1` with `json: true` |
+| `review` | `ast-bro review [range] [-- paths]` | text, or `ast-bro.review.v1` with `json: true` |
+| `log` | `ast-bro log <symbol> [path]` | text, or `ast-bro.log.v1` with `json: true` |
+| `blame` | `ast-bro blame <file>` | text, or `ast-bro.blame.v1` with `json: true` |
 | `implements` | `ast-bro implements <type> <paths>` | text, or `ast-bro.implements.v1` with `json: true` |
 | `callers` | `ast-bro callers <symbol>` | text, or `ast-bro.callers.v1` with `json: true` |
 | `callees` | `ast-bro callees <symbol>` | text, or `ast-bro.callees.v1` with `json: true` |
@@ -725,6 +741,43 @@ Every edge carries a `Confidence` tag — `Exact` (passes A/B), `Inferred` (pass
 **Cache.** Same `.ast-bro/graph/index.bin` as the dep graph, lazily promoted — users who only run `deps` / `cycles` never pay the call-graph build cost. Per-file invalidation: edit one file, only that file gets re-extracted and re-resolved.
 
 For internals (per-language node-kind tables, the call-shape pitfalls each adapter handles, the per-file patch path, cost numbers) see the [calls wiki page](https://github.com/aeroxy/ast-bro/blob/main/wiki/calls.md) on GitHub.
+
+---
+
+## Reviewing changes
+
+`diff`, `review`, `log` and `blame` read a change by declaration rather than by line, and `--rev` reads `map`, `digest` and `show` at any commit. Every one of them shells out to the repository's own `git`; nothing is checked out.
+
+```bash
+ast-bro diff                     # uncommitted work, untracked files included, vs HEAD
+ast-bro diff --staged            # the index vs HEAD
+ast-bro diff main                # what this branch changed since it left main (main...HEAD)
+ast-bro diff a1b2c3d^!           # one commit
+ast-bro diff v1.2..v1.3 -- src/  # a range, limited to paths
+ast-bro review main --depth 3    # the brief: call sites, constructions, tests
+ast-bro log load_config -p       # one declaration's history, with its own hunks
+ast-bro blame src/config.rs      # last real change per declaration
+ast-bro show --rev v1.2 src/config.rs load_config
+```
+
+**`diff`** lists, per file, each declaration a change added (`+`), removed (`-`), modified (`~`), moved or renamed (`>`), with its lines on both sides and the parts that changed:
+
+| Part | Meaning |
+| --- | --- |
+| `sig` | the signature as an API: parameters, return type, generics; both versions are printed in full |
+| `vis` | visibility (`pub`, `export`, `private`, …) |
+| `docs` / `attrs` / `bases` | the doc comment, the attributes or decorators, the implemented or extended types |
+| `body` | the code, compared as a syntax tree with comments dropped |
+| `value` | the initializer of a constant, variable or field, so a version bump is not a new signature |
+| `format` | whitespace or comments only, proven on the syntax tree; counted per file in text, listed in JSON |
+
+Rows go by section: code, tests (test files and in-file test modules), docs (Markdown), and other files, which no adapter reads and get one line each with their `+N -M`. Lines a change touched outside every declaration, such as imports, are listed rather than dropped. Ranges read as git reads them; one ref `R` means `R...HEAD`.
+
+**`review`** reads the same change against the call graph at the head of the range: each signature or visibility change with every call site and whether it sits in a declaration the change touched; removed declarations call sites still name; types whose members came, went or changed type, with the code that builds (or implements) them; the project calls each function started or stopped making; and the tests that statically reach each changed function within `--depth`. Unresolved call sites are labelled as possible, never counted as callers, and a test walk the depth cut short says so. When the head is the clean checkout the working tree's graph cache answers; otherwise the head is written to a temporary tree and its graph is built there.
+
+**`log`** reads each commit that touched the file as two versions matched declaration by declaration, so it follows the declaration itself — through renames, and through a move from another file — and stops at the commit that added it, where `git log -L :name:file` follows a line range into whatever code held those lines before. **`blame`** gives each declaration the newest commit that changed it in more than formatting, passing over reformat-only commits and those `.git-blame-ignore-revs` lists.
+
+For internals (matching, the token streams behind `body` and `format`, the mirror behind `--rev`) see the [review wiki page](https://github.com/aeroxy/ast-bro/blob/main/wiki/review.md) on GitHub.
 
 ---
 
