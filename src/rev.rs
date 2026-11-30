@@ -129,34 +129,18 @@ impl RevTree {
       .cloned()
       .collect();
     // Many paths (a shell-expanded glob) would overflow the command line;
-    // past the budget the whole tree is listed once instead.
+    // past the budget the whole tree is listed once instead. Directories
+    // are listed as entries either way, so a path is classified the same.
     let budget: usize = asked.iter().map(|p| p.len() + 1).sum();
     let entries = if asked.is_empty() {
       Vec::new()
     } else if budget > crate::git::PATHSPEC_BUDGET {
-      let mut dirs: Vec<String> = Vec::new();
-      let files = self.repo.ls_tree(&self.commit, &[], true)?;
-      for f in &files {
-        let mut d = f.path.as_str();
-        while let Some((parent, _)) = d.rsplit_once('/') {
-          dirs.push(parent.to_string());
-          d = parent;
-        }
-      }
-      dirs.sort();
-      dirs.dedup();
-      files
-        .into_iter()
-        .chain(dirs.into_iter().map(|path| crate::git::TreeEntry {
-          mode: "040000".into(),
-          kind: "tree".into(),
-          oid: String::new(),
-          path,
-        }))
-        .collect()
+      self.repo.ls_tree_with_dirs(&self.commit, &[])?
     } else {
-      self.repo.ls_tree(&self.commit, &asked, false)?
+      self.repo.ls_tree_with_dirs(&self.commit, &asked)?
     };
+    let by_path: std::collections::HashMap<&str, &crate::git::TreeEntry> =
+      entries.iter().map(|e| (e.path.as_str(), e)).collect();
     Ok(
       paths
         .iter()
@@ -168,7 +152,7 @@ impl RevTree {
           match rel {
             None => At::Missing,
             Some(r) if r.is_empty() => At::Dir,
-            Some(r) => match entries.iter().find(|e| &e.path == r) {
+            Some(r) => match by_path.get(r.as_str()) {
               Some(e) if e.kind == "tree" => At::Dir,
               Some(e) if e.is_file() => At::File,
               _ => At::Missing,
@@ -368,6 +352,35 @@ mod tests {
     let (a, b) = split_glob(Path::new("*.rs"));
     assert_eq!(a, Path::new(""));
     assert_eq!(b, Path::new("*.rs"));
+  }
+
+  #[test]
+  fn a_path_is_classified_the_same_past_the_pathspec_budget() {
+    let r = crate::git::test_repo::TestRepo::new();
+    r.write("src/deep/a.rs", "fn a() {}\n");
+    let c = r.commit("one");
+    let tree = RevTree {
+      repo: Repo::discover(r.path()).unwrap(),
+      rev: c.clone(),
+      commit: c,
+      short: String::new(),
+      mirror: None,
+      prefixes: Vec::new(),
+    };
+    let few = vec![
+      r.path().join("src"),
+      r.path().join("src/deep"),
+      r.path().join("src/deep/a.rs"),
+      r.path().join("nope.rs"),
+    ];
+    let small = tree.classify(&few).unwrap();
+    assert_eq!(small, [At::Dir, At::Dir, At::File, At::Missing]);
+    // Enough names to be listed from the whole tree instead.
+    let mut many = few.clone();
+    many.extend((0..400).map(|i| r.path().join(format!("filler/{}/x{i}.rs", "y".repeat(20)))));
+    let big = tree.classify(&many).unwrap();
+    assert_eq!(big[..4], small[..]);
+    assert!(big[4..].iter().all(|k| *k == At::Missing));
   }
 
   #[test]

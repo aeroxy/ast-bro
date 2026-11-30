@@ -205,32 +205,24 @@ impl Repo {
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
     args.extend(paths.iter());
     let out = self.run(&args)?;
-    let mut entries = Vec::new();
-    for record in out.split(|b| *b == 0) {
-      if record.is_empty() {
-        continue;
-      }
-      let Some(tab) = record.iter().position(|b| *b == b'\t') else {
-        continue;
-      };
-      let meta = String::from_utf8_lossy(&record[..tab]);
-      // A name that is not UTF-8 has no faithful spelling in the paths this
-      // crate passes around; a lossy one could merge it with another file.
-      let Ok(path) = String::from_utf8(record[tab + 1..].to_vec()) else {
-        continue;
-      };
-      let mut parts = meta.split(' ');
-      let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
-        continue;
-      };
-      entries.push(TreeEntry {
-        mode: mode.to_string(),
-        kind: kind.to_string(),
-        oid: oid.to_string(),
-        path,
-      });
-    }
-    Ok(entries)
+    Ok(parse_ls_tree(&out))
+  }
+
+  /// Every entry of `commit`'s tree under `paths` (the whole tree when
+  /// empty), directories included, each directory on the way to one listed
+  /// too. Non-recursive `ls-tree` leaves a directory out when another path
+  /// inside it is asked for as well (`src` beside `src/a.rs`), and a
+  /// directory whose files all have names this crate cannot spell still
+  /// shows here.
+  pub fn ls_tree_with_dirs(
+    &self,
+    commit: &str,
+    paths: &[String],
+  ) -> Result<Vec<TreeEntry>, String> {
+    let mut args = vec!["ls-tree", "-z", "--full-tree", "-r", "-t", commit, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let out = self.run(&args)?;
+    Ok(parse_ls_tree(&out))
   }
 
   /// The contents of each object `specs` names (`<oid>`, `<commit>:<path>`,
@@ -486,7 +478,16 @@ impl Repo {
     // is never held in memory whole.
     let mut written = 0;
     self.read_blobs_with(&oids, |i, blob| {
-      let (Some(bytes), Some(target)) = (blob, safe_join(dest, &entries[i].path)) else {
+      // Every id came out of the tree: one git cannot hand over is a broken
+      // or partial object store, and a mirror without it would answer for
+      // a revision that has the file as if it had not.
+      let Some(bytes) = blob else {
+        return Err(format!(
+          "git cannot read {} (blob {})",
+          entries[i].path, entries[i].oid
+        ));
+      };
+      let Some(target) = safe_join(dest, &entries[i].path) else {
         return Ok(());
       };
       if let Some(parent) = target.parent() {
@@ -502,6 +503,36 @@ impl Repo {
     std::fs::create_dir_all(dest.join(".git")).map_err(|e| format!("{}: {e}", dest.display()))?;
     Ok(written)
   }
+}
+
+/// `git ls-tree -z` output as entries; a name that is not UTF-8 is left out.
+fn parse_ls_tree(out: &[u8]) -> Vec<TreeEntry> {
+  let mut entries = Vec::new();
+  for record in out.split(|b| *b == 0) {
+    if record.is_empty() {
+      continue;
+    }
+    let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+      continue;
+    };
+    let meta = String::from_utf8_lossy(&record[..tab]);
+    // A name that is not UTF-8 has no faithful spelling in the paths this
+    // crate passes around; a lossy one could merge it with another file.
+    let Ok(path) = String::from_utf8(record[tab + 1..].to_vec()) else {
+      continue;
+    };
+    let mut parts = meta.split(' ');
+    let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
+      continue;
+    };
+    entries.push(TreeEntry {
+      mode: mode.to_string(),
+      kind: kind.to_string(),
+      oid: oid.to_string(),
+      path,
+    });
+  }
+  entries
 }
 
 /// `a/b/c` → `["", "a", "a/b"]`: the directories that hold `path`, top first.
@@ -721,6 +752,25 @@ mod tests {
     assert!(got[4].is_none(), "a commit is not a blob");
     #[cfg(unix)]
     assert_eq!(got[5].as_deref(), Some(&b"broken\n"[..]));
+  }
+
+  #[test]
+  fn materialize_fails_on_a_blob_git_cannot_read() {
+    let r = TestRepo::new();
+    r.write("a.rs", "fn a() {}\n");
+    r.write("b.rs", "fn b() {}\n");
+    let c = r.commit("one");
+    let oid = r.git(&["rev-parse", &format!("{c}:b.rs")]);
+    let loose = r
+      .path()
+      .join(".git/objects")
+      .join(&oid[..2])
+      .join(&oid[2..]);
+    std::fs::remove_file(loose).unwrap();
+    let repo = Repo::discover(r.path()).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let err = repo.materialize(&c, &[], dest.path()).unwrap_err();
+    assert!(err.contains("b.rs") && err.contains(&oid), "{err}");
   }
 
   #[test]
