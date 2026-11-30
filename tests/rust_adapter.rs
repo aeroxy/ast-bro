@@ -6,6 +6,8 @@
 //!   3. macro_rules! — surfaced as Delegate; #[macro_export] → public
 //!   4. tuple/unit structs — positional fields named "0", "1", …
 //!   5. trait associated types and consts — surfaced as Field
+//!   6. module-level const / static — Field; module-level type — Delegate;
+//!      an impl's consts — Field under the type (#143)
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -149,6 +151,49 @@ fn trait_assoc_types_and_consts_surfaced() {
     storage_block.contains("const VERSION"),
     "associated const missing:\n{storage_block}"
   );
+}
+
+#[test]
+fn module_consts_statics_and_type_aliases_are_listed() {
+  // Only a trait's consts and an `extern` block's statics used to make it
+  // into the outline: `map` dropped these and `show` exited 2 on them (#143).
+  let s = run(&["map", FIXTURE]);
+  for line in [
+    "pub const MAX_RETRIES: usize = 3",
+    "static COUNTER: u32 = 0",
+    "pub type Id = u64",
+  ] {
+    assert!(s.contains(line), "missing `{line}`:\n{s}");
+  }
+  assert!(s.contains("/// Maximum retries."), "doc comment lost:\n{s}");
+  // `const _` is a compile-time check, not a name anyone can look up.
+  assert!(!s.contains("const _"), "anonymous const listed:\n{s}");
+
+  let person_block = s
+    .split("pub struct Person")
+    .nth(1)
+    .expect("Person header missing")
+    .split("\n\n")
+    .next()
+    .unwrap();
+  assert!(
+    person_block.contains("pub const CAPACITY: usize = 16"),
+    "an impl's const belongs under its type:\n{person_block}"
+  );
+
+  let shown = run(&["show", FIXTURE, "MAX_RETRIES"]);
+  assert!(
+    shown.contains("pub const MAX_RETRIES: usize = 3;"),
+    "show must find a module-level const:\n{shown}"
+  );
+  let shown = run(&["show", FIXTURE, "Person.CAPACITY"]);
+  assert!(shown.contains("pub const CAPACITY"), "{shown}");
+
+  // Constants are fields, so `digest` leaves them out as it does Go's and
+  // TypeScript's; a type alias is API and stays.
+  let d = run(&["digest", FIXTURE]);
+  assert!(d.contains("Id [delegate]"), "type alias missing:\n{d}");
+  assert!(!d.contains("MAX_RETRIES"), "digest hides fields:\n{d}");
 }
 
 #[test]
