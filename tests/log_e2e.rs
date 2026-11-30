@@ -375,3 +375,136 @@ fn blame_credits_a_file_git_followed_through_a_rename_to_the_rename() {
   let kept = s.lines().find(|l| l.contains(" kept ")).expect(&s);
   assert!(kept.contains(&moved[..7]) && kept.contains("moved"), "{s}");
 }
+
+#[test]
+fn a_clean_merge_is_not_credited_with_what_one_side_changed() {
+  let r = Repo::new();
+  let file = |a: u32, b: u32| {
+    format!(
+      "pub fn a(x: u32) -> u32 {{\n  let y = x * {a};\n  y + 1\n}}\n\n\
+       pub fn s1() {{}}\npub fn s2() {{}}\npub fn s3() {{}}\npub fn s4() {{}}\n\n\
+       pub fn b(x: u32) -> u32 {{\n  let y = x * {b};\n  y + 1\n}}\n"
+    )
+  };
+  r.write("src/a.rs", &file(2, 3));
+  r.commit("one");
+  r.git(&["checkout", "-q", "-b", "side"]);
+  r.write("src/a.rs", &file(20, 3));
+  let side = r.commit("side edits a");
+  r.git(&["checkout", "-q", "main"]);
+  r.write("src/a.rs", &file(2, 30));
+  let main = r.commit("main edits b");
+  // Edits to two functions merge cleanly; the merge changes neither.
+  r.git(&["merge", "-q", "--no-edit", "side"]);
+  let merge = r.git(&["rev-parse", "HEAD"]);
+  let s = stdout(&r.run(&["log", "a", "src/a.rs"]));
+  let rows: Vec<&str> = s.lines().filter(|l| !l.starts_with('#')).collect();
+  assert!(!rows.iter().any(|l| l.starts_with(&merge[..7])), "{s}");
+  assert!(rows[0].starts_with(&side[..7]), "{s}");
+  let b = stdout(&r.run(&["blame", "src/a.rs"]));
+  let line = |name: &str| {
+    b.lines()
+      .find(|l| l.contains(&format!(" {name} ")))
+      .unwrap_or_default()
+      .to_string()
+  };
+  assert!(line("a").contains(&side[..7]), "{b}");
+  assert!(line("b").contains(&main[..7]), "{b}");
+}
+
+#[test]
+fn an_overload_keeps_its_place_when_its_class_moves() {
+  let r = Repo::new();
+  // Mostly other code, so git sees B.java as new rather than A.java renamed.
+  let methods: String = (0..10)
+    .map(|i| format!("  int stay{i}(int x) {{\n    int y = x * {i};\n    return y - {i};\n  }}\n"))
+    .collect();
+  let other = format!("class Other {{\n{methods}}}\n");
+  let other = other.as_str();
+  let class = |s_body: &str, with_int: bool| {
+    let int = if with_int {
+      "  int f(int x) {\n    int y = x * 2;\n    return y + 1;\n  }\n"
+    } else {
+      ""
+    };
+    format!("class C {{\n{int}  int f(String s) {{\n    {s_body}\n  }}\n}}\n")
+  };
+  r.write(
+    "A.java",
+    &format!("{other}\n{}", class("return s.length();", true)),
+  );
+  r.commit("add");
+  r.write(
+    "A.java",
+    &format!("{other}\n{}", class("return s.length() + 1;", true)),
+  );
+  let edited = r.commit("edit f(String)");
+  // C moves to a new file; A.java keeps Other, so git sees no rename.
+  r.write("A.java", other);
+  r.write("B.java", &class("return s.length() + 1;", true));
+  let moved = r.commit("move C");
+  r.write("B.java", &class("return s.length() + 1;", false));
+  r.commit("drop f(int)");
+  let s = stdout(&r.run(&["log", "C.f", "B.java"]));
+  let rows: Vec<&str> = s.lines().filter(|l| !l.starts_with('#')).collect();
+  assert!(rows.iter().any(|l| l.starts_with(&moved[..7])), "{s}");
+  // Past the move it is still f(String): the edit belongs to it.
+  assert!(
+    rows
+      .iter()
+      .any(|l| l.starts_with(&edited[..7]) && l.contains("body")),
+    "{s}"
+  );
+}
+
+#[test]
+fn blame_follows_a_move_the_repository_lists() {
+  let r = Repo::new();
+  let mover = |n: u32| format!("pub fn mover(a: u32) -> u32 {{\n  let c = a * {n};\n  c + a\n}}\n");
+  let filler: String = (0..6)
+    .map(|i| format!("pub fn f{i}() -> u32 {{\n  {i}\n}}\n\n"))
+    .collect();
+  r.write("src/a.rs", &format!("pub fn stays() {{}}\n\n{}", mover(2)));
+  r.write("src/b.rs", &filler);
+  r.commit("add");
+  r.write("src/a.rs", &format!("pub fn stays() {{}}\n\n{}", mover(3)));
+  let edited = r.commit("edit mover");
+  r.write("src/a.rs", "pub fn stays() {}\n");
+  r.write("src/b.rs", &format!("{filler}{}", mover(3)));
+  let moved = r.commit("move mover into b");
+  r.write(".git-blame-ignore-revs", &format!("{moved}\n"));
+  let s = stdout(&r.run(&["blame", "src/b.rs"]));
+  let row = s.lines().find(|l| l.contains(" mover ")).expect(&s);
+  assert!(row.contains(&edited[..7]), "{s}");
+  assert!(
+    s.lines()
+      .next()
+      .unwrap()
+      .contains("1 listed in .git-blame-ignore-revs"),
+    "{s}"
+  );
+}
+
+#[test]
+fn a_version_git_cannot_read_fails_the_history() {
+  let r = Repo::new();
+  r.write("src/a.rs", "pub fn f(a: u32) -> u32 {\n  a + 1\n}\n");
+  let one = r.commit("one");
+  r.write("src/a.rs", "pub fn f(a: u32) -> u32 {\n  a + 2\n}\n");
+  r.commit("two");
+  let oid = r.git(&["rev-parse", &format!("{one}:src/a.rs")]);
+  let loose = r
+    .path()
+    .join(".git/objects")
+    .join(&oid[..2])
+    .join(&oid[2..]);
+  std::fs::remove_file(loose).unwrap();
+  // Read as absent, the first version would make `two` the one that added it.
+  let o = r.run(&["log", "f", "src/a.rs"]);
+  assert!(!o.status.success(), "{}", stdout(&o));
+  assert!(
+    stderr(&o).contains("git cannot read src/a.rs"),
+    "{}",
+    stderr(&o)
+  );
+}
