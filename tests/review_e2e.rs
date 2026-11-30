@@ -98,7 +98,7 @@ fn the_brief_names_the_call_sites_and_constructions_a_change_left_behind() {
 
   // A removed function something still calls.
   let gone = s
-    .split("## removed, still named at the head: 1\n")
+    .split("## still called by a name that is gone: 1\n")
     .nth(1)
     .expect(&s);
   assert!(
@@ -194,4 +194,67 @@ fn mcp_review_answers_the_same() {
   ));
   assert!(!err, "{text}");
   assert_eq!(text, cli);
+}
+
+#[test]
+fn a_rename_lists_the_call_sites_that_still_use_the_old_name() {
+  let r = Repo::new();
+  r.write(
+    "src/lib.rs",
+    "pub struct Opts {\n  pub depth: u32,\n}\n\n\
+     impl Opts {\n  pub fn level(&self) -> u32 {\n    let x = 2;\n    x * 3 + 1\n  }\n}\n\n\
+     pub fn load(path: &str) -> String {\n  let p = path.trim();\n  p.to_string()\n}\n\n\
+     pub fn caller() -> String {\n  load(\"a\")\n}\n\n\
+     pub fn build() -> Opts {\n  Opts { depth: 1 }\n}\n",
+  );
+  r.commit("one");
+  r.write(
+    "src/lib.rs",
+    "pub struct Opts {\n  pub max_depth: u32,\n}\n\n\
+     impl Opts {\n  pub fn total_level(&self) -> u32 {\n    let x = 2;\n    x * 3 + 1\n  }\n}\n\n\
+     pub fn read_path(path: &str) -> String {\n  let p = path.trim();\n  p.to_string()\n}\n\n\
+     pub fn caller() -> String {\n  load(\"a\")\n}\n\n\
+     pub fn build() -> Opts {\n  Opts { depth: 1 }\n}\n",
+  );
+  r.commit("two");
+  let s = stdout(&r.run(&["review", "HEAD^!"]));
+  // The function's new name leaves a caller on the old one.
+  let gone = s
+    .split("## still called by a name that is gone: 1\n")
+    .nth(1)
+    .expect(&s);
+  assert!(
+    gone.starts_with("> function load  (now read_path at src/lib.rs:12)"),
+    "{gone}"
+  );
+  assert!(gone.contains("src/lib.rs:18  caller"), "{gone}");
+  // A renamed method is a member change. A field is never paired by its
+  // text (a field is mostly a type), so a renamed one is an addition and a
+  // removal, with the construction that still spells the old one.
+  assert!(
+    s.contains("~ struct Opts  src/lib.rs:1  +max_depth -depth ~level→total_level\n"),
+    "{s}"
+  );
+  assert!(s.contains("src/lib.rs:22  build  (unchanged)"), "{s}");
+}
+
+#[test]
+fn a_function_named_test_is_not_a_test_and_an_external_call_is_not_a_reference() {
+  let r = Repo::new();
+  r.write(
+    "src/lib.rs",
+    "pub fn f() -> u32 {\n  1\n}\n\npub fn test() -> u32 {\n  f()\n}\n\npub fn from_str() -> u32 {\n  2\n}\n\npub fn parse(s: &str) -> u32 {\n  serde_json::from_str(s).unwrap()\n}\n",
+  );
+  r.commit("one");
+  r.write(
+    "src/lib.rs",
+    "pub fn f() -> u32 {\n  3\n}\n\npub fn test() -> u32 {\n  f()\n}\n\npub fn parse(s: &str) -> u32 {\n  serde_json::from_str(s).unwrap()\n}\n",
+  );
+  r.commit("two");
+  let s = stdout(&r.run(&["review", "HEAD^!"]));
+  assert!(s.contains("no static test path within depth 2: 1"), "{s}");
+  assert!(
+    !s.contains("## still called by a name that is gone"),
+    "`serde_json::from_str` does not call the removed project `from_str`:\n{s}"
+  );
 }

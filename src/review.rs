@@ -57,6 +57,9 @@ pub struct ApiChange {
 pub struct StillNamed {
   pub path: String,
   pub row: Change,
+  /// The name the call sites use: the removed declaration's, or the one a
+  /// renamed declaration had.
+  pub name: String,
   pub sites: Vec<Site>,
 }
 
@@ -128,10 +131,17 @@ impl Drop for HeadGraph {
 
 fn head_graph(repo: &Repo, cs: &ChangeSet) -> Result<HeadGraph, String> {
   let worktree = |from: String| -> Result<HeadGraph, String> {
-    let graph =
-      crate::graph_cache::ensure_with_calls(&repo.root, false).map_err(|e| e.to_string())?;
+    // Canonical, as `project_root::find_root_for` gives `callers` its
+    // root: the graph cache keys a root by its canonical spelling, and a
+    // graph built from another spelling (git's `C:/…` against Windows'
+    // `\\?\C:\…`) names every file absolutely.
+    let root = repo
+      .root
+      .canonicalize()
+      .map_err(|e| format!("cannot resolve {}: {e}", repo.root.display()))?;
+    let graph = crate::graph_cache::ensure_with_calls(&root, false).map_err(|e| e.to_string())?;
     Ok(HeadGraph {
-      root: repo.root.clone(),
+      root,
       graph,
       mirror: None,
       from,
@@ -139,14 +149,16 @@ fn head_graph(repo: &Repo, cs: &ChangeSet) -> Result<HeadGraph, String> {
   };
   let tree = match &cs.range.head {
     Side::Worktree => return worktree("the working tree".into()),
-    Side::Index => match repo.run_str(&["write-tree"]) {
-      Ok(t) => t,
-      // An index mid-merge has no tree; the working tree is the closest.
-      Err(_) => return worktree("the working tree (the index has unmerged paths)".into()),
-    },
+    // The index as a tree. One git cannot write (mid-merge, say) is an
+    // error: the working tree would answer for different code.
+    Side::Index => repo
+      .run_str(&["write-tree"])
+      .map_err(|e| format!("cannot read the index as a tree: {e}"))?,
     Side::Commit(c) => {
+      // The checkout answers for the commit only when nothing differs from
+      // it, untracked files included: the walk would read those too.
       let clean = repo
-        .run_str(&["status", "--porcelain", "--untracked-files=no"])
+        .run_str(&["status", "--porcelain", "--untracked-files=normal"])
         .map(|s| s.is_empty())
         .unwrap_or(false);
       if repo.resolve_commit("HEAD").as_deref() == Some(c.as_str()) && clean {
@@ -209,13 +221,16 @@ fn after_file(q: &Qn) -> String {
   }
 }
 
+/// A test file, or a declaration inside a `tests` / `test` module. The
+/// declaration's own name is not a module: a plain `fn test()` in the
+/// library is not a test.
 fn is_test_site(root: &Path, file: &Path, caller: &Qn) -> bool {
+  let segments: Vec<&str> = caller.as_str().split("::").collect();
+  let scopes = segments
+    .get(1..segments.len().saturating_sub(1))
+    .unwrap_or_default();
   crate::file_filter::is_test_file(&root.join(file), root)
-    || caller
-      .as_str()
-      .split("::")
-      .skip(1)
-      .any(|seg| seg == "tests" || seg == "test")
+    || scopes.iter().any(|seg| *seg == "tests" || *seg == "test")
 }
 
 /// Build the brief for `cs`.
@@ -274,7 +289,8 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
     // the type that holds it.
     if let (Some(parent), Some(pk)) = (&r.parent, r.parent_kind) {
       let came_or_went = matches!(r.status, Status::Added | Status::Removed);
-      if is_type(pk) && (came_or_went || (field && sig_or_vis)) {
+      let renamed = r.old_qualified_name.is_some() && r.old_path.is_none();
+      if is_type(pk) && (came_or_went || renamed || (field && sig_or_vis)) {
         let entry = members
           .entry((path.clone(), parent.clone()))
           .or_insert_with(|| MembersChanged {
@@ -291,7 +307,10 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
         match r.status {
           Status::Added => entry.added.push(r.name.clone()),
           Status::Removed => entry.removed.push(r.name.clone()),
-          _ => entry.changed.push(r.name.clone()),
+          _ => entry.changed.push(match &r.old_qualified_name {
+            Some(old) => format!("{}→{}", old.rsplit('.').next().unwrap_or(old), r.name),
+            None => r.name.clone(),
+          }),
         }
         placed = true;
       }
@@ -339,17 +358,38 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
       placed = true;
     }
 
-    if (callable || typ) && r.status == Status::Removed {
+    // A declaration that is gone, or that is now called something else:
+    // what still calls it by the name it had.
+    let old_name = match r.status {
+      Status::Removed => Some(r.name.clone()),
+      Status::Renamed | Status::Moved => r
+        .old_qualified_name
+        .as_deref()
+        .map(|q| q.rsplit('.').next().unwrap_or(q).to_string())
+        .filter(|old| *old != r.name),
+      _ => None,
+    };
+    if let (true, Some(old_name)) = (callable || typ, old_name) {
       let unresolved = unresolved.get_or_insert_with(|| UnresolvedByName::new(calls));
-      let sites = unresolved.sites(&r.name, typ, &site);
+      let owner = r
+        .parent
+        .as_deref()
+        .map(|p| p.rsplit('.').next().unwrap_or(p).to_string());
+      let module = Path::new(&path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+      let sites = unresolved.sites(&old_name, typ, owner.as_deref(), &module, &site);
       if !sites.is_empty() {
         still_named.push(StillNamed {
           path: path.clone(),
           row: r.clone(),
+          name: old_name,
           sites,
         });
+        placed = true;
       }
-      placed = true;
+      placed |= r.status == Status::Removed;
     }
 
     // Calls to the project's own declarations only: a method on a string
@@ -390,7 +430,9 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
         .hits
         .iter()
         .filter(|h| is_test_site(&head.root, &h.edge.file, &h.edge.source))
-        .map(|h| after_file(&h.edge.source))
+        // The full name, file included: two files' `tests::parses` are two
+        // tests.
+        .map(|h| h.edge.source.as_str().to_string())
         .collect();
       tests.sort();
       tests.dedup();
@@ -503,7 +545,9 @@ impl<'g> UnresolvedByName<'g> {
     let mut by_receiver: HashMap<String, Vec<&CallEdge>> = HashMap::new();
     for edges in calls.forward.values() {
       for e in edges {
-        if let CallTarget::Bare(s) | CallTarget::External(s) = &e.target {
+        // An external target is resolved, to another package: it does not
+        // name a project declaration, whatever its last segment says.
+        if let CallTarget::Bare(s) = &e.target {
           by_name.entry(tail(s)).or_default().push(e);
         }
         if let Some(r) = e.receiver.as_deref() {
@@ -517,12 +561,40 @@ impl<'g> UnresolvedByName<'g> {
     }
   }
 
-  fn sites(&self, name: &str, is_type: bool, site: &dyn Fn(&CallEdge) -> Site) -> Vec<Site> {
+  /// The sites that may call `name`, declared in `module` (a file stem),
+  /// under the type `owner` when it is a member. A call qualified by some
+  /// other path (`serde_json::from_str`) is not one of them: a removed
+  /// free function is called bare, through `self` / `crate` / `super`, or
+  /// through its own module; a removed method through its type, `self`, or
+  /// a value whose type nothing here knows.
+  fn sites(
+    &self,
+    name: &str,
+    is_type: bool,
+    owner: Option<&str>,
+    module: &str,
+    site: &dyn Fn(&CallEdge) -> Site,
+  ) -> Vec<Site> {
+    let admits = |e: &CallEdge| {
+      let Some(r) = e.receiver.as_deref().filter(|r| !r.is_empty()) else {
+        return true;
+      };
+      let tail = r.rsplit("::").next().unwrap_or(r);
+      let tail = tail.rsplit('.').next().unwrap_or(tail);
+      if matches!(r, "self" | "Self" | "this" | "crate" | "super") {
+        return true;
+      }
+      match owner {
+        Some(t) => tail == t || tail.chars().next().is_some_and(char::is_lowercase),
+        None => tail == module,
+      }
+    };
     let mut out: Vec<Site> = self
       .by_name
       .get(name)
       .into_iter()
       .flatten()
+      .filter(|e| admits(e))
       .map(|e| site(e))
       .collect();
     if is_type {
@@ -571,6 +643,16 @@ fn sites_text(out: &mut String, label: &str, sites: &[Site], limit: usize) {
     out.push_str(&format!(
       "      … {} more (raise --limit to see them)\n",
       sites.len() - limit
+    ));
+  }
+}
+
+/// `… 3 more (raise --limit to see them)` under a list the cap cut.
+fn more_line(out: &mut String, total: usize, limit: usize) {
+  if total > limit {
+    out.push_str(&format!(
+      "      … {} more (raise --limit to see them)\n",
+      total - limit
     ));
   }
 }
@@ -655,6 +737,7 @@ pub fn text(b: &Brief, limit: usize) -> String {
         for s in a.possible.iter().take(limit) {
           out.push_str(&format!("      {}:{}  {}\n", s.file, s.line, s.caller));
         }
+        more_line(&mut out, a.possible.len(), limit);
       }
     }
   }
@@ -662,21 +745,31 @@ pub fn text(b: &Brief, limit: usize) -> String {
   if !b.still_named.is_empty() {
     section_header(
       &mut out,
-      "removed, still named at the head",
+      "still called by a name that is gone",
       b.still_named.len(),
       limit,
     );
     for s in b.still_named.iter().take(limit) {
+      let now = if s.row.status == Status::Removed {
+        format!("(was {})", at(&s.path, s.row.old_lines))
+      } else {
+        format!(
+          "(now {} at {})",
+          s.row.qualified_name,
+          at(&s.path, s.row.lines)
+        )
+      };
       out.push_str(&format!(
-        "- {} {}  (was {})\n",
+        "{} {} {}  {}\n",
+        s.row.status.mark(),
         s.row.kind,
-        s.row.qualified_name,
-        at(&s.path, s.row.old_lines)
+        s.name,
+        now
       ));
       out.push_str(&format!(
         "    {} unresolved call site(s) name `{}`\n",
         s.sites.len(),
-        s.row.name
+        s.name
       ));
       for site in s.sites.iter().take(limit) {
         out.push_str(&format!(
@@ -684,6 +777,7 @@ pub fn text(b: &Brief, limit: usize) -> String {
           site.file, site.line, site.caller
         ));
       }
+      more_line(&mut out, s.sites.len(), limit);
     }
   }
 
@@ -735,10 +829,15 @@ pub fn text(b: &Brief, limit: usize) -> String {
     out.push_str("## tests\n");
     if changed_fns > 0 {
       out.push_str(&format!(
-        "reached statically within depth {}: {} of {} changed function(s)\n",
+        "reached statically within depth {}: {} of {} changed function(s){}\n",
         b.depth,
         b.reached.len(),
-        changed_fns
+        changed_fns,
+        if b.frontier_truncated {
+          " (the walk stopped at the depth with more callers beyond it; raise --depth)"
+        } else {
+          ""
+        }
       ));
       for r in b.reached.iter().take(limit) {
         let shown: Vec<&str> = r.tests.iter().take(3).map(String::as_str).collect();
@@ -756,16 +855,10 @@ pub fn text(b: &Brief, limit: usize) -> String {
         ));
       }
       if !b.unreached.is_empty() {
-        let cut = if b.frontier_truncated {
-          " (the walk stopped at the depth; raise --depth)"
-        } else {
-          ""
-        };
         out.push_str(&format!(
-          "no static test path within depth {}: {}{}\n",
+          "no static test path within depth {}: {}\n",
           b.depth,
           b.unreached.len(),
-          cut
         ));
         let names: Vec<String> = b
           .unreached
@@ -881,6 +974,7 @@ pub fn json(b: &Brief, limit: usize, pretty: bool) -> String {
     }),
     "still_named": capped(&b.still_named, limit, |s| {
       let mut v = row_with_path(&s.path, &s.row);
+      v["called_as"] = serde_json::json!(s.name);
       v["sites"] = sites_json(&s.sites, limit);
       v
     }),
@@ -915,9 +1009,9 @@ pub fn json(b: &Brief, limit: usize, pretty: bool) -> String {
       })).collect::<Vec<_>>(),
     },
     "also": {
-      "body_only": b.tally.body,
-      "value_only": b.tally.value,
-      "docs_only": b.tally.docs,
+      "body": b.tally.body,
+      "value": b.tally.value,
+      "docs": b.tally.docs,
       "formatting_only": b.tally.format,
       "other_files": b.tally.other_files,
     },
