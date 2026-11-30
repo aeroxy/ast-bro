@@ -254,11 +254,6 @@ fn locate(
   }
 }
 
-/// The trail of a dotted name.
-fn trail_of(qualified: &str) -> Vec<String> {
-  qualified.split('.').map(str::to_string).collect()
-}
-
 /// Lines of a declaration including its doc comment and attributes.
 fn region(v: &Version, d: &crate::core::Declaration) -> (usize, usize, String) {
   let start = if (!d.docs.is_empty() || !d.attrs.is_empty()) && d.doc_start_byte <= d.start_byte {
@@ -346,10 +341,26 @@ pub fn log(
   let mut truncated = false;
   let mut cur_path = rel.clone();
   // Overloads share a name, so the declaration is followed by its name and
-  // its place among the declarations that share it.
-  // `locate` refused a name more than one declaration answers to, so the
-  // one it found is the first and only declaration of that name.
-  let mut cur: Ident = (trail_of(&qualified), 0);
+  // its place among the declarations that share it. `locate` refused a
+  // name more than one declaration answers to, so the one it found is the
+  // only declaration of that name in its file; its identity is read off
+  // the parsed file rather than off its dotted name, which a Markdown
+  // heading's own dots (`Release 1.2`) would split.
+  let mut cur: Ident = versions
+    .at(&start_commit, &rel)
+    .and_then(|v| {
+      idents(&v)
+        .at
+        .into_iter()
+        .find(|(_, l)| l.qualified_name() == qualified)
+        .map(|(id, _)| id)
+    })
+    .ok_or_else(|| {
+      reject(
+        ErrorKind::SymbolNotFound,
+        format!("{qualified} is not in {rel} at {start}"),
+      )
+    })?;
   let mut from = start_commit.clone();
 
   'files: loop {
@@ -512,13 +523,13 @@ fn moved_in(
   let cs = crate::changes::compute(repo, range, &[]).ok()?;
   let found = cs.rows().find_map(|(f, r)| {
     let moved = r.old_path.is_some() || r.old_qualified_name.is_some();
-    let row_trail = trail_of(&r.qualified_name);
+    let row_trail = r.trail.clone();
     if f.path() != c.path || !moved || !holds(&row_trail, trail) {
       return None;
     }
     // The row is the declaration or a type holding it: its old name, with
     // the rest of the declaration's name under it.
-    let old_container = trail_of(r.old_qualified_name.as_deref().unwrap_or(&r.qualified_name));
+    let old_container = r.old_trail.clone().unwrap_or_else(|| r.trail.clone());
     let mut old_trail = old_container;
     old_trail.extend(trail[row_trail.len()..].iter().cloned());
     Some((
@@ -573,7 +584,7 @@ fn moved_trails(repo: &Repo, c: &FileCommit) -> Vec<Vec<String>> {
   let trails: Vec<Vec<String>> = cs
     .rows()
     .filter(|(f, r)| f.path() == c.path && r.status == crate::changes::Status::Moved)
-    .map(|(_, r)| trail_of(&r.qualified_name))
+    .map(|(_, r)| r.trail.clone())
     .collect();
   trails
 }
@@ -673,10 +684,19 @@ pub fn blame(repo: &Repo, path: &Path, at: &str) -> Result<Blame, Rejected> {
         .find(|p| head_ids.as_ref().and_then(|ids| ids.of(p.head.decl)) == Some(&follow[i]));
       if let Some(p) = pair {
         let renamed = p.base.trail != p.head.trail;
-        let real = renamed || p.parts.iter().any(|x| *x != Part::Format);
+        // A file git followed through a rename took the declaration with
+        // it: a move, as `log` reports it, even with nothing else changed.
+        let moved = c.old_path.as_deref().is_some_and(|o| o != c.path);
+        let real = renamed || moved || p.parts.iter().any(|x| *x != Part::Format);
         if real && !listed {
           rows[i].commit = Some(c.clone());
-          rows[i].what = if renamed { "renamed" } else { "modified" };
+          rows[i].what = if moved {
+            "moved"
+          } else if renamed {
+            "renamed"
+          } else {
+            "modified"
+          };
           continue;
         }
         passed_over |= real || !p.parts.is_empty();
@@ -1031,7 +1051,7 @@ mod tests {
 
   #[test]
   fn holds_is_a_prefix_test() {
-    let t = |s: &str| trail_of(s);
+    let t = |s: &str| s.split('.').map(str::to_string).collect::<Vec<_>>();
     assert!(holds(&t("A"), &t("A.b")));
     assert!(holds(&t("A.b"), &t("A.b")));
     assert!(!holds(&t("A.b"), &t("A")));
