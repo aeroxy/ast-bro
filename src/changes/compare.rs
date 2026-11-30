@@ -879,14 +879,32 @@ pub fn uncovered(
   out
 }
 
-/// Calls a declaration makes, as written (`recv.name` or `name`).
+/// The calls a declaration makes that can name another declaration of the
+/// project: free calls, constructions, and calls on a type, a path or
+/// `self` (`Store::new`, `self.flush`). A method on a local value
+/// (`line.find`) or a macro (`format!`) is left out: those are the
+/// language's own and would bury the rest.
 pub fn calls_of(d: &Declaration) -> Vec<String> {
+  use crate::core::CallKind;
+  let plain = |r: &str| {
+    r.len() <= 40
+      && r
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '.'))
+  };
   let mut v: Vec<String> = d
     .calls
     .iter()
-    .map(|c| match &c.receiver {
-      Some(r) if !r.is_empty() => format!("{}.{}", r, c.name),
-      _ => c.name.clone(),
+    .filter(|c| c.kind != CallKind::Macro)
+    .filter_map(|c| match c.receiver.as_deref() {
+      None | Some("") => Some(c.name.clone()),
+      Some(r) if matches!(r, "self" | "Self" | "this" | "super") => Some(format!("{r}.{}", c.name)),
+      Some(r)
+        if plain(r) && (r.contains("::") || r.chars().next().is_some_and(char::is_uppercase)) =>
+      {
+        Some(format!("{r}::{}", c.name))
+      }
+      _ => None,
     })
     .collect();
   v.sort();
