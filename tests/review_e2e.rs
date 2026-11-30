@@ -345,6 +345,7 @@ fn a_test_in_a_test_module_of_any_name_reaches_what_it_calls() {
   let lib = |body: &str| {
     format!(
       "pub fn work(p: &str) -> usize {{\n{body}}}\n\n\
+       #[cfg(not(test))]\npub fn prod() -> usize {{\n  work(\"x\")\n}}\n\n\
        #[cfg(test)]\nmod checks {{\n  #[test]\n  fn work_counts() {{\n    let n = super::work(\"ab\");\n    assert_eq!(n, 2);\n  }}\n}}\n"
     )
   };
@@ -359,5 +360,79 @@ fn a_test_in_a_test_module_of_any_name_reaches_what_it_calls() {
     s.contains("reached statically within depth 2: 1 of 1 changed function(s)"),
     "{s}"
   );
-  assert!(s.contains("<- src/lib.rs::checks::work_counts"), "{s}");
+  assert!(s.contains("<- src/lib.rs::checks::work_counts\n"), "{s}");
+  // `cfg(not(test))` is production code, whatever word it holds.
+  assert!(!s.contains("::prod"), "{s}");
+}
+
+#[test]
+fn a_type_imported_under_another_name_is_still_a_project_call() {
+  let r = Repo::new();
+  r.write("src/lib.rs", "pub mod app;\npub mod config;\n");
+  r.write(
+    "src/config.rs",
+    "pub struct Config;\n\nimpl Config {\n  pub fn new() -> Config {\n    Config\n  }\n}\n",
+  );
+  let app = |body: &str| {
+    format!("use crate::config::Config as Settings;\n\npub fn work() -> usize {{\n{body}  1\n}}\n")
+  };
+  r.write("src/app.rs", &app(""));
+  r.commit("one");
+  r.write("src/app.rs", &app("  let _s = Settings::new();\n"));
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("~ function work  src/app.rs:3  + Settings::new\n"),
+    "{s}"
+  );
+}
+
+#[test]
+fn a_checkout_git_looks_away_from_is_not_the_commit() {
+  let r = half_updated();
+  // Status stays empty, and the file on disk is not the commit's.
+  r.git(&["update-index", "--skip-worktree", "src/app.rs"]);
+  r.write("src/app.rs", "pub fn unrelated() {}\n");
+  assert_eq!(r.git(&["status", "--porcelain"]), "");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(s.contains("(built for this review)"), "{s}");
+  assert!(s.contains("src/app.rs:8  stale_caller  (unchanged)"), "{s}");
+}
+
+#[test]
+fn a_function_moved_and_renamed_is_still_called_through_its_old_module() {
+  let r = Repo::new();
+  r.write(
+    "src/lib.rs",
+    "pub mod app;\npub mod config;\npub mod settings;\n",
+  );
+  let body = "(p: &str) -> String {\n  p.trim().to_string()\n}\n";
+  r.write(
+    "src/config.rs",
+    &format!("pub fn load{body}\npub fn keep() -> u32 {{\n  1\n}}\n"),
+  );
+  r.write("src/settings.rs", "pub fn other() -> u32 {\n  2\n}\n");
+  r.write(
+    "src/app.rs",
+    "use crate::config;\n\npub fn run() -> String {\n  config::load(\"x\")\n}\n",
+  );
+  r.commit("one");
+  r.write("src/config.rs", "pub fn keep() -> u32 {\n  1\n}\n");
+  r.write(
+    "src/settings.rs",
+    &format!("pub fn other() -> u32 {{\n  2\n}}\n\npub fn read_path{body}"),
+  );
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("## still called by a name that is gone: 1\n"),
+    "{s}"
+  );
+  assert!(s.contains("src/app.rs:4  run"), "{s}");
 }
