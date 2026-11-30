@@ -85,6 +85,11 @@ pub struct Change {
   pub scope: Vec<String>,
   /// The dotted name it had at the base, when renamed or moved.
   pub old_qualified_name: Option<String>,
+  /// The segments of `qualified_name` as matched, and of the old one: a
+  /// Markdown heading's name can hold a dot (`Release 1.2`), so the dotted
+  /// form does not split back into them.
+  pub trail: Vec<String>,
+  pub old_trail: Option<Vec<String>>,
   /// The file it was in at the base, when moved from another file.
   pub old_path: Option<String>,
   /// Lines at the head, and at the base (both inclusive).
@@ -117,6 +122,9 @@ pub struct FileDiff {
   /// where nothing replaced them.
   pub outside: Vec<(usize, usize)>,
   pub outside_base: Vec<(usize, usize)>,
+  /// The names the file imports, at the head and then at the base: what a
+  /// call's receiver can be an alias of (`Settings` for `Config`).
+  pub imports: Vec<crate::core::ImportBinding>,
 }
 
 impl FileDiff {
@@ -143,13 +151,15 @@ impl ChangeSet {
 /// Read both sides of every changed file under `paths` and match them.
 pub fn compute(repo: &Repo, range: Range, paths: &[String]) -> Result<ChangeSet, String> {
   let changes = range::changed_files(repo, &range, paths)?;
-  // A symlink's text is a path and a submodule's a commit: neither side of
-  // one is read as source, and a symlink is never followed out of the tree.
+  // A symlink's text is a path and a submodule's a commit: that side is
+  // not read as source, and a symlink is never followed out of the tree.
+  // A file that became one (or stopped being one) is read on its other
+  // side, so its declarations read as removed (or added).
   let base_texts = read_all(
     repo,
     &range.base,
     changes.iter().map(|c| {
-      (c.special().is_none())
+      (c.base_special().is_none())
         .then(|| c.old_path.as_deref().map(|p| (p, c.old_oid.as_str())))
         .flatten()
     }),
@@ -158,7 +168,7 @@ pub fn compute(repo: &Repo, range: Range, paths: &[String]) -> Result<ChangeSet,
     repo,
     &range.head,
     changes.iter().map(|c| {
-      (c.special().is_none())
+      (c.head_special().is_none())
         .then(|| c.new_path.as_deref().map(|p| (p, c.new_oid.as_str())))
         .flatten()
     }),
@@ -255,6 +265,11 @@ pub fn compute(repo: &Repo, range: Range, paths: &[String]) -> Result<ChangeSet,
         _ => {}
       }
     }
+    let imports = hv
+      .iter()
+      .chain(bv.iter())
+      .flat_map(|v| v.result.imports.iter().cloned())
+      .collect();
     files.push(FileDiff {
       change,
       section: file_section,
@@ -262,6 +277,7 @@ pub fn compute(repo: &Repo, range: Range, paths: &[String]) -> Result<ChangeSet,
       rows,
       outside,
       outside_base,
+      imports,
     });
   }
   Ok(ChangeSet { range, files })
@@ -302,6 +318,12 @@ fn read_all<'p>(
     }
   }
   repo.read_blobs_with(&specs, |k, blob| {
+    // A blob git listed by id has to be there: missing, it is a broken
+    // object store, not a file the side does not have.
+    if blob.is_none() && !specs[k].contains(':') {
+      let path = files[slots[k]].map_or("", |(p, _)| p);
+      return Err(format!("git cannot read {path} (blob {})", specs[k]));
+    }
     out[slots[k]] = blob.map(<[u8]>::to_vec);
     Ok(())
   })?;
@@ -475,6 +497,8 @@ fn pair_row(p: &compare::Pair, old_path: Option<String>, section: Section) -> Ch
     qualified_name: h.qualified_name(),
     scope: h.scope.clone(),
     old_qualified_name: (b.qualified_name() != h.qualified_name()).then(|| b.qualified_name()),
+    trail: h.trail.clone(),
+    old_trail: (b.trail != h.trail).then(|| b.trail.clone()),
     old_path,
     lines: Some((h.decl.start_line, h.decl.end_line)),
     old_lines: Some((b.decl.start_line, b.decl.end_line)),
@@ -499,6 +523,8 @@ fn lone_row(l: &Located, status: Status, section: Section) -> Change {
     qualified_name: l.qualified_name(),
     scope: l.scope.clone(),
     old_qualified_name: None,
+    trail: l.trail.clone(),
+    old_trail: None,
     old_path: None,
     lines: (status == Status::Added).then_some(lines).flatten(),
     old_lines: (status == Status::Removed).then_some(lines).flatten(),
@@ -510,5 +536,26 @@ fn lone_row(l: &Located, status: Status, section: Section) -> Change {
     section,
     calls_added: Vec::new(),
     calls_removed: Vec::new(),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::git::test_repo::TestRepo;
+
+  #[test]
+  fn a_blob_listed_by_id_that_git_cannot_read_fails_the_read() {
+    let r = TestRepo::new();
+    r.write("a.rs", "fn a() {}\n");
+    let c = r.commit("one");
+    let repo = Repo::discover(r.path()).unwrap();
+    let side = Side::Commit(c.clone());
+    let gone = "1".repeat(c.len());
+    let err = read_all(&repo, &side, [Some(("a.rs", gone.as_str()))].into_iter()).unwrap_err();
+    assert!(err.contains("a.rs") && err.contains(&gone), "{err}");
+    // Asked for by path, a file the side does not have is just absent.
+    let got = read_all(&repo, &side, [Some(("nope.rs", ""))].into_iter()).unwrap();
+    assert!(got[0].is_none());
   }
 }
