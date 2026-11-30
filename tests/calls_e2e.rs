@@ -7290,3 +7290,31 @@ fn python_an_external_module_added_later_keeps_no_method_a_cold_build_drops() {
   let cold = callee_targets(root, "go", true);
   assert_eq!(incremental, cold);
 }
+
+#[test]
+fn python_a_same_file_override_of_an_imported_class_survives_an_update() {
+  // `Client.get()` names the local `class Client(Client)`, which pass A
+  // finds in the file (Exact). The import binding of `Client` does not
+  // change that, so an update elsewhere must keep it, as a cold build does.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(
+    &root.join("base.py"),
+    "class Client:\n    def get(self):\n        pass\n",
+  );
+  write(
+    &root.join("other.py"),
+    "class Other:\n    def get(self):\n        pass\n",
+  );
+  write(
+    &root.join("main.py"),
+    "from base import Client\nimport other\n\nclass Client(Client):\n    def get(self):\n        pass\n\ndef go():\n    Client.get(None)\n",
+  );
+  let cold = callee_targets(root, "go", true);
+  assert_eq!(cold, vec![pair("main.py::Client::get", "Exact")]);
+  write(
+    &root.join("other.py"),
+    "class Other:\n    def get(self):\n        pass\n# edit\n",
+  );
+  assert_eq!(callee_targets(root, "go", false), cold);
+}
