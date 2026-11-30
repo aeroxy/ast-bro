@@ -7006,6 +7006,33 @@ fn go_a_package_imported_under_two_aliases_keeps_both() {
 }
 
 #[test]
+fn an_import_that_stops_resolving_matches_a_cold_build() {
+  // `pkg/sub.py` re-exports `other.helper`, so `pkg.sub.helper()` goes to
+  // `other.py::helper` while `pkg` is a project import. Deleting
+  // `pkg/sub.py` leaves the target in place, but `pkg` no longer names a
+  // project file, so the call is on an object again.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  std::fs::create_dir_all(root.join(".git")).unwrap();
+  write(&root.join("pkg/__init__.py"), "");
+  write(&root.join("other.py"), "def helper():\n    pass\n");
+  write(&root.join("pkg/sub.py"), "from other import helper\n");
+  write(
+    &root.join("main.py"),
+    "import pkg.sub\nimport other\n\n\ndef go():\n    pkg.sub.helper()\n",
+  );
+  assert_eq!(
+    callee_targets(root, "go", true),
+    vec![pair("other.py::helper", "Inferred")]
+  );
+  std::fs::remove_file(root.join("pkg/sub.py")).unwrap();
+  let incremental = callee_targets(root, "go", false);
+  let cold = callee_targets(root, "go", true);
+  assert_eq!(incremental, cold);
+  assert_eq!(cold, vec![pair("[unresolved] helper", "Ambiguous")]);
+}
+
+#[test]
 fn python_a_dotted_module_call_keeps_its_free_function() {
   // `import pkg.sub` binds `pkg`, so `pkg.sub.helper()` is a call through
   // a module, not on an object. `import ext.utils` names no project file. The file is not `mod.py`, whose folder

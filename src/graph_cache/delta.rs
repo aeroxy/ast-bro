@@ -274,7 +274,27 @@ pub fn apply_delta_to_calls(
         };
         continue;
       }
-      let demote = matches!(&e.target, CallTarget::Resolved(qn) if !known_targets.contains(qn));
+      let demote = match &e.target {
+        CallTarget::Resolved(qn) => {
+          !known_targets.contains(qn)
+            // A call on an object whose target the object-receiver rule
+            // now drops: the import that kept the free function no longer
+            // resolves (`pkg.sub.helper()` after `pkg/sub.py` is deleted,
+            // where `helper` is a re-export of another file's). A cold
+            // build would not reach it, so step 9 resolves it again.
+            || (e.object_receiver
+              && e.receiver_scope == crate::core::ReceiverScope::None
+              && resolve::drop_free_functions(
+                crate::deps::resolver::Lang::from_path(&e.file),
+                e.receiver.as_deref(),
+                vec![qn.clone()],
+                &calls.callable_meta,
+                |n| resolve::names_a_resolved_alias(deps, &root.join(&e.file), n),
+              )
+              .is_empty())
+        }
+        _ => false,
+      };
       if demote {
         let bare = e.target.name_or_raw();
         e.target = CallTarget::Bare(bare);
