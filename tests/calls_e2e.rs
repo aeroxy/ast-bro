@@ -7073,3 +7073,20 @@ fn python_a_module_in_parentheses_keeps_its_free_function() {
     vec![pair("utils.py::run", "Inferred")]
   );
 }
+
+#[test]
+fn python_a_call_on_a_literal_is_not_a_call_to_an_imported_free_function() {
+  // `"x"` has no name at its head, so nothing it names can be an import:
+  // `"x".upper()` is a call on an object even with `upper` imported.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("util.py"), "def upper(s):\n    pass\n");
+  write(
+    &root.join("main.py"),
+    "from util import upper\n\ndef go():\n    \"x\".upper()\n",
+  );
+  assert_eq!(
+    call_targets_on_line(root, 4),
+    vec![pair("[unresolved] upper", "Ambiguous")]
+  );
+}
