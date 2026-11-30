@@ -242,17 +242,25 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
     .as_ref()
     .ok_or("the call graph is unavailable")?;
 
-  // What the change touched at the head, as the call graph names it.
+  // What the change touched at the head, as the call graph names it. An
+  // added declaration is listed once, at the outermost one, and what it
+  // holds (a new type's methods) is new as well.
   let touched: HashSet<String> = cs
     .rows()
     .filter(|(_, r)| r.status != Status::Removed)
     .map(|(f, r)| qn(f.path(), &r.scope).0)
     .collect();
+  let added: Vec<String> = cs
+    .rows()
+    .filter(|(_, r)| r.status == Status::Added)
+    .map(|(f, r)| format!("{}::", qn(f.path(), &r.scope).0))
+    .collect();
+  let is_touched = |q: &str| touched.contains(q) || added.iter().any(|a| q.starts_with(a.as_str()));
   let site = |e: &CallEdge| Site {
     file: e.file.to_string_lossy().replace('\\', "/"),
     line: e.line,
     caller: after_file(&e.source),
-    changed: touched.contains(e.source.as_str()),
+    changed: is_touched(e.source.as_str()),
   };
 
   let code = |r: &Change| r.section == Section::Code;
@@ -479,7 +487,7 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
           file: h.file.to_string_lossy().replace('\\', "/"),
           line: h.line,
           caller: after_file(&h.qn),
-          changed: touched.contains(h.qn.as_str()),
+          changed: is_touched(h.qn.as_str()),
         })
         .collect();
     } else {

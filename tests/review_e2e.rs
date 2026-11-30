@@ -258,3 +258,29 @@ fn a_function_named_test_is_not_a_test_and_an_external_call_is_not_a_reference()
     "`serde_json::from_str` does not call the removed project `from_str`:\n{s}"
   );
 }
+
+#[test]
+fn a_caller_inside_an_added_type_is_part_of_the_change() {
+  let r = Repo::new();
+  r.write(
+    "src/lib.rs",
+    "pub fn load(path: &str) -> String {\n  path.to_string()\n}\n",
+  );
+  r.commit("one");
+  // The new type is listed once; the method inside it is new as well.
+  r.write(
+    "src/lib.rs",
+    "pub fn load(path: &str, strict: bool) -> String {\n  if strict { path.trim().to_string() } else { path.to_string() }\n}\n\n\
+     pub struct Loader;\n\n\
+     impl Loader {\n  pub fn run(&self) -> String {\n    load(\"a\", true)\n  }\n}\n",
+  );
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("callers at the head: 1 (all in declarations this change touched)"),
+    "{s}"
+  );
+  assert!(s.contains("src/lib.rs:9  Loader::run\n"), "{s}");
+}
