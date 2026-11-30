@@ -179,12 +179,13 @@ enum Commands {
   /// lines it edits.
   ///
   /// `diff` read against the call graph at the head of the range: each
-  /// signature or visibility change with every call site and whether the
-  /// change updated it, declarations removed or renamed that call sites
-  /// still use by the old name, types
-  /// whose members changed with the code that builds or implements them,
-  /// the calls each function started or stopped making, and which tests
-  /// statically reach what changed. Sections with nothing to say are left
+  /// signature or visibility change with every call site the call graph
+  /// finds and whether the change updated it, declarations removed or
+  /// renamed that call sites still use by the old name, types whose members
+  /// changed with the code that builds or implements them, the project
+  /// calls each function started or stopped making (not those through a
+  /// value or a lowercase module path), and which tests statically reach
+  /// what changed. Sections with nothing to say are left
   /// out; each is capped on its own and keeps its true total.
   Review {
     /// What to compare, then paths to limit it to, as for `diff`: nothing
@@ -222,10 +223,11 @@ enum Commands {
   /// one changed. The code itself stays with `git diff` and `show --rev`.
   Diff {
     /// What to compare, then paths to limit it to. No range compares the
-    /// working tree (untracked files included) with HEAD; `A..B`, `A...B`
-    /// (from their merge base) and `R^!` (one commit) read as git reads
-    /// them; one ref `R` means `R...HEAD`, what the branch changed since it
-    /// left `R`. Write `RANGE -- PATHS` when a name could be either.
+    /// working tree (untracked files included) with HEAD; `A..B` and
+    /// `A...B` (from their merge base) read as git reads them; `R^!` is the
+    /// one commit against its first parent; one ref `R` means `R...HEAD`,
+    /// what the branch changed since it left `R`. Write `RANGE -- PATHS`
+    /// when a name could be either.
     #[arg(num_args = 0..)]
     args: Vec<String>,
     /// Paths to limit the comparison to, after `--`.

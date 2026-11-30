@@ -84,7 +84,7 @@ pub fn list() -> Value {
               "inputSchema": {
                   "type": "object",
                   "properties": {
-                      "range":  { "type": "string", "description": "What to compare. Omitted: the working tree (untracked files included) against HEAD. `A..B`, `A...B` (from their merge base) and `R^!` (one commit) read as git reads them; one ref `R` means `R...HEAD`, what the branch changed since it left `R`." },
+                      "range":  { "type": "string", "description": "What to compare. Omitted: the working tree (untracked files included) against HEAD. `A..B` and `A...B` (from their merge base) read as git reads them; `R^!` is the one commit against its first parent; one ref `R` means `R...HEAD`, what the branch changed since it left `R`." },
                       "paths":  { "type": "array", "items": { "type": "string" }, "description": "Limit the comparison to these files or directories." },
                       "staged": { "type": "boolean", "description": "Compare the index with HEAD instead of the working tree. Not with `range`." },
                       "limit":  { "type": "integer", "minimum": 0, "description": format!("Cap on rows per section (default {}). The headers keep the true totals.", crate::defaults::LIMIT) },
@@ -94,11 +94,11 @@ pub fn list() -> Value {
           },
           {
               "name": "review",
-              "description": "The brief to read before the diff: what a change touches beyond the lines it edits. Each signature or visibility change with every call site at the head and whether the change updated it; declarations removed or renamed that call sites at the head still use by the old name; types whose members changed, with the code that builds or implements them; the calls each function started or stopped making; and which tests statically reach what changed. Unresolved call sites are labelled as possible, never counted as callers, and a test walk the depth cut short says so. Returns text by default; set `json: true` for `ast-bro.review.v1`.",
+              "description": "The brief to read before the diff: what a change touches beyond the lines it edits. Each signature or visibility change with every call site the call graph finds at the head and whether the change updated it; declarations removed or renamed that call sites at the head still use by the old name; types whose members changed, with the code that builds or implements them; the project calls each function started or stopped making (not those through a value or a lowercase module path, which the diff still shows as a body change); and which tests statically reach what changed. Unresolved call sites are labelled as possible, never counted as callers, and a test walk the depth cut short says so. Returns text by default; set `json: true` for `ast-bro.review.v1`.",
               "inputSchema": {
                   "type": "object",
                   "properties": {
-                      "range":  { "type": "string", "description": "What to compare, as for `diff`. Omitted: the working tree against HEAD. `A..B`, `A...B` (from their merge base) and `R^!` (one commit) read as git reads them; one ref `R` means `R...HEAD`." },
+                      "range":  { "type": "string", "description": "What to compare, as for `diff`. Omitted: the working tree against HEAD. `A..B` and `A...B` (from their merge base) read as git reads them; `R^!` is the one commit against its first parent; one ref `R` means `R...HEAD`." },
                       "paths":  { "type": "array", "items": { "type": "string" }, "description": "Limit the comparison to these files or directories." },
                       "staged": { "type": "boolean", "description": "Compare the index with HEAD instead of the working tree. Not with `range`." },
                       "depth":  { "type": "integer", "minimum": 0, "description": format!("How many call-graph edges up to look for a test that reaches a changed function (default {}).", crate::defaults::IMPACT_DEPTH) },
