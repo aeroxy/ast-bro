@@ -46,6 +46,22 @@ pub fn can_parse_for_hook(path: &Path) -> bool {
   false
 }
 
+/// The tree-sitter language `parse_source` parses `path` with: its
+/// extension, or for an extensionless file a shebang at the head of
+/// `source`. `None` for a file no tree-sitter adapter handles, which
+/// includes SQL and Markdown (those parse without `ast-grep`).
+pub(crate) fn tree_language(path: &Path, source: &[u8]) -> Option<SupportLang> {
+  SupportLang::from_path(path)
+    .or_else(|| {
+      if path.extension().is_none() {
+        crate::file_filter::detect_language_from_head(&source[..source.len().min(256)])
+      } else {
+        None
+      }
+    })
+    .filter(|&l| is_supported_adapter(l))
+}
+
 fn is_supported_adapter(lang: SupportLang) -> bool {
   matches!(
     lang,
@@ -68,6 +84,14 @@ fn is_supported_adapter(lang: SupportLang) -> bool {
 
 pub fn parse_file_for_hook(path: &Path) -> Option<ParseResult> {
   let source = std::fs::read_to_string(path).ok()?;
+  parse_source(path, source)
+}
+
+/// Parse `source` the way the file at `path` would be parsed: `path` picks
+/// the adapter (its extension, or for an extensionless file a shebang in
+/// `source`) and names the result. The file need not exist, which is how
+/// `diff`, `log` and `blame` parse a file as it was at a revision.
+pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
   // Lowercase to match can_parse_for_hook, so uppercase extensions
   // (README.MD, schema.SQL) aren't accepted there yet rejected here.
   let ext = path
@@ -91,16 +115,7 @@ pub fn parse_file_for_hook(path: &Path) -> Option<ParseResult> {
     return Some(r);
   }
 
-  // Try extension first; for extensionless files, fall back to shebang.
-  let lang = SupportLang::from_path(path)
-    .or_else(|| {
-      if path.extension().is_none() {
-        crate::file_filter::detect_language(path)
-      } else {
-        None
-      }
-    })
-    .filter(|&l| is_supported_adapter(l))?;
+  let lang = tree_language(path, source.as_bytes())?;
   let mut result = match lang {
     SupportLang::Rust => RustAdapter.parse(
       path,
