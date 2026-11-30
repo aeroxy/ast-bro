@@ -631,3 +631,119 @@ fn a_declaration_copied_into_two_files_did_not_move() {
     "{s}"
   );
 }
+
+#[test]
+fn a_merge_that_kept_one_parents_file_cuts_off_the_other_sides_edits() {
+  let r = Repo::new();
+  let f = |n: u32| format!("pub fn f() -> u32 {{\n  {n}\n}}\n");
+  r.write("src/a.rs", &f(1));
+  r.commit_at("one", 1_700_000_000);
+  r.git(&["checkout", "-q", "-b", "side"]);
+  r.write("src/a.rs", &f(3));
+  let side = r.commit_at("side sets 3", 1_700_000_200);
+  r.git(&["checkout", "-q", "main"]);
+  r.write("src/a.rs", &f(2));
+  let main = r.commit_at("main sets 2", 1_700_000_100);
+  // The merge keeps main's file whole, so git lists it with no file row.
+  let o = r.git_at(&["merge", "-q", "side"], 1_700_000_300);
+  assert!(!o.status.success(), "the merge was meant to conflict");
+  r.write("src/a.rs", &f(2));
+  r.commit_at("merge keeping main", 1_700_000_300);
+  let s = stdout(&r.run(&["log", "f", "src/a.rs"]));
+  let rows: Vec<&str> = s.lines().filter(|l| !l.starts_with('#')).collect();
+  assert!(!rows.iter().any(|l| l.starts_with(&side[..7])), "{s}");
+  assert!(rows[0].starts_with(&main[..7]), "{s}");
+  let b = stdout(&r.run(&["blame", "src/a.rs"]));
+  let row = b.lines().find(|l| l.contains(" f ")).expect(&b);
+  assert!(row.contains(&main[..7]), "{b}");
+}
+
+#[test]
+fn a_merge_is_read_before_the_commits_it_did_not_keep_whatever_their_dates() {
+  let r = Repo::new();
+  r.write("src/a.rs", &two_fns(1, 1));
+  r.commit_at("one", 1_700_000_000);
+  r.git(&["checkout", "-q", "-b", "side"]);
+  r.write("src/a.rs", &two_fns(3, 1));
+  // Dated after the merge that drops its change.
+  r.commit_at("side sets f", 1_700_000_500);
+  r.git(&["checkout", "-q", "main"]);
+  r.write("src/a.rs", &two_fns(2, 1));
+  let kept = r.commit_at("main sets f", 1_700_000_100);
+  let o = r.git_at(&["merge", "-q", "side"], 1_700_000_200);
+  assert!(!o.status.success(), "the merge was meant to conflict");
+  r.write("src/a.rs", &two_fns(2, 1));
+  r.commit_at("merge keeping main's f", 1_700_000_200);
+  r.git(&["checkout", "-q", "side"]);
+  r.write("src/a.rs", &two_fns(3, 5));
+  r.commit_at("side sets g", 1_700_000_600);
+  r.git(&["checkout", "-q", "main"]);
+  let o = r.git_at(&["merge", "-q", "--no-edit", "side"], 1_700_000_700);
+  assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+  let b = stdout(&r.run(&["blame", "src/a.rs"]));
+  let row = b.lines().find(|l| l.contains(" f ")).expect(&b);
+  assert!(row.contains(&kept[..7]), "{b}");
+}
+
+#[test]
+fn an_overload_added_beside_a_moved_one_is_an_addition() {
+  let r = Repo::new();
+  let methods: String = (0..10)
+    .map(|i| format!("  int stay{i}(int x) {{\n    int y = x * {i};\n    return y - {i};\n  }}\n"))
+    .collect();
+  let other = format!("class Other {{\n{methods}}}\n");
+  let int_f = "  int f(int x) {\n    int y = x * 2;\n    return y + 1;\n  }\n";
+  let string_f = "  int f(String s) {\n    return s.length() * 3;\n  }\n";
+  let keep = "  int keep() {\n    return 1;\n  }\n";
+  r.write("A.java", &format!("{other}\nclass Old {{\n{int_f}}}\n"));
+  r.write("B.java", &format!("class C {{\n{keep}}}\n"));
+  r.commit("one");
+  // f(int) moves from Old into C, and f(String) is new beside it.
+  r.write("A.java", &format!("{other}\nclass Old {{\n}}\n"));
+  r.write(
+    "B.java",
+    &format!("class C {{\n{keep}{int_f}{string_f}}}\n"),
+  );
+  let two = r.commit("move f(int) into C, add f(String)");
+  r.write("B.java", &format!("class C {{\n{keep}{string_f}}}\n"));
+  r.commit("drop f(int)");
+  let s = stdout(&r.run(&["log", "C.f", "B.java"]));
+  let rows: Vec<&str> = s.lines().filter(|l| !l.starts_with('#')).collect();
+  assert!(!rows.iter().any(|l| l.contains("moved")), "{s}");
+  let last = rows.last().expect(&s);
+  assert!(last.starts_with(&two[..7]) && last.contains("added"), "{s}");
+}
+
+#[test]
+fn blame_behind_a_listed_move_reads_no_further_than_its_credit() {
+  let r = Repo::new();
+  let mover = |n: u32| format!("pub fn mover(a: u32) -> u32 {{\n  let c = a * {n};\n  c + a\n}}\n");
+  let filler: String = (0..6)
+    .map(|i| format!("pub fn f{i}() -> u32 {{\n  {i}\n}}\n\n"))
+    .collect();
+  r.write("src/a.rs", &format!("pub fn stays() {{}}\n\n{}", mover(2)));
+  r.write("src/b.rs", &filler);
+  let first = r.commit("add");
+  r.write("src/a.rs", &format!("pub fn stays() {{}}\n\n{}", mover(3)));
+  r.commit("edit mover");
+  r.write("src/a.rs", &format!("pub fn stays() {{}}\n\n{}", mover(4)));
+  let credited = r.commit("edit mover again");
+  r.write("src/a.rs", "pub fn stays() {}\n");
+  r.write("src/b.rs", &format!("{filler}{}", mover(4)));
+  let moved = r.commit("move mover into b");
+  r.write(".git-blame-ignore-revs", &format!("{moved}\n"));
+  // The first version is gone from the object store; nothing past the
+  // credit needs it.
+  let oid = r.git(&["rev-parse", &format!("{first}:src/a.rs")]);
+  let loose = r
+    .path()
+    .join(".git/objects")
+    .join(&oid[..2])
+    .join(&oid[2..]);
+  std::fs::remove_file(loose).unwrap();
+  let o = r.run(&["blame", "src/b.rs"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  let row = s.lines().find(|l| l.contains(" mover ")).expect(&s);
+  assert!(row.contains(&credited[..7]), "{s}");
+}
