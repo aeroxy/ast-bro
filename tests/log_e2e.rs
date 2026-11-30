@@ -226,3 +226,107 @@ fn log_follows_a_move_into_a_file_git_does_not_see_as_renamed() {
     "{s}"
   );
 }
+
+#[test]
+fn a_merge_that_resolves_a_conflict_is_part_of_the_history() {
+  let r = Repo::new();
+  let f =
+    |n: u32| format!("pub fn pick(a: u32) -> u32 {{\n  let base = a * 2;\n  base + {n}\n}}\n");
+  r.write("src/a.rs", &f(1));
+  r.commit("one");
+  r.git(&["checkout", "-q", "-b", "side"]);
+  r.write("src/a.rs", &f(2));
+  r.commit("side edit");
+  r.git(&["checkout", "-q", "main"]);
+  r.write("src/a.rs", &f(3));
+  r.commit("main edit");
+  // The merge conflicts; its resolution is a third body.
+  let _ = std::process::Command::new("git")
+    .current_dir(r.path())
+    .args(["merge", "-q", "side"])
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .output();
+  r.write("src/a.rs", &f(4));
+  let merge = r.commit("merge side, keeping neither");
+  let s = stdout(&r.run(&["log", "pick"]));
+  let first = s.lines().nth(1).unwrap_or_default();
+  assert!(
+    first.starts_with(&merge[..7]) && first.contains("  body  "),
+    "{s}"
+  );
+  let b = stdout(&r.run(&["blame", "src/a.rs"]));
+  assert!(
+    b.contains(&merge[..7]),
+    "the resolution gets the blame:\n{b}"
+  );
+}
+
+#[test]
+fn overloads_are_followed_apart() {
+  let r = Repo::new();
+  r.write(
+    "A.java",
+    "class A {\n  int f(int a) {\n    return a + 1;\n  }\n  int f(String s) {\n    return s.length();\n  }\n}\n",
+  );
+  let one = r.commit("one");
+  r.write(
+    "A.java",
+    "class A {\n  int f(int a) {\n    return a + 1;\n  }\n  int f(String s) {\n    return s.length() + 1;\n  }\n}\n",
+  );
+  let two = r.commit("two");
+  let b = stdout(&r.run(&["blame", "A.java"]));
+  let rows: Vec<&str> = b.lines().filter(|l| l.contains(" A.f ")).collect();
+  assert_eq!(rows.len(), 2, "{b}");
+  assert!(rows[0].contains(&one[..7]), "f(int) was never edited:\n{b}");
+  assert!(rows[1].contains(&two[..7]), "f(String) was:\n{b}");
+}
+
+#[test]
+fn a_zero_limit_lists_nothing() {
+  let (r, _) = story();
+  let s = stdout(&r.run(&["log", "sum_from", "--limit", "0"]));
+  assert_eq!(s.lines().count(), 1, "{s}");
+  assert!(s.contains("0 commit(s) (stopped at --limit"), "{s}");
+}
+
+#[test]
+fn a_method_keeps_its_history_when_its_class_moves() {
+  let r = Repo::new();
+  let method = "  pub fn speak(&self) -> u32 {\n    let n = 3;\n    n * 2 + 1\n  }\n";
+  r.write(
+    "src/a.rs",
+    &format!("pub struct Dog;\n\nimpl Dog {{\n{method}}}\n\npub struct Cat;\n"),
+  );
+  let added = r.commit("one");
+  // To another parent in the same file.
+  r.write(
+    "src/a.rs",
+    &format!("pub struct Dog;\n\npub struct Cat;\n\nimpl Cat {{\n{method}}}\n"),
+  );
+  let within = r.commit("cats speak now");
+  // Then, with its class, to another file that git does not see as a rename.
+  let filler: String = (0..30)
+    .map(|i| format!("pub fn f{i}() -> u32 {{\n  {i}\n}}\n\n"))
+    .collect();
+  r.write("src/a.rs", "pub struct Dog;\n");
+  r.write(
+    "src/b.rs",
+    &format!("{filler}pub struct Cat;\n\nimpl Cat {{\n{method}}}\n"),
+  );
+  let across = r.commit("cats live in b");
+  let s = stdout(&r.run(&["log", "Cat.speak"]));
+  let rows: Vec<&str> = s.lines().skip(1).collect();
+  assert_eq!(rows.len(), 3, "{s}");
+  assert!(
+    rows[0].starts_with(&across[..7]) && rows[0].contains("moved"),
+    "{s}"
+  );
+  assert!(
+    rows[1].starts_with(&within[..7]) && rows[1].contains("moved (was Dog.speak)"),
+    "{s}"
+  );
+  assert!(
+    rows[2].starts_with(&added[..7]) && rows[2].contains("added"),
+    "{s}"
+  );
+}
