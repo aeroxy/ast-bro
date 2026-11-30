@@ -241,13 +241,20 @@ fn a_merge_that_resolves_a_conflict_is_part_of_the_history() {
   r.write("src/a.rs", &f(3));
   r.commit("main edit");
   // The merge conflicts; its resolution is a third body.
-  let _ = std::process::Command::new("git")
-    .current_dir(r.path())
-    .args(["merge", "-q", "side"])
-    .env("GIT_CONFIG_NOSYSTEM", "1")
-    .output();
+  let o = r.git_unchecked(&["merge", "-q", "side"]);
+  assert!(!o.status.success(), "the merge was meant to conflict");
+  assert!(
+    !r.git(&["ls-files", "-u"]).is_empty(),
+    "no conflict recorded"
+  );
   r.write("src/a.rs", &f(4));
   let merge = r.commit("merge side, keeping neither");
+  let parents = r.git(&["rev-list", "--parents", "-n", "1", "HEAD"]);
+  assert_eq!(
+    parents.split_whitespace().count(),
+    3,
+    "not a merge: {parents}"
+  );
   let s = stdout(&r.run(&["log", "pick"]));
   let first = s.lines().nth(1).unwrap_or_default();
   assert!(

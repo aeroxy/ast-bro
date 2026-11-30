@@ -55,7 +55,8 @@ impl Repo {
       dir: tempfile::tempdir().unwrap(),
       tmp: tempfile::tempdir().unwrap(),
     };
-    r.git(&["init", "-q", "-b", "main"]);
+    // `--template=`: none of the developer's template hooks in the fixture.
+    r.git(&["init", "-q", "-b", "main", "--template="]);
     let head = std::fs::read_to_string(r.path().join(".git/HEAD")).unwrap();
     assert_eq!(
       head.trim(),
@@ -72,7 +73,19 @@ impl Repo {
   }
 
   pub fn git(&self, args: &[&str]) -> String {
-    let out = isolated(&mut Command::new("git"))
+    let out = self.git_unchecked(args);
+    assert!(
+      out.status.success(),
+      "git {args:?}: {}",
+      String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+  }
+
+  /// `git` in the fixture as [`Repo::git`] runs it, without requiring it to
+  /// succeed: a merge that conflicts exits non-zero by design.
+  pub fn git_unchecked(&self, args: &[&str]) -> Output {
+    isolated(&mut Command::new("git"))
       .current_dir(self.path())
       .args(args)
       .env("GIT_AUTHOR_NAME", "Ada")
@@ -82,13 +95,7 @@ impl Repo {
       .env("GIT_AUTHOR_DATE", "1700000000 +0000")
       .env("GIT_COMMITTER_DATE", "1700000000 +0000")
       .output()
-      .unwrap();
-    assert!(
-      out.status.success(),
-      "git {args:?}: {}",
-      String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+      .unwrap()
   }
 
   pub fn write(&self, rel: &str, text: &str) {
