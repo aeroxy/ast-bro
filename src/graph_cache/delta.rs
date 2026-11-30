@@ -281,8 +281,12 @@ pub fn apply_delta_to_calls(
             // binding's module is external can change with this update
             // (`vendor.py` added or removed), and so can the candidates a
             // cold build sees. Step 9 resolves it again by the cold rules.
+            // An Exact edge is pass A's match in the caller's own file
+            // (`class Client(Client)`), which no import changes, and
+            // step 9 does not repeat pass A, so it stays.
             || (e.receiver_import.is_some()
-              && e.receiver_scope == crate::core::ReceiverScope::None)
+              && e.receiver_scope == crate::core::ReceiverScope::None
+              && e.confidence != crate::calls::graph::Confidence::Exact)
             // A call on an object whose target the object-receiver rule
             // now drops: the import that kept the free function no longer
             // resolves (`pkg.sub.helper()` after `pkg/sub.py` is deleted,
