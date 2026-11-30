@@ -44,8 +44,11 @@ impl Rejected {
   }
 }
 
+/// Range syntax (`A..B`, `A...B`, `R^!`). A `.` or `..` path component is a
+/// path (`../Cargo.toml`, `./x..y`): no ref can hold one.
 fn looks_like_range(s: &str) -> bool {
-  s.contains("..") || s.ends_with("^!")
+  let explicit_path = s.split(['/', '\\']).any(|c| c == "." || c == "..");
+  !explicit_path && (s.contains("..") || s.ends_with("^!"))
 }
 
 /// Split `diff`'s positionals into a range and paths: `[RANGE] [PATH…]`,

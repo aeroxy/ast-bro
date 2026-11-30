@@ -799,13 +799,24 @@ fn body_range(v: &Version, d: &Declaration) -> Option<(usize, usize)> {
   loop {
     let r = node.range();
     if r.start == d.start_byte && r.end == d.end_byte {
-      let body = node.field("body")?;
+      break;
+    }
+    let next = node
+      .children()
+      .find(|c| c.range().start <= d.start_byte && c.range().end >= d.end_byte)?;
+    node = next;
+  }
+  // The outermost node with the declaration's span can be a wrapper — a
+  // decorated definition, an export, a file holding nothing else — and the
+  // body is on the definition inside it, which ends where it ends.
+  loop {
+    if let Some(body) = node.field("body") {
       let br = body.range();
       return Some((br.start, br.end));
     }
     let next = node
       .children()
-      .find(|c| c.range().start <= d.start_byte && c.range().end >= d.end_byte)?;
+      .find(|c| c.is_named() && c.range().end == d.end_byte)?;
     node = next;
   }
 }
@@ -1055,6 +1066,31 @@ mod tests {
         "f"
       ),
       ["docs"]
+    );
+  }
+
+  #[test]
+  fn the_body_is_found_inside_a_node_that_wraps_the_declaration() {
+    // A file holding one declaration and no trailing newline: the root has
+    // the declaration's span.
+    assert_eq!(
+      parts_of(
+        "x.rs",
+        "fn f(a: u32) -> u32 {\n  g(a)\n}",
+        "fn f(a: u32, b: u32) -> u32 {\n  h(a, b)\n}",
+        "f"
+      ),
+      ["sig", "body"]
+    );
+    // A decorated definition, read from the decorator on.
+    assert_eq!(
+      parts_of(
+        "x.py",
+        "@d\ndef f(a):\n    return g(a)\n",
+        "@d\ndef f(a, b):\n    return h(a, b)\n",
+        "f"
+      ),
+      ["sig", "body"]
     );
   }
 

@@ -64,8 +64,8 @@ The body is compared as a syntax-tree token stream: leaf tokens in order, each n
 
 - **Only nodes inside the span get a marker, and never the tree's root.** The root starts where a file's first declaration starts, and a marker for it made the same function read differently at the top of a file and further down.
 - **A `,` or `;` is dropped only where it says nothing the rest of the tree does not:** right after a member cut out of the text (the comma between two fields moves whenever a field comes or goes) and before a closing bracket (a trailing comma is formatting). Any other one stays, which is all a JavaScript array hole (`[1, , 3]`) is made of.
-- **A type never gets `format`.** Its own text is mostly the space between its members, which moves whenever one comes or goes; the member's row says so.
-- **Where a declaration has a `body` field in the tree**, `body` compares that field alone, so a signature edit is `sig` and not `sig,body`.
+- **A declaration with members never gets `format`.** A type's or a section's own text is mostly the space between its members, which moves whenever one comes or goes; the member's row says so. An empty type (`struct Empty {}`) has nothing between members to move, so a whitespace edit to it is `format` like any other.
+- **Where a declaration has a `body` field in the tree**, `body` compares that field alone, so a signature edit is `sig` and not `sig,body`. The field is looked for through a node that wraps the declaration and ends where it ends: a decorated Python definition, an export, a file that holds nothing else.
 
 A text change no part names (a keyword the signature does not carry) is still reported, as `body` or `value`, never as nothing.
 

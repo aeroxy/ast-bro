@@ -268,6 +268,19 @@ fn paths_read_from_a_subdirectory_are_spelled_from_there() {
   let s = stdout(&o);
   assert!(s.contains("\nlib.rs  +"), "{s}");
   assert!(s.contains("\n../Cargo.toml  +1 -1"), "{s}");
+
+  // `..` as a path component is a path, not range syntax.
+  r.write(
+    "Cargo.toml",
+    "[package]\nname = \"x\"\nversion = \"1.2.0\"\n",
+  );
+  let o = r.run_in(&r.path().join("src"), &["diff", "../Cargo.toml"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  assert!(
+    stdout(&o).contains("\n../Cargo.toml  +1 -1"),
+    "{}",
+    stdout(&o)
+  );
 }
 
 #[test]
