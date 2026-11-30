@@ -297,10 +297,20 @@ fn listing(
     let mut args: Vec<&str> = vec!["ls-files", "-z", "--others", "--exclude-standard", "--"];
     args.extend(paths.iter().map(String::as_str));
     let out = repo.run(&args)?;
+    // A file HEAD has and the index dropped (`git rm --cached`) is listed
+    // by both: git's own `diff HEAD` calls it deleted, and so does this.
+    let listed: std::collections::HashSet<String> = files
+      .iter()
+      .flat_map(|f| [f.old_path.clone(), f.new_path.clone()])
+      .flatten()
+      .collect();
     for p in out.split(|b| *b == 0).filter(|p| !p.is_empty()) {
       let Ok(path) = String::from_utf8(p.to_vec()) else {
         continue;
       };
+      if listed.contains(&path) {
+        continue;
+      }
       let full = repo.root.join(&path);
       let link = std::fs::symlink_metadata(&full)
         .map(|m| m.file_type().is_symlink())
@@ -598,5 +608,18 @@ mod tests {
     assert_eq!(files[0].hunks[0].head, Some((2, 2)));
     assert_eq!(files[0].insertions, Some(1));
     assert_eq!(files[2].hunks[0].head, Some((1, 1)));
+  }
+
+  #[test]
+  fn a_file_the_index_dropped_is_listed_once() {
+    let r = TestRepo::new();
+    r.write("a.rs", "fn a() {}\n");
+    r.commit("one");
+    r.git(&["rm", "-q", "--cached", "a.rs"]);
+    let repo = Repo::discover(r.path()).unwrap();
+    let rg = resolve(&repo, None, false).unwrap();
+    let files = changed_files(&repo, &rg, &[]).unwrap();
+    let got: Vec<(&str, FileStatus)> = files.iter().map(|f| (f.path(), f.status)).collect();
+    assert_eq!(got, [("a.rs", FileStatus::Deleted)]);
   }
 }

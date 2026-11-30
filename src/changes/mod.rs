@@ -316,7 +316,16 @@ fn read_worktree(repo: &Repo, path: &str) -> Result<Option<Vec<u8>>, String> {
     Ok(_) => std::fs::read(&full)
       .map(Some)
       .map_err(|e| format!("{}: {e}", full.display())),
-    Err(_) => Ok(None),
+    // Gone, or a directory on its way became a file: absent either way.
+    Err(e)
+      if matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+      ) =>
+    {
+      Ok(None)
+    }
+    Err(e) => Err(format!("{}: {e}", full.display())),
   }
 }
 
