@@ -330,3 +330,41 @@ fn a_method_keeps_its_history_when_its_class_moves() {
     "{s}"
   );
 }
+
+#[test]
+fn a_section_under_a_heading_with_a_dot_has_a_history() {
+  // `Release 1.2.Notes` does not split back into its two segments.
+  let r = Repo::new();
+  r.write("CHANGELOG.md", "# Release 1.2\n\n## Notes\n\nFirst cut.\n");
+  let added = r.commit("add notes");
+  r.write(
+    "CHANGELOG.md",
+    "# Release 1.2\n\n## Notes\n\nFirst cut, with fixes.\n",
+  );
+  let edited = r.commit("edit notes");
+  let o = r.run(&["log", "Notes", "CHANGELOG.md"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  let rows: Vec<&str> = s.lines().filter(|l| !l.starts_with('#')).collect();
+  assert_eq!(rows.len(), 2, "{s}");
+  assert!(rows[0].starts_with(&edited[..7]), "{s}");
+  assert!(
+    rows[1].starts_with(&added[..7]) && rows[1].contains("added"),
+    "{s}"
+  );
+}
+
+#[test]
+fn blame_credits_a_file_git_followed_through_a_rename_to_the_rename() {
+  let r = Repo::new();
+  r.write(
+    "src/a.rs",
+    "pub fn kept(a: u32) -> u32 {\n  let b = a * 2;\n  b + 1\n}\n",
+  );
+  r.commit("add");
+  r.git(&["mv", "src/a.rs", "src/b.rs"]);
+  let moved = r.commit("rename the file");
+  let s = stdout(&r.run(&["blame", "src/b.rs"]));
+  let kept = s.lines().find(|l| l.contains(" kept ")).expect(&s);
+  assert!(kept.contains(&moved[..7]) && kept.contains("moved"), "{s}");
+}
