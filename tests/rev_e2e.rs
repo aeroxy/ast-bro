@@ -246,3 +246,18 @@ fn a_glob_that_leaves_the_repository_is_missing_not_widened() {
   assert!(stderr(&o).contains("path not found at"), "{}", stderr(&o));
   r.assert_no_mirror_left();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_directory_holding_only_a_symlink_is_still_a_directory() {
+  let r = Repo::new();
+  r.write("a.rs", "pub fn a() {}\n");
+  std::fs::create_dir_all(r.path().join("links")).unwrap();
+  std::os::unix::fs::symlink("../a.rs", r.path().join("links/a.rs")).unwrap();
+  r.commit("one");
+  let o = r.run(&["map", "--rev", "HEAD", "links"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  assert!(!stderr(&o).contains("not found"), "{}", stderr(&o));
+  assert!(stdout(&o).contains("0 parseable file(s)"), "{}", stdout(&o));
+  r.assert_no_mirror_left();
+}

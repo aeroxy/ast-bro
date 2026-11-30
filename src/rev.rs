@@ -209,6 +209,12 @@ impl RevTree {
         At::File | At::Dir => {
           let rel = self.repo.repo_rel(p).unwrap_or_default();
           let mirrored = join_rel(&dir, &rel);
+          if *kind == At::Dir {
+            // A directory holding only symlinks or submodules gets no file
+            // written under it, and is still a directory at the revision.
+            std::fs::create_dir_all(&mirrored)
+              .map_err(|e| format!("cannot write the revision's files: {e}"))?;
+          }
           specs.push(rel);
           self.prefixes.push((p.clone(), mirrored.clone()));
           out.push(mirrored);
