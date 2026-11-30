@@ -290,14 +290,26 @@ pub fn is_test_file(path: &Path, repo_root: &Path) -> bool {
 /// This is used as a fallback for extensionless files (e.g. scripts
 /// like `./bin/deploy` with `#!/usr/bin/env python3`).
 pub fn detect_language(path: &Path) -> Option<ast_grep_language::SupportLang> {
-  use ast_grep_language::SupportLang;
   use std::io::Read;
 
   // Read first 256 bytes to check for shebang
   let mut file = fs::File::open(path).ok()?;
-  let mut buffer = [0u8; 256];
+  let mut buffer = [0u8; SHEBANG_WINDOW];
   let bytes_read = file.read(&mut buffer).ok()?;
+  detect_language_from_head(&buffer[..bytes_read])
+}
 
+/// How far into a file [`detect_language`] looks for a shebang line.
+const SHEBANG_WINDOW: usize = 256;
+
+/// [`detect_language`] for a file's first bytes, as many as fit the scan
+/// window. Shared with the parsing of a file as it was at a revision, so a
+/// blob and a file on disk get the same answer.
+pub fn detect_language_from_head(head: &[u8]) -> Option<ast_grep_language::SupportLang> {
+  use ast_grep_language::SupportLang;
+
+  let bytes_read = head.len().min(SHEBANG_WINDOW);
+  let buffer = &head[..bytes_read];
   if bytes_read < 2 {
     return None;
   }
@@ -308,15 +320,15 @@ pub fn detect_language(path: &Path) -> Option<ast_grep_language::SupportLang> {
   }
 
   // Find the first newline within the read bytes
-  let newline_pos = buffer[..bytes_read]
+  let newline_pos = buffer
     .iter()
     .position(|&b| b == b'\n')
     .unwrap_or(bytes_read);
 
   // If the shebang line runs past the scan window, it's too long to be valid.
-  // When the file fit entirely inside the window (`bytes_read < buffer.len()`),
+  // When the file fit entirely inside the window (`bytes_read < SHEBANG_WINDOW`),
   // EOF terminates the line just as well as a newline.
-  if newline_pos == bytes_read && bytes_read == buffer.len() {
+  if newline_pos == bytes_read && bytes_read == SHEBANG_WINDOW {
     return None;
   }
 

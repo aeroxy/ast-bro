@@ -10,6 +10,7 @@ mod core;
 mod defaults;
 mod deps;
 mod file_filter;
+mod git;
 mod graph_cache;
 mod hook;
 mod impact;
@@ -20,6 +21,7 @@ mod path_glob;
 mod path_repair;
 mod project_root;
 mod prompt;
+mod rev;
 mod run;
 mod search;
 mod show;
@@ -84,6 +86,12 @@ enum Commands {
     /// the true total.
     #[arg(long, default_value_t = crate::defaults::SHOW_LIMIT)]
     limit: usize,
+    /// Read the targets as they were at this commit (a branch, a tag, a
+    /// sha, `HEAD~3`) instead of from the working tree. Nothing is checked
+    /// out; the answer starts with `# at <rev> (<commit>)`, and JSON
+    /// carries a `rev` object.
+    #[arg(long)]
+    rev: Option<String>,
     /// Emit output as JSON instead of text
     #[arg(long)]
     json: bool,
@@ -699,6 +707,12 @@ struct MapArgs {
   /// Only walk files matching this glob (e.g. '*.java').
   #[arg(long)]
   glob: Option<String>,
+  /// Read the paths as they were at this commit (a branch, a tag, a sha,
+  /// `HEAD~3`) instead of from the working tree. Nothing is checked out;
+  /// the answer starts with `# at <rev> (<commit>)`, and JSON carries a
+  /// `rev` object.
+  #[arg(long)]
+  rev: Option<String>,
 
   /// Emit output as JSON instead of text. A payload the projection flags
   /// took keys out of carries a `projected` object naming which ones.
@@ -1082,25 +1096,88 @@ fn exit_with_parse_error(e: clap::Error) -> ! {
 /// contain glob metacharacters. The cost is that a glob argument is
 /// expanded twice — once here to test existence, once in the walker — which
 /// is deliberate: correctness over one saved directory read.
+/// The rejection for a call that names no path at all (#33).
+fn no_paths_error(command: &str) -> crate::cli_error::CliError {
+  use crate::cli_error::{CliError, ErrorKind};
+  CliError::new(
+    command,
+    ErrorKind::NoInput,
+    format!(
+      "`{}` received no paths (0 arguments after the subcommand)",
+      command
+    ),
+  )
+  .hint(format!(
+    "An empty argument list is not an empty codebase: nothing was inspected.\n\
+           If the list came from a shell substitution such as `ast-bro {} $(...)`, the\n\
+           substitution produced nothing. Resolve the files first, check the list is\n\
+           non-empty, then pass the paths explicitly.",
+    command
+  ))
+}
+
+/// [`require_paths`] at a revision: the same rejections and notes, judged
+/// against the tree at `rev` instead of the disk. Errors are returned, not
+/// exited on, so the mirror is gone before the process ends.
+// The error is returned once per process, right before it exits.
+#[allow(clippy::result_large_err)]
+fn require_paths_at(
+  command: &str,
+  rev: &str,
+  paths: &[PathBuf],
+) -> Result<(crate::rev::RevTree, crate::rev::Resolved), crate::cli_error::CliError> {
+  use crate::cli_error::{CliError, ErrorKind};
+  if paths.is_empty() {
+    return Err(no_paths_error(command));
+  }
+  let mut tree = crate::rev::RevTree::open(rev)
+    .map_err(|e| CliError::new(command, ErrorKind::BadArgument, e))?;
+  let resolved = tree
+    .resolve_paths(paths)
+    .map_err(|e| CliError::new(command, ErrorKind::IndexError, e))?;
+  if resolved.typed.is_empty() {
+    let mut hint = format!(
+      "missing at {}: {}\n\
+       An empty result here means the paths are wrong, not that the code has no declarations.",
+      tree.label(),
+      resolved.missing.join(", ")
+    );
+    for m in &resolved.missing {
+      if let Some(h) = tree.in_worktree_hint(Path::new(m)) {
+        hint.push('\n');
+        hint.push_str(&h);
+      }
+    }
+    return Err(
+      CliError::new(
+        command,
+        ErrorKind::PathNotFound,
+        format!(
+          "`{}` resolved 0 of {} path(s) at {}; nothing was inspected",
+          command,
+          paths.len(),
+          tree.label()
+        ),
+      )
+      .hint(hint)
+      .extra("requested", serde_json::json!(paths.len()))
+      .extra("resolved", serde_json::json!(0))
+      .extra("missing", serde_json::json!(resolved.missing)),
+    );
+  }
+  for m in &resolved.missing {
+    eprintln!("# note: path not found at {}: {}", tree.label(), m);
+    if let Some(h) = tree.in_worktree_hint(Path::new(m)) {
+      eprintln!("# hint: {}", h);
+    }
+  }
+  Ok((tree, resolved))
+}
+
 fn require_paths(command: &str, paths: &[PathBuf], json_mode: bool) -> Vec<PathBuf> {
   use crate::cli_error::{CliError, ErrorKind};
   if paths.is_empty() {
-    CliError::new(
-      command,
-      ErrorKind::NoInput,
-      format!(
-        "`{}` received no paths (0 arguments after the subcommand)",
-        command
-      ),
-    )
-    .hint(format!(
-      "An empty argument list is not an empty codebase: nothing was inspected.\n\
-             If the list came from a shell substitution such as `ast-bro {} $(...)`, the\n\
-             substitution produced nothing. Resolve the files first, check the list is\n\
-             non-empty, then pass the paths explicitly.",
-      command
-    ))
-    .exit(json_mode);
+    no_paths_error(command).exit(json_mode);
   }
   let (existing, missing) = split_existing(paths);
   if existing.is_empty() {
@@ -1201,6 +1278,39 @@ fn split_existing(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
 /// `Ok` carries the original arguments that resolved plus the missing
 /// originals — text responses prepend a note line, JSON responses inject
 /// a `missing_paths` field, so partial resolution is never silent.
+/// [`resolve_paths_for_mcp`] at a revision, judged against the tree at `rev`.
+pub(crate) fn resolve_paths_for_mcp_at(
+  command: &str,
+  rev: &str,
+  paths: &[PathBuf],
+) -> Result<(crate::rev::RevTree, crate::rev::Resolved), String> {
+  if paths.is_empty() {
+    return Err(format!(
+            "`{}` received no paths (empty argument list): an empty list is not an empty codebase — nothing was inspected",
+            command
+        ));
+  }
+  let mut tree = crate::rev::RevTree::open(rev)?;
+  let resolved = tree.resolve_paths(paths)?;
+  if resolved.typed.is_empty() {
+    let mut msg = format!(
+            "`{}` resolved 0 of {} path(s) at {}; nothing was inspected. missing: {}. An empty result here would mean the paths are wrong, not that the code has no declarations",
+            command,
+            paths.len(),
+            tree.label(),
+            resolved.missing.join(", ")
+        );
+    for m in &resolved.missing {
+      if let Some(h) = tree.in_worktree_hint(Path::new(m)) {
+        msg.push_str(". ");
+        msg.push_str(&h);
+      }
+    }
+    return Err(msg);
+  }
+  Ok((tree, resolved))
+}
+
 pub(crate) fn resolve_paths_for_mcp(
   command: &str,
   paths: &[PathBuf],
@@ -1324,6 +1434,9 @@ struct MapHintCall<'a> {
   /// saying it was missing.
   requested_paths: &'a [PathBuf],
   glob: Option<&'a str>,
+  /// The revision the call read at (`--rev`), which the suggestion keeps:
+  /// without it, following the hint would answer for the working tree.
+  rev: Option<&'a str>,
   /// The cap in force, not the one the caller typed: `None` means no cap.
   max_members: Option<usize>,
   json: bool,
@@ -1392,12 +1505,20 @@ fn map_directory_hint(
   if call.glob.is_some_and(|g| !fits_on_one_line(g)) {
     return None;
   }
+  // The revision is the same kind of string: dropping it would point the
+  // suggestion at the working tree.
+  if call.rev.is_some_and(|r| !fits_on_one_line(r)) {
+    return None;
+  }
 
   let hint_cap = crate::defaults::HINT_MAX_MEMBERS;
   let cap = call.max_members.map_or(hint_cap, |m| m.min(hint_cap));
   let mut flags = format!("--preset digest --max-members {}", cap);
   if let Some(glob) = call.glob {
     flags.push_str(&format!(" --glob={}", shell_quote(glob)));
+  }
+  if let Some(rev) = call.rev {
+    flags.push_str(&format!(" --rev={}", shell_quote(rev)));
   }
   // Display filters the caller turned off stay off: re-enabling them would
   // render something other than what was asked for, and usually more of it.
@@ -1462,7 +1583,29 @@ fn map_directory_hint(
 /// both mean what they say.
 fn run_map_digest(a: &MapArgs, digest_alias: bool) {
   let command = if digest_alias { "digest" } else { "map" };
-  let paths = require_paths(command, &a.paths, a.json);
+  // At a revision the paths are read out of the object store through a
+  // mirror (`rev.rs`), which has to outlive the parse below.
+  let mut rev_tree: Option<crate::rev::RevTree> = None;
+  let (paths, results, single_dir) = match &a.rev {
+    None => {
+      let paths = require_paths(command, &a.paths, a.json);
+      let results = walk_and_parse(&paths, a.glob.as_deref());
+      let single_dir = paths.len() == 1 && paths[0].is_dir();
+      (paths, results, single_dir)
+    }
+    Some(rev) => {
+      let (tree, resolved) = match require_paths_at(command, rev, &a.paths) {
+        Ok(found) => found,
+        Err(e) => e.exit(a.json),
+      };
+      let mut results = walk_and_parse(&resolved.mirrored, a.glob.as_deref());
+      tree.remap(&mut results);
+      results.sort_by(|x, y| x.path.cmp(&y.path));
+      let single_dir = resolved.typed.len() == 1 && resolved.kinds[0] == crate::rev::At::Dir;
+      rev_tree = Some(tree);
+      (resolved.typed, results, single_dir)
+    }
+  };
 
   let preset_digest = digest_alias || matches!(a.preset, Some(MapPreset::Digest));
   let detail = a.detail.unwrap_or(if preset_digest {
@@ -1490,7 +1633,6 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
   // what makes `digest --json` shed its doc-comment weight.
   let include_docs = matches!(detail, DetailLevel::Full) && !a.no_docs;
 
-  let results = walk_and_parse(&paths, a.glob.as_deref());
   let pretty = !a.compact;
   let map_opts = MapOptions {
     include_private,
@@ -1517,6 +1659,7 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
   let hint_call = MapHintCall {
     requested_paths: &a.paths,
     glob: a.glob.as_deref(),
+    rev: a.rev.as_deref(),
     max_members,
     json: a.json,
     compact: a.compact,
@@ -1538,7 +1681,7 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
           max_members_per_type: max_members.unwrap_or(usize::MAX),
           max_heading_depth: crate::defaults::MAX_HEADING_DEPTH,
         };
-        let root = if paths.len() == 1 && paths[0].is_dir() {
+        let root = if single_dir {
           Some(paths[0].as_path())
         } else {
           None
@@ -1550,6 +1693,9 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
           // The paths exist but contain nothing parseable — that's
           // a real (empty) answer, and stdout must say so rather
           // than stay silent (issue #33).
+          if let Some(tree) = &rev_tree {
+            print!("{}", tree.header());
+          }
           println!("# 0 parseable file(s) in the given path(s)");
           return;
         }
@@ -1562,6 +1708,11 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
       }
     }
   };
+  let rendered = match &rev_tree {
+    None => rendered,
+    Some(tree) if a.json => tree.with_json(&rendered, pretty),
+    Some(tree) => format!("{}{}", tree.header(), rendered),
+  };
   println!("{}", rendered);
   // What the caller reads is what `println!` wrote, newline included. The
   // bar is documented as the emitted payload, so measuring the string
@@ -1572,6 +1723,222 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
   if let Some(hint) = map_directory_hint(&hint_call, results.len(), emitted_len) {
     eprintln!("{}", hint);
   }
+}
+
+/// `show`, against the working tree or against a revision.
+///
+/// Errors are returned rather than exited on: at a revision the targets are
+/// read into a mirror that only a normal return removes.
+// The error is returned once per process, right before it exits.
+#[allow(clippy::result_large_err)]
+fn run_show(
+  raw: &[String],
+  limit: usize,
+  rev: Option<&str>,
+  json: bool,
+  compact: bool,
+) -> Result<(), crate::cli_error::CliError> {
+  use crate::cli_error::{CliError, ErrorKind as CliErrorKind};
+  use crate::rev::At;
+  let path = Path::new(&raw[0]);
+
+  // At a revision, each argument that names something there is mirrored and
+  // replaced by its place in the mirror, so the target/symbol split and every
+  // check below see the tree at the revision. The last argument is a symbol
+  // unless every argument is a file (`show::partition`'s own rule), so it is
+  // only mirrored in that case; symbols always keep their spelling.
+  let mut tree: Option<crate::rev::RevTree> = None;
+  let mut kinds: Vec<At> = Vec::new();
+  let args: Vec<String> = match rev {
+    None => raw.to_vec(),
+    Some(r) => {
+      let mut t = crate::rev::RevTree::open(r)
+        .map_err(|e| CliError::new("show", CliErrorKind::BadArgument, e))?;
+      let as_paths: Vec<PathBuf> = raw.iter().map(PathBuf::from).collect();
+      kinds = t.classify(&as_paths);
+      let mut mirror_kinds = kinds.clone();
+      if !kinds.iter().all(|k| *k == At::File) {
+        if let Some(last) = mirror_kinds.last_mut() {
+          *last = At::Missing;
+        }
+      }
+      let mirrored = t
+        .mirror(&as_paths, &mirror_kinds)
+        .map_err(|e| CliError::new("show", CliErrorKind::IndexError, e))?;
+      tree = Some(t);
+      mirrored
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+    }
+  };
+  let at = |suffix: &str| match &tree {
+    Some(t) => format!("{} at {}", suffix, t.label()),
+    None => suffix.to_string(),
+  };
+  let (targets, _) = crate::show::partition(&args);
+  let symbols: Vec<String> = raw[targets.len()..].to_vec();
+
+  if targets.is_empty() {
+    // The first argument is neither a parseable file, a directory,
+    // nor a glob that matched: nothing can be searched.
+    let exists = match &tree {
+      None => path.exists(),
+      Some(_) => kinds[0] != At::Missing,
+    };
+    let (kind, detail) = if exists {
+      (
+        CliErrorKind::BadArgument,
+        format!("unsupported file type for `show`: {}", path.display()),
+      )
+    } else {
+      (
+        CliErrorKind::PathNotFound,
+        format!("{}: {}", at("path not found"), path.display()),
+      )
+    };
+    let mut err = CliError::new("show", kind, detail);
+    let hint = match &tree {
+      None => crate::path_repair::hints(raw),
+      Some(t) => t.in_worktree_hint(path),
+    };
+    if let Some(h) = hint {
+      err = err.hint(h);
+    }
+    return Err(err);
+  }
+  if symbols.is_empty() {
+    // Every argument named a file. Usually an unquoted glob whose
+    // last expansion collided with the symbol slot; guessing which
+    // one was meant to be the symbol would be a coin flip.
+    return Err(
+      CliError::new(
+        "show",
+        CliErrorKind::BadArgument,
+        format!(
+          "`show` received {} file argument(s) and no symbol",
+          targets.len()
+        ),
+      )
+      .hint(
+        "Grammar is `show <target>... <symbol>`. If the shell expanded an unquoted\n\
+                     glob and swallowed the symbol, quote it: show 'src/*.cs' MyClass.\n\
+                     If the symbol genuinely shares its name with a parseable file, qualify it\n\
+                     (`Type.method`) so it cannot be read as a path.",
+      )
+      .extra("targets", serde_json::json!(targets.len())),
+    );
+  }
+  // A mistyped path in the symbol slot must be diagnosed as a path,
+  // not answered as an absent symbol. At a revision, "mistyped" means
+  // absent there.
+  let misread = match &tree {
+    None => crate::show::misread_path(&symbols),
+    Some(_) => symbols
+      .iter()
+      .enumerate()
+      .find(|(j, s)| {
+        kinds[targets.len() + j] == At::Missing
+          && crate::show::looks_like_path(Path::new(s.as_str()))
+      })
+      .map(|(_, s)| s.as_str()),
+  };
+  if let Some(bad) = misread {
+    let mut hint = "This argument reads as a path, not a symbol, so it was not searched for.\n\
+                     Fix the path, or drop it if you meant a symbol."
+      .to_string();
+    let repair = match &tree {
+      None => crate::path_repair::hints(&[bad.to_string()]),
+      Some(t) => t.in_worktree_hint(Path::new(bad)),
+    };
+    if let Some(repair) = repair {
+      hint.push('\n');
+      hint.push_str(&repair);
+    }
+    return Err(
+      CliError::new(
+        "show",
+        CliErrorKind::PathNotFound,
+        format!("{}: {}", at("path not found"), bad),
+      )
+      .hint(hint),
+    );
+  }
+
+  // Multi-target mode: anything other than one explicit file. Its
+  // answer carries a coverage header, because a caller who did not
+  // name the file cannot otherwise tell an absent symbol from a
+  // capped display.
+  let multi = targets.len() > 1 || targets.iter().any(|t| !t.is_file());
+  if targets.len() > 1 && targets.iter().all(|t| t.is_file()) {
+    eprintln!(
+      "# note: {} file argument(s) — searching '{}' across all of them. \
+       If the shell expanded an unquoted glob, quote it (e.g. 'src/*.java') to say so.",
+      targets.len(),
+      symbols.join(", ")
+    );
+  }
+
+  let mut results = crate::show::collect(&targets);
+  if let Some(t) = &tree {
+    t.remap(&mut results);
+    results.sort_by(|a, b| a.path.cmp(&b.path));
+  }
+  if results.is_empty() {
+    return Err(
+      CliError::new(
+        "show",
+        CliErrorKind::BadArgument,
+        format!(
+          "no parseable file among the {} target(s) given to `show`",
+          targets.len()
+        ),
+      )
+      .hint("An empty result here means the targets hold no file of a supported language, not that the symbol is absent."),
+    );
+  }
+
+  let outcome = crate::show::resolve(results, &symbols, limit, multi);
+  if outcome.total == 0 {
+    // No requested symbol exists anywhere in scope: the query
+    // could not run as asked. An empty payload would read as
+    // "these files have no such declarations", which is a
+    // different claim (#36).
+    return Err(
+      CliError::new(
+        "show",
+        CliErrorKind::SymbolNotFound,
+        format!(
+          "no symbol matching '{}' in {} file(s) searched{}",
+          symbols.join(", "),
+          outcome.files_scanned,
+          tree.as_ref().map(|t| format!(" at {}", t.label())).unwrap_or_default()
+        ),
+      )
+      .hint("Suffix matching is supported: try 'Type.method' or check `ast-bro map <target>` for the declared names.")
+      .extra("files_scanned", serde_json::json!(outcome.files_scanned)),
+    );
+  }
+  if !outcome.unmatched.is_empty() {
+    eprintln!(
+      "# note: no symbol matching '{}' in {} file(s) searched (other symbol(s) shown)",
+      outcome.unmatched.join(", "),
+      outcome.files_scanned
+    );
+  }
+  if json {
+    let out = crate::show::render_json(&outcome, !compact);
+    match &tree {
+      Some(t) => println!("{}", t.with_json(&out, !compact)),
+      None => println!("{}", out),
+    }
+  } else {
+    if let Some(t) = &tree {
+      print!("{}", t.header());
+    }
+    print!("{}", crate::show::render_text(&outcome));
+  }
+  Ok(())
 }
 
 /// Member cap for a `map` run: an explicit `--max-members`, else the digest
@@ -1629,137 +1996,19 @@ pub fn run() {
       symbol,
       others,
       limit,
+      rev,
       json,
       compact,
     } => {
-      use crate::cli_error::{CliError, ErrorKind as CliErrorKind};
       // Re-flatten the positionals clap split for us: the target/symbol
-      // boundary depends on what is on disk, not on argument position,
-      // so it can only be decided here.
+      // boundary depends on what is on disk (or at the revision), not on
+      // argument position, so it can only be decided here.
       let raw: Vec<String> = std::iter::once(path.to_string_lossy().into_owned())
         .chain(std::iter::once(symbol.clone()))
         .chain(others.iter().cloned())
         .collect();
-      let (targets, symbols) = crate::show::partition(&raw);
-
-      if targets.is_empty() {
-        // The first argument is neither a parseable file, a directory,
-        // nor a glob that matched: nothing can be searched.
-        let (kind, detail) = if path.exists() {
-          (
-            CliErrorKind::BadArgument,
-            format!("unsupported file type for `show`: {}", path.display()),
-          )
-        } else {
-          (
-            CliErrorKind::PathNotFound,
-            format!("path not found: {}", path.display()),
-          )
-        };
-        let mut err = CliError::new("show", kind, detail);
-        if let Some(h) = crate::path_repair::hints(&raw) {
-          err = err.hint(h);
-        }
-        err.exit(*json);
-      }
-      if symbols.is_empty() {
-        // Every argument named a file. Usually an unquoted glob whose
-        // last expansion collided with the symbol slot; guessing which
-        // one was meant to be the symbol would be a coin flip.
-        CliError::new(
-          "show",
-          CliErrorKind::BadArgument,
-          format!(
-            "`show` received {} file argument(s) and no symbol",
-            targets.len()
-          ),
-        )
-        .hint(
-          "Grammar is `show <target>... <symbol>`. If the shell expanded an unquoted\n\
-                     glob and swallowed the symbol, quote it: show 'src/*.cs' MyClass.\n\
-                     If the symbol genuinely shares its name with a parseable file, qualify it\n\
-                     (`Type.method`) so it cannot be read as a path.",
-        )
-        .extra("targets", serde_json::json!(targets.len()))
-        .exit(*json);
-      }
-      // A mistyped path in the symbol slot must be diagnosed as a path,
-      // not answered as an absent symbol.
-      if let Some(bad) = crate::show::misread_path(&symbols) {
-        let mut hint = "This argument reads as a path, not a symbol, so it was not searched for.\n\
-                     Fix the path, or drop it if you meant a symbol."
-          .to_string();
-        if let Some(repair) = crate::path_repair::hints(&[bad.to_string()]) {
-          hint.push('\n');
-          hint.push_str(&repair);
-        }
-        CliError::new(
-          "show",
-          CliErrorKind::PathNotFound,
-          format!("path not found: {}", bad),
-        )
-        .hint(hint)
-        .exit(*json);
-      }
-
-      // Multi-target mode: anything other than one explicit file. Its
-      // answer carries a coverage header, because a caller who did not
-      // name the file cannot otherwise tell an absent symbol from a
-      // capped display.
-      let multi = targets.len() > 1 || targets.iter().any(|t| !t.is_file());
-      if targets.len() > 1 && targets.iter().all(|t| t.is_file()) {
-        eprintln!(
-                    "# note: {} file argument(s) — searching '{}' across all of them. \
-                     If the shell expanded an unquoted glob, quote it (e.g. 'src/*.java') to say so.",
-                    targets.len(),
-                    symbols.join(", ")
-                );
-      }
-
-      let results = crate::show::collect(&targets);
-      if results.is_empty() {
-        CliError::new(
-                    "show",
-                    CliErrorKind::BadArgument,
-                    format!(
-                        "no parseable file among the {} target(s) given to `show`",
-                        targets.len()
-                    ),
-                )
-                .hint("An empty result here means the targets hold no file of a supported language, not that the symbol is absent.")
-                .exit(*json);
-      }
-
-      let outcome = crate::show::resolve(results, &symbols, *limit, multi);
-      if outcome.total == 0 {
-        // No requested symbol exists anywhere in scope: the query
-        // could not run as asked. An empty payload would read as
-        // "these files have no such declarations", which is a
-        // different claim (#36).
-        CliError::new(
-                    "show",
-                    CliErrorKind::SymbolNotFound,
-                    format!(
-                        "no symbol matching '{}' in {} file(s) searched",
-                        symbols.join(", "),
-                        outcome.files_scanned
-                    ),
-                )
-                .hint("Suffix matching is supported: try 'Type.method' or check `ast-bro map <target>` for the declared names.")
-                .extra("files_scanned", serde_json::json!(outcome.files_scanned))
-                .exit(*json);
-      }
-      if !outcome.unmatched.is_empty() {
-        eprintln!(
-          "# note: no symbol matching '{}' in {} file(s) searched (other symbol(s) shown)",
-          outcome.unmatched.join(", "),
-          outcome.files_scanned
-        );
-      }
-      if *json {
-        println!("{}", crate::show::render_json(&outcome, !(*compact)));
-      } else {
-        print!("{}", crate::show::render_text(&outcome));
+      if let Err(e) = run_show(&raw, *limit, rev.as_deref(), *json, *compact) {
+        e.exit(*json);
       }
     }
     Commands::Squeeze {
@@ -2760,6 +3009,7 @@ mod hint_tests {
     let call = MapHintCall {
       requested_paths: &paths,
       glob: None,
+      rev: None,
       max_members: None,
       json: false,
       compact: false,

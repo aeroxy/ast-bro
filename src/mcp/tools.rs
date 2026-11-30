@@ -30,6 +30,7 @@ pub fn list() -> Value {
                       "no_lines":   { "type": "boolean", "description": "Hide line ranges — in JSON the byte offsets too: `start_line`, `end_line`, `start_byte`, `end_byte`, `doc_start_byte`." },
                       "max_members": { "type": "integer", "minimum": 0, "description": "Cap members shown per type; the output reports what was cut (`... +N more` in text, `truncated` and `dropped_members` under `json`)." },
                       "glob":       { "type": "string",  "description": "Glob filter applied during directory walk." },
+                      "rev":        { "type": "string",  "description": "Read the paths as they were at this commit (a branch, a tag, a sha, `HEAD~3`) instead of from the working tree; nothing is checked out. Text answers start with `# at <rev> (<commit>)`, JSON carries a `rev` object." },
                       "json":       { "type": "boolean", "description": "Return JSON (schema `ast-bro.map.v1`) instead of text. A payload the projection flags took keys out of carries a `projected` object naming which ones." }
                   },
                   "required": ["paths"]
@@ -51,6 +52,7 @@ pub fn list() -> Value {
                       "include_fields":  { "type": "boolean", "description": "Include fields, properties, events, indexers, and Markdown code blocks, overriding the digest preset." },
                       "max_members":     { "type": "integer", "minimum": 0, "description": format!("Cap members per type (default {}); the output reports what was cut (`... +N more` in text, `truncated` and `dropped_members` under `json`).", crate::defaults::MAX_MEMBERS) },
                       "glob":            { "type": "string", "description": "Glob filter applied during directory walk." },
+                      "rev":             { "type": "string", "description": "Read the paths as they were at this commit (a branch, a tag, a sha, `HEAD~3`) instead of from the working tree; nothing is checked out. Text answers start with `# at <rev> (<commit>)`, JSON carries a `rev` object." },
                       "json":            { "type": "boolean", "description": "Return JSON (schema `ast-bro.map.v1`) instead of text. The digest preset drops doc comments from the payload on the caller's behalf, so it carries a `projected` object naming what is gone." }
                   },
                   "required": ["paths"]
@@ -70,6 +72,7 @@ pub fn list() -> Value {
                           "minItems": 1
                       },
                       "limit":   { "type": "integer", "minimum": 0, "description": format!("Cap on rendered bodies when the target is a directory or glob (default {}). The reported total is always exact.", crate::defaults::SHOW_LIMIT) },
+                      "rev":     { "type": "string", "description": "Read the target as it was at this commit (a branch, a tag, a sha, `HEAD~3`) instead of from the working tree; nothing is checked out. Text answers start with `# at <rev> (<commit>)`, JSON carries a `rev` object." },
                       "json":    { "type": "boolean", "description": "Return JSON (schema `ast-bro.show.v2`) instead of text." }
                   },
                   "required": ["path", "symbols"]
@@ -500,7 +503,77 @@ struct MapArgs {
   #[serde(default)]
   glob: Option<String>,
   #[serde(default)]
+  rev: Option<String>,
+  #[serde(default)]
   json: bool,
+}
+
+/// The files a `map` or `digest` call parsed, read from the working tree or,
+/// with `rev`, from the mirror of a commit (`crate::rev`), together with the
+/// paths that resolved, a note on those that did not, and whether the call
+/// named one directory (the digest renderer's root).
+struct Walked {
+  results: Vec<crate::core::ParseResult>,
+  paths: Vec<PathBuf>,
+  missing: Vec<String>,
+  note: Option<String>,
+  single_dir: bool,
+  /// Kept alive until the response is built; dropping it removes the mirror.
+  tree: Option<crate::rev::RevTree>,
+}
+
+fn walk_for(
+  command: &str,
+  paths: &[PathBuf],
+  glob: Option<&str>,
+  rev: Option<&str>,
+) -> Result<Walked, String> {
+  match rev {
+    None => {
+      let (paths, missing) = crate::resolve_paths_for_mcp(command, paths)?;
+      let results = crate::walk_and_parse(&paths, glob);
+      let single_dir = paths.len() == 1 && paths[0].is_dir();
+      Ok(Walked {
+        results,
+        note: partial_note(&missing),
+        paths,
+        missing,
+        single_dir,
+        tree: None,
+      })
+    }
+    Some(rev) => {
+      let (tree, resolved) = crate::resolve_paths_for_mcp_at(command, rev, paths)?;
+      let mut results = crate::walk_and_parse(&resolved.mirrored, glob);
+      tree.remap(&mut results);
+      results.sort_by(|a, b| a.path.cmp(&b.path));
+      let note = (!resolved.missing.is_empty()).then(|| {
+        format!(
+          "# note: path not found at {}: {}",
+          tree.label(),
+          resolved.missing.join(", ")
+        )
+      });
+      Ok(Walked {
+        results,
+        note,
+        single_dir: resolved.typed.len() == 1 && resolved.kinds[0] == crate::rev::At::Dir,
+        paths: resolved.typed,
+        missing: resolved.missing,
+        tree: Some(tree),
+      })
+    }
+  }
+}
+
+/// A response read at a revision says so: a `# at <rev>` first line on
+/// text, a `rev` object on JSON.
+fn at_rev(tree: &Option<crate::rev::RevTree>, json: bool, out: CallResult) -> CallResult {
+  match (tree, out) {
+    (Some(t), CallResult::Text(text)) if json => CallResult::Text(t.with_json(&text, true)),
+    (Some(t), CallResult::Text(text)) => CallResult::Text(format!("{}{}", t.header(), text)),
+    (_, other) => other,
+  }
 }
 
 /// `# note: path not found: …` line for text responses (None when all
@@ -550,6 +623,9 @@ struct DigestHintCall<'a> {
   /// whether this was a multi-file answer at all.
   files_inspected: usize,
   glob: Option<&'a str>,
+  /// The revision the call read at: a suggestion without it would answer
+  /// for the working tree.
+  rev: Option<&'a str>,
   /// The cap in force, not the tool's default.
   max_members: Option<usize>,
   json: bool,
@@ -606,6 +682,9 @@ fn digest_hint(call: &DigestHintCall<'_>, payload: &str) -> Option<String> {
   args.insert("max_members".into(), serde_json::json!(cap));
   if let Some(glob) = call.glob {
     args.insert("glob".into(), serde_json::json!(glob));
+  }
+  if let Some(rev) = call.rev {
+    args.insert("rev".into(), serde_json::json!(rev));
   }
   if call.no_attrs {
     args.insert("no_attrs".into(), serde_json::json!(true));
@@ -670,11 +749,11 @@ fn run_map(args: Value) -> CallResult {
   };
   // Missing inputs are a rejected call, not an empty answer (#33) —
   // MCP has no stderr, so the distinction must ride the error channel.
-  let (paths, missing) = match crate::resolve_paths_for_mcp("map", &a.paths) {
-    Ok(pair) => pair,
+  let walked = match walk_for("map", &a.paths, a.glob.as_deref(), a.rev.as_deref()) {
+    Ok(w) => w,
     Err(e) => return CallResult::Error(e),
   };
-  let path_note = partial_note(&missing);
+  let path_note = walked.note.clone();
   let detail = a.detail.as_deref().unwrap_or("full");
   if !matches!(detail, "names" | "signatures" | "full") {
     return CallResult::Error(format!(
@@ -682,7 +761,7 @@ fn run_map(args: Value) -> CallResult {
       detail
     ));
   }
-  let results = crate::walk_and_parse(&paths, a.glob.as_deref());
+  let (paths, missing, results) = (&walked.paths, &walked.missing, &walked.results);
   // Partial misses ride the text response (JSON responses stay pure).
   let note = |out: String| with_note(&path_note, out);
   let include_docs = detail == "full" && !a.no_docs;
@@ -711,19 +790,20 @@ fn run_map(args: Value) -> CallResult {
     requested_paths: &a.paths,
     files_inspected: results.len(),
     glob: a.glob.as_deref(),
+    rev: a.rev.as_deref(),
     max_members: a.max_members,
     json: a.json,
     no_attrs: a.no_attrs,
     no_lines: a.no_lines,
     already_digest,
   };
-  if a.json {
+  let out = if a.json {
     // Measured before `missing_paths` is injected: the suggested call
     // keeps every unresolved path, so metadata it cannot shrink must not
     // be what pushes the answer over the bar.
-    let mapped = core::render_json_map(&results, &opts, true);
+    let mapped = core::render_json_map(results, &opts, true);
     let hint = digest_hint(&hint_call, &mapped);
-    CallResult::Text(with_hint(with_missing_paths(mapped, &missing), &hint))
+    CallResult::Text(with_hint(with_missing_paths(mapped, missing), &hint))
   } else if detail == "names" {
     let d_opts = DigestOptions {
       include_private: !a.no_private,
@@ -733,12 +813,12 @@ fn run_map(args: Value) -> CallResult {
       max_members_per_type: a.max_members.unwrap_or(usize::MAX),
       max_heading_depth: crate::defaults::MAX_HEADING_DEPTH,
     };
-    let root = if paths.len() == 1 && paths[0].is_dir() {
+    let root = if walked.single_dir {
       Some(paths[0].as_path())
     } else {
       None
     };
-    let out = core::render_digest(&results, &d_opts, root);
+    let out = core::render_digest(results, &d_opts, root);
     let hint = hint_line(&digest_hint(&hint_call, &out));
     with_notes(&[&path_note, &hint], out)
   } else if results.is_empty() {
@@ -748,13 +828,14 @@ fn run_map(args: Value) -> CallResult {
     note("# 0 parseable file(s) in the given path(s)".to_string())
   } else {
     let mut out = String::new();
-    for res in &results {
+    for res in results {
       out.push_str(&core::render_map(res, &opts));
       out.push('\n');
     }
     let hint = hint_line(&digest_hint(&hint_call, &out));
     with_notes(&[&path_note, &hint], out)
-  }
+  };
+  at_rev(&walked.tree, a.json, out)
 }
 
 #[derive(Deserialize, Default)]
@@ -769,6 +850,8 @@ struct DigestArgs {
   #[serde(default)]
   glob: Option<String>,
   #[serde(default)]
+  rev: Option<String>,
+  #[serde(default)]
   json: bool,
 }
 
@@ -777,12 +860,12 @@ fn run_digest(args: Value) -> CallResult {
     Ok(v) => v,
     Err(e) => return CallResult::Error(format!("invalid arguments: {}", e)),
   };
-  let (paths, missing) = match crate::resolve_paths_for_mcp("digest", &a.paths) {
-    Ok(pair) => pair,
+  let walked = match walk_for("digest", &a.paths, a.glob.as_deref(), a.rev.as_deref()) {
+    Ok(w) => w,
     Err(e) => return CallResult::Error(e),
   };
-  let path_note = partial_note(&missing);
-  let results = crate::walk_and_parse(&paths, a.glob.as_deref());
+  let path_note = walked.note.clone();
+  let (paths, missing, results) = (&walked.paths, &walked.missing, &walked.results);
   // Explicit arguments override the tool's own defaults, so calling
   // `digest` is not by itself the digest answer: with private members,
   // fields, or a loosened cap it renders what `map` renders.
@@ -792,6 +875,7 @@ fn run_digest(args: Value) -> CallResult {
     requested_paths: &a.paths,
     files_inspected: results.len(),
     glob: a.glob.as_deref(),
+    rev: a.rev.as_deref(),
     max_members: Some(a.max_members),
     json: a.json,
     // The `digest` tool has no display filters to preserve.
@@ -799,7 +883,7 @@ fn run_digest(args: Value) -> CallResult {
     no_lines: false,
     already_digest,
   };
-  if a.json {
+  let out = if a.json {
     // Mirrors the CLI's digest preset: names-level detail sheds doc
     // comments from the JSON payload too (issue #37).
     let opts = MapOptions {
@@ -814,9 +898,9 @@ fn run_digest(args: Value) -> CallResult {
     // Measured before `missing_paths` is injected: the suggested call
     // keeps every unresolved path, so metadata it cannot shrink must not
     // be what pushes the answer over the bar.
-    let mapped = core::render_json_map(&results, &opts, true);
+    let mapped = core::render_json_map(results, &opts, true);
     let hint = digest_hint(&hint_call, &mapped);
-    CallResult::Text(with_hint(with_missing_paths(mapped, &missing), &hint))
+    CallResult::Text(with_hint(with_missing_paths(mapped, missing), &hint))
   } else {
     let opts = DigestOptions {
       include_private: a.include_private,
@@ -825,15 +909,16 @@ fn run_digest(args: Value) -> CallResult {
       max_heading_depth: crate::defaults::MAX_HEADING_DEPTH,
       ..DigestOptions::default()
     };
-    let root = if paths.len() == 1 && paths[0].is_dir() {
+    let root = if walked.single_dir {
       Some(paths[0].as_path())
     } else {
       None
     };
-    let out = core::render_digest(&results, &opts, root);
+    let out = core::render_digest(results, &opts, root);
     let hint = hint_line(&digest_hint(&hint_call, &out));
     with_notes(&[&path_note, &hint], out)
-  }
+  };
+  at_rev(&walked.tree, a.json, out)
 }
 
 #[derive(Deserialize)]
@@ -844,6 +929,8 @@ struct ShowArgs {
   symbols: Vec<String>,
   #[serde(default = "crate::defaults::show_limit")]
   limit: usize,
+  #[serde(default)]
+  rev: Option<String>,
   #[serde(default)]
   json: bool,
 }
@@ -856,26 +943,64 @@ fn run_show(args: Value) -> CallResult {
   if a.symbols.is_empty() {
     return CallResult::Error("`symbols` must not be empty".into());
   }
-  if !crate::show::is_target(&a.path) {
+  // At a revision the target is read into a mirror (`crate::rev`) and every
+  // check below runs on its place there; messages keep the typed spelling.
+  let mut tree: Option<crate::rev::RevTree> = None;
+  let mut at_revision = crate::rev::At::Missing;
+  let target = match &a.rev {
+    None => a.path.clone(),
+    Some(rev) => {
+      let mut t = match crate::rev::RevTree::open(rev) {
+        Ok(t) => t,
+        Err(e) => return CallResult::Error(e),
+      };
+      let typed = std::slice::from_ref(&a.path);
+      let kinds = t.classify(typed);
+      at_revision = kinds[0];
+      let mirrored = match t.mirror(typed, &kinds) {
+        Ok(mut m) => m.pop().unwrap_or_default(),
+        Err(e) => return CallResult::Error(e),
+      };
+      tree = Some(t);
+      mirrored
+    }
+  };
+  if !crate::show::is_target(&target) {
     // Two different failures, and the caller's next move differs: a file
     // that exists but has no adapter is a bad argument with nothing to
     // repair, while an absent path is a path error that a repair hint can
     // often fix outright. Same split the CLI makes, same wording.
-    if a.path.exists() {
+    let exists = match &tree {
+      None => a.path.exists(),
+      Some(_) => at_revision == crate::rev::At::File,
+    };
+    if exists {
       return CallResult::Error(format!(
         "unsupported file type for `show`: {}",
         a.path.display()
       ));
     }
-    let mut msg = format!("path not found: {}", a.path.display());
-    if let Some(hint) = crate::path_repair::hints(&[a.path.display().to_string()]) {
+    let (mut msg, hint) = match &tree {
+      None => (
+        format!("path not found: {}", a.path.display()),
+        crate::path_repair::hints(&[a.path.display().to_string()]),
+      ),
+      Some(t) => (
+        format!("path not found at {}: {}", t.label(), a.path.display()),
+        t.in_worktree_hint(&a.path),
+      ),
+    };
+    if let Some(hint) = hint {
       msg.push('\n');
       msg.push_str(&hint);
     }
     return CallResult::Error(msg);
   }
-  let targets = vec![a.path.clone()];
-  let results = crate::show::collect(&targets);
+  let targets = vec![target.clone()];
+  let mut results = crate::show::collect(&targets);
+  if let Some(t) = &tree {
+    t.remap(&mut results);
+  }
   if results.is_empty() {
     return CallResult::Error(format!(
       "no parseable file at: {} (no file of a supported language, not a missing symbol)",
@@ -885,7 +1010,7 @@ fn run_show(args: Value) -> CallResult {
 
   // Same engine as the CLI, so the two cannot drift on what a target is or
   // on how a capped answer reports its total.
-  let multi = !a.path.is_file();
+  let multi = !target.is_file();
   let outcome = crate::show::resolve(results, &a.symbols, a.limit, multi);
   if outcome.total == 0 {
     return CallResult::Error(format!(
@@ -896,7 +1021,7 @@ fn run_show(args: Value) -> CallResult {
     ));
   }
 
-  if a.json {
+  let out = if a.json {
     CallResult::Text(crate::show::render_json(&outcome, true))
   } else {
     // The client has no stderr channel, so the note that would be a
@@ -911,7 +1036,8 @@ fn run_show(args: Value) -> CallResult {
     }
     out.push_str(&crate::show::render_text(&outcome));
     CallResult::Text(out)
-  }
+  };
+  at_rev(&tree, a.json, out)
 }
 
 #[derive(Deserialize)]
@@ -1778,6 +1904,7 @@ mod hint_tests {
       let cli_call = crate::MapHintCall {
         requested_paths: &paths,
         glob: None,
+        rev: None,
         max_members: caller_cap,
         json: false,
         compact: false,
@@ -1797,6 +1924,7 @@ mod hint_tests {
         requested_paths: &paths,
         files_inspected: paths.len(),
         glob: None,
+        rev: None,
         max_members: caller_cap,
         json: false,
         no_attrs: false,
