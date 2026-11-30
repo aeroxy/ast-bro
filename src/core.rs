@@ -47,8 +47,9 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// a class is named from the top (`class ::Top`); v12 adds
 /// `CallEdge::import`, the binding a call resolved through, so an
 /// incremental update resolves the import again when its target goes;
-/// v13 adds `CallEdge::object_receiver`, so the update drops free-function
-/// candidates of a call on an object as a cold build does.
+/// v13 adds `CallEdge::object_receiver` and `CallEdge::receiver_import`,
+/// so the update drops free-function candidates of a call on an object as
+/// a cold build does.
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an

@@ -55,6 +55,8 @@ pub struct RawEdge {
   pub import: Option<ImportBinding>,
   /// See `CallEdge::object_receiver`; the resolver sets it.
   pub object_receiver: bool,
+  /// See `CallEdge::receiver_import`; the resolver sets it.
+  pub receiver_import: Option<ImportBinding>,
 }
 
 pub fn qn_from(rel_file: &str, parents: &[String]) -> Qn {
@@ -98,5 +100,6 @@ pub(crate) fn raw_to_edge(
     nesting: raw.nesting,
     import: raw.import,
     object_receiver: raw.object_receiver,
+    receiver_import: raw.receiver_import,
   }
 }

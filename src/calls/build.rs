@@ -266,5 +266,6 @@ fn call_to_raw(source: Qn, cs: &CallSite, nesting: &Nesting) -> RawEdge {
 
     import: None,
     object_receiver: false,
+    receiver_import: None,
   }
 }

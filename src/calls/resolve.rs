@@ -135,6 +135,14 @@ pub fn run_with_table(
 
     for mut raw in fp.raw_edges {
       raw.object_receiver = receiver_is_object(raw.receiver.as_deref(), imports_name);
+      // A receiver that is an object but for an import binding: the binding
+      // decides once its module is resolved (see `on_object`).
+      raw.receiver_import = match raw.receiver.as_deref() {
+        Some(recv) if !raw.object_receiver && receiver_is_object(Some(recv), |_| false) => {
+          import_lookup.get(receiver_head(recv)).cloned()
+        }
+        _ => None,
+      };
       // -------- Scope receiver -------- //
       // The receiver says where the callee lives: the scope it names,
       // in this file or another, decides the target. The name-based
@@ -449,7 +457,12 @@ pub fn run_with_table(
           .get(&raw.bare_name)
           .map_or(&[][..], Vec::as_slice),
       );
-      let cands = if raw.object_receiver {
+      let cands = if on_object(
+        raw.object_receiver,
+        raw.receiver_import.as_ref(),
+        deps,
+        &fp.file,
+      ) {
         drop_free_functions(
           lang,
           raw.receiver.as_deref(),
@@ -573,7 +586,9 @@ pub(crate) fn receiver_is_scope_shifting(recv: Option<&str>) -> bool {
 /// Whether `recv` is an object (`CallEdge::object_receiver`): not absent,
 /// not a self or scope keyword, not a path (`a::b`, `A\\B`), and its head
 /// is not a name the file imports (`imports`). `this.socket` is an object;
-/// `utils` in `utils.helper()` after `import utils` is a module.
+/// `utils` in `utils.helper()` after `import utils` is a module. An import
+/// whose module is external is an object too, but that depends on the dep
+/// graph, so `on_object` decides it when the candidates are dropped.
 pub(crate) fn receiver_is_object(recv: Option<&str>, imports: impl Fn(&str) -> bool) -> bool {
   let Some(recv) = recv else {
     return false;
@@ -885,6 +900,35 @@ pub(crate) enum Imported {
   Undeclared(String),
   /// The module is not a project file, or the language has no resolver.
   Outside,
+}
+
+/// Whether a call is on an object for the object-receiver rule: its stored
+/// flag (`CallEdge::object_receiver`), or a receiver that names an import
+/// binding whose import the dep graph lists as external
+/// (`CallEdge::receiver_import`). `client` in `from vendor import client`
+/// cannot be a project module, so `client.get()` cannot reach a project
+/// free function, whether `client` is a value or a module. The dep graph is
+/// the current one, so a cold build and an update agree when the module is
+/// added or removed later.
+pub(crate) fn on_object(
+  object_receiver: bool,
+  receiver_import: Option<&ImportBinding>,
+  deps: &DepGraph,
+  file: &Path,
+) -> bool {
+  object_receiver || receiver_import.is_some_and(|b| names_an_external_import(deps, file, b))
+}
+
+/// Whether the dep graph lists the module `binding` comes from as an
+/// external import of `file`. The dep graph records an import's module as
+/// the binding does (`vendor.client`, `vendor`), so the module tells apart
+/// the imports of one line (`import os, helpers`). A module the dep graph
+/// does not list is not external.
+fn names_an_external_import(deps: &DepGraph, file: &Path, binding: &ImportBinding) -> bool {
+  deps
+    .external
+    .get(file)
+    .is_some_and(|ext| ext.contains(&binding.module))
 }
 
 /// Resolve `from <module> import <name>` (or equivalent) by mapping `module`

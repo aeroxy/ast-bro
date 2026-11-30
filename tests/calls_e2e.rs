@@ -7090,3 +7090,174 @@ fn python_a_call_on_a_literal_is_not_a_call_to_an_imported_free_function() {
     vec![pair("[unresolved] upper", "Ambiguous")]
   );
 }
+
+/// A project whose `main.py` calls `get` on `client`, imported from
+/// `vendor`, beside an import of a project module with a free `get`.
+fn python_vendor_client_project() -> tempfile::TempDir {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("helpers.py"), "def get():\n    pass\n");
+  write(
+    &root.join("main.py"),
+    "from vendor import client\nimport helpers\n\ndef go():\n    client.get()\n    helpers.get()\n",
+  );
+  tmp
+}
+
+#[test]
+fn python_a_value_from_an_external_module_is_an_object() {
+  // `vendor` is not in the project, so `client` cannot be a project module
+  // and `client.get()` is not `helpers.get`.
+  let tmp = python_vendor_client_project();
+  let root = tmp.path();
+  assert_eq!(
+    call_targets_on_line(root, 5),
+    vec![pair("[unresolved] get", "Ambiguous")]
+  );
+  assert_eq!(
+    call_targets_on_line(root, 6),
+    vec![pair("helpers.py::get", "Inferred")]
+  );
+}
+
+#[test]
+fn python_an_external_module_is_an_object() {
+  // `import requests` binds a module the project does not have.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("helpers.py"), "def get():\n    pass\n");
+  write(
+    &root.join("main.py"),
+    "import requests\nimport helpers\n\ndef go():\n    requests.get()\n",
+  );
+  assert_eq!(
+    call_targets_on_line(root, 5),
+    vec![pair("[unresolved] get", "Ambiguous")]
+  );
+}
+
+#[test]
+fn typescript_a_binding_from_an_external_package_is_an_object() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(
+    &root.join("helpers.ts"),
+    "export function get() {}\nexport function other() {}\n",
+  );
+  write(
+    &root.join("main.ts"),
+    "import { client } from \"vendor\";\nimport * as api from \"vendor-api\";\nimport { other } from \"./helpers\";\n\nexport function go() {\n  client.get();\n  api.get();\n  other();\n}\n",
+  );
+  for line in [6, 7] {
+    assert_eq!(
+      call_targets_on_line(root, line),
+      vec![pair("[unresolved] get", "Ambiguous")],
+      "line {line}"
+    );
+  }
+}
+
+#[test]
+fn python_a_value_from_a_project_module_keeps_its_candidates() {
+  // `api` is a project module, so what `client` is stays open: the rule
+  // does not apply and pass C decides as before.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("helpers.py"), "def get():\n    pass\n");
+  write(&root.join("api.py"), "client = None\n");
+  write(
+    &root.join("main.py"),
+    "from api import client\nimport helpers\n\ndef go():\n    client.get()\n",
+  );
+  assert_eq!(
+    call_targets_on_line(root, 5),
+    vec![pair("helpers.py::get", "Inferred")]
+  );
+}
+
+#[test]
+fn python_an_external_module_added_later_matches_a_cold_build() {
+  // The update that adds `vendor.py` does not extract `main.py` again.
+  let tmp = python_vendor_client_project();
+  let root = tmp.path();
+  let _ = callee_targets(root, "go", true);
+  write(&root.join("vendor.py"), "client = None\n");
+  let incremental = callee_targets(root, "go", false);
+  let cold = callee_targets(root, "go", true);
+  assert_eq!(incremental, cold);
+  assert!(
+    cold.iter().filter(|t| t.0 == "helpers.py::get").count() == 2,
+    "with vendor.py in the project both calls may reach helpers.get: {cold:?}"
+  );
+}
+
+#[test]
+fn python_a_project_module_removed_later_matches_a_cold_build() {
+  let tmp = python_vendor_client_project();
+  let root = tmp.path();
+  write(&root.join("vendor.py"), "client = None\n");
+  let _ = callee_targets(root, "go", true);
+  std::fs::remove_file(root.join("vendor.py")).unwrap();
+  let incremental = callee_targets(root, "go", false);
+  let cold = callee_targets(root, "go", true);
+  assert_eq!(incremental, cold);
+  assert!(
+    cold.iter().filter(|t| t.0 == "helpers.py::get").count() == 1,
+    "with vendor.py gone only helpers.get() reaches helpers.get: {cold:?}"
+  );
+}
+
+#[test]
+fn python_a_value_from_a_relative_import_keeps_its_candidates() {
+  // `.globals` is a project module, so `current_app` counts as an import
+  // the rule does not apply to: the call keeps its free-function
+  // candidate, as before the rule.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("pkg/__init__.py"), "");
+  write(&root.join("pkg/globals.py"), "current_app = None\n");
+  write(
+    &root.join("pkg/helpers.py"),
+    "from .globals import current_app\n\ndef make_response():\n    current_app.make_response()\n",
+  );
+  assert_eq!(
+    call_targets_of_on_line(root, "make_response", 4),
+    vec![pair("pkg/helpers.py::make_response", "Inferred")]
+  );
+}
+
+#[test]
+fn python_one_line_importing_an_external_and_a_project_module() {
+  // `import requests, helpers` is one line with two modules: only
+  // `requests` is external.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("helpers.py"), "def get():\n    pass\n");
+  write(
+    &root.join("main.py"),
+    "import requests, helpers\n\ndef go():\n    requests.get()\n    helpers.get()\n",
+  );
+  assert_eq!(
+    call_targets_on_line(root, 4),
+    vec![pair("[unresolved] get", "Ambiguous")]
+  );
+  assert_eq!(
+    call_targets_on_line(root, 5),
+    vec![pair("helpers.py::get", "Inferred")]
+  );
+}
+
+#[test]
+fn python_a_value_from_an_external_module_on_several_lines_is_an_object() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("helpers.py"), "def get():\n    pass\n");
+  write(
+    &root.join("main.py"),
+    "from vendor import (\n    client,\n)\nimport helpers\n\ndef go():\n    client.get()\n",
+  );
+  assert_eq!(
+    call_targets_on_line(root, 7),
+    vec![pair("[unresolved] get", "Ambiguous")]
+  );
+}
