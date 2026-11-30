@@ -6983,6 +6983,29 @@ fn go_an_alias_of_an_external_package_does_not_take_a_package_function() {
 }
 
 #[test]
+fn go_a_package_imported_under_two_aliases_keeps_both() {
+  // The dep graph keeps one edge per target file, so it records only `x`;
+  // `y` names the same package.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("go.mod"), "module example.com/m\n");
+  write(
+    &root.join("util/u.go"),
+    "package util\n\nfunc Helper() {}\n",
+  );
+  write(
+    &root.join("main.go"),
+    "package main\n\nimport (\n\tx \"example.com/m/util\"\n\ty \"example.com/m/util\"\n)\n\nfunc Start() {\n\tx.Helper()\n\ty.Helper()\n}\n",
+  );
+  for line in [9, 10] {
+    assert_eq!(
+      call_targets_of_on_line(root, "Start", line),
+      vec![pair("util/u.go::util::Helper", "Inferred")]
+    );
+  }
+}
+
+#[test]
 fn python_a_dotted_module_call_keeps_its_free_function() {
   // `import pkg.sub` binds `pkg`, so `pkg.sub.helper()` is a call through
   // a module, not on an object. `import ext.utils` names no project file. The file is not `mod.py`, whose folder
