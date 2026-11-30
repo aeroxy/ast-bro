@@ -662,6 +662,10 @@ pub fn collapse(s: &str) -> String {
 pub fn split_init(text: &str, rust: bool) -> (String, String) {
   let chars: Vec<char> = text.chars().collect();
   let mut depth = 0i32;
+  // Generics, apart from the brackets: a `<` opens them only right after
+  // a name or `::` (`Vec<`, `::<`) and not as `<<` or `<=`, and a `>`
+  // closes only what is open, so `[u8; 1 << 4]` and `a > b` count nothing.
+  let mut angle = 0i32;
   let mut quote: Option<char> = None;
   let mut i = 0;
   while i < chars.len() {
@@ -689,10 +693,17 @@ pub fn split_init(text: &str, rust: bool) -> (String, String) {
       }
       '(' | '[' | '{' => depth += 1,
       ')' | ']' | '}' => depth -= 1,
-      '<' if rust => depth += 1,
+      '<'
+        if rust
+          && i > 0
+          && (chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '_' | ':'))
+          && !matches!(chars.get(i + 1), Some('<' | '=')) =>
+      {
+        angle += 1
+      }
       // `->` closes nothing.
-      '>' if rust && i > 0 && chars[i - 1] != '-' => depth -= 1,
-      '=' if depth == 0 => {
+      '>' if rust && angle > 0 && chars[i - 1] != '-' => angle -= 1,
+      '=' if depth == 0 && angle == 0 => {
         let prev = if i > 0 { chars[i - 1] } else { ' ' };
         let next = chars.get(i + 1).copied().unwrap_or(' ');
         if !matches!(
@@ -1423,6 +1434,33 @@ mod tests {
     ] {
       assert!(!attr_marks_test(no), "{no}");
     }
+  }
+
+  #[test]
+  fn a_shift_in_a_rust_type_is_not_a_generic() {
+    let c = |len: &str, init: &str| format!("const BUF: [u8; {len}] = {init};\n");
+    assert_eq!(
+      parts_of(
+        "x.rs",
+        &c("1 << 4", "[0; 16]"),
+        &c("1 << 4", "[1; 16]"),
+        "BUF"
+      ),
+      ["value"]
+    );
+    assert_eq!(
+      parts_of(
+        "x.rs",
+        &c("1 << 4", "[0; 16]"),
+        &c("1 << 5", "[0; 16]"),
+        "BUF"
+      ),
+      ["sig"]
+    );
+    assert_eq!(
+      split_init("const N: Vec<Vec<u8>> = Vec::new()", true).1,
+      "= Vec::new()"
+    );
   }
 
   #[test]

@@ -328,7 +328,8 @@ fn listing(
       let Ok(path) = String::from_utf8(p.to_vec()) else {
         continue;
       };
-      if deleted.contains(&path) {
+      // A nested repository nobody added is listed as `dir/`: not a file.
+      if deleted.contains(&path) || path.ends_with('/') {
         continue;
       }
       let full = repo.root.join(&path);
@@ -692,6 +693,23 @@ mod tests {
     let files = changed_files(&repo, &rg, &[]).unwrap();
     let got: Vec<(&str, FileStatus)> = files.iter().map(|f| (f.path(), f.status)).collect();
     assert_eq!(got, [("a.rs", FileStatus::Deleted)]);
+  }
+
+  #[test]
+  fn an_untracked_nested_repository_is_not_a_file() {
+    let r = TestRepo::new();
+    r.write("a.rs", "fn a() {}\n");
+    r.commit("one");
+    r.git(&["init", "-q", "--template=", "sub"]);
+    r.write("sub/x.rs", "fn x() {}\n");
+    let repo = Repo::discover(r.path()).unwrap();
+    let rg = resolve(&repo, None, false).unwrap();
+    let files = changed_files(&repo, &rg, &[]).unwrap();
+    assert!(
+      files.iter().all(|f| !f.path().starts_with("sub")),
+      "{:?}",
+      files.iter().map(|f| f.path()).collect::<Vec<_>>()
+    );
   }
 
   #[test]
