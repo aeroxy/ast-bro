@@ -7265,3 +7265,28 @@ fn python_a_value_from_an_external_module_on_several_lines_is_an_object() {
     vec![pair("[unresolved] get", "Ambiguous")]
   );
 }
+
+#[test]
+fn python_an_external_module_added_later_keeps_no_method_a_cold_build_drops() {
+  // While `vendor` is external, `client.get()` can only be a method, and
+  // `Client.get` is the one the dep graph leaves. Once `vendor.py` is in
+  // the project, `client` may be a module and `helpers.get` comes back:
+  // the update must not keep the method a cold build no longer picks.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(
+    &root.join("cli.py"),
+    "class Client:\n    def get(self):\n        pass\n",
+  );
+  write(&root.join("helpers.py"), "def get():\n    pass\n");
+  write(
+    &root.join("main.py"),
+    "from vendor import client\nimport cli\nimport helpers\n\ndef go():\n    client.get()\n",
+  );
+  let before = callee_targets(root, "go", true);
+  assert_eq!(before, vec![pair("cli.py::Client::get", "Inferred")]);
+  write(&root.join("vendor.py"), "client = None\n");
+  let incremental = callee_targets(root, "go", false);
+  let cold = callee_targets(root, "go", true);
+  assert_eq!(incremental, cold);
+}
