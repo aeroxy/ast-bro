@@ -177,6 +177,15 @@ fn _node_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarati
     // as users navigating an outline care.
     return Some(_struct_to_decl(node, src));
   }
+  if kind == "const_item" || kind == "static_item" {
+    // Module-level constants and statics, as fields: they stay out of
+    // `digest` (`--no-fields`) the way the Go and TypeScript adapters'
+    // constants do (#143).
+    return _const_or_static_to_field(node, src, Vis::Owned);
+  }
+  if kind == "type_item" {
+    return _type_item_to_decl(node, src);
+  }
 
   None
 }
@@ -409,21 +418,22 @@ fn _impl_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
 
   let mut children = Vec::new();
   if let Some(body) = node.field("body") {
+    // Trait-impl items carry no modifier of their own and inherit the
+    // trait's reach; inherent-impl items without `pub` are module-private.
+    let vis = if trait_node.is_some() {
+      Vis::Inherited
+    } else {
+      Vis::Owned
+    };
     for item in body.children() {
-      if item.kind() == "function_item" {
-        // Trait-impl methods carry no modifier of their own and
-        // inherit the trait's reach; inherent-impl methods without
-        // `pub` are module-private.
-        children.push(_function_to_decl(
-          &item,
-          src,
-          true,
-          if trait_node.is_some() {
-            Vis::Inherited
-          } else {
-            Vis::Owned
-          },
-        ));
+      match item.kind().as_ref() {
+        "function_item" => children.push(_function_to_decl(&item, src, true, vis)),
+        "const_item" => {
+          if let Some(d) = _const_or_static_to_field(&item, src, vis) {
+            children.push(d);
+          }
+        }
+        _ => {}
       }
     }
   }
@@ -964,6 +974,11 @@ fn _const_or_static_to_field<'a, D: Doc>(
   vis: Vis,
 ) -> Option<Declaration> {
   let name = field_text(node, "name")?;
+  // `const _: () = assert!(…);` is a compile-time check, not something a
+  // caller can name.
+  if name == "_" {
+    return None;
+  }
   let mut attrs = Vec::new();
   let mut docs = Vec::new();
   _extract_attrs_and_docs(node, src, &mut attrs, &mut docs);
@@ -998,6 +1013,15 @@ fn _const_or_static_to_field<'a, D: Doc>(
     children: Vec::new(),
     calls: Vec::new(),
   })
+}
+
+/// A module-level `type` alias, as a delegate: the kind the Go, Kotlin and
+/// Scala adapters give theirs, and one `digest` keeps, since an alias such
+/// as `pub type Result<T> = …` is part of a module's API (#143).
+fn _type_item_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
+  let mut d = _const_or_static_to_field(node, src, Vis::Owned)?;
+  d.kind = DeclarationKind::Delegate;
+  Some(d)
 }
 
 fn _field_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {

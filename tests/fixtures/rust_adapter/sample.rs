@@ -46,3 +46,15 @@ pub trait Storage {
     const VERSION: u32;
     fn get(&self, k: &Self::Key) -> Option<String>;
 }
+
+// ---- (6) module-level const, static and type items, and an impl's consts (#143).
+/// Maximum retries.
+pub const MAX_RETRIES: usize = 3;
+static COUNTER: u32 = 0;
+/// An entity id.
+pub type Id = u64;
+const _: () = assert!(MAX_RETRIES > 0);
+
+impl Person {
+    pub const CAPACITY: usize = 16;
+}
