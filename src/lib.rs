@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 mod adapters;
 mod calls;
+mod changes;
 mod cli_error;
 mod context;
 mod core;
@@ -123,6 +124,37 @@ enum Commands {
   },
   /// One-page module map — alias for `map --preset digest`.
   Digest(MapArgs),
+  /// The declarations a change added, removed, modified, moved or renamed,
+  /// and what changed about each: `sig`, `vis`, `docs`, `attrs`, `bases`,
+  /// `body`, `value`, or `format` (whitespace or comments only).
+  ///
+  /// The table of contents of a change, by section (code, tests, docs,
+  /// other files), with line ranges on both sides and both signatures when
+  /// one changed. The code itself stays with `git diff` and `show --rev`.
+  Diff {
+    /// What to compare, then paths to limit it to. No range compares the
+    /// working tree (untracked files included) with HEAD; `A..B`, `A...B`
+    /// (from their merge base) and `R^!` (one commit) read as git reads
+    /// them; one ref `R` means `R...HEAD`, what the branch changed since it
+    /// left `R`. Write `RANGE -- PATHS` when a name could be either.
+    #[arg(num_args = 0..)]
+    args: Vec<String>,
+    /// Paths to limit the comparison to, after `--`.
+    #[arg(last = true)]
+    paths: Vec<PathBuf>,
+    /// Compare the index with HEAD instead of the working tree.
+    #[arg(long)]
+    staged: bool,
+    /// Cap on rows per section. The headers keep the true totals.
+    #[arg(long, default_value_t = crate::defaults::LIMIT)]
+    limit: usize,
+    /// Emit output as JSON (`ast-bro.diff.v1`) instead of text.
+    #[arg(long)]
+    json: bool,
+    /// With --json: emit compact (single-line) JSON
+    #[arg(long)]
+    compact: bool,
+  },
   /// Find subclasses / implementations
   Implements {
     /// Base class, trait, or interface whose implementors to find.
@@ -1990,6 +2022,19 @@ pub fn run() {
   match &cli.command {
     Commands::Map(args) => {
       run_map_digest(args, false);
+    }
+    Commands::Diff {
+      args,
+      paths,
+      staged,
+      limit,
+      json,
+      compact,
+    } => {
+      let code = crate::changes::cli::run(args, paths, *staged, *limit, *json, *compact);
+      if code != 0 {
+        std::process::exit(code);
+      }
     }
     Commands::Show {
       path,

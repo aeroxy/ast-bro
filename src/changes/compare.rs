@@ -1,0 +1,1084 @@
+//! Match the declarations of two versions of a file and name what changed
+//! about each one.
+//!
+//! Matching goes level by level, the way a reader scans an outline: the
+//! declarations directly in a file (or in a matched type) pair up by name
+//! and kind, overloads by signature first; what is left at a level pairs up
+//! as a rename when its text is the same apart from the name. Across files,
+//! [`super::ChangeSet`] then pairs what is still left as moves. Anything
+//! unpaired is an addition or a removal, reported once at its outermost
+//! declaration rather than once per member.
+//!
+//! What changed about a pair is read off the IR wherever the IR keeps it
+//! apart — signature, visibility, doc comment, attributes, bases — and off
+//! the syntax tree for the body: a token stream with comments dropped and
+//! the tree's shape kept, so `format` (whitespace or comments only) is a
+//! claim the tree proves rather than a whitespace heuristic that would call
+//! a re-indented Python block cosmetic.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use ast_grep_core::tree_sitter::StrDoc;
+use ast_grep_core::{AstGrep, Doc, Node};
+use ast_grep_language::{LanguageExt, SupportLang};
+
+use crate::core::{Declaration, DeclarationKind, ParseResult};
+
+/// One file as it is on one side, parsed.
+pub struct Version {
+  /// Repository-relative, `/`-separated.
+  pub path: String,
+  pub result: ParseResult,
+  tree: Option<AstGrep<StrDoc<SupportLang>>>,
+  line_starts: Vec<usize>,
+}
+
+impl Version {
+  /// Parse `bytes` as the file at `path`. `None` when no adapter reads it
+  /// (or it is not UTF-8, which no adapter reads either).
+  pub fn parse(path: &str, bytes: Vec<u8>) -> Option<Version> {
+    let text = String::from_utf8(bytes).ok()?;
+    let p = Path::new(path);
+    let tree = crate::main_helpers::tree_language(p, text.as_bytes()).map(|l| l.ast_grep(&text));
+    let mut line_starts = vec![0];
+    line_starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+    let result = crate::main_helpers::parse_source(p, text)?;
+    Some(Version {
+      path: path.to_string(),
+      result,
+      tree,
+      line_starts,
+    })
+  }
+
+  fn src(&self) -> &[u8] {
+    &self.result.source
+  }
+
+  /// 1-based line of a byte offset.
+  fn line_of(&self, byte: usize) -> usize {
+    match self.line_starts.binary_search(&byte) {
+      Ok(i) => i + 1,
+      Err(i) => i,
+    }
+  }
+
+  /// Whether line `n` (1-based) holds nothing but whitespace.
+  pub fn is_blank(&self, n: usize) -> bool {
+    let Some(&start) = self.line_starts.get(n.wrapping_sub(1)) else {
+      return true;
+    };
+    let end = self.line_starts.get(n).copied().unwrap_or(self.src().len());
+    self.src()[start..end.min(self.src().len())]
+      .iter()
+      .all(|b| b.is_ascii_whitespace())
+  }
+
+  /// Whether this side was parsed with a syntax tree (every language but
+  /// Markdown and SQL), which is what lets a change be proven cosmetic.
+  fn has_tree(&self) -> bool {
+    self.tree.is_some()
+  }
+}
+
+/// What part of a declaration changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Part {
+  Sig,
+  Vis,
+  Docs,
+  Attrs,
+  Bases,
+  Body,
+  /// The initializer of a constant, variable or field.
+  Value,
+  /// Whitespace or comments only, proven on the syntax tree.
+  Format,
+}
+
+impl Part {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Sig => "sig",
+      Self::Vis => "vis",
+      Self::Docs => "docs",
+      Self::Attrs => "attrs",
+      Self::Bases => "bases",
+      Self::Body => "body",
+      Self::Value => "value",
+      Self::Format => "format",
+    }
+  }
+}
+
+/// A declaration located in its file: the declaration and the names it is
+/// known by.
+#[derive(Clone)]
+pub struct Located<'a> {
+  pub decl: &'a Declaration,
+  /// Segments of the dotted name `show` prints and accepts (`Store.get`).
+  pub trail: Vec<String>,
+  /// Segments of the call graph's qualified name (`Store::get` in
+  /// `src/x.rs::Store::get`).
+  pub scope: Vec<String>,
+  /// Inside a test module, or marked as a test.
+  pub test: bool,
+  /// The declaration this one is a member of.
+  pub parent: Option<&'a Declaration>,
+}
+
+impl Located<'_> {
+  pub fn qualified_name(&self) -> String {
+    self.trail.join(".")
+  }
+
+  pub fn kind_label(&self) -> String {
+    kind_label(self.decl)
+  }
+}
+
+pub fn kind_label(d: &Declaration) -> String {
+  d.native_kind.clone().unwrap_or_else(|| d.kind.to_string())
+}
+
+/// Two declarations, one per side, taken to be the same one.
+pub struct Pair<'a> {
+  pub base: Located<'a>,
+  pub head: Located<'a>,
+  pub parts: Vec<Part>,
+  /// Paired by its text across a change of name.
+  pub renamed: bool,
+}
+
+/// The result of matching one file's two versions.
+#[derive(Default)]
+pub struct FileMatch<'a> {
+  /// Every pair, changed or not, outermost first.
+  pub pairs: Vec<Pair<'a>>,
+  /// Declarations only the base has, outermost only.
+  pub removed: Vec<Located<'a>>,
+  /// Declarations only the head has, outermost only.
+  pub added: Vec<Located<'a>>,
+}
+
+/// Match the declarations of two versions of one file.
+pub fn match_file<'a>(base: Option<&'a Version>, head: Option<&'a Version>) -> FileMatch<'a> {
+  let mut out = FileMatch::default();
+  let b = base.map(top_level).unwrap_or_default();
+  let h = head.map(top_level).unwrap_or_default();
+  match_level(base, head, b, h, &mut out);
+  out
+}
+
+/// The declarations directly in a file, named.
+pub fn top_level(v: &Version) -> Vec<Located<'_>> {
+  level(
+    &v.result.declarations,
+    v.result.language,
+    &[],
+    &[],
+    false,
+    None,
+  )
+}
+
+/// The members of `of`, named.
+pub fn members<'a>(v: &Version, of: &Located<'a>) -> Vec<Located<'a>> {
+  level(
+    &of.decl.children,
+    v.result.language,
+    &of.trail,
+    &of.scope,
+    of.test,
+    Some(of.decl),
+  )
+}
+
+/// The declarations directly in `decls`, named.
+fn level<'a>(
+  decls: &'a [Declaration],
+  language: &str,
+  trail: &[String],
+  scope: &[String],
+  in_test: bool,
+  parent: Option<&'a Declaration>,
+) -> Vec<Located<'a>> {
+  decls
+    .iter()
+    .map(|d| {
+      let parents: Vec<String> = scope.to_vec();
+      // The same naming `show` (`core::_search_walk`) and the call graph
+      // (`calls::build::walk`) apply, so a row's name can be handed to
+      // either.
+      let qualified = crate::core::qualified_path(language, &parents, d);
+      let next_scope = qualified.clone().unwrap_or_else(|| {
+        let mut p = parents.clone();
+        if !d.name.is_empty() {
+          p.push(d.name.clone());
+        }
+        p
+      });
+      let mut next_trail = trail.to_vec();
+      if let Some(path) = qualified {
+        next_trail = path
+          .iter()
+          .flat_map(|p| p.split('.').filter(|s| !s.is_empty()))
+          .map(str::to_string)
+          .collect();
+      } else if d.kind == DeclarationKind::Heading {
+        if !d.name.is_empty() {
+          next_trail.push(d.name.clone());
+        }
+      } else {
+        let before = next_trail.len();
+        next_trail.extend(
+          d.name
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        );
+        if next_trail.len() == before && !d.name.is_empty() {
+          next_trail.push(d.name.clone());
+        }
+      }
+      Located {
+        decl: d,
+        trail: next_trail,
+        scope: next_scope,
+        test: in_test || marks_test(d),
+        parent,
+      }
+    })
+    .collect()
+}
+
+/// A test module (`mod tests`, `#[cfg(test)]`) or a test (`#[test]`,
+/// `@Test`, `#[tokio::test]`).
+fn marks_test(d: &Declaration) -> bool {
+  let attr_says = d.attrs.iter().any(|a| {
+    let a = a.to_ascii_lowercase();
+    a.contains("cfg(test)")
+      || a
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| w == "test")
+  });
+  attr_says || (d.kind == DeclarationKind::Namespace && d.name == "tests")
+}
+
+fn match_level<'a>(
+  bv: Option<&'a Version>,
+  hv: Option<&'a Version>,
+  base: Vec<Located<'a>>,
+  head: Vec<Located<'a>>,
+  out: &mut FileMatch<'a>,
+) {
+  let mut used_base = vec![false; base.len()];
+  let mut pairs: Vec<(usize, usize, bool)> = Vec::new();
+  let mut unmatched_head: Vec<usize> = Vec::new();
+
+  // Same name and kind. Overloads share both, so every same-signature pair
+  // is made first, across the whole level, and only what is left pairs up
+  // in order: inserting an overload above the others must not shift every
+  // pairing below it.
+  let mut paired_head = vec![false; head.len()];
+  for exact in [true, false] {
+    for (hi, h) in head.iter().enumerate() {
+      if paired_head[hi] {
+        continue;
+      }
+      let pick = (0..base.len()).find(|&bi| {
+        !used_base[bi]
+          && same_identity(base[bi].decl, h.decl)
+          && (!exact || sig_key(base[bi].decl) == sig_key(h.decl))
+      });
+      if let Some(bi) = pick {
+        used_base[bi] = true;
+        paired_head[hi] = true;
+        pairs.push((bi, hi, false));
+      }
+    }
+  }
+  unmatched_head.extend((0..head.len()).filter(|&hi| !paired_head[hi]));
+
+  // What is left at this level pairs up as a rename when its text is the
+  // same apart from the name, and only when that pairing is unambiguous.
+  if let (Some(bv), Some(hv)) = (bv, hv) {
+    let left_base: Vec<usize> = (0..base.len()).filter(|&i| !used_base[i]).collect();
+    let fp_base: HashMap<String, Vec<usize>> =
+      fingerprints(bv, left_base.iter().map(|&i| (i, &base[i])));
+    let fp_head: HashMap<String, Vec<usize>> =
+      fingerprints(hv, unmatched_head.iter().map(|&i| (i, &head[i])));
+    let mut renamed_heads = Vec::new();
+    for (fp, hs) in &fp_head {
+      if let (Some(bs), [hi]) = (fp_base.get(fp), hs.as_slice()) {
+        if let [bi] = bs.as_slice() {
+          if base[*bi].decl.kind == head[*hi].decl.kind {
+            used_base[*bi] = true;
+            pairs.push((*bi, *hi, true));
+            renamed_heads.push(*hi);
+          }
+        }
+      }
+    }
+    unmatched_head.retain(|h| !renamed_heads.contains(h));
+  }
+
+  pairs.sort_by_key(|(_, hi, _)| *hi);
+  if let (Some(bv), Some(hv)) = (bv, hv) {
+    for (bi, hi, renamed) in pairs {
+      match_pair(bv, hv, base[bi].clone(), head[hi].clone(), renamed, out);
+    }
+  }
+  for (bi, b) in base.into_iter().enumerate() {
+    if !used_base[bi] {
+      out.removed.push(b);
+    }
+  }
+  for hi in unmatched_head {
+    out.added.push(head[hi].clone());
+  }
+}
+
+/// Record `b` and `h` as one declaration, and match their members.
+pub fn match_pair<'a>(
+  bv: &'a Version,
+  hv: &'a Version,
+  b: Located<'a>,
+  h: Located<'a>,
+  renamed: bool,
+  out: &mut FileMatch<'a>,
+) {
+  let parts = compare(bv, b.decl, hv, h.decl);
+  let b_members = members(bv, &b);
+  let h_members = members(hv, &h);
+  out.pairs.push(Pair {
+    base: b,
+    head: h,
+    parts,
+    renamed,
+  });
+  match_level(Some(bv), Some(hv), b_members, h_members, out);
+}
+
+fn same_identity(a: &Declaration, b: &Declaration) -> bool {
+  a.name == b.name && a.kind == b.kind
+}
+
+/// Kinds a rename or a move is looked for in: a body that is the same
+/// apart from its name is strong evidence for these, and weak for a field,
+/// whose whole text is often just a type.
+pub fn movable(d: &Declaration) -> bool {
+  use DeclarationKind::*;
+  matches!(
+    d.kind,
+    Function
+      | Method
+      | Constructor
+      | Destructor
+      | Operator
+      | Class
+      | Struct
+      | Interface
+      | Record
+      | Enum
+      | Heading
+  )
+}
+
+/// Fingerprints of the movable declarations among `items`: their whole text,
+/// comments dropped, with their own name blanked out.
+pub fn fingerprints<'a, 'b>(
+  v: &Version,
+  items: impl Iterator<Item = (usize, &'b Located<'a>)>,
+) -> HashMap<String, Vec<usize>>
+where
+  'a: 'b,
+{
+  let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+  for (i, it) in items {
+    if !movable(it.decl) {
+      continue;
+    }
+    if let Some(fp) = fingerprint(v, it.decl) {
+      map.entry(fp).or_default().push(i);
+    }
+  }
+  map
+}
+
+/// Tokens a fingerprint needs before it can pair two declarations: below
+/// this, `fn a() {}` and `fn b() {}` read the same, and a removal and an
+/// unrelated addition would pass for a rename.
+const MIN_FINGERPRINT_TOKENS: usize = 10;
+
+pub fn fingerprint(v: &Version, d: &Declaration) -> Option<String> {
+  if d.name.is_empty() {
+    return None;
+  }
+  let span = (d.start_byte, d.end_byte);
+  let text = match &v.tree {
+    Some(g) => tokens(g.root(), span, &[]),
+    None => String::from_utf8_lossy(&v.src()[span.0..span.1]).into_owned(),
+  };
+  let substance = match &v.tree {
+    Some(_) => text.matches('\u{2}').count(),
+    None => text.split_whitespace().count(),
+  };
+  if substance < MIN_FINGERPRINT_TOKENS {
+    return None;
+  }
+  let blank = match &v.tree {
+    Some(_) => text.replace(&format!("\u{2}{}\u{1}", d.name), "\u{2}\u{1}"),
+    None => text.replace(&d.name, ""),
+  };
+  Some(blank)
+}
+
+/// What changed between two versions of one declaration.
+pub fn compare(bv: &Version, b: &Declaration, hv: &Version, h: &Declaration) -> Vec<Part> {
+  let mut parts = Vec::new();
+  if b.visibility != h.visibility {
+    parts.push(Part::Vis);
+  }
+  // A rename is reported as one; the name inside the signature is not a
+  // second change.
+  let (bs, hs) = if b.name == h.name {
+    (sig_key(b), sig_key(h))
+  } else {
+    (
+      replace_word(&sig_key(b), &b.name, "\u{0}"),
+      replace_word(&sig_key(h), &h.name, "\u{0}"),
+    )
+  };
+  if bs != hs {
+    parts.push(Part::Sig);
+  }
+  if b.docs != h.docs {
+    parts.push(Part::Docs);
+  }
+  let attrs = |d: &Declaration| -> Vec<String> { d.attrs.iter().map(|a| collapse(a)).collect() };
+  if attrs(b) != attrs(h) {
+    parts.push(Part::Attrs);
+  }
+  if b.bases != h.bases {
+    parts.push(Part::Bases);
+  }
+
+  let b_own = own_ranges(bv, b);
+  let h_own = own_ranges(hv, h);
+  let raw_same = own_text(bv, &b_own) == own_text(hv, &h_own);
+  if raw_same {
+    return parts;
+  }
+  let tree = bv.has_tree() && hv.has_tree();
+  let tokens_same = tree && own_tokens(bv, &b_own) == own_tokens(hv, &h_own);
+  if tokens_same {
+    // A type's own text is mostly the space between its members, which
+    // moves whenever a member comes or goes; the member's row says so.
+    let container = !b.children.is_empty() || !h.children.is_empty();
+    if parts.is_empty() && !container {
+      parts.push(Part::Format);
+    }
+    return parts;
+  }
+  if field_like(b.kind) {
+    // The initializer, read with whitespace outside string literals
+    // squeezed: a change to visibility alone must not read as a new value.
+    let init = |v: &Version, d: &Declaration| split_init(&own_text(v, &own_ranges(v, d))).1;
+    if init(bv, b) != init(hv, h) {
+      parts.push(Part::Value);
+    }
+  } else {
+    let body_changed = match (body_range(bv, b), body_range(hv, h)) {
+      (Some(bb), Some(hb)) if tree => {
+        let bx = exclusions(bv, b);
+        let hx = exclusions(hv, h);
+        tokens_in(bv, bb, &bx) != tokens_in(hv, hb, &hx)
+      }
+      // No body to compare on its own (a type, or a side without a tree):
+      // what changed in the declaration's own text is its body unless the
+      // signature or visibility already accounts for it.
+      _ => !parts.iter().any(|p| matches!(p, Part::Sig | Part::Vis)),
+    };
+    if body_changed {
+      parts.push(Part::Body);
+    }
+  }
+  if parts.is_empty() && b.name == h.name {
+    // The text changed in a way none of the parts above names (a keyword
+    // the signature does not carry, say): still a change, never "nothing".
+    // A new name alone is the rename itself, which the row's status says.
+    parts.push(if field_like(b.kind) {
+      Part::Value
+    } else {
+      Part::Body
+    });
+  }
+  parts.sort();
+  parts.dedup();
+  parts
+}
+
+/// Kinds whose text is a name, a type and maybe an initializer.
+pub fn field_like(k: DeclarationKind) -> bool {
+  matches!(
+    k,
+    DeclarationKind::Field
+      | DeclarationKind::EnumMember
+      | DeclarationKind::Property
+      | DeclarationKind::Event
+  )
+}
+
+/// The signature as an API: whitespace collapsed, the visibility keyword
+/// left to its own part, and for a field-like declaration the initializer
+/// left to `value` — a version bump is not a new signature.
+pub fn sig_key(d: &Declaration) -> String {
+  let mut sig = collapse(&d.signature);
+  if !d.visibility.is_empty() {
+    let vis = collapse(&d.visibility);
+    if let Some(rest) = sig.strip_prefix(&format!("{vis} ")) {
+      sig = rest.to_string();
+    } else {
+      sig = sig.replacen(&format!(" {vis} "), " ", 1);
+    }
+  }
+  if field_like(d.kind) {
+    sig = split_init(&sig).0;
+  }
+  sig
+}
+
+/// The signature as printed: whitespace collapsed.
+pub fn signature(d: &Declaration) -> String {
+  collapse(&d.signature)
+}
+
+/// `s` with whole-word occurrences of `word` replaced.
+fn replace_word(s: &str, word: &str, with: &str) -> String {
+  if word.is_empty() {
+    return s.to_string();
+  }
+  let ident = |c: char| c.is_alphanumeric() || c == '_';
+  let mut out = String::new();
+  let mut rest = s;
+  while let Some(i) = rest.find(word) {
+    let before = rest[..i].chars().next_back();
+    let after = rest[i + word.len()..].chars().next();
+    out.push_str(&rest[..i]);
+    if before.is_some_and(ident) || after.is_some_and(ident) {
+      out.push_str(word);
+    } else {
+      out.push_str(with);
+    }
+    rest = &rest[i + word.len()..];
+  }
+  out.push_str(rest);
+  out
+}
+
+pub fn collapse(s: &str) -> String {
+  s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `pub const X: u32 = 3` → (`pub const X: u32`, `= 3`): split at the first
+/// `=` outside brackets and string literals that is an assignment rather
+/// than part of `==`, `=>`, `<=`, `>=` or `!=`. Both halves come back with
+/// whitespace outside string literals squeezed.
+pub fn split_init(text: &str) -> (String, String) {
+  let chars: Vec<char> = text.chars().collect();
+  let mut depth = 0i32;
+  let mut quote: Option<char> = None;
+  let mut i = 0;
+  while i < chars.len() {
+    let c = chars[i];
+    if let Some(q) = quote {
+      if c == '\\' {
+        i += 2;
+        continue;
+      }
+      if c == q {
+        quote = None;
+      }
+      i += 1;
+      continue;
+    }
+    match c {
+      '"' | '\'' | '`' => quote = Some(c),
+      '(' | '[' | '{' => depth += 1,
+      ')' | ']' | '}' => depth -= 1,
+      '=' if depth == 0 => {
+        let prev = if i > 0 { chars[i - 1] } else { ' ' };
+        let next = chars.get(i + 1).copied().unwrap_or(' ');
+        if !matches!(
+          prev,
+          '=' | '<' | '>' | '!' | ':' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
+        ) && !matches!(next, '=' | '>')
+        {
+          let head: String = chars[..i].iter().collect();
+          let tail: String = chars[i..].iter().collect();
+          return (squeeze(&head), squeeze(&tail));
+        }
+      }
+      _ => {}
+    }
+    i += 1;
+  }
+  (squeeze(text), String::new())
+}
+
+/// Collapse whitespace outside string literals; keep it inside them, where
+/// it is part of the value.
+fn squeeze(s: &str) -> String {
+  let mut out = String::new();
+  let mut quote: Option<char> = None;
+  let mut pending_space = false;
+  let mut chars = s.chars().peekable();
+  while let Some(c) = chars.next() {
+    if let Some(q) = quote {
+      out.push(c);
+      if c == '\\' {
+        if let Some(n) = chars.next() {
+          out.push(n);
+        }
+      } else if c == q {
+        quote = None;
+      }
+      continue;
+    }
+    if c.is_whitespace() {
+      pending_space = !out.is_empty();
+      continue;
+    }
+    if pending_space {
+      out.push(' ');
+      pending_space = false;
+    }
+    if matches!(c, '"' | '\'' | '`') {
+      quote = Some(c);
+    }
+    out.push(c);
+  }
+  out
+}
+
+/// Where a declaration's children start: their doc comments and attributes
+/// belong to them, not to the declaration around them.
+fn region_start(parent: &Declaration, child: &Declaration) -> usize {
+  if child.doc_start_byte >= parent.start_byte && child.doc_start_byte <= child.start_byte {
+    child.doc_start_byte
+  } else {
+    child.start_byte
+  }
+}
+
+/// The byte ranges a declaration's own text excludes: its children (each
+/// compared on its own) and a docstring inside it (compared as `docs`).
+fn exclusions(v: &Version, d: &Declaration) -> Vec<(usize, usize)> {
+  let mut ex: Vec<(usize, usize)> = d
+    .children
+    .iter()
+    .map(|c| (region_start(d, c), c.end_byte))
+    .collect();
+  if d.docs_inside {
+    let span = &v.src()[d.start_byte..d.end_byte.min(v.src().len())];
+    for doc in &d.docs {
+      let needle = doc.trim();
+      if needle.is_empty() {
+        continue;
+      }
+      if let Some(pos) = find_bytes(span, needle.as_bytes()) {
+        ex.push((d.start_byte + pos, d.start_byte + pos + needle.len()));
+      }
+    }
+  }
+  ex.sort();
+  ex
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+  if needle.is_empty() || needle.len() > hay.len() {
+    return None;
+  }
+  hay.windows(needle.len()).position(|w| w == needle)
+}
+
+struct Own {
+  span: (usize, usize),
+  exclude: Vec<(usize, usize)>,
+}
+
+fn own_ranges(v: &Version, d: &Declaration) -> Own {
+  let end = d.end_byte.min(v.src().len());
+  Own {
+    span: (d.start_byte.min(end), end),
+    exclude: exclusions(v, d),
+  }
+}
+
+/// The declaration's own text: its span minus the excluded ranges.
+fn own_text(v: &Version, own: &Own) -> String {
+  let src = v.src();
+  let mut out = Vec::new();
+  let mut at = own.span.0;
+  for &(s, e) in &own.exclude {
+    let (s, e) = (
+      s.clamp(own.span.0, own.span.1),
+      e.clamp(own.span.0, own.span.1),
+    );
+    if s > at {
+      out.extend_from_slice(&src[at..s]);
+    }
+    at = at.max(e);
+  }
+  if at < own.span.1 {
+    out.extend_from_slice(&src[at..own.span.1]);
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+fn own_tokens(v: &Version, own: &Own) -> String {
+  tokens_in(v, own.span, &own.exclude)
+}
+
+fn tokens_in(v: &Version, span: (usize, usize), exclude: &[(usize, usize)]) -> String {
+  match &v.tree {
+    Some(g) => tokens(g.root(), span, exclude),
+    None => String::new(),
+  }
+}
+
+/// The byte range of a declaration's `body` field, when the syntax tree
+/// node the declaration was read from has one.
+fn body_range(v: &Version, d: &Declaration) -> Option<(usize, usize)> {
+  let g = v.tree.as_ref()?;
+  let mut node = g.root();
+  loop {
+    let r = node.range();
+    if r.start == d.start_byte && r.end == d.end_byte {
+      let body = node.field("body")?;
+      let br = body.range();
+      return Some((br.start, br.end));
+    }
+    let next = node
+      .children()
+      .find(|c| c.range().start <= d.start_byte && c.range().end >= d.end_byte)?;
+    node = next;
+  }
+}
+
+/// A syntax tree's text under `span`, outside `exclude`: leaf tokens in
+/// order (`\u{2}text\u{1}`), each named inner node as a `(kind … )` marker,
+/// comments dropped. Equal streams mean the code is the same up to
+/// whitespace and comments — including indentation that moves a statement
+/// in or out of a block, which changes the markers.
+///
+/// An explicit stack, not recursion: a generated file can nest deeper than
+/// the call stack goes.
+fn tokens<D: Doc>(root: Node<D>, span: (usize, usize), exclude: &[(usize, usize)]) -> String {
+  enum Frame<'r, D: Doc> {
+    Enter(Node<'r, D>),
+    Exit,
+  }
+  let mut out = String::new();
+  // The root starts where the first declaration of a file starts; a marker
+  // for it would make the same function read differently at the top of a
+  // file and further down.
+  let root_range = root.range();
+  let root_kind = root.kind().into_owned();
+  let mut stack = vec![Frame::Enter(root)];
+  while let Some(frame) = stack.pop() {
+    let n = match frame {
+      Frame::Exit => {
+        out.push(')');
+        continue;
+      }
+      Frame::Enter(n) => n,
+    };
+    let r = n.range();
+    if r.end <= span.0 || r.start >= span.1 {
+      continue;
+    }
+    if exclude.iter().any(|&(s, e)| r.start >= s && r.end <= e) {
+      continue;
+    }
+    let kind = n.kind();
+    if kind.contains("comment") {
+      continue;
+    }
+    if n.is_leaf() {
+      // A separator says nothing the tree's shape does not: a trailing
+      // comma is formatting, and a `;` that changes meaning (Rust's last
+      // expression) changes the nodes around it too.
+      if !n.is_named() && matches!(n.text().as_ref(), "," | ";") {
+        continue;
+      }
+      if r.start >= span.0 && r.end <= span.1 {
+        out.push('\u{2}');
+        out.push_str(&n.text());
+        out.push('\u{1}');
+      }
+      continue;
+    }
+    let inside = r.start >= span.0 && r.end <= span.1;
+    let is_root = r == root_range && kind == root_kind.as_str();
+    if n.is_named() && inside && !is_root {
+      out.push('(');
+      out.push_str(&kind);
+      out.push(' ');
+      stack.push(Frame::Exit);
+    }
+    let children: Vec<Node<D>> = n.children().collect();
+    for c in children.into_iter().rev() {
+      stack.push(Frame::Enter(c));
+    }
+  }
+  out
+}
+
+/// Lines (inclusive, 1-based) some declaration covers, its doc comment and
+/// attributes included.
+pub fn covered_lines(v: &Version) -> Vec<(usize, usize)> {
+  let mut out = Vec::new();
+  let mut stack: Vec<&Declaration> = v.result.declarations.iter().collect();
+  while let Some(d) = stack.pop() {
+    let start = if d.doc_start_byte <= d.start_byte && (!d.docs.is_empty() || !d.attrs.is_empty()) {
+      v.line_of(d.doc_start_byte)
+    } else {
+      d.start_line
+    };
+    out.push((start.min(d.start_line), d.end_line));
+    stack.extend(d.children.iter());
+  }
+  out.sort();
+  out
+}
+
+/// `changed` minus `covered` and minus blank lines, as inclusive ranges: a
+/// blank line between two new functions says nothing.
+pub fn uncovered(
+  changed: &[(usize, usize)],
+  covered: &[(usize, usize)],
+  blank: impl Fn(usize) -> bool,
+) -> Vec<(usize, usize)> {
+  let mut out: Vec<(usize, usize)> = Vec::new();
+  for &(s, e) in changed {
+    let mut line = s;
+    while line <= e {
+      let inside = covered.iter().any(|&(cs, ce)| cs <= line && line <= ce);
+      if !inside && !blank(line) {
+        match out.last_mut() {
+          Some(last) if last.1 + 1 == line => last.1 = line,
+          _ => out.push((line, line)),
+        }
+      }
+      line += 1;
+    }
+  }
+  out
+}
+
+/// Calls a declaration makes, as written (`recv.name` or `name`).
+pub fn calls_of(d: &Declaration) -> Vec<String> {
+  let mut v: Vec<String> = d
+    .calls
+    .iter()
+    .map(|c| match &c.receiver {
+      Some(r) if !r.is_empty() => format!("{}.{}", r, c.name),
+      _ => c.name.clone(),
+    })
+    .collect();
+  v.sort();
+  v.dedup();
+  v
+}
+
+/// Every declaration under `d`, `d` excluded.
+pub fn descendants(d: &Declaration) -> usize {
+  d.children.iter().map(|c| 1 + descendants(c)).sum()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn v(path: &str, src: &str) -> Version {
+    Version::parse(path, src.as_bytes().to_vec()).unwrap()
+  }
+
+  fn parts_of(path: &str, before: &str, after: &str, name: &str) -> Vec<&'static str> {
+    let (b, h) = (v(path, before), v(path, after));
+    let m = match_file(Some(&b), Some(&h));
+    let p = m
+      .pairs
+      .iter()
+      .find(|p| p.head.decl.name == name)
+      .unwrap_or_else(|| panic!("{name} not paired"));
+    p.parts.iter().map(|p| p.as_str()).collect()
+  }
+
+  #[test]
+  fn a_body_edit_is_body_and_a_reformat_is_format() {
+    let before = "fn f(a: u32) -> u32 {\n  a + 1\n}\n";
+    assert_eq!(
+      parts_of("x.rs", before, "fn f(a: u32) -> u32 {\n  a + 2\n}\n", "f"),
+      ["body"]
+    );
+    assert_eq!(
+      parts_of(
+        "x.rs",
+        before,
+        "fn f(a: u32) -> u32 {\n      a   +   1 // why\n}\n",
+        "f"
+      ),
+      ["format"]
+    );
+    assert_eq!(
+      parts_of("x.rs", before, "fn f(a: u64) -> u32 {\n  a + 1\n}\n", "f"),
+      ["sig"]
+    );
+    assert_eq!(
+      parts_of(
+        "x.rs",
+        before,
+        "pub fn f(a: u32) -> u32 {\n  a + 1\n}\n",
+        "f"
+      ),
+      ["vis"]
+    );
+    assert_eq!(
+      parts_of(
+        "x.rs",
+        before,
+        "/// Adds one.\nfn f(a: u32) -> u32 {\n  a + 1\n}\n",
+        "f"
+      ),
+      ["docs"]
+    );
+  }
+
+  #[test]
+  fn a_python_dedent_that_moves_a_statement_is_not_format() {
+    let before = "def f(a):\n    if a:\n        g()\n        h()\n";
+    let after = "def f(a):\n    if a:\n        g()\n    h()\n";
+    assert_eq!(parts_of("x.py", before, after, "f"), ["body"]);
+  }
+
+  #[test]
+  fn a_constant_bump_is_a_value_not_a_signature() {
+    assert_eq!(
+      parts_of(
+        "x.ts",
+        "export const VERSION = \"4.7.1\";\n",
+        "export const VERSION = \"4.7.2\";\n",
+        "VERSION"
+      ),
+      ["value"]
+    );
+    assert_eq!(
+      parts_of(
+        "x.rs",
+        "pub const N: u32 = 1;\n",
+        "pub const N: u64 = 1;\n",
+        "N"
+      ),
+      ["sig"]
+    );
+    // Whitespace inside a string is part of the value.
+    assert_eq!(
+      parts_of(
+        "x.ts",
+        "export const S = \"a b\";\n",
+        "export const S = \"a  b\";\n",
+        "S"
+      ),
+      ["value"]
+    );
+  }
+
+  #[test]
+  fn a_member_change_is_the_members_row_not_the_types() {
+    let before = "pub struct S {\n  pub a: u32,\n}\n";
+    let after = "pub struct S {\n  pub a: u32,\n  pub b: u32,\n}\n";
+    let (b, h) = (v("x.rs", before), v("x.rs", after));
+    let m = match_file(Some(&b), Some(&h));
+    let s = m.pairs.iter().find(|p| p.head.decl.name == "S").unwrap();
+    assert!(s.parts.is_empty(), "{:?}", s.parts);
+    assert_eq!(m.added.len(), 1);
+    assert_eq!(m.added[0].qualified_name(), "S.b");
+  }
+
+  #[test]
+  fn a_renamed_function_pairs_by_its_text() {
+    let before = "fn old_name(a: u32) -> u32 {\n  let b = a * 2;\n  b + 1\n}\n";
+    let after = "fn new_name(a: u32) -> u32 {\n  let b = a * 2;\n  b + 1\n}\n";
+    let (b, h) = (v("x.rs", before), v("x.rs", after));
+    let m = match_file(Some(&b), Some(&h));
+    assert!(m.added.is_empty() && m.removed.is_empty());
+    assert!(m.pairs[0].renamed);
+    assert!(m.pairs[0].parts.is_empty(), "{:?}", m.pairs[0].parts);
+  }
+
+  #[test]
+  fn a_function_at_the_top_of_a_file_reads_as_it_does_further_down() {
+    let f = "fn f(a: u32) -> u32 {\n  a + 1\n}\n";
+    let (b, h) = (v("x.rs", f), v("x.rs", &format!("fn g() {{}}\n\n{f}")));
+    let m = match_file(Some(&b), Some(&h));
+    let p = m.pairs.iter().find(|p| p.head.decl.name == "f").unwrap();
+    assert!(p.parts.is_empty(), "{:?}", p.parts);
+  }
+
+  #[test]
+  fn tiny_look_alikes_never_pair() {
+    let (b, h) = (v("x.rs", "fn doomed() {}\n"), v("x.rs", "fn fresh() {}\n"));
+    let m = match_file(Some(&b), Some(&h));
+    assert_eq!((m.removed.len(), m.added.len()), (1, 1));
+  }
+
+  #[test]
+  fn overloads_pair_by_signature_before_order() {
+    let before = "class A {\n  void f(int a) { a(); }\n  void f(String s) { s(); }\n}\n";
+    let after =
+      "class A {\n  void f(long x) { }\n  void f(int a) { a(); }\n  void f(String s) { s(); }\n}\n";
+    let (b, h) = (v("A.java", before), v("A.java", after));
+    let m = match_file(Some(&b), Some(&h));
+    let changed: Vec<String> = m
+      .pairs
+      .iter()
+      .filter(|p| !p.parts.is_empty())
+      .map(|p| {
+        format!(
+          "{} {:?} {:?}",
+          p.head.decl.signature, p.base.decl.signature, p.parts
+        )
+      })
+      .collect();
+    assert!(
+      changed.is_empty(),
+      "no existing overload changed: {changed:?}"
+    );
+    assert_eq!(m.added.len(), 1);
+    assert!(m.added[0].decl.signature.contains("long"));
+  }
+
+  #[test]
+  fn split_init_finds_the_assignment() {
+    assert_eq!(split_init("pub const X: u32 = 3").0, "pub const X: u32");
+    assert_eq!(
+      split_init("x: Map<A, B> = make(a == b)").1,
+      "= make(a == b)"
+    );
+    assert_eq!(split_init("const S = \"a = b\"").1, "= \"a = b\"");
+    assert_eq!(split_init("pub x: u32").1, "");
+  }
+
+  #[test]
+  fn uncovered_keeps_lines_outside_every_declaration() {
+    assert_eq!(
+      uncovered(&[(1, 5), (9, 9)], &[(2, 3)], |_| false),
+      vec![(1, 1), (4, 5), (9, 9)]
+    );
+    assert_eq!(uncovered(&[(1, 5)], &[], |l| l == 4), vec![(1, 3), (5, 5)]);
+  }
+}

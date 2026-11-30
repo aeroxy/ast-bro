@@ -79,6 +79,20 @@ pub fn list() -> Value {
               }
           },
           {
+              "name": "diff",
+              "description": "The declarations a change added, removed, modified, moved or renamed, and which part of each changed: `sig`, `vis`, `docs`, `attrs`, `bases`, `body`, `value` (a constant's or field's initializer), or `format` (whitespace or comments only). Grouped by section (code, tests, docs, other files), with line ranges on both sides and both signatures when one changed: the table of contents of a change, while the code stays with `git diff` and with `show` given `rev`. Returns text by default; set `json: true` for `ast-bro.diff.v1`.",
+              "inputSchema": {
+                  "type": "object",
+                  "properties": {
+                      "range":  { "type": "string", "description": "What to compare. Omitted: the working tree (untracked files included) against HEAD. `A..B`, `A...B` (from their merge base) and `R^!` (one commit) read as git reads them; one ref `R` means `R...HEAD`, what the branch changed since it left `R`." },
+                      "paths":  { "type": "array", "items": { "type": "string" }, "description": "Limit the comparison to these files or directories." },
+                      "staged": { "type": "boolean", "description": "Compare the index with HEAD instead of the working tree. Not with `range`." },
+                      "limit":  { "type": "integer", "minimum": 0, "description": format!("Cap on rows per section (default {}). The headers keep the true totals.", crate::defaults::LIMIT) },
+                      "json":   { "type": "boolean", "description": "Return JSON (schema `ast-bro.diff.v1`) instead of text." }
+                  }
+              }
+          },
+          {
               "name": "implements",
               "description": "Find subclasses / implementations of a type using AST matching. Transitive by default — set `direct: true` for level-1 only. Returns text by default; set `json: true` for `ast-bro.implements.v1`.",
               "inputSchema": {
@@ -343,6 +357,10 @@ pub fn call(name: &str, args: Value) -> CallResult {
     "digest" => run_digest(args),
     "show" => run_show(args),
     "implements" => run_implements(args),
+    "diff" => match crate::changes::cli::run_mcp(args) {
+      Ok(text) => CallResult::Text(text),
+      Err(e) => CallResult::Error(e),
+    },
     "surface" => run_surface(args),
     "deps" => run_deps(args),
     "reverse_deps" => run_reverse_deps(args),
