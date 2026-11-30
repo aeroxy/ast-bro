@@ -67,6 +67,8 @@ impl Repo {
     self.git(&["rev-parse", "HEAD"])
   }
 
+  /// Run `ast-bro` in `dir`, with the git it runs reading no system or
+  /// user configuration, as the fixture's own git does.
   pub fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
     Command::new(bin())
       .current_dir(dir)
@@ -75,6 +77,11 @@ impl Repo {
       .env("TMPDIR", self.tmp.path())
       .env("TMP", self.tmp.path())
       .env("TEMP", self.tmp.path())
+      .env("GIT_CONFIG_NOSYSTEM", "1")
+      .env(
+        "GIT_CONFIG_GLOBAL",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+      )
       .output()
       .unwrap()
   }
@@ -107,6 +114,11 @@ pub fn mcp_call(r: &Repo, tool: &str, args: serde_json::Value) -> serde_json::Va
   use std::io::Write;
   let mut child = Command::new(bin())
     .current_dir(r.path())
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env(
+      "GIT_CONFIG_GLOBAL",
+      if cfg!(windows) { "NUL" } else { "/dev/null" },
+    )
     .env("TMPDIR", r.tmp.path())
     .env("TMP", r.tmp.path())
     .env("TEMP", r.tmp.path())

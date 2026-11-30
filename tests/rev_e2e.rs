@@ -171,8 +171,11 @@ fn a_relative_path_is_read_from_the_current_directory() {
 fn outside_a_repository_is_a_bad_argument() {
   let dir = tempfile::tempdir().unwrap();
   std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+  // Discovery stops at the directory itself, so a temporary directory that
+  // happens to sit inside some repository cannot change the answer.
   let o = Command::new(bin())
     .current_dir(dir.path())
+    .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
     .args(["map", "a.rs", "--rev", "HEAD"])
     .output()
     .unwrap();
@@ -220,5 +223,26 @@ fn mcp_map_digest_and_show_take_a_revision() {
   ));
   assert!(err, "{text}");
   assert!(text.contains("path not found at"), "{text}");
+  r.assert_no_mirror_left();
+}
+
+#[test]
+fn a_glob_that_leaves_the_repository_is_missing_not_widened() {
+  let (r, first) = history();
+  // A literal prefix outside the repository used to read as its top level,
+  // and a `..` after the wildcard could expand above the mirror.
+  for pattern in ["../*.rs", "src/*/../../../*.rs"] {
+    let o = r.run(&["map", "--rev", &first, pattern]);
+    assert_eq!(o.status.code(), Some(2), "{pattern}: {}", stdout(&o));
+    assert!(stdout(&o).is_empty(), "{pattern}");
+    assert!(
+      stderr(&o).contains("resolved 0 of 1 path(s)"),
+      "{}",
+      stderr(&o)
+    );
+  }
+  let o = r.run(&["show", "--rev", &first, "src/nothing-*.rs", "gone"]);
+  assert_eq!(o.status.code(), Some(2));
+  assert!(stderr(&o).contains("path not found at"), "{}", stderr(&o));
   r.assert_no_mirror_left();
 }

@@ -94,7 +94,7 @@ pub fn list() -> Value {
           },
           {
               "name": "review",
-              "description": "The brief to read before the diff: what a change touches beyond the lines it edits. Each signature or visibility change with every call site at the head and whether the change updated it; removed declarations still named at the head; types whose members changed, with the code that builds or implements them; the calls each function started or stopped making; and which tests statically reach what changed. Unresolved call sites are labelled as possible, never counted as callers, and a test walk the depth cut short says so. Returns text by default; set `json: true` for `ast-bro.review.v1`.",
+              "description": "The brief to read before the diff: what a change touches beyond the lines it edits. Each signature or visibility change with every call site at the head and whether the change updated it; declarations removed or renamed that call sites at the head still use by the old name; types whose members changed, with the code that builds or implements them; the calls each function started or stopped making; and which tests statically reach what changed. Unresolved call sites are labelled as possible, never counted as callers, and a test walk the depth cut short says so. Returns text by default; set `json: true` for `ast-bro.review.v1`.",
               "inputSchema": {
                   "type": "object",
                   "properties": {
@@ -821,13 +821,8 @@ fn run_map(args: Value) -> CallResult {
     Ok(v) => v,
     Err(e) => return CallResult::Error(format!("invalid arguments: {}", e)),
   };
-  // Missing inputs are a rejected call, not an empty answer (#33) —
-  // MCP has no stderr, so the distinction must ride the error channel.
-  let walked = match walk_for("map", &a.paths, a.glob.as_deref(), a.rev.as_deref()) {
-    Ok(w) => w,
-    Err(e) => return CallResult::Error(e),
-  };
-  let path_note = walked.note.clone();
+  // A bad argument is rejected before anything is walked or, with `rev`,
+  // read out of the object store.
   let detail = a.detail.as_deref().unwrap_or("full");
   if !matches!(detail, "names" | "signatures" | "full") {
     return CallResult::Error(format!(
@@ -835,6 +830,13 @@ fn run_map(args: Value) -> CallResult {
       detail
     ));
   }
+  // Missing inputs are a rejected call, not an empty answer (#33) —
+  // MCP has no stderr, so the distinction must ride the error channel.
+  let walked = match walk_for("map", &a.paths, a.glob.as_deref(), a.rev.as_deref()) {
+    Ok(w) => w,
+    Err(e) => return CallResult::Error(e),
+  };
+  let path_note = walked.note.clone();
   let (paths, missing, results) = (&walked.paths, &walked.missing, &walked.results);
   // Partial misses ride the text response (JSON responses stay pure).
   let note = |out: String| with_note(&path_note, out);
@@ -1029,7 +1031,10 @@ fn run_show(args: Value) -> CallResult {
         Err(e) => return CallResult::Error(e),
       };
       let typed = std::slice::from_ref(&a.path);
-      let kinds = t.classify(typed);
+      let kinds = match t.classify(typed) {
+        Ok(k) => k,
+        Err(e) => return CallResult::Error(e),
+      };
       at_revision = kinds[0];
       let mirrored = match t.mirror(typed, &kinds) {
         Ok(mut m) => m.pop().unwrap_or_default(),
