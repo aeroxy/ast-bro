@@ -109,8 +109,9 @@ impl RevTree {
     }
   }
 
-  /// What each typed path names at the revision.
-  pub fn classify(&self, paths: &[PathBuf]) -> Vec<At> {
+  /// What each typed path names at the revision. A lookup git could not
+  /// answer is an error, never a set of missing paths.
+  pub fn classify(&self, paths: &[PathBuf]) -> Result<Vec<At>, String> {
     let rels: Vec<Option<String>> = paths
       .iter()
       .map(|p| {
@@ -127,28 +128,55 @@ impl RevTree {
       .filter(|r| !r.is_empty())
       .cloned()
       .collect();
-    let entries = self
-      .repo
-      .ls_tree(&self.commit, &asked, false)
-      .unwrap_or_default();
-    paths
-      .iter()
-      .zip(&rels)
-      .map(|(p, rel)| {
-        if crate::show::looks_like_glob(p) {
-          return At::Glob;
+    // Many paths (a shell-expanded glob) would overflow the command line;
+    // past the budget the whole tree is listed once instead.
+    let budget: usize = asked.iter().map(|p| p.len() + 1).sum();
+    let entries = if asked.is_empty() {
+      Vec::new()
+    } else if budget > crate::git::PATHSPEC_BUDGET {
+      let mut dirs: Vec<String> = Vec::new();
+      let files = self.repo.ls_tree(&self.commit, &[], true)?;
+      for f in &files {
+        let mut d = f.path.as_str();
+        while let Some((parent, _)) = d.rsplit_once('/') {
+          dirs.push(parent.to_string());
+          d = parent;
         }
-        match rel {
-          None => At::Missing,
-          Some(r) if r.is_empty() => At::Dir,
-          Some(r) => match entries.iter().find(|e| &e.path == r) {
-            Some(e) if e.kind == "tree" => At::Dir,
-            Some(e) if e.is_file() => At::File,
-            _ => At::Missing,
-          },
-        }
-      })
-      .collect()
+      }
+      dirs.sort();
+      dirs.dedup();
+      files
+        .into_iter()
+        .chain(dirs.into_iter().map(|path| crate::git::TreeEntry {
+          mode: "040000".into(),
+          kind: "tree".into(),
+          oid: String::new(),
+          path,
+        }))
+        .collect()
+    } else {
+      self.repo.ls_tree(&self.commit, &asked, false)?
+    };
+    Ok(
+      paths
+        .iter()
+        .zip(&rels)
+        .map(|(p, rel)| {
+          if crate::show::looks_like_glob(p) {
+            return glob_at(&self.repo, p);
+          }
+          match rel {
+            None => At::Missing,
+            Some(r) if r.is_empty() => At::Dir,
+            Some(r) => match entries.iter().find(|e| &e.path == r) {
+              Some(e) if e.kind == "tree" => At::Dir,
+              Some(e) if e.is_file() => At::File,
+              _ => At::Missing,
+            },
+          }
+        })
+        .collect(),
+    )
   }
 
   /// Write `paths` (as classified by [`RevTree::classify`]) into the mirror
@@ -187,7 +215,12 @@ impl RevTree {
         }
         At::Glob => {
           let (typed_prefix, pattern) = split_glob(p);
-          let rel_prefix = self.repo.repo_rel(&typed_prefix).unwrap_or_default();
+          // `classify` let through only a glob whose prefix is inside the
+          // repository and whose pattern never climbs back out of it.
+          let Some(rel_prefix) = self.repo.repo_rel(&typed_prefix) else {
+            out.push(dir.join(".ast-bro-missing").join(i.to_string()));
+            continue;
+          };
           let mirrored_prefix = join_rel(&dir, &rel_prefix);
           specs.push(rel_prefix);
           self.prefixes.push((typed_prefix, mirrored_prefix.clone()));
@@ -211,7 +244,7 @@ impl RevTree {
   /// mirrored, and the ones that do not, as typed. A glob that matches
   /// nothing there is missing, as it is on disk.
   pub fn resolve_paths(&mut self, paths: &[PathBuf]) -> Result<Resolved, String> {
-    let kinds = self.classify(paths);
+    let kinds = self.classify(paths)?;
     let wanted: Vec<(PathBuf, At)> = paths
       .iter()
       .cloned()
@@ -268,6 +301,22 @@ impl RevTree {
         self.label()
       )
     })
+  }
+}
+
+/// What a glob names at a revision: a pattern to expand in the mirror, or
+/// nothing when it cannot stay inside the repository — a literal prefix
+/// outside it, or a `..` after the first wildcard, which would expand
+/// above the mirror into whatever the machine holds there.
+fn glob_at(repo: &Repo, p: &Path) -> At {
+  let (prefix, pattern) = split_glob(p);
+  let climbs = pattern
+    .components()
+    .any(|c| matches!(c, Component::ParentDir));
+  if climbs || repo.repo_rel(&prefix).is_none() {
+    At::Missing
+  } else {
+    At::Glob
   }
 }
 

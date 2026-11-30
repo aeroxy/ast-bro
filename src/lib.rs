@@ -180,7 +180,8 @@ enum Commands {
   ///
   /// `diff` read against the call graph at the head of the range: each
   /// signature or visibility change with every call site and whether the
-  /// change updated it, removed declarations still named at the head, types
+  /// change updated it, declarations removed or renamed that call sites
+  /// still use by the old name, types
   /// whose members changed with the code that builds or implements them,
   /// the calls each function started or stopped making, and which tests
   /// statically reach what changed. Sections with nothing to say are left
@@ -1875,7 +1876,9 @@ fn run_show(
       let mut t = crate::rev::RevTree::open(r)
         .map_err(|e| CliError::new("show", CliErrorKind::BadArgument, e))?;
       let as_paths: Vec<PathBuf> = raw.iter().map(PathBuf::from).collect();
-      kinds = t.classify(&as_paths);
+      kinds = t
+        .classify(&as_paths)
+        .map_err(|e| CliError::new("show", CliErrorKind::IndexError, e))?;
       let mut mirror_kinds = kinds.clone();
       if !kinds.iter().all(|k| *k == At::File) {
         if let Some(last) = mirror_kinds.last_mut() {
@@ -1902,9 +1905,11 @@ fn run_show(
   if targets.is_empty() {
     // The first argument is neither a parseable file, a directory,
     // nor a glob that matched: nothing can be searched.
+    // At a revision only a file "exists but has no adapter": a glob that
+    // matched nothing there is as missing as a path that is not there.
     let exists = match &tree {
       None => path.exists(),
-      Some(_) => kinds[0] != At::Missing,
+      Some(_) => kinds[0] == At::File,
     };
     let (kind, detail) = if exists {
       (
