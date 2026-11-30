@@ -635,7 +635,8 @@ pub(crate) mod test_repo {
         dir,
         clock: std::cell::Cell::new(1_700_000_000),
       };
-      r.git(&["init", "-q", "-b", "main"]);
+      // `--template=`: none of the developer's template hooks in the fixture.
+      r.git(&["init", "-q", "-b", "main", "--template="]);
       let head = std::fs::read_to_string(r.path().join(".git/HEAD")).unwrap();
       assert_eq!(
         head.trim(),
