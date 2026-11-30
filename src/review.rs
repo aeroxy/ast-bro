@@ -156,12 +156,23 @@ fn head_graph(repo: &Repo, cs: &ChangeSet) -> Result<HeadGraph, String> {
       .map_err(|e| format!("cannot read the index as a tree: {e}"))?,
     Side::Commit(c) => {
       // The checkout answers for the commit only when nothing differs from
-      // it, untracked files included: the walk would read those too.
+      // it, untracked files included (the walk would read those too), and
+      // git is not told to look away from any file: a sparse checkout
+      // leaves tracked files out while `status` stays empty, and a file
+      // marked skip-worktree or assume-unchanged can differ unreported.
       let clean = repo
         .run_str(&["status", "--porcelain", "--untracked-files=normal"])
         .map(|s| s.is_empty())
         .unwrap_or(false);
-      if repo.resolve_commit("HEAD").as_deref() == Some(c.as_str()) && clean {
+      let all_seen = || {
+        repo.run(&["ls-files", "-v", "-z"]).is_ok_and(|out| {
+          out.split(|b| *b == 0).all(|e| {
+            e.first()
+              .is_none_or(|t| *t != b'S' && !t.is_ascii_lowercase())
+          })
+        })
+      };
+      if repo.resolve_commit("HEAD").as_deref() == Some(c.as_str()) && clean && all_seen() {
         return worktree(format!("the checkout of {}", repo.short(c)));
       }
       c.clone()
@@ -483,7 +494,8 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
         .parent
         .as_deref()
         .map(|p| p.rsplit('.').next().unwrap_or(p).to_string());
-      let module = module_name(&path);
+      // A moved declaration's old callers name its old module.
+      let module = module_name(r.old_path.as_deref().unwrap_or(&path));
       let sites = unresolved.sites(&old_name, typ, owner.as_deref(), &module, &site);
       if !sites.is_empty() {
         still_named.push(StillNamed {
@@ -500,7 +512,15 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
     // Calls to the project's own declarations only: a method on a string
     // or an iterator says nothing a reviewer needs from this section. A call
     // through a path is the project's only when the path starts in the
-    // project: `std::fs::read` is not, whatever `read` the project declares.
+    // project: `std::fs::read` is not, whatever `read` the project declares,
+    // while `Settings::new()` is when the file imports `Settings` from it.
+    let in_project = |module: &str| {
+      module.starts_with('.')
+        || module
+          .split(['/', ':', '.'])
+          .find(|s| !s.is_empty())
+          .is_some_and(|m| matches!(m, "crate" | "self" | "super") || roots.contains(m))
+    };
     let project = |c: &String| {
       let bare = c.rsplit(['.', ':']).next().unwrap_or(c);
       let known = calls.symbol_table.contains_key(bare)
@@ -516,6 +536,10 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
             || roots.contains(first)
             || calls.type_by_name.contains_key(first)
             || removed_names.contains(first)
+            || f
+              .imports
+              .iter()
+              .any(|b| b.local == first && in_project(&b.module))
         }
       };
       known && starts_here
