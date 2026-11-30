@@ -73,7 +73,9 @@ pub fn split_args(
   if looks_like_range(first) {
     return Ok((Some(first.clone()), rest));
   }
-  if Path::new(first).exists() {
+  // A path is one that exists on disk, or that HEAD or the index still has:
+  // `diff deleted.rs` asks about a file the working tree no longer holds.
+  if Path::new(first).exists() || tracked(repo, Path::new(first)) {
     if repo.resolve_commit(first).is_some() {
       eprintln!(
         "# note: '{first}' names both a path and a revision; read as a path. \
@@ -92,6 +94,28 @@ pub fn split_args(
     )
     .hint("Name a range (`main..HEAD`, `main...HEAD`, `<sha>^!`), one ref (`main`, read as `main...HEAD`), or paths that exist."),
   )
+}
+
+/// Whether HEAD or the index holds `path`, as a file or a directory.
+fn tracked(repo: &Repo, path: &Path) -> bool {
+  let Some(rel) = repo.repo_rel(path) else {
+    return false;
+  };
+  if rel.is_empty() {
+    return true;
+  }
+  let in_head = repo
+    .resolve_commit("HEAD")
+    .and_then(|h| repo.ls_tree(&h, std::slice::from_ref(&rel), false).ok())
+    .is_some_and(|e| !e.is_empty());
+  in_head || in_index(repo, &rel)
+}
+
+/// Whether the index holds `rel` or anything under it.
+fn in_index(repo: &Repo, rel: &str) -> bool {
+  repo
+    .run(&["ls-files", "-z", "--cached", "--", rel])
+    .is_ok_and(|out| !out.is_empty())
 }
 
 /// Resolve the range and the paths, and read the change.
@@ -120,13 +144,18 @@ fn pathspecs(repo: &Repo, range: &Range, paths: &[PathBuf]) -> Result<Vec<String
         format!("{} is outside the repository", p.display()),
       ));
     };
+    if rel.is_empty() {
+      // The top level: every file, which is no pathspec at all (git takes
+      // an empty one as an error).
+      return Ok(Vec::new());
+    }
     let somewhere = p.exists()
-      || rel.is_empty()
       || [&range.base, &range.head].iter().any(|side| match side {
         Side::Commit(c) => repo
           .ls_tree(c, std::slice::from_ref(&rel), false)
           .map(|e| !e.is_empty())
           .unwrap_or(false),
+        Side::Index => in_index(repo, &rel),
         _ => false,
       });
     if !somewhere {

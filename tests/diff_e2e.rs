@@ -200,7 +200,13 @@ fn one_ref_means_what_the_branch_changed_since_it_left() {
   );
   r.commit("main moves on");
   r.git(&["checkout", "-q", "topic"]);
+  let base = r.git(&["merge-base", "main", "topic"]);
+  let head = r.git(&["rev-parse", "topic"]);
   let s = stdout(&r.run(&["diff", "main"]));
+  assert!(
+    s.starts_with(&format!("# diff main ({}..{})", &base[..7], &head[..7])),
+    "from the merge base to HEAD:\n{s}"
+  );
   assert!(s.contains("parse"), "{s}");
   // `main...HEAD` starts at the merge base, so main's own commit is not in it.
   assert!(
@@ -215,7 +221,8 @@ fn paths_narrow_the_comparison_and_a_path_that_is_nowhere_is_rejected() {
   change(&r);
   r.commit("two");
   let s = stdout(&r.run(&["diff", "HEAD~1..HEAD", "src/other.rs"]));
-  assert!(!s.contains("README"), "{s}");
+  assert!(s.contains("\nsrc/other.rs  +0 -4\n"), "{s}");
+  assert!(!s.contains("README") && !s.contains("src/lib.rs"), "{s}");
   let s = stdout(&r.run(&["diff", "HEAD~1..HEAD", "--", "README.md"]));
   assert!(s.contains("Usage") && !s.contains("parse"), "{s}");
 
@@ -282,4 +289,71 @@ fn mcp_diff_answers_the_same() {
     serde_json::json!({"range": "nope..HEAD"}),
   ));
   assert!(err && text.contains("unknown revision"), "{text}");
+}
+
+#[test]
+fn a_deleted_file_the_top_level_and_a_staged_only_file_are_paths() {
+  let r = base();
+  // Gone from the working tree, still in HEAD.
+  std::fs::remove_file(r.path().join("src/other.rs")).unwrap();
+  let o = r.run(&["diff", "src/other.rs"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  assert!(
+    row(&stdout(&o), "wanderer").starts_with('-'),
+    "{}",
+    stdout(&o)
+  );
+  // The top level is every file, not an empty pathspec.
+  let o = r.run(&["diff", "."]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  assert!(stdout(&o).contains("src/other.rs"), "{}", stdout(&o));
+  // In the index only.
+  r.write("src/staged.rs", "pub fn staged() {}\n");
+  r.git(&["add", "src/staged.rs"]);
+  std::fs::remove_file(r.path().join("src/staged.rs")).unwrap();
+  let o = r.run(&["diff", "--staged", "--", "src/staged.rs"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  assert!(
+    row(&stdout(&o), "staged").starts_with('+'),
+    "{}",
+    stdout(&o)
+  );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_is_never_followed() {
+  let r = base();
+  let outside = tempfile::tempdir().unwrap();
+  std::fs::write(outside.path().join("secret.rs"), "pub fn secret() {}\n").unwrap();
+  std::os::unix::fs::symlink(
+    outside.path().join("secret.rs"),
+    r.path().join("src/link.rs"),
+  )
+  .unwrap();
+  let s = stdout(&r.run(&["diff"]));
+  assert!(
+    !s.contains("secret"),
+    "a symlink's target is not read:\n{s}"
+  );
+  assert!(s.contains("src/link.rs"), "{s}");
+  assert!(s.contains("(symlink, not read)"), "{s}");
+}
+
+#[test]
+fn a_moved_declaration_that_was_also_reformatted_stays_listed() {
+  let r = base();
+  r.write("src/other.rs", "");
+  r.write(
+    "src/third.rs",
+    "pub fn wanderer(a: u32, b: u32) -> u32 {\n      let c = a + b;\n      c * c\n}\n",
+  );
+  r.commit("move and reindent");
+  let s = stdout(&r.run(&["diff", "HEAD^!"]));
+  let moved = row(&s, "wanderer");
+  assert!(
+    moved.starts_with('>') && moved.contains("from src/other.rs"),
+    "{s}"
+  );
+  assert!(!s.contains("reformatted only"), "{s}");
 }
