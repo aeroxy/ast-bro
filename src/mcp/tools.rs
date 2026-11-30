@@ -108,6 +108,35 @@ pub fn list() -> Value {
               }
           },
           {
+              "name": "log",
+              "description": "The commits that changed one declaration, newest first, read by syntax tree rather than by line range: each commit that touched the file is matched declaration by declaration, so the history follows the declaration through renames and a move from another file, and stops at the commit that added it. Each row names the part that changed (`sig`, `body`, `docs`, `format`, …); `patch: true` adds the declaration's own hunk on real file line numbers. Returns text by default; set `json: true` for `ast-bro.log.v1`.",
+              "inputSchema": {
+                  "type": "object",
+                  "properties": {
+                      "symbol": { "type": "string", "description": "The declaration: a name, or `Type.method` when the name alone matches more than one." },
+                      "path":   { "type": "string", "description": "The file or directory it is in. The whole repository when omitted." },
+                      "rev":    { "type": "string", "description": format!("The commit to start from (default {}).", crate::defaults::HEAD) },
+                      "patch":  { "type": "boolean", "description": "Add each commit's hunk for this declaration alone." },
+                      "limit":  { "type": "integer", "minimum": 0, "description": format!("Cap on commits listed (default {}). A walk the cap stopped says so.", crate::defaults::LIMIT) },
+                      "json":   { "type": "boolean", "description": "Return JSON (schema `ast-bro.log.v1`) instead of text." }
+                  },
+                  "required": ["symbol"]
+              }
+          },
+          {
+              "name": "blame",
+              "description": "Each declaration in a file, with the last commit that changed it in more than formatting: a commit that only re-indented or re-commented it is passed over, and so is one `.git-blame-ignore-revs` lists, so a repository-wide reformat does not take the credit. Returns text by default; set `json: true` for `ast-bro.blame.v1`.",
+              "inputSchema": {
+                  "type": "object",
+                  "properties": {
+                      "path": { "type": "string", "description": "The file." },
+                      "rev":  { "type": "string", "description": format!("The commit to read the file at (default {}).", crate::defaults::HEAD) },
+                      "json": { "type": "boolean", "description": "Return JSON (schema `ast-bro.blame.v1`) instead of text." }
+                  },
+                  "required": ["path"]
+              }
+          },
+          {
               "name": "implements",
               "description": "Find subclasses / implementations of a type using AST matching. Transitive by default — set `direct: true` for level-1 only. Returns text by default; set `json: true` for `ast-bro.implements.v1`.",
               "inputSchema": {
@@ -377,6 +406,14 @@ pub fn call(name: &str, args: Value) -> CallResult {
       Err(e) => CallResult::Error(e),
     },
     "review" => match crate::review::run_mcp(args) {
+      Ok(text) => CallResult::Text(text),
+      Err(e) => CallResult::Error(e),
+    },
+    "log" => match crate::history::run_log_mcp(args) {
+      Ok(text) => CallResult::Text(text),
+      Err(e) => CallResult::Error(e),
+    },
+    "blame" => match crate::history::run_blame_mcp(args) {
       Ok(text) => CallResult::Text(text),
       Err(e) => CallResult::Error(e),
     },

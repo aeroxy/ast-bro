@@ -21,6 +21,9 @@ use std::path::PathBuf;
 /// Repo root a command walks when the caller names no path.
 pub const ROOT: &str = ".";
 
+/// The revision `log` starts from and `blame` reads the file at.
+pub const HEAD: &str = "HEAD";
+
 /// BFS depth for `callers` and `callees`, in call-graph edges.
 pub const CALL_DEPTH: usize = 1;
 
@@ -86,6 +89,10 @@ pub const HOOK_MIN_LINES: usize = 200;
 /// Serde form of [`ROOT`].
 pub fn root() -> PathBuf {
   PathBuf::from(ROOT)
+}
+
+pub fn head() -> String {
+  HEAD.to_string()
 }
 
 /// Serde form of [`CALL_DEPTH`].
