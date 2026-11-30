@@ -284,3 +284,80 @@ fn a_caller_inside_an_added_type_is_part_of_the_change() {
   );
   assert!(s.contains("src/lib.rs:9  Loader::run\n"), "{s}");
 }
+
+#[test]
+fn a_function_removed_from_a_mod_rs_is_still_called_through_its_directory() {
+  let r = Repo::new();
+  r.write("src/lib.rs", "pub mod app;\npub mod config;\n");
+  r.write(
+    "src/config/mod.rs",
+    "pub fn load(p: &str) -> String {\n  p.to_string()\n}\n\npub fn keep() -> u32 {\n  1\n}\n",
+  );
+  r.write(
+    "src/app.rs",
+    "use crate::config;\n\npub fn run() -> String {\n  config::load(\"x\")\n}\n",
+  );
+  r.commit("one");
+  r.write("src/config/mod.rs", "pub fn keep() -> u32 {\n  1\n}\n");
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("## still called by a name that is gone: 1\n"),
+    "{s}"
+  );
+  assert!(s.contains("src/app.rs:4  run"), "{s}");
+}
+
+#[test]
+fn a_call_through_another_crates_path_is_not_a_project_call() {
+  let r = Repo::new();
+  let lib = |work: &str| {
+    format!(
+      "pub struct Config;\n\nimpl Config {{\n  pub fn new() -> Config {{\n    Config\n  }}\n}}\n\n\
+       pub fn read(p: &str) -> String {{\n  p.to_string()\n}}\n\n\
+       pub fn work(p: &str) -> usize {{\n{work}}}\n"
+    )
+  };
+  r.write("src/lib.rs", &lib("  p.len()\n"));
+  r.commit("one");
+  // `std::fs::read` ends in a name the project declares, and is still not
+  // the project's `read`.
+  r.write(
+    "src/lib.rs",
+    &lib("  let _c = Config::new();\n  let extra = std::fs::read(p).map(|b| b.len()).unwrap_or(0);\n  p.len() + extra\n"),
+  );
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("~ function work  src/lib.rs:13  + Config::new\n"),
+    "{s}"
+  );
+  assert!(!s.contains("std::fs::read"), "{s}");
+}
+
+#[test]
+fn a_test_in_a_test_module_of_any_name_reaches_what_it_calls() {
+  let r = Repo::new();
+  let lib = |body: &str| {
+    format!(
+      "pub fn work(p: &str) -> usize {{\n{body}}}\n\n\
+       #[cfg(test)]\nmod checks {{\n  #[test]\n  fn work_counts() {{\n    let n = super::work(\"ab\");\n    assert_eq!(n, 2);\n  }}\n}}\n"
+    )
+  };
+  r.write("src/lib.rs", &lib("  p.len()\n"));
+  r.commit("one");
+  r.write("src/lib.rs", &lib("  let n = p.len();\n  n\n"));
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("reached statically within depth 2: 1 of 1 changed function(s)"),
+    "{s}"
+  );
+  assert!(s.contains("<- src/lib.rs::checks::work_counts"), "{s}");
+}

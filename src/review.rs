@@ -221,16 +221,114 @@ fn after_file(q: &Qn) -> String {
   }
 }
 
-/// A test file, or a declaration inside a `tests` / `test` module. The
-/// declaration's own name is not a module: a plain `fn test()` in the
-/// library is not a test.
-fn is_test_site(root: &Path, file: &Path, caller: &Qn) -> bool {
-  let segments: Vec<&str> = caller.as_str().split("::").collect();
-  let scopes = segments
-    .get(1..segments.len().saturating_sub(1))
+/// Which callers at the head are tests: a test file, a declaration inside
+/// a `tests` / `test` module, or one `diff` counts as a test (`#[test]`, a
+/// `#[cfg(test)]` module of any name, `@Test`), read off the head's files,
+/// each parsed once. The declaration's own name is not a module: a plain
+/// `fn test()` in the library is not a test.
+struct TestMarks<'r> {
+  root: &'r Path,
+  /// Per file, the call-graph names of its test declarations.
+  marked: HashMap<PathBuf, HashSet<String>>,
+}
+
+impl<'r> TestMarks<'r> {
+  fn new(root: &'r Path) -> Self {
+    TestMarks {
+      root,
+      marked: HashMap::new(),
+    }
+  }
+
+  fn is_test(&mut self, file: &Path, caller: &Qn) -> bool {
+    let segments: Vec<&str> = caller.as_str().split("::").collect();
+    let scopes = segments
+      .get(1..segments.len().saturating_sub(1))
+      .unwrap_or_default();
+    if crate::file_filter::is_test_file(&self.root.join(file), self.root)
+      || scopes.iter().any(|seg| *seg == "tests" || *seg == "test")
+    {
+      return true;
+    }
+    let root = self.root;
+    self
+      .marked
+      .entry(file.to_path_buf())
+      .or_insert_with(|| test_declarations(root, file))
+      .contains(caller.as_str())
+  }
+}
+
+/// The call-graph names of the declarations in `file` that `diff` counts as
+/// tests. A file that never says `test` holds none, and is not parsed.
+fn test_declarations(root: &Path, file: &Path) -> HashSet<String> {
+  let mut out = HashSet::new();
+  let Ok(bytes) = std::fs::read(root.join(file)) else {
+    return out;
+  };
+  if !bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"test")) {
+    return out;
+  }
+  let rel = file.to_string_lossy().replace('\\', "/");
+  let Some(v) = crate::changes::compare::Version::parse(&rel, bytes) else {
+    return out;
+  };
+  let mut stack = crate::changes::compare::top_level(&v);
+  while let Some(l) = stack.pop() {
+    if l.test {
+      out.insert(qn(&rel, &l.scope).as_str().to_string());
+    }
+    stack.extend(crate::changes::compare::members(&v, &l));
+  }
+  out
+}
+
+/// The name a file's module goes by at the start of a call path
+/// (`config::load()`): its stem, or its directory's name for a file that
+/// stands for its directory (`mod.rs`, `__init__.py`, `index.ts`).
+fn module_name(path: &str) -> String {
+  let p = Path::new(path);
+  let stem = p
+    .file_stem()
+    .map(|s| s.to_string_lossy().into_owned())
     .unwrap_or_default();
-  crate::file_filter::is_test_file(&root.join(file), root)
-    || scopes.iter().any(|seg| *seg == "tests" || *seg == "test")
+  if matches!(stem.as_str(), "mod" | "__init__" | "index") {
+    if let Some(dir) = p.parent().and_then(Path::file_name) {
+      return dir.to_string_lossy().into_owned();
+    }
+  }
+  stem
+}
+
+/// The first segments a call path into the project can start with: the
+/// crate's own name, every directory and module that holds a declaration
+/// the graph knows, and every inline module.
+fn project_roots(calls: &CallGraph, root: &Path) -> HashSet<String> {
+  let mut out: HashSet<String> = HashSet::new();
+  out.extend(crate::deps::manifest::detect_aliases(root).rust_crate_name);
+  let files: HashSet<&str> = calls
+    .forward
+    .keys()
+    .chain(calls.types.keys())
+    .filter_map(|q| q.as_str().split_once("::").map(|(f, _)| f))
+    .collect();
+  for f in files {
+    out.insert(module_name(f));
+    if let Some(dirs) = Path::new(f).parent() {
+      for d in dirs.iter() {
+        let d = d.to_string_lossy();
+        out.insert(d.replace('-', "_"));
+        out.insert(d.into_owned());
+      }
+    }
+  }
+  out.extend(
+    calls
+      .namespaces
+      .iter()
+      .filter_map(|q| q.as_str().rsplit("::").next().map(str::to_string)),
+  );
+  out
 }
 
 /// Build the brief for `cs`.
@@ -269,6 +367,8 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
     .filter(|(_, r)| r.status == Status::Removed)
     .map(|(_, r)| r.name.clone())
     .collect();
+  let roots = project_roots(calls, &head.root);
+  let mut marks = TestMarks::new(&head.root);
   let mut api = Vec::new();
   let mut still_named = Vec::new();
   let mut calls_delta = Vec::new();
@@ -383,10 +483,7 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
         .parent
         .as_deref()
         .map(|p| p.rsplit('.').next().unwrap_or(p).to_string());
-      let module = Path::new(&path)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+      let module = module_name(&path);
       let sites = unresolved.sites(&old_name, typ, owner.as_deref(), &module, &site);
       if !sites.is_empty() {
         still_named.push(StillNamed {
@@ -401,15 +498,27 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
     }
 
     // Calls to the project's own declarations only: a method on a string
-    // or an iterator says nothing a reviewer needs from this section.
+    // or an iterator says nothing a reviewer needs from this section. A call
+    // through a path is the project's only when the path starts in the
+    // project: `std::fs::read` is not, whatever `read` the project declares.
     let project = |c: &String| {
       let bare = c.rsplit(['.', ':']).next().unwrap_or(c);
-      calls.symbol_table.contains_key(bare)
+      let known = calls.symbol_table.contains_key(bare)
         || calls
           .type_by_name
           .keys()
           .any(|k| k.rsplit(':').next() == Some(bare))
-        || removed_names.contains(bare)
+        || removed_names.contains(bare);
+      let starts_here = match c.split_once("::") {
+        None => true,
+        Some((first, _)) => {
+          matches!(first, "crate" | "self" | "super" | "Self")
+            || roots.contains(first)
+            || calls.type_by_name.contains_key(first)
+            || removed_names.contains(first)
+        }
+      };
+      known && starts_here
     };
     let mut delta = r.clone();
     delta.calls_added.retain(|c| project(c));
@@ -437,7 +546,7 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
       let mut tests: Vec<String> = info
         .hits
         .iter()
-        .filter(|h| is_test_site(&head.root, &h.edge.file, &h.edge.source))
+        .filter(|h| marks.is_test(&h.edge.file, &h.edge.source))
         // The full name, file included: two files' `tests::parses` are two
         // tests.
         .map(|h| h.edge.source.as_str().to_string())
@@ -569,7 +678,8 @@ impl<'g> UnresolvedByName<'g> {
     }
   }
 
-  /// The sites that may call `name`, declared in `module` (a file stem),
+  /// The sites that may call `name`, declared in `module` (see
+  /// [`module_name`]),
   /// under the type `owner` when it is a member. A call qualified by some
   /// other path (`serde_json::from_str`) is not one of them: a removed
   /// free function is called bare, through `self` / `crate` / `super`, or
