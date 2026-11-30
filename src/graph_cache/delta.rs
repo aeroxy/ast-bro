@@ -277,6 +277,12 @@ pub fn apply_delta_to_calls(
       let demote = match &e.target {
         CallTarget::Resolved(qn) => {
           !known_targets.contains(qn)
+            // A call whose receiver names an import binding: whether the
+            // binding's module is external can change with this update
+            // (`vendor.py` added or removed), and so can the candidates a
+            // cold build sees. Step 9 resolves it again by the cold rules.
+            || (e.receiver_import.is_some()
+              && e.receiver_scope == crate::core::ReceiverScope::None)
             // A call on an object whose target the object-receiver rule
             // now drops: the import that kept the free function no longer
             // resolves (`pkg.sub.helper()` after `pkg/sub.py` is deleted,
