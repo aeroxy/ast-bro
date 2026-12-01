@@ -1,7 +1,46 @@
 use crate::core::{Declaration, DeclarationKind, ParseResult};
 use std::path::Path;
 
+/// The deepest blocks may nest before a file is not handed to the Markdown
+/// grammar. Its scanner saves the open blocks in 1,024 bytes and asserts,
+/// aborting the whole process, past that: about 250 nested `>` quotes or
+/// 275 list levels (#161). Real documents nest a handful.
+const MAX_NESTING: usize = 128;
+
+/// The nesting of the deepest line in `source`, when it passes
+/// [`MAX_NESTING`]: a level per `>` and per list marker (`-`, `*`, `+` and a
+/// space) in the line's leading run, and one per two columns of its
+/// indentation, since a nested list item is indented past its parent's text.
+/// A rule written `-----` has no spaces after its dashes and counts nothing.
+pub(crate) fn nests_too_deep(source: &[u8]) -> Option<usize> {
+  let deepest = source
+    .split(|&b| b == b'\n')
+    .map(|line| {
+      let (mut levels, mut columns) = (0, 0);
+      for (i, &b) in line.iter().enumerate() {
+        match b {
+          b' ' => columns += 1,
+          b'\t' => columns += 4,
+          b'>' => levels += 1,
+          b'-' | b'*' | b'+' if matches!(line.get(i + 1), Some(b' ' | b'\t')) => levels += 1,
+          _ => break,
+        }
+      }
+      levels + columns / 2
+    })
+    .max()
+    .unwrap_or(0);
+  (deepest > MAX_NESTING).then_some(deepest)
+}
+
 pub fn parse_markdown(path: &Path, source: &[u8]) -> Option<ParseResult> {
+  if let Some(depth) = nests_too_deep(source) {
+    crate::parse::note_left_out(
+      path,
+      &format!("blocks nest {depth} deep, past what the Markdown grammar can parse"),
+    );
+    return None;
+  }
   // Instead of implementing Language and LanguageExt, we can use ast_grep_core::tree_sitter directly
   // to just parse the AST and build a mock Root or Node.
   // However, to keep it simple and fit the architecture, we will use Html SupportLang

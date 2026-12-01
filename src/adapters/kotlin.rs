@@ -831,31 +831,30 @@ fn _callable_body<'a, D: Doc>(node: &Node<'a, D>) -> Option<Node<'a, D>> {
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  let kind = node.kind();
-  let kind: &str = kind.as_ref();
-  if matches!(
-    kind,
-    "function_declaration"
-      | "anonymous_function"
-      | "lambda_literal"
-      | "class_declaration"
-      | "object_declaration"
-      | "secondary_constructor"
-      | "getter"
-      | "setter"
-  ) {
-    return;
-  }
-
-  if kind == "call_expression" {
-    if let Some(cs) = _call_site_from_call_kt(node, src) {
-      out.push(cs);
+  crate::adapters::base::walk_preorder(node, |node| {
+    let kind = node.kind();
+    let kind: &str = kind.as_ref();
+    if matches!(
+      kind,
+      "function_declaration"
+        | "anonymous_function"
+        | "lambda_literal"
+        | "class_declaration"
+        | "object_declaration"
+        | "secondary_constructor"
+        | "getter"
+        | "setter"
+    ) {
+      return false;
     }
-  }
 
-  for child in node.children() {
-    _walk_calls_in_body(&child, src, out);
-  }
+    if kind == "call_expression" {
+      if let Some(cs) = _call_site_from_call_kt(node, src) {
+        out.push(cs);
+      }
+    }
+    true
+  });
 }
 
 fn _call_site_from_call_kt<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {

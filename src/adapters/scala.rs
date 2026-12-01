@@ -945,38 +945,37 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  let kind = node.kind();
-  let kind: &str = kind.as_ref();
-  if matches!(
-    kind,
-    "function_definition"
-      | "function_declaration"
-      | "class_definition"
-      | "trait_definition"
-      | "object_definition"
-      | "lambda_expression"
-      | "case_class_pattern"
-  ) {
-    return;
-  }
+  crate::adapters::base::walk_preorder(node, |node| {
+    let kind = node.kind();
+    let kind: &str = kind.as_ref();
+    if matches!(
+      kind,
+      "function_definition"
+        | "function_declaration"
+        | "class_definition"
+        | "trait_definition"
+        | "object_definition"
+        | "lambda_expression"
+        | "case_class_pattern"
+    ) {
+      return false;
+    }
 
-  if kind == "call_expression" {
-    if let Some(cs) = _call_site_from_call_scala(node, src, false) {
-      out.push(cs);
+    if kind == "call_expression" {
+      if let Some(cs) = _call_site_from_call_scala(node, src, false) {
+        out.push(cs);
+      }
+    } else if kind == "instance_expression" {
+      if let Some(cs) = _call_site_from_instance(node, src) {
+        out.push(cs);
+      }
+    } else if kind == "generic_function" {
+      if let Some(cs) = _call_site_from_call_scala(node, src, false) {
+        out.push(cs);
+      }
     }
-  } else if kind == "instance_expression" {
-    if let Some(cs) = _call_site_from_instance(node, src) {
-      out.push(cs);
-    }
-  } else if kind == "generic_function" {
-    if let Some(cs) = _call_site_from_call_scala(node, src, false) {
-      out.push(cs);
-    }
-  }
-
-  for child in node.children() {
-    _walk_calls_in_body(&child, src, out);
-  }
+    true
+  });
 }
 
 fn _call_site_from_call_scala<'a, D: Doc>(

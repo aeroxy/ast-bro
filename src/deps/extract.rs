@@ -807,15 +807,19 @@ fn extract_php(src: &str) -> Vec<RawImport> {
 }
 
 fn _walk_php<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
-  for c in node.children() {
+  // Imports can appear inside any nesting structure (class bodies, method
+  // bodies, conditionals, expressions), so every named node is entered, on
+  // the walk's own stack: recursing overflowed on a deeply nested
+  // expression (#161). Matching is type-driven, so the cost is negligible.
+  crate::adapters::base::walk_preorder(node, |c| {
     if !c.is_named() {
-      continue;
+      return false;
     }
     let kind = c.kind();
     let kind = kind.as_ref();
     if kind == "namespace_use_declaration" {
-      consume_php_use(&c, out);
-      continue;
+      consume_php_use(c, out);
+      return false;
     }
     if matches!(
       kind,
@@ -824,14 +828,11 @@ fn _walk_php<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
         | "include_expression"
         | "include_once_expression"
     ) {
-      consume_php_require(&c, out);
-      continue;
+      consume_php_require(c, out);
+      return false;
     }
-    // Imports can appear inside any nesting structure (class bodies,
-    // method bodies, conditionals). Recurse through every named child;
-    // the cost is negligible and matching is type-driven.
-    _walk_php(&c, out);
-  }
+    true
+  });
 }
 
 fn consume_php_use<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
@@ -1013,19 +1014,20 @@ fn extract_ruby(src: &str) -> Vec<RawImport> {
 }
 
 fn _walk_ruby<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
-  for c in node.children() {
+  // `require_relative` calls can appear inside any block (class body,
+  // method body, if/unless, begin/rescue). Walk the full tree, on the walk's
+  // own stack (#161) — `consume_ruby_call` filters out non-import calls
+  // cheaply.
+  crate::adapters::base::walk_preorder(node, |c| {
     if !c.is_named() {
-      continue;
+      return false;
     }
     if c.kind().as_ref() == "call" {
-      consume_ruby_call(&c, out);
-      continue;
+      consume_ruby_call(c, out);
+      return false;
     }
-    // `require_relative` calls can appear inside any block (class body,
-    // method body, if/unless, begin/rescue). Walk the full tree —
-    // `consume_ruby_call` filters out non-import calls cheaply.
-    _walk_ruby(&c, out);
-  }
+    true
+  });
 }
 
 fn consume_ruby_call<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {

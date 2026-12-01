@@ -23,6 +23,22 @@ pub fn count_parse_errors<D: Doc>(root: Node<D>) -> usize {
   total
 }
 
+/// Visit `root` and every node below it in source order, entering a node's
+/// children only when `visit` returns `true`. It keeps its own stack rather
+/// than recursing: the call-site walks used one call frame per syntax level,
+/// and a few thousand nested calls or chained `+` in one expression
+/// overflowed a walker thread's 2 MiB stack and aborted the process (#161).
+pub fn walk_preorder<'r, D: Doc>(root: &Node<'r, D>, mut visit: impl FnMut(&Node<'r, D>) -> bool) {
+  let mut stack = vec![root.clone()];
+  while let Some(node) = stack.pop() {
+    if visit(&node) {
+      let first = stack.len();
+      stack.extend(node.children());
+      stack[first..].reverse();
+    }
+  }
+}
+
 pub fn field_text<'a, D: Doc>(node: &Node<'a, D>, field_name: &str) -> Option<String> {
   node.field(field_name).map(|n| n.text().into_owned())
 }

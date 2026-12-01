@@ -428,49 +428,48 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  let kind = node.kind();
-  let kind: &str = kind.as_ref();
-  if matches!(
-    kind,
-    "function_definition"
-      | "method_declaration"
-      | "anonymous_function"
-      | "arrow_function"
-      | "class_declaration"
-      | "interface_declaration"
-      | "trait_declaration"
-      | "enum_declaration"
-  ) {
-    return;
-  }
+  crate::adapters::base::walk_preorder(node, |node| {
+    let kind = node.kind();
+    let kind: &str = kind.as_ref();
+    if matches!(
+      kind,
+      "function_definition"
+        | "method_declaration"
+        | "anonymous_function"
+        | "arrow_function"
+        | "class_declaration"
+        | "interface_declaration"
+        | "trait_declaration"
+        | "enum_declaration"
+    ) {
+      return false;
+    }
 
-  match kind {
-    "function_call_expression" => {
-      if let Some(cs) = _call_site_from_function_call_php(node, src) {
-        out.push(cs);
+    match kind {
+      "function_call_expression" => {
+        if let Some(cs) = _call_site_from_function_call_php(node, src) {
+          out.push(cs);
+        }
       }
-    }
-    "member_call_expression" | "nullsafe_member_call_expression" => {
-      if let Some(cs) = _call_site_from_member_call_php(node, src) {
-        out.push(cs);
+      "member_call_expression" | "nullsafe_member_call_expression" => {
+        if let Some(cs) = _call_site_from_member_call_php(node, src) {
+          out.push(cs);
+        }
       }
-    }
-    "scoped_call_expression" => {
-      if let Some(cs) = _call_site_from_scoped_call_php(node, src) {
-        out.push(cs);
+      "scoped_call_expression" => {
+        if let Some(cs) = _call_site_from_scoped_call_php(node, src) {
+          out.push(cs);
+        }
       }
-    }
-    "object_creation_expression" => {
-      if let Some(cs) = _call_site_from_object_creation_php(node, src) {
-        out.push(cs);
+      "object_creation_expression" => {
+        if let Some(cs) = _call_site_from_object_creation_php(node, src) {
+          out.push(cs);
+        }
       }
+      _ => {}
     }
-    _ => {}
-  }
-
-  for child in node.children() {
-    _walk_calls_in_body(&child, src, out);
-  }
+    true
+  });
 }
 
 fn _call_site_from_function_call_php<'a, D: Doc>(

@@ -138,3 +138,93 @@ fn mcp_answers_after_a_parse_that_never_ends() {
     stdout(&out)
   );
 }
+
+/// Expressions nested deeper than a walker thread's stack held when walks
+/// recursed, a frame per syntax level: the process aborted (#161).
+fn deep_fixture() -> tempfile::TempDir {
+  let depth = 20_000;
+  fixture(&[
+    (
+      "concat.ts",
+      format!(
+        "export function concat() {{ return {}; }}\n",
+        vec!["\"x\""; depth].join(" + ")
+      ),
+    ),
+    (
+      "Nest.kt",
+      format!(
+        "fun wrap(x: Int): Int = x\nfun nest(): Int = {}1{}\n",
+        "wrap(".repeat(depth),
+        ")".repeat(depth)
+      ),
+    ),
+    (
+      "nest.php",
+      format!(
+        "<?php\nfunction f($x) {{ return $x; }}\nfunction nest_php() {{ return {}1{}; }}\n",
+        "f(".repeat(depth),
+        ")".repeat(depth)
+      ),
+    ),
+    ("ok.ts", OK_TS.to_string()),
+  ])
+}
+
+#[test]
+fn deeply_nested_expressions_are_walked_without_overflowing_the_stack() {
+  let dir = deep_fixture();
+  let out = run(dir.path(), &["map", "."]);
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+  for name in ["concat", "nest", "nest_php", "ok"] {
+    assert!(
+      stdout(&out).contains(&format!("{name}(")),
+      "{name} missing:\n{}",
+      stdout(&out)
+    );
+  }
+  let out = run(dir.path(), &["callers", "wrap", "."]);
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+  assert!(stdout(&out).contains("Nest.kt::nest"), "{}", stdout(&out));
+  let out = run(dir.path(), &["deps", "nest.php"]);
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn mcp_answers_after_a_deeply_nested_file() {
+  let dir = deep_fixture();
+  let input = concat!(
+    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"map","arguments":{"paths":["Nest.kt"]}}}"#,
+    "\n",
+    r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+    "\n",
+  );
+  let out = output_within(
+    Command::new(bin()).arg("mcp").current_dir(dir.path()),
+    input.as_bytes(),
+    LIMIT,
+  );
+  assert!(
+    stdout(&out).contains(r#""id":2"#),
+    "no answer to the ping: {}",
+    stdout(&out)
+  );
+}
+
+#[test]
+fn markdown_nested_past_what_its_grammar_can_parse_is_left_out() {
+  // tree-sitter-md's scanner asserts, aborting the process, about 250
+  // quotes deep (#161).
+  let dir = fixture(&[
+    ("deep.md", "> ".repeat(400) + "quote\n"),
+    ("ok.md", "# Title\n\nSome text.\n".to_string()),
+  ]);
+  let out = run(dir.path(), &["map", "."]);
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+  assert!(stdout(&out).contains("Title"), "{}", stdout(&out));
+  assert!(
+    stderr(&out).contains("deep.md") && stderr(&out).contains("nest"),
+    "the note names the file: {}",
+    stderr(&out)
+  );
+}

@@ -94,13 +94,15 @@ pub fn gave_up_during<T>(f: impl FnOnce() -> T) -> (T, bool) {
 /// Say once per process that the parse of `path` was given up and the file
 /// left out, however many commands or passes parse it.
 pub fn note_gave_up(path: &Path) {
+  note_left_out(path, "parsing ran past its deadline and was given up");
+}
+
+/// Say once per process why `path` was not parsed and is left out.
+pub fn note_left_out(path: &Path, why: &str) {
   static NOTED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
   let noted = NOTED.get_or_init(|| Mutex::new(HashSet::new()));
   if noted.lock().unwrap().insert(path.to_path_buf()) {
-    eprintln!(
-      "# note: {}: parsing ran past its deadline and was given up, so the file is left out",
-      path.display()
-    );
+    eprintln!("# note: {}: {why}, so the file is left out", path.display());
   }
 }
 
