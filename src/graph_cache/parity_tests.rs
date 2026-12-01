@@ -295,3 +295,92 @@ fn a_python_module_added_later_and_removed_again() {
     }],
   );
 }
+
+#[test]
+#[ignore = "#91"]
+fn a_second_definition_in_a_new_file() {
+  // `pct` has one definition, so the call resolves to it. A new file
+  // with a second `pct` makes the call ambiguous.
+  let setup = |root: &Path| {
+    write(root, "caller.py", "def run():\n    return pct(1)\n");
+    write(root, "zeta.py", "def pct(n):\n    return n\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| write(r, "alpha.py", "def pct(n):\n    return n * 2\n")],
+  );
+}
+
+#[test]
+#[ignore = "#91"]
+fn a_nearer_override_in_a_middle_class() {
+  // `Dog.run` calls `self.speak()`, which only `Animal` defines. Once
+  // `Mid` defines `speak` too, the call must resolve again.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "animal.py",
+      "class Animal:\n    def speak(self):\n        return 0\n",
+    );
+    write(
+      root,
+      "mid.py",
+      "from animal import Animal\n\n\nclass Mid(Animal):\n    def other(self):\n        return 1\n",
+    );
+    write(
+      root,
+      "dog.py",
+      "from mid import Mid\n\n\nclass Dog(Mid):\n    def run(self):\n        return self.speak()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| {
+      write(
+        r,
+        "mid.py",
+        "from animal import Animal\n\n\nclass Mid(Animal):\n    def other(self):\n        return 1\n\n    def speak(self):\n        return 2\n",
+      )
+    }],
+  );
+}
+
+#[test]
+#[ignore = "#91"]
+fn an_import_edit_in_a_third_file() {
+  // `main.ts` defines nothing new and imports nothing new, but the
+  // import closure of `main.ts` now reaches a second `save`.
+  let setup = |root: &Path| {
+    write(root, "package.json", "{\"name\": \"app\"}\n");
+    write(
+      root,
+      "models.ts",
+      "export class Cart {\n  save() { return 1; }\n}\n",
+    );
+    write(
+      root,
+      "store.ts",
+      "export class Store {\n  save() { return 2; }\n}\n",
+    );
+    write(
+      root,
+      "service.ts",
+      "import { Cart } from './models';\nexport function make() { return new Cart(); }\n",
+    );
+    write(
+      root,
+      "main.ts",
+      "import { make } from './service';\nexport function run(obj: any) {\n  make();\n  return obj.save();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| {
+      write(
+        r,
+        "service.ts",
+        "import { Cart } from './models';\nimport { Store } from './store';\nexport function make() { return new Cart(); }\nexport const s = Store;\n",
+      )
+    }],
+  );
+}
