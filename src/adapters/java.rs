@@ -567,36 +567,35 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  let kind = node.kind();
-  let kind: &str = kind.as_ref();
-  if matches!(
-    kind,
-    "class_declaration"
-      | "interface_declaration"
-      | "annotation_type_declaration"
-      | "enum_declaration"
-      | "record_declaration"
-      | "method_declaration"
-      | "constructor_declaration"
-      | "compact_constructor_declaration"
-      | "lambda_expression"
-  ) {
-    return;
-  }
-
-  if kind == "method_invocation" {
-    if let Some(cs) = _call_site_from_method_invocation(node, src) {
-      out.push(cs);
+  crate::adapters::base::walk_preorder(node, |node| {
+    let kind = node.kind();
+    let kind: &str = kind.as_ref();
+    if matches!(
+      kind,
+      "class_declaration"
+        | "interface_declaration"
+        | "annotation_type_declaration"
+        | "enum_declaration"
+        | "record_declaration"
+        | "method_declaration"
+        | "constructor_declaration"
+        | "compact_constructor_declaration"
+        | "lambda_expression"
+    ) {
+      return false;
     }
-  } else if kind == "object_creation_expression" {
-    if let Some(cs) = _call_site_from_object_creation(node, src) {
-      out.push(cs);
-    }
-  }
 
-  for child in node.children() {
-    _walk_calls_in_body(&child, src, out);
-  }
+    if kind == "method_invocation" {
+      if let Some(cs) = _call_site_from_method_invocation(node, src) {
+        out.push(cs);
+      }
+    } else if kind == "object_creation_expression" {
+      if let Some(cs) = _call_site_from_object_creation(node, src) {
+        out.push(cs);
+      }
+    }
+    true
+  });
 }
 
 fn _call_site_from_method_invocation<'a, D: Doc>(

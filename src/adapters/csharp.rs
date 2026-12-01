@@ -553,41 +553,41 @@ fn _member_body<'a, D: Doc>(node: &Node<'a, D>) -> Option<Node<'a, D>> {
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  let kind = node.kind();
-  let kind: &str = kind.as_ref();
-  if matches!(
-    kind,
-    "class_declaration"
-      | "struct_declaration"
-      | "interface_declaration"
-      | "record_declaration"
-      | "record_struct_declaration"
-      | "enum_declaration"
-      | "method_declaration"
-      | "constructor_declaration"
-      | "destructor_declaration"
-      | "operator_declaration"
-      | "conversion_operator_declaration"
-      | "local_function_statement"
-      | "lambda_expression"
-      | "anonymous_method_expression"
-  ) {
-    return;
-  }
-
-  if kind == "invocation_expression" {
-    if let Some(cs) = _call_site_from_invocation(node, src) {
-      out.push(cs);
+  crate::adapters::base::walk_preorder(node, |node| {
+    let kind = node.kind();
+    let kind: &str = kind.as_ref();
+    if matches!(
+      kind,
+      "class_declaration"
+        | "struct_declaration"
+        | "interface_declaration"
+        | "record_declaration"
+        | "record_struct_declaration"
+        | "enum_declaration"
+        | "method_declaration"
+        | "constructor_declaration"
+        | "destructor_declaration"
+        | "operator_declaration"
+        | "conversion_operator_declaration"
+        | "local_function_statement"
+        | "lambda_expression"
+        | "anonymous_method_expression"
+    ) {
+      return false;
     }
-  } else if kind == "object_creation_expression" || kind == "implicit_object_creation_expression" {
-    if let Some(cs) = _call_site_from_object_creation(node, src) {
-      out.push(cs);
-    }
-  }
 
-  for child in node.children() {
-    _walk_calls_in_body(&child, src, out);
-  }
+    if kind == "invocation_expression" {
+      if let Some(cs) = _call_site_from_invocation(node, src) {
+        out.push(cs);
+      }
+    } else if kind == "object_creation_expression" || kind == "implicit_object_creation_expression"
+    {
+      if let Some(cs) = _call_site_from_object_creation(node, src) {
+        out.push(cs);
+      }
+    }
+    true
+  });
 }
 
 fn _call_site_from_invocation<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {

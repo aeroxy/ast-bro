@@ -956,6 +956,11 @@ fn paragraph_split_points(source: &str) -> Vec<usize> {
 
 /// Top-level `section` and `fenced_code_block` end-bytes for a markdown parse.
 fn markdown_split_points(source: &str) -> Vec<usize> {
+  // The grammar's scanner aborts the process on blocks nested past what it
+  // can save (#161): index such a file as one chunk instead.
+  if crate::adapters::markdown::nests_too_deep(source.as_bytes()).is_some() {
+    return vec![0, source.len()];
+  }
   let mut parser = tree_sitter::Parser::new();
   if parser
     .set_language(&tree_sitter_md::LANGUAGE.into())

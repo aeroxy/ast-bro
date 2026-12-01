@@ -569,32 +569,31 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  let kind = node.kind();
-  let kind: &str = kind.as_ref();
-  if matches!(
-    kind,
-    "function_definition"
-      | "lambda_expression"
-      | "class_specifier"
-      | "struct_specifier"
-      | "namespace_definition"
-  ) {
-    return;
-  }
-
-  if kind == "call_expression" {
-    if let Some(cs) = _call_site_from_call_cpp(node, src) {
-      out.push(cs);
+  crate::adapters::base::walk_preorder(node, |node| {
+    let kind = node.kind();
+    let kind: &str = kind.as_ref();
+    if matches!(
+      kind,
+      "function_definition"
+        | "lambda_expression"
+        | "class_specifier"
+        | "struct_specifier"
+        | "namespace_definition"
+    ) {
+      return false;
     }
-  } else if kind == "new_expression" {
-    if let Some(cs) = _call_site_from_new_expression(node, src) {
-      out.push(cs);
-    }
-  }
 
-  for child in node.children() {
-    _walk_calls_in_body(&child, src, out);
-  }
+    if kind == "call_expression" {
+      if let Some(cs) = _call_site_from_call_cpp(node, src) {
+        out.push(cs);
+      }
+    } else if kind == "new_expression" {
+      if let Some(cs) = _call_site_from_new_expression(node, src) {
+        out.push(cs);
+      }
+    }
+    true
+  });
 }
 
 fn _call_site_from_call_cpp<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {

@@ -877,26 +877,25 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  let kind = node.kind();
-  let kind: &str = kind.as_ref();
-  if matches!(
-    kind,
-    "function_declaration" | "method_declaration" | "func_literal"
-  ) {
-    return;
-  }
-
-  if kind == "call_expression" {
-    if let Some(cs) = _call_site_from_call_go(node, src) {
-      out.push(cs);
+  crate::adapters::base::walk_preorder(node, |node| {
+    let kind = node.kind();
+    let kind: &str = kind.as_ref();
+    if matches!(
+      kind,
+      "function_declaration" | "method_declaration" | "func_literal"
+    ) {
+      return false;
     }
-  } else if kind == "composite_literal" {
-    _call_sites_from_composite_go(node, src, out);
-  }
 
-  for child in node.children() {
-    _walk_calls_in_body(&child, src, out);
-  }
+    if kind == "call_expression" {
+      if let Some(cs) = _call_site_from_call_go(node, src) {
+        out.push(cs);
+      }
+    } else if kind == "composite_literal" {
+      _call_sites_from_composite_go(node, src, out);
+    }
+    true
+  });
 }
 
 /// `Cart{}`, `shop.Cart{}` and `Box[int]{}` construct the type they name. A

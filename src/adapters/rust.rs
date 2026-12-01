@@ -534,40 +534,39 @@ fn _function_to_decl<'a, D: Doc>(
 // ---------------------------------------------------------------------------
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  let kind = node.kind();
-  let kind: &str = kind.as_ref();
-  if matches!(
-    kind,
-    "function_item"
-      | "closure_expression"
-      | "impl_item"
-      | "trait_item"
-      | "struct_item"
-      | "enum_item"
-      | "mod_item"
-      | "macro_definition"
-  ) {
-    // Owned by another Declaration; skip recursion.
-    return;
-  }
+  crate::adapters::base::walk_preorder(node, |node| {
+    let kind = node.kind();
+    let kind: &str = kind.as_ref();
+    if matches!(
+      kind,
+      "function_item"
+        | "closure_expression"
+        | "impl_item"
+        | "trait_item"
+        | "struct_item"
+        | "enum_item"
+        | "mod_item"
+        | "macro_definition"
+    ) {
+      // Owned by another Declaration; skip recursion.
+      return false;
+    }
 
-  if kind == "call_expression" {
-    if let Some(cs) = _call_site_from_call(node, src) {
-      out.push(cs);
+    if kind == "call_expression" {
+      if let Some(cs) = _call_site_from_call(node, src) {
+        out.push(cs);
+      }
+    } else if kind == "struct_expression" {
+      if let Some(cs) = _call_site_from_struct(node, src) {
+        out.push(cs);
+      }
+    } else if kind == "macro_invocation" {
+      if let Some(cs) = _call_site_from_macro(node, src) {
+        out.push(cs);
+      }
     }
-  } else if kind == "struct_expression" {
-    if let Some(cs) = _call_site_from_struct(node, src) {
-      out.push(cs);
-    }
-  } else if kind == "macro_invocation" {
-    if let Some(cs) = _call_site_from_macro(node, src) {
-      out.push(cs);
-    }
-  }
-
-  for child in node.children() {
-    _walk_calls_in_body(&child, src, out);
-  }
+    true
+  });
 }
 
 fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {

@@ -348,24 +348,23 @@ fn _visibility_for_name(name: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  let kind = node.kind();
-  let kind: &str = kind.as_ref();
-  if matches!(
-    kind,
-    "function_definition" | "class_definition" | "lambda" | "decorated_definition"
-  ) {
-    return;
-  }
-
-  if kind == "call" {
-    if let Some(cs) = _call_site_from_call(node, src) {
-      out.push(cs);
+  crate::adapters::base::walk_preorder(node, |node| {
+    let kind = node.kind();
+    let kind: &str = kind.as_ref();
+    if matches!(
+      kind,
+      "function_definition" | "class_definition" | "lambda" | "decorated_definition"
+    ) {
+      return false;
     }
-  }
 
-  for child in node.children() {
-    _walk_calls_in_body(&child, src, out);
-  }
+    if kind == "call" {
+      if let Some(cs) = _call_site_from_call(node, src) {
+        out.push(cs);
+      }
+    }
+    true
+  });
 }
 
 fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
