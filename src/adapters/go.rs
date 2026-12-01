@@ -938,14 +938,10 @@ fn _elided_constructs_go<'a, D: Doc>(
     let Some(literal) = value.children().find(|c| c.kind() == "literal_value") else {
       return;
     };
-    let ty = if ty.kind().as_ref() == "pointer_type" {
-      let inner = ty.children().find(|c| c.is_named());
-      match inner {
-        Some(inner) => inner,
-        None => return,
-      }
-    } else {
-      ty.clone()
+    // `[]*Cart{{}}` elides `&Cart{}`; `[](Cart){{}}` and a comment inside
+    // the type (`[]* /* c */ Cart`) name the same element.
+    let Some(ty) = _element_type_go(ty) else {
+      return;
     };
     match _named_type_go(&ty, src) {
       Some((name, receiver)) => out.push(_construct_go(name, receiver, &literal)),
@@ -964,6 +960,24 @@ fn _elided_constructs_go<'a, D: Doc>(
       }
       _ => {}
     }
+  }
+}
+
+/// The element type an elided literal constructs: `ty` without the
+/// parentheses around it and one pointer (`*Cart`, `(*Cart)`, `*(Cart)`).
+fn _element_type_go<'a, D: Doc>(ty: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let inner = |n: &Node<'a, D>| n.children().find(|c| c.is_named() && c.kind() != "comment");
+  let unparen = |mut n: Node<'a, D>| {
+    while n.kind().as_ref() == "parenthesized_type" {
+      n = inner(&n)?;
+    }
+    Some(n)
+  };
+  let ty = unparen(ty.clone())?;
+  if ty.kind().as_ref() == "pointer_type" {
+    unparen(inner(&ty)?)
+  } else {
+    Some(ty)
   }
 }
 

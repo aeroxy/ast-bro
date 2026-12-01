@@ -2933,12 +2933,96 @@ fn go_composite_literal_constructs_its_own_package_type() {
   let (out, code) = run_in(root, &["callers", "a/a.go:Config", "."]);
   assert_eq!(code, 0, "{}", out);
   assert!(
-    out.contains("NewA") && out.contains("UseA") && out.contains("Dot"),
+    ["NewA", "UseA", "Dot", "TestImport"]
+      .iter()
+      .all(|f| out.contains(f)),
     "{}",
     out
   );
   assert!(!out.contains("NewB") && !out.contains("UseB"), "{}", out);
   assert!(!out.contains("TestOwn"), "{}", out);
+}
+
+#[test]
+fn go_composite_literal_follows_the_import_that_names_its_package() {
+  // A second alias of one import path names the same package, although
+  // the dep graph keeps one edge per target file. A regular file can
+  // declare `package odd_test`: only a `_test.go` file is outside the
+  // package an import compiles. A dot import brings in exported names
+  // only, so a local `cart` is the one `cart{}` constructs.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("go.mod"), "module shop\n\ngo 1.21\n");
+  write(
+    &root.join("model/model.go"),
+    "package model\n\ntype Cart struct{}\n",
+  );
+  write(
+    &root.join("model/model_internal_test.go"),
+    "package model\n\ntype Fixture struct{}\n",
+  );
+  write(
+    &root.join("odd/odd.go"),
+    "package odd_test\n\ntype Config struct{}\n",
+  );
+  write(
+    &root.join("dot/dot.go"),
+    "package dot\n\ntype cart struct{}\n\ntype Item struct{}\n",
+  );
+  write(
+    &root.join("use/use.go"),
+    "package use\n\nimport (\n\ta \"shop/model\"\n\tb \"shop/model\"\n\to \"shop/odd\"\n\t. \"shop/dot\"\n)\n\n\
+     type cart struct{}\n\n\
+     func First() { _ = a.Cart{} }\n\n\
+     func Second() { _ = b.Cart{} }\n\n\
+     func Odd() { _ = o.Config{} }\n\n\
+     func Local() { _ = cart{} }\n\n\
+     func Dotted() { _ = Item{} }\n\n\
+     func Hidden() { _ = a.Fixture{} }\n",
+  );
+  let exact = |t: &str| vec![(t.to_string(), "Exact".to_string())];
+  assert_eq!(
+    callee_targets(root, "First", true),
+    exact("model/model.go::model::Cart")
+  );
+  assert_eq!(
+    callee_targets(root, "Second", false),
+    exact("model/model.go::model::Cart")
+  );
+  assert_eq!(
+    callee_targets(root, "Odd", false),
+    exact("odd/odd.go::odd_test::Config")
+  );
+  assert_eq!(
+    callee_targets(root, "Local", false),
+    exact("use/use.go::use::cart")
+  );
+  assert_eq!(
+    callee_targets(root, "Dotted", false),
+    exact("dot/dot.go::dot::Item")
+  );
+  assert_eq!(
+    callee_targets(root, "Hidden", false),
+    vec![("[unresolved] Fixture".to_string(), "Ambiguous".to_string())]
+  );
+}
+
+#[test]
+fn go_elided_element_type_ignores_parentheses_and_comments() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("go.mod"), "module shop\n\ngo 1.21\n");
+  write(
+    &root.join("m.go"),
+    "package shop\n\ntype Cart struct{}\n\n\
+     func Paren() { _ = [](Cart){{}} }\n\n\
+     func Comment() { _ = []* /* c */ Cart{{}} }\n\n\
+     func ParenPointer() { _ = [](*Cart){{}} }\n",
+  );
+  let exact = vec![("m.go::shop::Cart".to_string(), "Exact".to_string())];
+  assert_eq!(callee_targets(root, "Paren", true), exact);
+  assert_eq!(callee_targets(root, "Comment", false), exact);
+  assert_eq!(callee_targets(root, "ParenPointer", false), exact);
 }
 
 #[test]
