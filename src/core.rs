@@ -339,20 +339,44 @@ const MAX_RECEIVER_BYTES: usize = 256;
 const RECEIVER_HEAD_BYTES: usize = 160;
 const RECEIVER_TAIL_BYTES: usize = 64;
 
-/// `receiver` cut to [`MAX_RECEIVER_BYTES`]: past it, its first and last
-/// bytes around an ellipsis, on character boundaries.
+/// `receiver` cut to about [`MAX_RECEIVER_BYTES`]: past it, its first and
+/// last bytes around an ellipsis. A path (`Foo::Bar`, `MyApp.Repo`,
+/// `\A\B`) is kept whole, since scope lookups compare it whole and it
+/// cannot grow with a chain; and each cut moves out to the edge of the name
+/// it falls in, so the first name and the last segment stay whole.
 pub fn bounded_receiver(receiver: Option<String>) -> Option<String> {
+  let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+  let is_path = |c: char| is_name(c) || matches!(c, '.' | ':' | '\\' | '@');
   receiver.map(|r| {
-    if r.len() <= MAX_RECEIVER_BYTES {
+    if r.len() <= MAX_RECEIVER_BYTES || r.chars().all(is_path) {
       return r;
     }
     let mut head = RECEIVER_HEAD_BYTES;
     while !r.is_char_boundary(head) {
-      head -= 1;
+      head += 1;
     }
+    head += r[head..]
+      .chars()
+      .take_while(|&c| is_name(c))
+      .map(char::len_utf8)
+      .sum::<usize>();
     let mut tail = r.len() - RECEIVER_TAIL_BYTES;
     while !r.is_char_boundary(tail) {
-      tail += 1;
+      tail -= 1;
+    }
+    tail -= r[..tail]
+      .chars()
+      .rev()
+      .take_while(|&c| is_name(c))
+      .map(char::len_utf8)
+      .sum::<usize>();
+    // And the separator before that name, so splitting the cut receiver at
+    // its last separator still gives its last segment.
+    if r[..tail].ends_with(['.', ':', '\\']) {
+      tail -= 1;
+    }
+    if tail <= head {
+      return r;
     }
     format!("{}…{}", &r[..head], &r[tail..])
   })
@@ -2234,10 +2258,27 @@ mod bounded_receiver_tests {
 
   #[test]
   fn the_cut_falls_on_character_boundaries() {
-    // A three-byte character straddles both cut points.
-    let r = "é".repeat(200) + &"ü".repeat(200);
+    // Three-byte characters, none of them a name's, straddle both cuts.
+    let r = "→".repeat(150);
     let b = bounded_receiver(Some(r)).unwrap();
     assert!(b.contains('…'), "{b}");
-    assert!(b.starts_with('é') && b.ends_with('ü'), "{b}");
+    assert!(b.starts_with('→') && b.ends_with('→'), "{b}");
+  }
+
+  #[test]
+  fn a_path_is_kept_whole() {
+    let r = "Segment::".repeat(40) + "Last";
+    assert_eq!(bounded_receiver(Some(r.clone())), Some(r));
+  }
+
+  #[test]
+  fn a_name_across_a_cut_is_kept_whole() {
+    let first = "x".repeat(170);
+    let last = "y".repeat(80);
+    let r = format!("{first}{}.{last}", ".step()".repeat(60));
+    let b = bounded_receiver(Some(r)).unwrap();
+    assert!(b.contains('…'), "{b}");
+    assert!(b.starts_with(&first), "{b}");
+    assert!(b.ends_with(&format!(".{last}")), "{b}");
   }
 }
