@@ -292,13 +292,26 @@ pub fn is_test_file(path: &Path, repo_root: &Path) -> bool {
 /// (`Cargo.toml`, `.git-blame-ignore-revs`) names is opened through here.
 /// Directory walks already keep regular files only (#163).
 pub fn open_regular<P: AsRef<Path>>(path: P) -> std::io::Result<fs::File> {
-  if !fs::metadata(path.as_ref())?.is_file() {
+  // Opened non-blocking and checked through the handle, not the path: a
+  // FIFO then opens at once instead of waiting for a writer, and a FIFO
+  // swapped in after a check of the path cannot slip past it.
+  #[cfg(unix)]
+  let file = {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+      .read(true)
+      .custom_flags(libc::O_NONBLOCK)
+      .open(path.as_ref())?
+  };
+  #[cfg(not(unix))]
+  let file = fs::File::open(path.as_ref())?;
+  if !file.metadata()?.is_file() {
     return Err(std::io::Error::new(
       std::io::ErrorKind::InvalidInput,
       "not a regular file",
     ));
   }
-  fs::File::open(path)
+  Ok(file)
 }
 
 /// `fs::read` through [`open_regular`].

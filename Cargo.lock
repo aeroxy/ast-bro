@@ -97,6 +97,7 @@ dependencies = [
  "half",
  "ignore",
  "jsonc-parser",
+ "libc",
  "memmap2",
  "rayon",
  "regex",

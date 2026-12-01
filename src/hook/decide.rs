@@ -45,11 +45,11 @@ pub fn decide(event: &ToolCallEvent, opts: &DecideOpts, channel: Channel) -> Dec
 
 fn line_count_at_least(path: &Path, threshold: usize) -> std::io::Result<bool> {
   use std::io::{BufRead, BufReader};
-  let meta = std::fs::metadata(path)?;
-  if (meta.len() as usize) < threshold {
+  // A FIFO given as the path would block an ordinary open (#163).
+  let f = crate::file_filter::open_regular(path)?;
+  if (f.metadata()?.len() as usize) < threshold {
     return Ok(false);
   }
-  let f = std::fs::File::open(path)?;
   let r = BufReader::new(f);
   let mut count = 0usize;
   for line in r.lines() {
