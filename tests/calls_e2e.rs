@@ -7523,23 +7523,29 @@ fn typescript_a_call_through_a_local_object_of_an_external_import_takes_no_proje
 
 #[test]
 fn typescript_a_call_through_a_local_object_reads_keys_as_javascript_does() {
-  // `"\u0067et"` is the key `get`, so it replaces the property before it; a
-  // number key replaces no name key; `__proto__: x` sets the prototype and
+  // `"\u0067et"` is the key `get`, so it replaces the property before it,
+  // and so does an escaped shorthand name; a number key replaces no name key; `__proto__: x` sets the prototype and
   // holds no property.
   let tmp = local_object_project(
-    "import { fetchUser, other } from \"./lib\";\n\nconst escaped = { get: fetchUser, \"\\u0067et\": other };\nconst numbered = { get: fetchUser, 404: other };\nconst proto = { __proto__: fetchUser };\n\nexport function go() {\n  escaped.get();\n  numbered.get();\n  proto.__proto__();\n}\n",
+    "import { fetchUser, other } from \"./lib\";\n\nconst escaped = { get: fetchUser, \"\\u0067et\": other };\nconst numbered = { get: fetchUser, 404: other };\nconst proto = { __proto__: fetchUser };\nconst shorthand = { other: fetchUser, \\u006fther };\n\nexport function go() {\n  escaped.get();\n  numbered.get();\n  proto.__proto__();\n  shorthand.other();\n}\n",
   );
   let root = tmp.path();
   assert_eq!(
-    call_targets_on_line(root, 8),
+    call_targets_on_line(root, 9),
     vec![pair("[unresolved] get", "Ambiguous")]
   );
   assert_eq!(
-    call_targets_on_line(root, 9),
+    call_targets_on_line(root, 10),
     vec![pair("src/lib.ts::fetchUser", "Exact")]
   );
   assert_eq!(
-    call_targets_on_line(root, 10),
+    call_targets_on_line(root, 11),
     vec![pair("[unresolved] __proto__", "Ambiguous")]
+  );
+  // `\u006fther` is the shorthand `other: other`: an escaped name replaces
+  // the key before it, as an escaped string key does.
+  assert_eq!(
+    call_targets_on_line(root, 12),
+    vec![pair("[unresolved] other", "Ambiguous")]
   );
 }

@@ -1071,7 +1071,7 @@ fn _object_names<'a, D: Doc>(object: &Node<'a, D>, src: &[u8]) -> Vec<(String, S
     /// A number key, which no name key is: `404`.
     Number,
     /// A key whose name the source does not spell out: `[get]`, or one
-    /// with an escape (`"\u0067et"` is `get`).
+    /// with an escape (`"\u0067et"` and `\u0067et` are `get`).
     Unknown,
   }
   let text = |n: &Node<'a, D>| String::from_utf8_lossy(&src[n.range()]).to_string();
@@ -1092,6 +1092,9 @@ fn _object_names<'a, D: Doc>(object: &Node<'a, D>, src: &[u8]) -> Vec<(String, S
   let mut props: HashMap<String, Option<String>> = HashMap::new();
   for member in object.children() {
     match member.kind().as_ref() {
+      // An escaped name (`\u0067et`) is a key the source does not spell
+      // out, as in a pair.
+      "shorthand_property_identifier" if text(&member).contains('\\') => props.clear(),
       "shorthand_property_identifier" => {
         props.insert(text(&member), Some(text(&member)));
       }
