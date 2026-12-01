@@ -82,7 +82,7 @@ The graph cache's freshness check (`compute_graph_delta`) uses the same walk. It
 
 ### Files named rather than walked
 
-A walk keeps regular files only. A file named on the command line, in an MCP tool call, or by convention (the root `Cargo.toml`, `composer.json`, `go.mod`, `package.json`, `.git-blame-ignore-revs`) is opened through `file_filter::open_regular` or its two readers, which refuse anything else: opening a FIFO for reading waits for a writer that may never come (#163). `show` reports such a target as unparseable and `squeeze` as a wrong argument, both with exit 2. The ignore files are the exception: the `ignore` crate opens each directory's `.gitignore`, `.ignore` and `.ast-bro-ignore` itself as the walk enters it, so a FIFO under one of those names still blocks the walk, as it blocks `rg`.
+A walk keeps regular files only. A file named on the command line, in an MCP tool call, or by convention (the root `Cargo.toml`, `composer.json`, `go.mod`, `package.json`, `.git-blame-ignore-revs`) is opened through `file_filter::open_regular` or its two readers, which refuse anything else: opening a FIFO for reading waits for a writer that may never come (#163). On Unix the open is non-blocking and the check is made on the opened handle, so a FIFO swapped in after a check of the path cannot slip past it. `show` reports such a target as unparseable and `squeeze` as a wrong argument, both with exit 2. The ignore files are the exception: the `ignore` crate opens each directory's `.gitignore`, `.ignore` and `.ast-bro-ignore` itself as the walk enters it, so a FIFO under one of those names still blocks the walk, as it blocks `rg`.
 
 ## Overlapping roots
 
