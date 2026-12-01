@@ -157,8 +157,11 @@ pub fn run_with_table(
       raw.object_receiver =
         held.is_none() && receiver_is_object(raw.receiver.as_deref(), imports_name);
       // A receiver that is an object but for an import binding: the binding
-      // decides once its module is resolved (see `on_object`).
+      // decides once its module is resolved (see `on_object`). A held import
+      // decides the same way: from an external package (`get` from "axios"),
+      // `api.get()` reaches no project function.
       raw.receiver_import = match raw.receiver.as_deref() {
+        _ if held.is_some() => held.clone(),
         Some(recv) if !raw.object_receiver && receiver_is_object(Some(recv), |_| false) => {
           import_lookup.get(receiver_head(recv)).cloned()
         }
@@ -232,7 +235,9 @@ pub fn run_with_table(
       let scope_shifting = receiver_is_scope_shifting(raw.receiver.as_deref());
 
       // -------- Pass A: same-file -------- //
-      if file_qns.contains(&raw.bare_name) {
+      // A held import is no call on this file's own declarations, whatever
+      // the object is called (`cls.get()` in TypeScript).
+      if held.is_none() && file_qns.contains(&raw.bare_name) {
         let local_target = if self_like && !scope_shifting {
           // Prefer the sibling under the caller's own scope:
           // `self.shared()` inside `Greeter::caller` is
