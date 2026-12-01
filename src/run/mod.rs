@@ -10,7 +10,7 @@
 pub mod cli;
 
 use ast_grep_core::Language;
-use ast_grep_language::{LanguageExt, SupportLang};
+use ast_grep_language::SupportLang;
 use std::path::Path;
 
 /// A single match result.
@@ -41,12 +41,17 @@ pub fn search(source: &str, lang: SupportLang, pattern: &str) -> Result<Vec<RunM
 ///
 /// Use this variant in loops where the same pattern is applied to many files
 /// with the same language — compile once, clone per file.
+/// The error a file gets when its parse ran past the deadline (#160).
+fn gave_up_message() -> String {
+  "parsing ran past its deadline and was given up".to_string()
+}
+
 pub fn search_with_pattern(
   source: &str,
   lang: SupportLang,
   pattern: &ast_grep_core::Pattern,
 ) -> Result<Vec<RunMatch>, String> {
-  let ast = lang.ast_grep(source);
+  let ast = crate::parse::ast_grep(lang, source).ok_or_else(gave_up_message)?;
   let matches: Vec<RunMatch> = ast
     .root()
     .find_all(pattern.clone())
@@ -76,7 +81,7 @@ pub fn rewrite_with_pattern(
   pattern: &ast_grep_core::Pattern,
   replacement: &str,
 ) -> Result<Option<String>, String> {
-  let mut ast = lang.ast_grep(source);
+  let mut ast = crate::parse::ast_grep(lang, source).ok_or_else(gave_up_message)?;
   let replaced = ast.replace(pattern.clone(), replacement)?;
   if replaced {
     Ok(Some(ast.generate()))

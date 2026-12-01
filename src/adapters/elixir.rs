@@ -143,8 +143,8 @@ pub(crate) fn scan_modules(source: &str) -> ModuleScan {
 /// signature: `def f(a, b \\ 1)` accepts one or two, and `@callback f(a)
 /// :: t` declares one. `None` without a head.
 pub(crate) fn arity_range(signature: &str) -> Option<(usize, usize)> {
-  use ast_grep_language::{LanguageExt, SupportLang};
-  let grep = SupportLang::Elixir.ast_grep(signature);
+  use ast_grep_language::SupportLang;
+  let grep = crate::parse::ast_grep(SupportLang::Elixir, signature)?;
   let top = grep.root().children().find(|c| c.is_named())?;
   if top.kind() == "unary_operator" {
     let spec = _named_args(&top.field("operand")?).into_iter().next()?;
@@ -174,8 +174,13 @@ pub(crate) fn defined_modules(source: &str) -> Vec<String> {
 }
 
 fn scan(source: &str) -> ModuleScan {
-  use ast_grep_language::{LanguageExt, SupportLang};
-  let grep = SupportLang::Elixir.ast_grep(source);
+  use ast_grep_language::SupportLang;
+  let Some(grep) = crate::parse::ast_grep(SupportLang::Elixir, source) else {
+    return ModuleScan {
+      defined: Vec::new(),
+      directives: Vec::new(),
+    };
+  };
   let mut walker = Walker::new(source.as_bytes());
   walker.scan_references = true;
   walker.walk_body(&grep.root(), "");
