@@ -636,13 +636,17 @@ pub(crate) fn names_a_resolved_alias(deps: &DepGraph, file: &Path, head: &str) -
 }
 
 /// The first name in a receiver: `this` in `this.socket`, `os` in
-/// `os.path`, `utils` in `(utils)`; empty for `(a + b)` or `[a, b]`.
+/// `os.path`, `utils` in `(utils)` or `( utils )`; empty for `(a + b)` or
+/// `[a, b]`.
 fn receiver_head(recv: &str) -> &str {
   let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-  // Parentheses around a name or a dotted name do not change it.
+  // Parentheses around a name or a dotted name do not change it, and
+  // neither does whitespace inside them: adapters keep the receiver as
+  // written, so `( utils )` and `(\n  utils\n)` reach here as they are.
   let recv = recv
     .strip_prefix('(')
     .and_then(|r| r.strip_suffix(')'))
+    .map(str::trim)
     .filter(|r| r.chars().all(|c| is_name(c) || c == '.'))
     .unwrap_or(recv);
   recv.split(|c: char| !is_name(c)).next().unwrap_or("")
