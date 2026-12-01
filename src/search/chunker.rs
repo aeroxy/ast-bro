@@ -165,7 +165,7 @@ pub fn chunk_source(source: &str, file_path: &str, kind: ChunkerKind) -> Vec<Chu
       );
     }
     ChunkerKind::Markdown => {
-      let points = markdown_split_points(source);
+      let points = markdown_split_points(source, std::path::Path::new(file_path));
       let mut chunks = pack(
         source,
         file_path,
@@ -970,12 +970,20 @@ fn paragraph_split_points(source: &str) -> Vec<usize> {
   points
 }
 
-/// Top-level `section` and `fenced_code_block` end-bytes for a markdown parse.
-fn markdown_split_points(source: &str) -> Vec<usize> {
+/// Top-level `section` and `fenced_code_block` end-bytes for a markdown
+/// parse, or the whole file as one chunk, with a note naming `path`, when
+/// it cannot be parsed. The chunk keeps it searchable.
+fn markdown_split_points(source: &str, path: &std::path::Path) -> Vec<usize> {
+  let whole = |why: &str| {
+    crate::parse::note_once(path, &format!("{why}, so the file is indexed as one chunk"));
+    vec![0, source.len()]
+  };
   // The grammar's scanner aborts the process on blocks nested past what it
-  // can save (#161): index such a file as one chunk instead.
-  if crate::adapters::markdown::nests_too_deep(source.as_bytes()).is_some() {
-    return vec![0, source.len()];
+  // can save (#161).
+  if let Some(depth) = crate::adapters::markdown::nests_too_deep(source.as_bytes()) {
+    return whole(&format!(
+      "blocks nest {depth} deep, past what the Markdown grammar can parse"
+    ));
   }
   let mut parser = tree_sitter::Parser::new();
   if parser
@@ -989,7 +997,7 @@ fn markdown_split_points(source: &str) -> Vec<usize> {
   }
   let deadline = crate::parse::deadline_for(source.len());
   let Some(tree) = crate::parse::parse_within(&mut parser, source.as_bytes(), deadline) else {
-    return vec![0, source.len()];
+    return whole("parsing ran past its deadline and was given up");
   };
   let root = tree.root_node();
 
@@ -1300,6 +1308,20 @@ mod tests {
         .iter()
         .any(|c| c.content.contains("export const Kept")),
       "no chunk holds the text"
+    );
+  }
+
+  #[test]
+  fn markdown_nested_past_what_its_grammar_can_parse_is_indexed_whole() {
+    // The grammar's scanner aborts the process on this (#161): the file
+    // stays searchable as one chunk instead.
+    let src = format!("# Kept\n\n{} deep\n", ">".repeat(300));
+    let chunks = chunk_source(&src, "deep.md", ChunkerKind::Markdown);
+    assert!(
+      chunks
+        .iter()
+        .any(|c| c.content.contains("# Kept") && c.content.contains("deep")),
+      "no chunk holds the file"
     );
   }
   use super::*;
