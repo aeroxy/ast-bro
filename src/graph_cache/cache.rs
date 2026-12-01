@@ -70,6 +70,59 @@ pub fn cache_path(root: &Path) -> PathBuf {
   cache_dir(root).join("graph.bin")
 }
 
+/// What a process last saw of `graph.bin`, so a long-lived one can tell when
+/// another process rewrote or removed it (`--rebuild`, another session's
+/// update, `rm -rf .ast-bro`) and load that instead of saving over it
+/// (#164). Every save replaces the file through a rename, so its inode
+/// changes even when its size and modification time come out the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskStamp {
+  len: u64,
+  modified: Option<std::time::SystemTime>,
+  inode: u64,
+}
+
+/// The [`DiskStamp`] of `root`'s `graph.bin`, `None` when there is none.
+pub fn disk_stamp(root: &Path) -> Option<DiskStamp> {
+  let meta = fs::metadata(cache_path(root)).ok()?;
+  #[cfg(unix)]
+  let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+  #[cfg(not(unix))]
+  let inode = 0;
+  Some(DiskStamp {
+    len: meta.len(),
+    modified: meta.modified().ok(),
+    inode,
+  })
+}
+
+/// Whether the cache at `path` was written by a newer ast-bro than this
+/// one, read from the header alone (the schema and version come first).
+fn written_by_newer_version(path: &Path) -> bool {
+  use std::io::Read;
+  #[derive(Deserialize)]
+  struct Header {
+    #[allow(dead_code)]
+    schema: String,
+    version: String,
+  }
+  let mut head = Vec::new();
+  let Ok(file) = fs::File::open(path) else {
+    return false;
+  };
+  if file.take(256).read_to_end(&mut head).is_err() {
+    return false;
+  }
+  let Ok((h, _)) = decode_from_slice::<Header, _>(&head, bincode::config::standard()) else {
+    return false;
+  };
+  let parts = |v: &str| -> Option<Vec<u64>> { v.split('.').map(|p| p.parse().ok()).collect() };
+  match (parts(&h.version), parts(env!("CARGO_PKG_VERSION"))) {
+    (Some(theirs), Some(ours)) => theirs > ours,
+    _ => false,
+  }
+}
+
 pub fn lock_path(root: &Path) -> PathBuf {
   cache_dir(root).join("lock")
 }
@@ -235,6 +288,23 @@ pub fn save(root: &Path, graph: &UnifiedGraph, files: &[FileRecord]) -> std::io:
     .open(lock_path(root))?;
   lock.lock_exclusive()?;
 
+  // A cache a newer ast-bro wrote is left alone. A session started before
+  // an upgrade otherwise replaced it on every update, and the new binary,
+  // reading another version's cache as missing, rebuilt from scratch on
+  // every call (#164). This run keeps its graph in memory instead.
+  let final_path = cache_path(root);
+  if written_by_newer_version(&final_path) {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    NOTED.call_once(|| {
+      eprintln!(
+        "# note: {} was written by a newer ast-bro; left as it is, so this run kept its graph in memory",
+        final_path.display()
+      );
+    });
+    fs2::FileExt::unlock(&lock).ok();
+    return Ok(());
+  }
+
   let cf = CacheFile {
     schema: CACHE_SCHEMA.to_string(),
     version: env!("CARGO_PKG_VERSION").to_string(),
@@ -243,7 +313,6 @@ pub fn save(root: &Path, graph: &UnifiedGraph, files: &[FileRecord]) -> std::io:
   };
   let bytes = encode_to_vec(&cf, bincode::config::standard()).map_err(std::io::Error::other)?;
 
-  let final_path = cache_path(root);
   let tmp = final_path.with_extension("bin.tmp");
   {
     let mut f = fs::File::create(&tmp)?;

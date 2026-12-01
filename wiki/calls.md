@@ -321,7 +321,18 @@ that matters — every `tools/call` goes through `get_or_init`, which:
   for the prior "graph frozen after first query" behaviour), and
 - serialises the slow load / patch / rebuild path behind a process-wide load
   lock with a double-check, so concurrent callers can't both load a stale
-  graph and race on the on-disk write.
+  graph and race on the on-disk write, and
+- checks `graph.bin` itself as well (`cache::DiskStamp`: size, modification
+  time and inode, stamped on every load and save): when another process
+  rewrote or removed it — a terminal `--rebuild`, another session's update,
+  `rm -rf .ast-bro` — the entry is reloaded from disk instead of patched
+  and saved over the newer file (#164).
+
+`save` also leaves alone a cache written by a newer ast-bro: a session that
+started before an upgrade would otherwise replace the new binary's cache on
+every update, and the new binary, reading another version's cache as
+missing, would rebuild it from scratch on every call. A run that hits this
+keeps its graph in memory and says so once on stderr.
 
 `Arc` swap on promotion or refresh means existing readers keep their prior
 view safely. For one-shot CLI invocations the registry initialises, work

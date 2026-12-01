@@ -759,3 +759,175 @@ fn mcp_callers_ignores_a_rebuild_key() {
     "callers with and without `rebuild`"
   );
 }
+
+/// One `ast-bro mcp` kept open across calls, as an agent's session is.
+struct Session {
+  child: std::process::Child,
+  stdin: std::process::ChildStdin,
+  stdout: std::io::BufReader<std::process::ChildStdout>,
+  next: u64,
+}
+
+impl Session {
+  fn start(dir: &std::path::Path) -> Self {
+    let mut child = Command::new(bin())
+      .arg("mcp")
+      .current_dir(dir)
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::null())
+      .spawn()
+      .expect("spawn mcp server");
+    let stdin = child.stdin.take().expect("stdin");
+    let stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+    let mut s = Session {
+      child,
+      stdin,
+      stdout,
+      next: 1,
+    };
+    s.request("initialize", serde_json::json!({}));
+    s
+  }
+
+  fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+    use std::io::BufRead;
+    let id = self.next;
+    self.next += 1;
+    writeln!(
+      self.stdin,
+      "{}",
+      serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    )
+    .unwrap();
+    let mut line = String::new();
+    loop {
+      line.clear();
+      assert!(
+        self.stdout.read_line(&mut line).unwrap() > 0,
+        "server exited"
+      );
+      let v: serde_json::Value = serde_json::from_str(&line).expect("JSON-RPC line");
+      if v["id"] == id {
+        return v;
+      }
+    }
+  }
+
+  fn callers(&mut self, target: &str) -> String {
+    let v = self.request(
+      "tools/call",
+      serde_json::json!({"name": "callers", "arguments": {"target": target}}),
+    );
+    v["result"]["content"][0]["text"]
+      .as_str()
+      .unwrap_or_default()
+      .to_string()
+  }
+}
+
+impl Drop for Session {
+  fn drop(&mut self) {
+    let _ = self.child.kill();
+    let _ = self.child.wait();
+  }
+}
+
+/// `caller.py` calls `pct`, `zeta.py` defines it, `unrelated.py` is there to
+/// edit. An empty `.git` keeps the project root, and the cache, in `dir`.
+fn pct_fixture() -> tempfile::TempDir {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::write(
+    dir.path().join("caller.py"),
+    "def run():\n    return pct(1)\n",
+  )
+  .unwrap();
+  std::fs::write(dir.path().join("zeta.py"), "def pct(n):\n    return n\n").unwrap();
+  std::fs::write(
+    dir.path().join("unrelated.py"),
+    "def noop():\n    return 0\n",
+  )
+  .unwrap();
+  dir
+}
+
+fn cli_callers(dir: &std::path::Path, extra: &[&str]) -> String {
+  let out = Command::new(bin())
+    .args(["callers", "pct", "."])
+    .args(extra)
+    .current_dir(dir)
+    .output()
+    .expect("run ast-bro");
+  String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn mcp_session_picks_up_a_rebuild_instead_of_writing_over_it() {
+  // A session saved its own updates over whatever another process had
+  // written since it loaded: after a terminal `--rebuild`, the session's
+  // next update put its old graph back (#164). The old graph here differs
+  // from a cold build because an update keeps a stale `Exact` edge (#91).
+  let dir = pct_fixture();
+  let root = dir.path();
+  let mut s = Session::start(root);
+  assert!(s.callers("pct").contains("caller.py::run"));
+  std::fs::write(root.join("alpha.py"), "def pct(n):\n    return n * 2\n").unwrap();
+  s.callers("pct");
+  let rebuilt = cli_callers(root, &["--rebuild"]);
+  assert!(rebuilt.contains("(Ambiguous)"), "{rebuilt}");
+  std::fs::write(root.join("unrelated.py"), "def noop():\n    return 1\n").unwrap();
+  let session = s.callers("pct");
+  assert_eq!(
+    cli_callers(root, &[]),
+    rebuilt,
+    "the session wrote its graph over the rebuild; it answered:\n{session}"
+  );
+}
+
+#[test]
+fn mcp_session_builds_afresh_after_its_cache_is_deleted() {
+  // `rm -rf .ast-bro` under a live session: its next update wrote the stale
+  // graph it held back to disk (#164).
+  let dir = pct_fixture();
+  let root = dir.path();
+  let mut s = Session::start(root);
+  s.callers("pct");
+  std::fs::write(root.join("alpha.py"), "def pct(n):\n    return n * 2\n").unwrap();
+  s.callers("pct");
+  std::fs::remove_dir_all(root.join(".ast-bro")).unwrap();
+  std::fs::write(root.join("unrelated.py"), "def noop():\n    return 1\n").unwrap();
+  s.callers("pct");
+  let cached = cli_callers(root, &[]);
+  assert_eq!(cached, cli_callers(root, &["--rebuild"]), "{cached}");
+}
+
+#[test]
+fn a_cache_written_by_a_newer_version_is_left_alone() {
+  // A session started before an upgrade replaced the new binary's cache on
+  // every update, and the new binary rebuilt it from scratch on every call
+  // (#164). This binary must not replace a newer one's cache either.
+  let dir = pct_fixture();
+  let root = dir.path();
+  let before = cli_callers(root, &[]);
+  let path = root.join(".ast-bro/deps/graph.bin");
+  let ours = env!("CARGO_PKG_VERSION");
+  let newer: String = ours
+    .chars()
+    .map(|c| if c.is_ascii_digit() { '9' } else { c })
+    .collect();
+  assert_ne!(ours, newer, "this test needs a version below {newer}");
+  let mut bytes = std::fs::read(&path).unwrap();
+  let at = bytes
+    .windows(ours.len())
+    .position(|w| w == ours.as_bytes())
+    .expect("version string in graph.bin");
+  bytes[at..at + ours.len()].copy_from_slice(newer.as_bytes());
+  std::fs::write(&path, &bytes).unwrap();
+  assert_eq!(cli_callers(root, &[]), before);
+  assert_eq!(
+    std::fs::read(&path).unwrap(),
+    bytes,
+    "a newer version's graph.bin was replaced"
+  );
+}
