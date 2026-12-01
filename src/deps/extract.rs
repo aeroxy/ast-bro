@@ -7,7 +7,7 @@
 //! renderer can show the original statement + line.
 
 use ast_grep_core::{Doc, Node};
-use ast_grep_language::{LanguageExt, SupportLang};
+use ast_grep_language::SupportLang;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -43,7 +43,7 @@ pub fn extract(path: &Path, lang: Lang) -> Vec<RawImport> {
   let Ok(src) = crate::file_filter::read_regular_to_string(path) else {
     return Vec::new();
   };
-  match lang {
+  let (imports, gave_up) = crate::parse::gave_up_during(|| match lang {
     Lang::Rust => extract_rust(&src),
     Lang::Python => extract_python(&src),
     Lang::TypeScript | Lang::Tsx | Lang::JavaScript => extract_typescript(&src, lang),
@@ -57,7 +57,11 @@ pub fn extract(path: &Path, lang: Lang) -> Vec<RawImport> {
     Lang::Ruby => extract_ruby(&src),
     Lang::Elixir => extract_elixir(&src),
     Lang::Other => Vec::new(),
+  });
+  if gave_up {
+    crate::parse::note_gave_up(path);
   }
+  imports
 }
 
 // ---- Rust ----
@@ -183,7 +187,9 @@ fn normalise_python(module: &str, dots: usize) -> String {
 fn extract_python_bare(src: &str) -> Vec<RawImport> {
   let mut out = Vec::new();
   let lang = SupportLang::Python;
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return Vec::new();
+  };
   let root = ast.root();
   _walk_python_bare(&root, &mut out);
   out
@@ -238,7 +244,9 @@ fn extract_typescript(src: &str, lang: Lang) -> Vec<RawImport> {
     Lang::JavaScript => SupportLang::JavaScript,
     _ => return Vec::new(),
   };
-  let ast = support.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(support, src) else {
+    return Vec::new();
+  };
   let root = ast.root();
   let mut out = Vec::new();
   _walk_ts(&root, &mut out);
@@ -393,7 +401,9 @@ fn strip_quotes(s: &str) -> String {
 
 fn extract_scala(src: &str) -> Vec<RawImport> {
   let lang = SupportLang::Scala;
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return Vec::new();
+  };
   let root = ast.root();
   let mut out = Vec::new();
   _walk_scala(&root, &mut out);
@@ -476,7 +486,9 @@ fn _walk_scala<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
 
 fn extract_java(src: &str) -> Vec<RawImport> {
   let lang = SupportLang::Java;
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return Vec::new();
+  };
   let root = ast.root();
   let mut out = Vec::new();
   for c in root.children() {
@@ -517,7 +529,9 @@ fn extract_java(src: &str) -> Vec<RawImport> {
 
 fn extract_kotlin(src: &str) -> Vec<RawImport> {
   let lang = SupportLang::Kotlin;
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return Vec::new();
+  };
   let root = ast.root();
   let mut out = Vec::new();
   _walk_kotlin(&root, &mut out);
@@ -570,7 +584,9 @@ fn _walk_kotlin<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
 
 fn extract_csharp(src: &str) -> Vec<RawImport> {
   let lang = SupportLang::CSharp;
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return Vec::new();
+  };
   let root = ast.root();
   let mut out = Vec::new();
   _walk_csharp(&root, &mut out);
@@ -638,7 +654,9 @@ fn _walk_csharp<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
 
 fn extract_go(src: &str) -> Vec<RawImport> {
   let lang = SupportLang::Go;
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return Vec::new();
+  };
   let root = ast.root();
   let mut out = Vec::new();
   for c in root.children() {
@@ -687,7 +705,9 @@ fn consume_go_spec<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
 
 fn extract_cpp(src: &str) -> Vec<RawImport> {
   let lang = SupportLang::Cpp;
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return Vec::new();
+  };
   let root = ast.root();
   let mut out = Vec::new();
   _walk_cpp(&root, &mut out);
@@ -777,7 +797,9 @@ fn consume_cpp_include<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>)
 
 fn extract_php(src: &str) -> Vec<RawImport> {
   let lang = SupportLang::Php;
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return Vec::new();
+  };
   let root = ast.root();
   let mut out = Vec::new();
   _walk_php(&root, &mut out);
@@ -981,7 +1003,9 @@ fn extract_elixir(src: &str) -> Vec<RawImport> {
 
 fn extract_ruby(src: &str) -> Vec<RawImport> {
   let lang = SupportLang::Ruby;
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return Vec::new();
+  };
   let root = ast.root();
   let mut out = Vec::new();
   _walk_ruby(&root, &mut out);

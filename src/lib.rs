@@ -19,6 +19,7 @@ mod impact;
 mod installers;
 mod main_helpers;
 mod mcp;
+mod parse;
 mod path_glob;
 mod path_repair;
 mod project_root;

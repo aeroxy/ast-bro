@@ -11,7 +11,7 @@
 //! would change the public `ast-bro.outline.v1` JSON schema).
 
 use ast_grep_core::{Doc, Node};
-use ast_grep_language::{LanguageExt, SupportLang};
+use ast_grep_language::SupportLang;
 
 // ---- Rust ----
 
@@ -58,7 +58,9 @@ pub struct RustImports {
 
 pub fn extract_rust_imports(src: &str) -> RustImports {
   let lang = SupportLang::Rust;
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return RustImports::default();
+  };
   let root = ast.root();
   let mut out = RustImports::default();
   _walk_rust(&root, src, &mut out);
@@ -286,7 +288,9 @@ pub struct ImportedName {
 
 pub fn extract_python_imports(src: &str) -> PythonImports {
   let lang = SupportLang::Python;
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return PythonImports::default();
+  };
   let root = ast.root();
   let mut out = PythonImports::default();
   _walk_python(&root, src, &mut out);
@@ -452,7 +456,9 @@ pub fn extract_ts_exports(src: &str, ts_kind: TsKind) -> TsExports {
     TsKind::Tsx => SupportLang::Tsx,
     TsKind::JavaScript => SupportLang::JavaScript,
   };
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return TsExports { items: Vec::new() };
+  };
   let root = ast.root();
   let mut items = Vec::new();
   for child in root.children() {
@@ -702,7 +708,12 @@ pub enum ScalaExportKind {
 
 pub fn extract_scala_exports(src: &str) -> ScalaExports {
   let lang = SupportLang::Scala;
-  let ast = lang.ast_grep(src);
+  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+    return ScalaExports {
+      items: Vec::new(),
+      package: None,
+    };
+  };
   let root = ast.root();
   let mut items = Vec::new();
   let mut package = None;

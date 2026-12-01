@@ -27,8 +27,8 @@
 //! list per file. Only the packer's own regions are size-bounded — a member is
 //! never split down the middle to hit the target.
 
-use ast_grep_core::{AstGrep, Language};
-use ast_grep_language::{LanguageExt, SupportLang};
+use ast_grep_core::Language;
+use ast_grep_language::SupportLang;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -283,7 +283,9 @@ struct SplitPlan {
 /// boundaries, oversized members worth splitting further, and the member list
 /// the outline document is built from.
 fn build_split_plan(source: &str, lang: SupportLang) -> SplitPlan {
-  let ast: AstGrep<_> = lang.ast_grep(source);
+  let Some(ast) = crate::parse::ast_grep(lang, source) else {
+    return SplitPlan::default();
+  };
   let root = ast.root();
 
   let mut plan = SplitPlan {
@@ -964,7 +966,8 @@ fn markdown_split_points(source: &str) -> Vec<usize> {
     // rather than dropping it.
     return vec![0, source.len()];
   }
-  let Some(tree) = parser.parse(source, None) else {
+  let deadline = crate::parse::deadline_for(source.len());
+  let Some(tree) = crate::parse::parse_within(&mut parser, source.as_bytes(), deadline) else {
     return vec![0, source.len()];
   };
   let root = tree.root_node();

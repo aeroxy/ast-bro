@@ -1,0 +1,129 @@
+//! Parsing with a deadline.
+//!
+//! Tree-sitter's error recovery can loop on some half-written code: the 16
+//! bytes `<a {{b:>c:d(e f)` in a `.tsx` file, the state a file is in halfway
+//! through an edit, never finished parsing, and every command that read the
+//! file waited with it, the Read hook and the MCP server included (#160).
+//! Every parse goes through here and gives up past a deadline scaled to the
+//! size of the source; the caller then leaves the file out, and
+//! [`note_gave_up`] says which file and why.
+
+use ast_grep_core::tree_sitter::StrDoc;
+use ast_grep_core::AstGrep;
+use ast_grep_language::LanguageExt;
+use std::collections::HashSet;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// What any parse gets. Tree-sitter parses tens of megabytes a second, so a
+/// parse still running past this is stuck, not slow.
+const BASE: Duration = Duration::from_secs(3);
+/// And this per MiB of source, for the grammars whose cost grows faster than
+/// the file: a run of comment lines makes Python's scanner quadratic, about
+/// a minute for 1.2 MB (#196).
+const PER_MIB: Duration = Duration::from_secs(10);
+
+/// The deadline a parse of `len` bytes gets.
+pub fn deadline_for(len: usize) -> Duration {
+  BASE + PER_MIB.mul_f64(len as f64 / (1 << 20) as f64)
+}
+
+/// `lang.ast_grep(src)`, or `None` when the parse ran past its deadline.
+pub fn ast_grep<L: LanguageExt>(lang: L, src: &str) -> Option<AstGrep<StrDoc<L>>> {
+  ast_grep_within(lang, src, deadline_for(src.len()))
+}
+
+/// [`ast_grep`] with an explicit time limit.
+pub fn ast_grep_within<L: LanguageExt>(
+  lang: L,
+  src: &str,
+  limit: Duration,
+) -> Option<AstGrep<StrDoc<L>>> {
+  let mut parser = tree_sitter::Parser::new();
+  parser.set_language(&lang.get_ts_language()).ok()?;
+  let tree = parse_within(&mut parser, src.as_bytes(), limit)?;
+  Some(AstGrep::doc(StrDoc {
+    src: src.to_string(),
+    lang,
+    tree,
+  }))
+}
+
+/// `parser.parse(src, None)`, or `None` when it ran past `limit`.
+pub fn parse_within(
+  parser: &mut tree_sitter::Parser,
+  src: &[u8],
+  limit: Duration,
+) -> Option<tree_sitter::Tree> {
+  let deadline = Instant::now() + limit;
+  let mut past_deadline = |_: &tree_sitter::ParseState| {
+    if Instant::now() > deadline {
+      ControlFlow::Break(())
+    } else {
+      ControlFlow::Continue(())
+    }
+  };
+  let options = tree_sitter::ParseOptions::new().progress_callback(&mut past_deadline);
+  let tree = parser.parse_with_options(
+    &mut |at, _| src.get(at..).unwrap_or_default(),
+    None,
+    Some(options),
+  );
+  if tree.is_none() {
+    GAVE_UP.with(|g| g.set(true));
+  }
+  tree
+}
+
+thread_local! {
+  /// Set by a parse on this thread that gave up; read by [`gave_up_during`].
+  static GAVE_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` and report whether a parse inside it gave up, for a caller that
+/// knows which file `f` parses when the functions it calls do not.
+pub fn gave_up_during<T>(f: impl FnOnce() -> T) -> (T, bool) {
+  let before = GAVE_UP.with(|g| g.replace(false));
+  let out = f();
+  let gave_up = GAVE_UP.with(|g| g.replace(before));
+  (out, gave_up)
+}
+
+/// Say once per process that the parse of `path` was given up and the file
+/// left out, however many commands or passes parse it.
+pub fn note_gave_up(path: &Path) {
+  static NOTED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+  let noted = NOTED.get_or_init(|| Mutex::new(HashSet::new()));
+  if noted.lock().unwrap().insert(path.to_path_buf()) {
+    eprintln!(
+      "# note: {}: parsing ran past its deadline and was given up, so the file is left out",
+      path.display()
+    );
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use ast_grep_language::SupportLang;
+
+  #[test]
+  fn a_parse_that_never_ends_is_given_up() {
+    let started = Instant::now();
+    let ast = ast_grep_within(
+      SupportLang::Tsx,
+      "<a {{b:>c:d(e f)",
+      Duration::from_millis(200),
+    );
+    assert!(ast.is_none());
+    assert!(started.elapsed() < Duration::from_secs(5));
+  }
+
+  #[test]
+  fn an_ordinary_parse_finishes() {
+    let ast = ast_grep(SupportLang::Tsx, "export const A = () => <b>{1}</b>;\n").unwrap();
+    assert_eq!(ast.root().kind(), "program");
+  }
+}

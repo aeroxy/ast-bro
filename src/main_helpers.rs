@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use ast_grep_core::Language;
-use ast_grep_language::{LanguageExt, SupportLang};
+use ast_grep_language::SupportLang;
 
 use crate::adapters::base::LanguageAdapter;
 use crate::adapters::cpp::CppAdapter;
@@ -110,74 +110,32 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
   }
 
   if matches!(ext, "md" | "markdown" | "mdx" | "mdown") {
-    let mut r = crate::adapters::markdown::parse_markdown(path, source.as_bytes());
+    let mut r = crate::adapters::markdown::parse_markdown(path, source.as_bytes())?;
     crate::core::populate_markers(&mut r.declarations, r.language);
     return Some(r);
   }
 
   let lang = tree_language(path, source.as_bytes())?;
+  let Some(ast) = crate::parse::ast_grep(lang, &source) else {
+    crate::parse::note_gave_up(path);
+    return None;
+  };
+  let root = ast.root();
   let mut result = match lang {
-    SupportLang::Rust => RustAdapter.parse(
-      path,
-      source.as_bytes(),
-      lang.ast_grep(source.clone()).root(),
-    ),
-    SupportLang::Python => PythonAdapter.parse(
-      path,
-      source.as_bytes(),
-      lang.ast_grep(source.clone()).root(),
-    ),
-    SupportLang::TypeScript | SupportLang::Tsx | SupportLang::JavaScript => TypeScriptAdapter
-      .parse(
-        path,
-        source.as_bytes(),
-        lang.ast_grep(source.clone()).root(),
-      ),
-    SupportLang::CSharp => CSharpAdapter.parse(
-      path,
-      source.as_bytes(),
-      lang.ast_grep(source.clone()).root(),
-    ),
-    SupportLang::Go => GoAdapter.parse(
-      path,
-      source.as_bytes(),
-      lang.ast_grep(source.clone()).root(),
-    ),
-    SupportLang::Java => JavaAdapter.parse(
-      path,
-      source.as_bytes(),
-      lang.ast_grep(source.clone()).root(),
-    ),
-    SupportLang::Kotlin => KotlinAdapter.parse(
-      path,
-      source.as_bytes(),
-      lang.ast_grep(source.clone()).root(),
-    ),
-    SupportLang::Scala => ScalaAdapter.parse(
-      path,
-      source.as_bytes(),
-      lang.ast_grep(source.clone()).root(),
-    ),
-    SupportLang::Cpp => CppAdapter.parse(
-      path,
-      source.as_bytes(),
-      lang.ast_grep(source.clone()).root(),
-    ),
-    SupportLang::Ruby => RubyAdapter.parse(
-      path,
-      source.as_bytes(),
-      lang.ast_grep(source.clone()).root(),
-    ),
-    SupportLang::Php => PhpAdapter.parse(
-      path,
-      source.as_bytes(),
-      lang.ast_grep(source.clone()).root(),
-    ),
-    SupportLang::Elixir => ElixirAdapter.parse(
-      path,
-      source.as_bytes(),
-      lang.ast_grep(source.clone()).root(),
-    ),
+    SupportLang::Rust => RustAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::Python => PythonAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::TypeScript | SupportLang::Tsx | SupportLang::JavaScript => {
+      TypeScriptAdapter.parse(path, source.as_bytes(), root)
+    }
+    SupportLang::CSharp => CSharpAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::Go => GoAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::Java => JavaAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::Kotlin => KotlinAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::Scala => ScalaAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::Cpp => CppAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::Ruby => RubyAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::Php => PhpAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::Elixir => ElixirAdapter.parse(path, source.as_bytes(), root),
     _ => return None,
   };
   // One central pass enriches every adapter's output with `native_kind`,

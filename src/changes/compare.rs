@@ -21,7 +21,7 @@ use std::path::Path;
 
 use ast_grep_core::tree_sitter::StrDoc;
 use ast_grep_core::{AstGrep, Doc, Node};
-use ast_grep_language::{LanguageExt, SupportLang};
+use ast_grep_language::SupportLang;
 
 use crate::core::{Declaration, DeclarationKind, ParseResult};
 
@@ -40,7 +40,8 @@ impl Version {
   pub fn parse(path: &str, bytes: Vec<u8>) -> Option<Version> {
     let text = String::from_utf8(bytes).ok()?;
     let p = Path::new(path);
-    let tree = crate::main_helpers::tree_language(p, text.as_bytes()).map(|l| l.ast_grep(&text));
+    let tree = crate::main_helpers::tree_language(p, text.as_bytes())
+      .and_then(|l| crate::parse::ast_grep(l, &text));
     let mut line_starts = vec![0];
     line_starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
     let result = crate::main_helpers::parse_source(p, text)?;

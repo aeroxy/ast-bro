@@ -1,7 +1,7 @@
 use crate::core::{Declaration, DeclarationKind, ParseResult};
 use std::path::Path;
 
-pub fn parse_markdown(path: &Path, source: &[u8]) -> ParseResult {
+pub fn parse_markdown(path: &Path, source: &[u8]) -> Option<ParseResult> {
   // Instead of implementing Language and LanguageExt, we can use ast_grep_core::tree_sitter directly
   // to just parse the AST and build a mock Root or Node.
   // However, to keep it simple and fit the architecture, we will use Html SupportLang
@@ -11,7 +11,14 @@ pub fn parse_markdown(path: &Path, source: &[u8]) -> ParseResult {
   parser
     .set_language(&tree_sitter_md::LANGUAGE.into())
     .unwrap();
-  let tree = parser.parse(source, None).unwrap();
+  let Some(tree) = crate::parse::parse_within(
+    &mut parser,
+    source,
+    crate::parse::deadline_for(source.len()),
+  ) else {
+    crate::parse::note_gave_up(path);
+    return None;
+  };
 
   let mut decls = Vec::new();
 
@@ -24,7 +31,7 @@ pub fn parse_markdown(path: &Path, source: &[u8]) -> ParseResult {
   // or implement the full tree-sitter walk without ast_grep abstraction for this one file.
   _walk_ts(tree.root_node(), source, &mut decls);
 
-  ParseResult {
+  Some(ParseResult {
     path: path.to_path_buf(),
     language: "markdown",
     source: source.to_vec(),
@@ -33,7 +40,7 @@ pub fn parse_markdown(path: &Path, source: &[u8]) -> ParseResult {
     error_count: 0, // Simplified for manual ts
     imports: Vec::new(),
     object_properties: Vec::new(),
-  }
+  })
 }
 
 /// Detect a leading YAML frontmatter block and turn it into one declaration.
