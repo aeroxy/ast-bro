@@ -485,17 +485,25 @@ fn resolve_relative(
 }
 
 /// For Go: given a relative directory like `pkg/foo`, return any source
-/// file inside it that we've indexed, the lexicographically first one. The
-/// importer comes last: an external test package (`package foo_test`)
-/// imports its own directory, and the caller drops a self-edge, so the
-/// import would be lost when the importer sorts first.
+/// file inside it that we've indexed, the lexicographically first one of
+/// the package an import compiles: a `_test.go` file is never part of it.
+/// An external test package (`package foo_test`) imports its own
+/// directory, so its file must point at the package and not at itself
+/// (the caller drops a self-edge) or at another test file (two of them
+/// would form a false cycle). A directory of test files alone still
+/// resolves, to one other than the importer.
 fn find_dir_file(idx: &SuffixIndex, rel_dir: &str, importer: &Path) -> Option<PathBuf> {
   let dir_abs = idx.root.join(rel_dir);
+  let is_test = |f: &Path| {
+    f.file_name()
+      .and_then(|n| n.to_str())
+      .is_some_and(|n| n.ends_with("_test.go"))
+  };
   idx
     .by_file
     .keys()
     .filter(|f| f.parent() == Some(dir_abs.as_path()))
-    .min_by_key(|f| (f.as_path() == importer, f.as_path()))
+    .min_by_key(|f| (is_test(f), f.as_path() == importer, f.as_path()))
     .cloned()
 }
 
