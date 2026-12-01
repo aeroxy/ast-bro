@@ -60,7 +60,11 @@ impl Walker {
       None => return,
     };
     let src = std::str::from_utf8(&parse.source).unwrap_or("").to_string();
-    let imports = imports::extract_python_imports(&src);
+    let Some(imports) =
+      crate::parse::unless_gave_up(init_file, || imports::extract_python_imports(&src))
+    else {
+      return;
+    };
 
     let pkg_dir = init_file.parent().unwrap_or(Path::new(".")).to_path_buf();
 
@@ -189,7 +193,11 @@ impl Walker {
       if want_module_itself {
         // Re-export every public symbol from that module.
         let src = std::str::from_utf8(&parse.source).unwrap_or("").to_string();
-        let sub_imports = imports::extract_python_imports(&src);
+        let Some(sub_imports) =
+          crate::parse::unless_gave_up(&cand, || imports::extract_python_imports(&src))
+        else {
+          return;
+        };
         let public = match &sub_imports.dunder_all {
           Some(names) => PublicSet::Explicit(names.iter().cloned().collect()),
           None => PublicSet::Implicit,
@@ -215,7 +223,11 @@ impl Walker {
       // Not directly defined — maybe further re-exported. Search the
       // file's own `from .x import Y` lines.
       let src = std::str::from_utf8(&parse.source).unwrap_or("").to_string();
-      let sub_imports = imports::extract_python_imports(&src);
+      let Some(sub_imports) =
+        crate::parse::unless_gave_up(&cand, || imports::extract_python_imports(&src))
+      else {
+        return;
+      };
       for sub_fi in &sub_imports.from_imports {
         if sub_fi.relative_dots == 0 {
           continue;

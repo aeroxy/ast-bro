@@ -91,6 +91,18 @@ pub fn gave_up_during<T>(f: impl FnOnce() -> T) -> (T, bool) {
   (out, gave_up)
 }
 
+/// Run `f`, which parses the file at `path`: `None`, with a note naming the
+/// file, when a parse inside it gave up, so the caller leaves the file out
+/// rather than read the empty result as the file's contents.
+pub fn unless_gave_up<T>(path: &Path, f: impl FnOnce() -> T) -> Option<T> {
+  let (out, gave_up) = gave_up_during(f);
+  if gave_up {
+    note_gave_up(path);
+    return None;
+  }
+  Some(out)
+}
+
 /// Say once per process that the parse of `path` was given up and the file
 /// left out, however many commands or passes parse it.
 pub fn note_gave_up(path: &Path) {
@@ -99,10 +111,15 @@ pub fn note_gave_up(path: &Path) {
 
 /// Say once per process why `path` was not parsed and is left out.
 pub fn note_left_out(path: &Path, why: &str) {
+  note_once(path, &format!("{why}, so the file is left out"));
+}
+
+/// Print `# note: <path>: <text>` on stderr, once per process for each path.
+pub fn note_once(path: &Path, text: &str) {
   static NOTED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
   let noted = NOTED.get_or_init(|| Mutex::new(HashSet::new()));
   if noted.lock().unwrap().insert(path.to_path_buf()) {
-    eprintln!("# note: {}: {why}, so the file is left out", path.display());
+    eprintln!("# note: {}: {text}", path.display());
   }
 }
 
