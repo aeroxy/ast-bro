@@ -7549,3 +7549,48 @@ fn typescript_a_call_through_a_local_object_reads_keys_as_javascript_does() {
     vec![pair("[unresolved] other", "Ambiguous")]
   );
 }
+
+#[test]
+fn typescript_a_held_external_import_takes_no_function_of_the_module_the_object_is_named_after() {
+  // `util` is an object, not the module `util.ts`: a project function is no
+  // candidate for `get` from "axios" because the object shares a file's name.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(
+    &root.join("src/util.ts"),
+    "export function get() {}\nexport const x = 1;\n",
+  );
+  write(
+    &root.join("src/main.ts"),
+    "import { get } from \"axios\";\nimport { x } from \"./util\";\n\nconst util = { fetch: get };\n\nexport function go() {\n  util.fetch();\n}\n",
+  );
+  assert_eq!(
+    call_targets_on_line(root, 7),
+    vec![pair("[unresolved] get", "Ambiguous")]
+  );
+}
+
+#[test]
+fn typescript_a_held_import_its_module_does_not_declare_resolves_as_a_call_with_a_receiver() {
+  // `./lib` does not declare `fetchUser`, so the call goes on to pass C,
+  // which the dep graph limits to what `main.ts` reaches: `other.ts` is not
+  // reached. An object named `cls` is no self keyword here.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("src/lib.ts"), "export const y = 1;\n");
+  write(
+    &root.join("src/other.ts"),
+    "export function fetchUser() {}\n",
+  );
+  write(
+    &root.join("src/main.ts"),
+    "import { fetchUser } from \"./lib\";\n\nconst cls = { load: fetchUser };\nconst api = { load: fetchUser };\n\nexport function go() {\n  cls.load();\n  api.load();\n}\n",
+  );
+  for line in [7, 8] {
+    assert_eq!(
+      call_targets_on_line(root, line),
+      vec![pair("[unresolved] fetchUser", "Ambiguous")],
+      "line {line}"
+    );
+  }
+}

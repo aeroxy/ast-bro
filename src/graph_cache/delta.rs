@@ -300,7 +300,10 @@ pub fn apply_delta_to_calls(
             ) && e.receiver_scope == crate::core::ReceiverScope::None
               && resolve::drop_free_functions(
                 crate::deps::resolver::Lang::from_path(&e.file),
-                e.receiver.as_deref(),
+                resolve::module_receiver(
+                  e.receiver.as_deref(),
+                  resolve::through_held_import(e.import.as_ref(), e.receiver_import.as_ref()),
+                ),
                 vec![qn.clone()],
                 &calls.callable_meta,
                 |n| resolve::names_a_resolved_alias(deps, &root.join(&e.file), n),
@@ -384,6 +387,8 @@ pub fn apply_delta_to_calls(
         calls.symbol_table.get(name).map_or(&[][..], Vec::as_slice),
       );
       // Pass B's object-receiver rule, from the flag the cold build set.
+      let held_import =
+        crate::calls::resolve::through_held_import(e.import.as_ref(), e.receiver_import.as_ref());
       let cands = if crate::calls::resolve::on_object(
         e.object_receiver,
         e.receiver_import.as_ref(),
@@ -392,7 +397,7 @@ pub fn apply_delta_to_calls(
       ) {
         crate::calls::resolve::drop_free_functions(
           lang,
-          e.receiver.as_deref(),
+          crate::calls::resolve::module_receiver(e.receiver.as_deref(), held_import),
           cands,
           &calls.callable_meta,
           |n| crate::calls::resolve::names_a_resolved_alias(deps, &root.join(&e.file), n),
@@ -413,7 +418,8 @@ pub fn apply_delta_to_calls(
       // the one match may sit in a scope the keyword rules out.
       let recv = e.receiver.as_deref();
       let has_receiver = !crate::calls::resolve::receiver_is_self_like(recv)
-        || crate::calls::resolve::receiver_is_scope_shifting(recv);
+        || crate::calls::resolve::receiver_is_scope_shifting(recv)
+        || held_import;
       if cands.len() == 1 && !has_receiver {
         // Same tag pass B gives this case on a cold build
         // (`resolve.rs`, single global match, no receiver) — parity
