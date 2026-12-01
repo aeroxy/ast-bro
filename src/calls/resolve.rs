@@ -474,7 +474,10 @@ pub fn run_with_table(
       // that does not exist — promoting the single match binds Exact
       // to a scope the keyword explicitly rules out. Pass B cannot
       // check the anchor, so the edge goes to pass C's dep filter.
-      let has_receiver = !self_like || scope_shifting;
+      // A held import is a call on an object whatever the object is
+      // called (`cls.load()` in TypeScript).
+      let held_import = through_held_import(raw.import.as_ref(), raw.receiver_import.as_ref());
+      let has_receiver = !self_like || scope_shifting || held_import;
       // Only a function this file's language can call is a candidate:
       // a Python call never reaches a Ruby method, however unique its
       // name (issue #96).
@@ -492,7 +495,7 @@ pub fn run_with_table(
       ) {
         drop_free_functions(
           lang,
-          raw.receiver.as_deref(),
+          module_receiver(raw.receiver.as_deref(), held_import),
           cands,
           callable_meta,
           resolved_alias,
@@ -628,6 +631,32 @@ pub(crate) fn receiver_is_object(recv: Option<&str>, imports: impl Fn(&str) -> b
   }
   let head = receiver_head(recv);
   head.is_empty() || !imports(head)
+}
+
+/// Whether a call went through a property of a module-level object that
+/// holds an import (`api.get()` with `const api = { get: fetchUser }`,
+/// #147). Pass A gives such a call both bindings: `import`, the one it
+/// resolves through, and `receiver_import`, which the object-receiver rule
+/// reads. No other call has both: pass A looks up `import` only for a call
+/// with no receiver or a self keyword, and `receiver_import` only for a
+/// receiver that is neither. The stored edge keeps both, so an update
+/// answers as the cold build did.
+pub(crate) fn through_held_import(
+  import: Option<&ImportBinding>,
+  receiver_import: Option<&ImportBinding>,
+) -> bool {
+  import.is_some() && receiver_import.is_some()
+}
+
+/// The receiver whose head may name a module for `drop_free_functions`:
+/// none for a held import, whose receiver is an object even when it shares
+/// a file's name (`const util = { fetch: get }`).
+pub(crate) fn module_receiver(recv: Option<&str>, held_import: bool) -> Option<&str> {
+  if held_import {
+    None
+  } else {
+    recv
+  }
 }
 
 /// Whether `head` names an import of `file` that resolves to a project
