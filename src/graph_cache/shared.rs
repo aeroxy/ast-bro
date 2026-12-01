@@ -15,7 +15,9 @@
 //! unchanged corpus) and swaps the `Arc`. This closes the long-lived-session
 //! staleness hole where `callers`/`callees`/`deps` would otherwise serve a
 //! frozen graph until an explicit `rebuild`. Mirrors the search index's
-//! `shared::open_shared` / `Index::is_fresh` design.
+//! `shared::open_shared` / `Index::is_fresh` design. It also checks
+//! `graph.bin` itself, by a stat: an entry whose file another process
+//! rewrote or removed is reloaded rather than patched and saved over (#164).
 //!
 //! Promotion (`promote_calls`) swaps the entire `Arc<UnifiedGraph>` for a
 //! new one carrying `calls: Some(...)`. Existing `Arc` clones held by
@@ -38,6 +40,10 @@ use crate::search::cache::{Delta, FileRecord};
 struct Entry {
   graph: Arc<UnifiedGraph>,
   records: Arc<Vec<FileRecord>>,
+  /// `graph.bin` as this process last loaded or saved it. When the file no
+  /// longer matches, another process rewrote or removed it, and the entry
+  /// is reloaded rather than patched and saved over it (#164).
+  disk: Option<cache::DiskStamp>,
 }
 
 /// Per-repo memoised graphs. Keyed by the canonical root path so multiple
@@ -50,11 +56,18 @@ fn registry() -> &'static Registry {
   REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// Record `graph` for `key`, stamped with `graph.bin` as it is now: call it
+/// right after the load or save the graph came from.
 fn store(key: PathBuf, graph: Arc<UnifiedGraph>, records: Arc<Vec<FileRecord>>) {
-  registry()
-    .write()
-    .unwrap()
-    .insert(key, Entry { graph, records });
+  let disk = cache::disk_stamp(&key);
+  registry().write().unwrap().insert(
+    key,
+    Entry {
+      graph,
+      records,
+      disk,
+    },
+  );
 }
 
 /// Get the unified graph for `root`, building (and persisting) it if no
@@ -73,9 +86,11 @@ pub fn get_or_init(root: &Path) -> std::io::Result<Arc<UnifiedGraph>> {
   // walk, and (critically) never held into a later `store` write lock.
   let cached = registry().read().unwrap().get(&key).cloned();
   if let Some(entry) = cached {
-    let delta = compute_graph_delta(&key, entry.records.as_slice());
-    if !delta.requires_rebuild() {
-      return Ok(entry.graph);
+    if entry.disk == cache::disk_stamp(&key) {
+      let delta = compute_graph_delta(&key, entry.records.as_slice());
+      if !delta.requires_rebuild() {
+        return Ok(entry.graph);
+      }
     }
   }
 
@@ -92,18 +107,23 @@ pub fn get_or_init(root: &Path) -> std::io::Result<Arc<UnifiedGraph>> {
   // (holding a read guard into a write() on the same thread self-deadlocks).
   let cached = registry().read().unwrap().get(&key).cloned();
   if let Some(entry) = cached {
-    let delta = compute_graph_delta(&key, entry.records.as_slice());
-    if !delta.requires_rebuild() {
-      return Ok(entry.graph);
-    }
-    // Stale: patch the in-memory graph and swap. On patch failure, fall
-    // through to a disk reload / full rebuild.
-    if let Some((graph, records)) =
-      patch_in_memory(&entry.graph, entry.records.as_slice(), &key, &delta)
-    {
-      let arc = Arc::new(graph);
-      store(key, arc.clone(), records);
-      return Ok(arc);
+    // When `graph.bin` changed under this entry, another process rebuilt,
+    // updated or removed it: fall through and load that, instead of
+    // patching this graph and saving it over theirs (#164).
+    if entry.disk == cache::disk_stamp(&key) {
+      let delta = compute_graph_delta(&key, entry.records.as_slice());
+      if !delta.requires_rebuild() {
+        return Ok(entry.graph);
+      }
+      // Stale: patch the in-memory graph and swap. On patch failure, fall
+      // through to a disk reload / full rebuild.
+      if let Some((graph, records)) =
+        patch_in_memory(&entry.graph, entry.records.as_slice(), &key, &delta)
+      {
+        let arc = Arc::new(graph);
+        store(key, arc.clone(), records);
+        return Ok(arc);
+      }
     }
   }
 
@@ -179,10 +199,12 @@ where
     .get(&key)
     .map(|e| e.records.clone())
     .unwrap_or_default();
-  store(key.clone(), promoted.clone(), records.clone());
   // Best-effort persist; failure is non-fatal — the in-memory state is
-  // still correct for the rest of the session.
+  // still correct for the rest of the session. Saved before it is stored,
+  // so the entry's stamp is this save's and the next call does not take
+  // its own write for another process's.
   let _ = cache::save(&key, &promoted, records.as_slice());
+  store(key, promoted.clone(), records);
   Ok(promoted)
 }
 
