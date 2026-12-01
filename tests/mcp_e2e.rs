@@ -879,9 +879,14 @@ fn mcp_session_picks_up_a_rebuild_instead_of_writing_over_it() {
   std::fs::write(root.join("unrelated.py"), "def noop():\n    return 1\n").unwrap();
   let session = s.callers("pct");
   assert_eq!(
+    session.trim_end(),
+    rebuilt.trim_end(),
+    "the session kept its own graph over the rebuild"
+  );
+  assert_eq!(
     cli_callers(root, &[]),
     rebuilt,
-    "the session wrote its graph over the rebuild; it answered:\n{session}"
+    "the session wrote its graph over the rebuild"
   );
 }
 
@@ -897,9 +902,15 @@ fn mcp_session_builds_afresh_after_its_cache_is_deleted() {
   s.callers("pct");
   std::fs::remove_dir_all(root.join(".ast-bro")).unwrap();
   std::fs::write(root.join("unrelated.py"), "def noop():\n    return 1\n").unwrap();
-  s.callers("pct");
+  let session = s.callers("pct");
   let cached = cli_callers(root, &[]);
-  assert_eq!(cached, cli_callers(root, &["--rebuild"]), "{cached}");
+  let cold = cli_callers(root, &["--rebuild"]);
+  assert_eq!(
+    session.trim_end(),
+    cold.trim_end(),
+    "the session kept its stale graph"
+  );
+  assert_eq!(cached, cold, "the session wrote its stale graph back");
 }
 
 #[test]

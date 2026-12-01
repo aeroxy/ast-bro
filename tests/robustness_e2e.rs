@@ -77,6 +77,7 @@ fn a_parse_that_never_ends_is_given_up_and_the_file_left_out() {
   let out = run(dir.path(), &["map", "."]);
   assert!(out.status.success(), "stderr: {}", stderr(&out));
   assert!(stdout(&out).contains("ok.ts"), "{}", stdout(&out));
+  assert!(!stdout(&out).contains("tiny.tsx"), "{}", stdout(&out));
   assert!(
     stderr(&out).contains("tiny.tsx") && stderr(&out).contains("given up"),
     "the note names the file: {}",
@@ -222,6 +223,7 @@ fn markdown_nested_past_what_its_grammar_can_parse_is_left_out() {
   let out = run(dir.path(), &["map", "."]);
   assert!(out.status.success(), "stderr: {}", stderr(&out));
   assert!(stdout(&out).contains("Title"), "{}", stdout(&out));
+  assert!(!stdout(&out).contains("deep.md"), "{}", stdout(&out));
   assert!(
     stderr(&out).contains("deep.md") && stderr(&out).contains("nest"),
     "the note names the file: {}",
