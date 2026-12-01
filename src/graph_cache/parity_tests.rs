@@ -229,8 +229,9 @@ fn a_typescript_import_whose_module_leaves_and_returns() {
 
 #[test]
 fn a_python_class_named_like_its_import_through_unrelated_edits() {
-  // The local subclass shadows the imported base; an edit elsewhere must
-  // keep the binding pass A made in the caller's own file. The first two
+  // `Client.send(None)` names the local subclass, which pass A finds in
+  // the caller's own file (Exact) although the name is also an import
+  // binding. An edit elsewhere must keep that edge, as a cold build does. The first two
   // steps leave the graph as it is; the third adds a function.
   let setup = |root: &Path| {
     write(
@@ -241,7 +242,7 @@ fn a_python_class_named_like_its_import_through_unrelated_edits() {
     write(
     root,
     "app.py",
-    "from base import Client\n\nclass Client(Client):\n    def send(self):\n        pass\n\ndef run():\n    Client().send()\n",
+    "from base import Client\n\nclass Client(Client):\n    def send(self):\n        pass\n\ndef run():\n    Client.send(None)\n",
   );
     write(root, "other.py", "def noop():\n    pass\n");
   };
@@ -266,5 +267,31 @@ fn a_python_class_named_like_its_import_through_unrelated_edits() {
         )
       },
     ],
+  );
+}
+
+#[test]
+fn a_python_module_added_later_and_removed_again() {
+  // While `vendor` is outside the project, `client.get()` can only be a
+  // method. Once `vendor.py` arrives, `client` may be a module, and the
+  // update must resolve the call again by the cold rules.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "cli.py",
+      "class Client:\n    def get(self):\n        pass\n",
+    );
+    write(root, "helpers.py", "def get():\n    pass\n");
+    write(
+      root,
+      "main.py",
+      "from vendor import client\nimport cli\nimport helpers\n\ndef go():\n    client.get()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| write(r, "vendor.py", "client = None\n"), &|r| {
+      remove(r, "vendor.py")
+    }],
   );
 }
