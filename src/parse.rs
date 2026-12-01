@@ -41,14 +41,38 @@ pub fn ast_grep_within<L: LanguageExt>(
   src: &str,
   limit: Duration,
 ) -> Option<AstGrep<StrDoc<L>>> {
+  let ts_lang = lang.get_ts_language();
+  let key = (
+    ts_lang.clone(),
+    xxhash_rust::xxh3::xxh3_64(src.as_bytes()),
+    limit,
+  );
+  if given_up().lock().unwrap().contains(&key) {
+    GAVE_UP.with(|g| g.set(true));
+    return None;
+  }
   let mut parser = tree_sitter::Parser::new();
-  parser.set_language(&lang.get_ts_language()).ok()?;
-  let tree = parse_within(&mut parser, src.as_bytes(), limit)?;
+  parser.set_language(&ts_lang).ok()?;
+  let Some(tree) = parse_within(&mut parser, src.as_bytes(), limit) else {
+    given_up().lock().unwrap().insert(key);
+    return None;
+  };
   Some(AstGrep::doc(StrDoc {
     src: src.to_string(),
     lang,
     tree,
   }))
+}
+
+/// The sources, by grammar, content and time limit, whose parse already ran
+/// past its deadline in this process. They give up at once the next time,
+/// so a file costs one deadline however many passes parse it (`callers`
+/// reads a file for its imports and again for its calls) or references
+/// reach it (`surface` loads a file once per re-export naming it).
+fn given_up() -> &'static Mutex<HashSet<(tree_sitter::Language, u64, Duration)>> {
+  static GIVEN_UP: OnceLock<Mutex<HashSet<(tree_sitter::Language, u64, Duration)>>> =
+    OnceLock::new();
+  GIVEN_UP.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 /// `parser.parse(src, None)`, or `None` when it ran past `limit`.
@@ -138,6 +162,17 @@ mod tests {
     );
     assert!(ast.is_none());
     assert!(started.elapsed() < Duration::from_secs(5));
+  }
+
+  #[test]
+  fn a_source_that_gave_up_gives_up_at_once_the_next_time() {
+    let src = "const memo = 1;\n<a {{b:>c:d(e f)";
+    let limit = Duration::from_millis(300);
+    assert!(ast_grep_within(SupportLang::Tsx, src, limit).is_none());
+    let started = Instant::now();
+    let (ast, gave_up) = gave_up_during(|| ast_grep_within(SupportLang::Tsx, src, limit));
+    assert!(ast.is_none() && gave_up);
+    assert!(started.elapsed() < Duration::from_millis(100));
   }
 
   #[test]

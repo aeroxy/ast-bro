@@ -89,6 +89,29 @@ fn a_parse_that_never_ends_is_given_up_and_the_file_left_out() {
 }
 
 #[test]
+fn surface_gives_up_on_a_file_once_however_many_re_exports_name_it() {
+  // Each named re-export loads its file again, and a parse that never ends
+  // cost its deadline every time: ten of them took half a minute (#160).
+  let reexports: String = (0..10)
+    .map(|i| format!("export {{ n{i} }} from \"./tiny\";\n"))
+    .collect();
+  let dir = fixture(&[
+    (
+      "package.json",
+      r#"{ "name": "pkg", "main": "index.ts" }"#.to_string(),
+    ),
+    ("index.ts", reexports + "export const kept = 1;\n"),
+    ("tiny.tsx", HALF_TYPED_TSX.to_string()),
+  ]);
+  let started = std::time::Instant::now();
+  let out = run(dir.path(), &["surface", "."]);
+  let took = started.elapsed();
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+  assert!(stdout(&out).contains("pkg.kept"), "{}", stdout(&out));
+  assert!(took < Duration::from_secs(15), "took {took:?}");
+}
+
+#[test]
 fn the_read_hook_lets_the_read_through_after_a_parse_that_never_ends() {
   let page: String = (0..300)
     .map(|i| format!("export const C{i} = () => <b>{i}</b>;\n"))
