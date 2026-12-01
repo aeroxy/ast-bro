@@ -85,6 +85,7 @@ impl LanguageAdapter for ElixirAdapter {
       declarations: body.decls,
       error_count: count_parse_errors(root.clone()),
       imports,
+      object_properties: Vec::new(),
     }
   }
 }

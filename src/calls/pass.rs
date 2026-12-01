@@ -8,7 +8,7 @@
 use crate::calls::graph::{
   CallEdge, CallKindCompat, CallTarget, CallableMeta, Confidence, Qn, TypeMeta,
 };
-use crate::core::{ImportBinding, ReceiverScope};
+use crate::core::{ImportBinding, ObjectProperty, ReceiverScope};
 use std::path::{Path, PathBuf};
 
 /// Per-file output of phase 1: the file's qns, its imports, and its raw
@@ -23,6 +23,9 @@ pub struct FilePass {
   pub callable_locations: Vec<CallableMeta>,
   /// `local_name → module spec` from `use`/`import`/`using` statements.
   pub imports: Vec<ImportBinding>,
+  /// The properties of the file's module-level objects that hold a name;
+  /// see `ObjectProperty`.
+  pub object_properties: Vec<ObjectProperty>,
   /// One entry per call site in the file. `target` is `Bare` here; the
   /// resolver promotes it.
   pub raw_edges: Vec<RawEdge>,

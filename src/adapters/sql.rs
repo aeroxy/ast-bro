@@ -130,6 +130,7 @@ pub fn parse_sql(path: &Path, source: &str) -> ParseResult {
     declarations: decls,
     error_count: 0,
     imports: Vec::new(),
+    object_properties: Vec::new(),
   }
 }
 

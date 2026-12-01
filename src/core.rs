@@ -413,6 +413,23 @@ pub struct ParseResult {
   /// resolver in pass A.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub imports: Vec<ImportBinding>,
+  /// The properties of this file's module-level objects that hold a name;
+  /// see `ObjectProperty`. Resolver input only.
+  #[serde(skip)]
+  pub object_properties: Vec<ObjectProperty>,
+}
+
+/// A property of a module-level `const` object literal whose value is a
+/// name: `const api = { fetchUser, get: load }` holds `fetchUser` under
+/// `fetchUser` and `load` under `get`, so `api.get()` calls `load`. Only a
+/// property no later member of the literal can replace is one: a spread or
+/// a computed key may replace any property before it (TypeScript and
+/// JavaScript).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectProperty {
+  pub object: String,
+  pub property: String,
+  pub value: String,
 }
 
 #[derive(Debug, Clone)]

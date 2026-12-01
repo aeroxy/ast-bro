@@ -132,6 +132,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     defined,
     callable_locations,
     imports: parse.imports,
+    object_properties: parse.object_properties,
     raw_edges,
     types,
     namespaces,

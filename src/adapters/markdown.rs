@@ -32,6 +32,7 @@ pub fn parse_markdown(path: &Path, source: &[u8]) -> ParseResult {
     declarations: decls,
     error_count: 0, // Simplified for manual ts
     imports: Vec::new(),
+    object_properties: Vec::new(),
   }
 }
 

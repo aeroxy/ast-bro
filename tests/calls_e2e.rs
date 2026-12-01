@@ -7348,3 +7348,141 @@ fn python_a_same_file_override_of_an_imported_class_survives_an_update() {
   );
   assert_eq!(callee_targets(root, "go", false), cold);
 }
+
+/// A module-level object of imported functions (`const api = { fetchUser }`)
+/// for `typescript_a_call_through_a_local_object_*`: `lib` holds the
+/// functions, `main` the object and the calls.
+fn local_object_project(main: &str) -> tempfile::TempDir {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(
+    &root.join("src/lib.ts"),
+    "export function fetchUser() {}\nexport function other() {}\n",
+  );
+  write(&root.join("src/main.ts"), main);
+  tmp
+}
+
+#[test]
+fn typescript_a_call_through_a_local_object_reaches_the_imported_function() {
+  // `api.fetchUser()` calls the imported `fetchUser`, which the object
+  // holds under its own name (#147). `api.other()` names no property of
+  // the object, so it is no call to the imported `other`.
+  let tmp = local_object_project(
+    "import { fetchUser, other } from \"./lib\";\n\nconst api = { fetchUser };\n\nexport function go() {\n  api.fetchUser();\n  api.other();\n}\n",
+  );
+  let root = tmp.path();
+  assert_eq!(
+    call_targets_on_line(root, 6),
+    vec![pair("src/lib.ts::fetchUser", "Exact")]
+  );
+  assert_eq!(
+    call_targets_on_line(root, 7),
+    vec![pair("[unresolved] other", "Ambiguous")]
+  );
+}
+
+#[test]
+fn typescript_a_call_through_a_local_object_follows_a_keyed_property() {
+  // `{ get: fetchUser }` holds `fetchUser` under the key `get`; an
+  // exported object is the same object.
+  let tmp = local_object_project(
+    "import { fetchUser } from \"./lib\";\n\nexport const api = { get: fetchUser };\n\nexport function go() {\n  api.get();\n  api.fetchUser();\n}\n",
+  );
+  let root = tmp.path();
+  assert_eq!(
+    call_targets_on_line(root, 6),
+    vec![pair("src/lib.ts::fetchUser", "Exact")]
+  );
+  assert_eq!(
+    call_targets_on_line(root, 7),
+    vec![pair("[unresolved] fetchUser", "Ambiguous")]
+  );
+}
+
+#[test]
+fn typescript_a_call_through_a_local_object_keeps_only_what_the_object_holds() {
+  // A later spread or a computed key may replace any property before it,
+  // a later key replaces an earlier one of that name, and a `let` object
+  // can be assigned another, so none of these calls names an import.
+  let tmp = local_object_project(
+    "import { fetchUser, other } from \"./lib\";\n\nconst spread = { fetchUser, ...extra };\nconst computed = { fetchUser, [key]: other };\nconst replaced = { fetchUser, fetchUser: () => 1 };\nlet mutable = { fetchUser };\n\nexport function go() {\n  spread.fetchUser();\n  computed.fetchUser();\n  replaced.fetchUser();\n  mutable.fetchUser();\n}\n",
+  );
+  let root = tmp.path();
+  for line in 9..=12 {
+    assert_eq!(
+      call_targets_on_line(root, line),
+      vec![pair("[unresolved] fetchUser", "Ambiguous")],
+      "line {line}"
+    );
+  }
+}
+
+#[test]
+fn javascript_a_call_through_a_local_object_reaches_the_imported_function() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("src/lib.js"), "export function fetchUser() {}\n");
+  write(
+    &root.join("src/main.js"),
+    "import { fetchUser } from \"./lib\";\n\nconst api = { fetchUser, load: fetchUser };\n\nexport function go() {\n  api.fetchUser();\n  api.load();\n}\n",
+  );
+  assert_eq!(
+    call_targets_on_line(root, 6),
+    vec![pair("src/lib.js::fetchUser", "Exact")]
+  );
+  assert_eq!(
+    call_targets_on_line(root, 7),
+    vec![pair("src/lib.js::fetchUser", "Exact")]
+  );
+}
+
+#[test]
+fn typescript_a_call_through_a_local_object_follows_its_import_on_update() {
+  // The update re-resolves the call when only `lib.ts` changes, as a cold
+  // build does: through a re-export, and back.
+  let tmp = local_object_project(
+    "import { fetchUser } from \"./lib\";\n\nconst api = { fetchUser };\n\nexport function go() {\n  api.fetchUser();\n}\n",
+  );
+  let root = tmp.path();
+  std::fs::create_dir_all(root.join(".git")).unwrap();
+  assert_eq!(
+    callee_targets(root, "go", true),
+    vec![pair("src/lib.ts::fetchUser", "Exact")]
+  );
+  write(
+    &root.join("src/users.ts"),
+    "export function fetchUser() {}\n",
+  );
+  write(
+    &root.join("src/lib.ts"),
+    "export { fetchUser } from \"./users\";\n",
+  );
+  let incremental = callee_targets(root, "go", false);
+  assert_eq!(incremental, callee_targets(root, "go", true));
+  assert_eq!(
+    incremental,
+    vec![pair("src/users.ts::fetchUser", "Inferred")]
+  );
+  write(
+    &root.join("src/lib.ts"),
+    "\nexport function fetchUser() {}\n",
+  );
+  let incremental = callee_targets(root, "go", false);
+  assert_eq!(incremental, callee_targets(root, "go", true));
+  assert_eq!(incremental, vec![pair("src/lib.ts::fetchUser", "Exact")]);
+}
+
+#[test]
+fn typescript_a_call_through_a_local_object_follows_an_alias_and_an_earlier_spread() {
+  // A spread before the property cannot replace it, and an aliased import
+  // held under a key calls the function its module declares.
+  let tmp = local_object_project(
+    "import { fetchUser as fu } from \"./lib\";\n\nconst api = { ...extra, get: fu };\n\nexport function go() {\n  api.get();\n}\n",
+  );
+  let root = tmp.path();
+  assert_eq!(
+    call_targets_on_line(root, 6),
+    vec![pair("src/lib.ts::fetchUser", "Exact")]
+  );
+}
