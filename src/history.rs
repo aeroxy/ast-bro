@@ -857,7 +857,7 @@ fn moved_trails(repo: &Repo, c: &FileCommit) -> Result<Vec<(Vec<String>, usize)>
 /// Commit ids `.git-blame-ignore-revs` lists, in the working tree or at
 /// `at`: one per line, `#` comments allowed.
 fn ignore_revs(repo: &Repo, at: &str) -> HashSet<String> {
-  let text = std::fs::read(repo.root.join(".git-blame-ignore-revs"))
+  let text = crate::file_filter::read_regular(repo.root.join(".git-blame-ignore-revs"))
     .ok()
     .or_else(|| repo.read_file(at, ".git-blame-ignore-revs"))
     .unwrap_or_default();

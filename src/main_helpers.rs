@@ -83,7 +83,7 @@ fn is_supported_adapter(lang: SupportLang) -> bool {
 }
 
 pub fn parse_file_for_hook(path: &Path) -> Option<ParseResult> {
-  let source = std::fs::read_to_string(path).ok()?;
+  let source = crate::file_filter::read_regular_to_string(path).ok()?;
   parse_source(path, source)
 }
 

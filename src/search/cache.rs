@@ -199,7 +199,7 @@ pub fn hash_file(path: &Path) -> std::io::Result<u64> {
   use xxhash_rust::xxh3::Xxh3;
 
   let mut hasher = Xxh3::new();
-  let mut file = fs::File::open(path)?;
+  let mut file = crate::file_filter::open_regular(path)?;
   let mut buf = [0u8; 64 * 1024];
   loop {
     let n = file.read(&mut buf)?;

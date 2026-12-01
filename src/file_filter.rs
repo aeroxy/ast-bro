@@ -285,6 +285,39 @@ pub fn is_test_file(path: &Path, repo_root: &Path) -> bool {
   false
 }
 
+/// Open `path` for reading if it is a regular file, or a symlink to one.
+///
+/// Opening a FIFO waits for a writer that may never come, and a device can
+/// stream forever, so every file a user, a tool call or a convention
+/// (`Cargo.toml`, `.git-blame-ignore-revs`) names is opened through here.
+/// Directory walks already keep regular files only (#163).
+pub fn open_regular<P: AsRef<Path>>(path: P) -> std::io::Result<fs::File> {
+  if !fs::metadata(path.as_ref())?.is_file() {
+    return Err(std::io::Error::new(
+      std::io::ErrorKind::InvalidInput,
+      "not a regular file",
+    ));
+  }
+  fs::File::open(path)
+}
+
+/// `fs::read` through [`open_regular`].
+pub fn read_regular<P: AsRef<Path>>(path: P) -> std::io::Result<Vec<u8>> {
+  use std::io::Read;
+  let mut bytes = Vec::new();
+  open_regular(path)?.read_to_end(&mut bytes)?;
+  Ok(bytes)
+}
+
+/// `fs::read_to_string` through [`open_regular`]: bytes that aren't UTF-8
+/// fail the same way.
+pub fn read_regular_to_string<P: AsRef<Path>>(path: P) -> std::io::Result<String> {
+  use std::io::Read;
+  let mut text = String::new();
+  open_regular(path)?.read_to_string(&mut text)?;
+  Ok(text)
+}
+
 /// Detect the programming language of `path` by inspecting its shebang line.
 ///
 /// This is used as a fallback for extensionless files (e.g. scripts
@@ -294,7 +327,7 @@ pub fn detect_language(path: &Path) -> Option<ast_grep_language::SupportLang> {
 
   // The first 256 bytes, or the whole file when shorter: one `read` may
   // return less than is there, which would cut a shebang line short.
-  let file = fs::File::open(path).ok()?;
+  let file = open_regular(path).ok()?;
   let mut buffer = Vec::with_capacity(SHEBANG_WINDOW);
   file
     .take(SHEBANG_WINDOW as u64)

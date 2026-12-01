@@ -97,7 +97,7 @@ pub fn run(
         continue;
       }
     }
-    let source = match std::fs::read_to_string(path) {
+    let source = match crate::file_filter::read_regular_to_string(path) {
       Ok(s) => s,
       Err(e) => {
         eprintln!("{}: read failed: {}", path.display(), e);

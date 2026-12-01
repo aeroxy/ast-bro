@@ -130,7 +130,7 @@ pub fn chunk_file(path: &Path, file_path: &str) -> Vec<Chunk> {
   let Some(kind) = is_indexable(path) else {
     return Vec::new();
   };
-  let Ok(source) = std::fs::read_to_string(path) else {
+  let Ok(source) = crate::file_filter::read_regular_to_string(path) else {
     return Vec::new();
   };
   chunk_source(&source, file_path, kind)

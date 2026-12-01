@@ -71,7 +71,7 @@ pub fn alias_sources(root: &Path) -> Vec<PathBuf> {
 
 /// Parse `module github.com/aero/foo` from `go.mod`. Returns the value.
 pub fn parse_go_module(path: &Path) -> Option<String> {
-  let s = std::fs::read_to_string(path).ok()?;
+  let s = crate::file_filter::read_regular_to_string(path).ok()?;
   for line in s.lines() {
     let t = line.trim();
     if let Some(rest) = t.strip_prefix("module ") {
@@ -87,7 +87,7 @@ pub fn parse_go_module(path: &Path) -> Option<String> {
 
 /// Pull `[package].name` out of a Cargo.toml without depending on `toml`.
 fn parse_cargo_name(path: &Path) -> Option<String> {
-  let s = std::fs::read_to_string(path).ok()?;
+  let s = crate::file_filter::read_regular_to_string(path).ok()?;
   let mut in_package = false;
   for line in s.lines() {
     let t = line.trim();
@@ -164,7 +164,7 @@ fn load_ts_config(root: &Path, path: &Path, cfg: &mut TsConfig, chain: &mut Vec<
   if !cfg.files.iter().any(|f| f == path) {
     cfg.files.push(path.to_path_buf());
   }
-  let Some(v) = std::fs::read_to_string(path)
+  let Some(v) = crate::file_filter::read_regular_to_string(path)
     .ok()
     .and_then(|s| serde_json::from_str::<serde_json::Value>(&strip_jsonc(&s)).ok())
   else {
@@ -369,7 +369,7 @@ fn string_end(b: &[u8], start: usize) -> usize {
 /// directories per prefix). For arrays, we emit one `(prefix, dir)` entry per
 /// directory; the resolver tries them in order until one yields a hit.
 pub fn parse_composer_psr4(path: &Path) -> Vec<(String, String)> {
-  let Ok(s) = std::fs::read_to_string(path) else {
+  let Ok(s) = crate::file_filter::read_regular_to_string(path) else {
     return Vec::new();
   };
   let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else {
@@ -416,7 +416,7 @@ pub fn parse_composer_psr4(path: &Path) -> Vec<(String, String)> {
 /// Returns paths to each member crate's directory.
 #[allow(dead_code)]
 pub fn cargo_workspace_members(root: &Path) -> Vec<PathBuf> {
-  let s = match std::fs::read_to_string(root.join("Cargo.toml")) {
+  let s = match crate::file_filter::read_regular_to_string(root.join("Cargo.toml")) {
     Ok(s) => s,
     Err(_) => return Vec::new(),
   };

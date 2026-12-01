@@ -339,7 +339,7 @@ fn listing(
       let n = if link {
         None
       } else {
-        std::fs::read(&full)
+        crate::file_filter::read_regular(&full)
           .ok()
           .filter(|b| !b.contains(&0))
           .map(|b| line_count(&b))

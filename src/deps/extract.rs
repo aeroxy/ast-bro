@@ -40,7 +40,7 @@ pub struct RawImport {
 /// nothing for unrecognised extensions. Caller is responsible for
 /// reading the file (we do it here).
 pub fn extract(path: &Path, lang: Lang) -> Vec<RawImport> {
-  let Ok(src) = std::fs::read_to_string(path) else {
+  let Ok(src) = crate::file_filter::read_regular_to_string(path) else {
     return Vec::new();
   };
   match lang {

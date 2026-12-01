@@ -208,3 +208,50 @@ pub fn tool_text(resp: &serde_json::Value) -> (bool, String) {
       .to_string(),
   )
 }
+
+/// Run `cmd` with `input` on stdin, killing it and failing the test once it
+/// runs past `limit`. For the hangs a test is written against: waiting on the
+/// child instead would hang the suite rather than fail it. Stdout and stderr
+/// are drained on their own threads, so a large output can't block the child.
+pub fn output_within(cmd: &mut Command, input: &[u8], limit: std::time::Duration) -> Output {
+  use std::io::{Read, Write};
+  use std::process::Stdio;
+  let mut child = cmd
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("spawn ast-bro");
+  let mut stdin = child.stdin.take().expect("stdin");
+  let input = input.to_vec();
+  let feed = std::thread::spawn(move || {
+    let _ = stdin.write_all(&input);
+  });
+  let drain = |mut r: Box<dyn Read + Send>| {
+    std::thread::spawn(move || {
+      let mut v = Vec::new();
+      let _ = r.read_to_end(&mut v);
+      v
+    })
+  };
+  let out = drain(Box::new(child.stdout.take().expect("stdout")));
+  let err = drain(Box::new(child.stderr.take().expect("stderr")));
+  let start = std::time::Instant::now();
+  let status = loop {
+    if let Some(s) = child.try_wait().expect("poll ast-bro") {
+      break s;
+    }
+    if start.elapsed() > limit {
+      let _ = child.kill();
+      let _ = child.wait();
+      panic!("{cmd:?} ran past {limit:?}");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+  };
+  let _ = feed.join();
+  Output {
+    status,
+    stdout: out.join().expect("stdout reader"),
+    stderr: err.join().expect("stderr reader"),
+  }
+}
