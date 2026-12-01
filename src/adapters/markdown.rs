@@ -28,17 +28,18 @@ const MAX_NESTING: usize = 200;
 /// through nesting that aborts the process, where a count too high only
 /// leaves out a file with a line nested 200 deep.
 pub(crate) fn nests_too_deep(source: &[u8]) -> Option<usize> {
-  let deepest = source
-    .split(|&b| b == b'\n' || b == b'\r')
-    .map(containers_after)
-    .max()
-    .unwrap_or(0);
+  let mut lines = source.split(|&b| b == b'\n' || b == b'\r').peekable();
+  let mut deepest = 0;
+  while let Some(line) = lines.next() {
+    let ended = lines.peek().is_some();
+    deepest = deepest.max(containers_after(line, ended));
+  }
   (deepest > MAX_NESTING).then_some(deepest)
 }
 
 /// The most containers the grammar can hold open after `line`, as
-/// [`nests_too_deep`] counts them.
-fn containers_after(line: &[u8]) -> usize {
+/// [`nests_too_deep`] counts them; `ended` when a line ending follows it.
+fn containers_after(line: &[u8], ended: bool) -> usize {
   let ends_marker = |at: usize| matches!(line.get(at), None | Some(b' ' | b'\t'));
   let (mut quotes, mut markers, mut columns, mut i) = (0, 0, 0, 0);
   while let Some(&b) = line.get(i) {
@@ -62,7 +63,9 @@ fn containers_after(line: &[u8]) -> usize {
     }
     i += 1;
   }
-  if markers > 0 && is_rule(line) {
+  // The grammar reads a rule only before a line ending: on a last line
+  // without one, its marks open nested list items.
+  if markers > 0 && ended && is_rule(line) {
     markers = 0;
   }
   match quotes + markers {
@@ -531,6 +534,10 @@ mod nesting_guard_tests {
     assert!(deep(format!("> ```\n> code\n\n{quotes}")));
     // Indented four columns, a rule's marks may open list items.
     assert!(deep(format!("p\n    {}\n", "* ".repeat(300))));
+    // So they do on a last line with no line ending: the grammar reads a
+    // rule only before one.
+    assert!(deep("# Title\n\n".to_string() + &"* ".repeat(300)));
+    assert!(deep("- ".repeat(300)));
   }
 
   #[test]
@@ -539,6 +546,7 @@ mod nesting_guard_tests {
     assert!(!deep(format!("# Title\n\n{indented}")));
     assert!(!deep("-".repeat(300) + "\n"));
     assert!(!deep(format!("# Title\n\n{}\n", "* ".repeat(300))));
+    assert!(!deep(format!("# Title\r\r{}\r", "* ".repeat(300))));
     assert!(!deep(format!("# Title\n\n> {}\n", "- ".repeat(300))));
     assert!(!deep(format!("# Title\n\n{}\n", "_ ".repeat(300))));
     // Code counts like other text, but a line has to nest 200 deep.
