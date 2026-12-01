@@ -2851,14 +2851,16 @@ fn go_external_test_file_that_sorts_first_imports_its_directory() {
   assert_eq!(callee_targets(root, "TestFirst", true), exact);
   assert_eq!(callee_targets(root, "TestFirstDot", false), exact);
 
-  // `deps` keeps the import too, which it dropped as a self-edge before.
-  let (out, code) = run_in(root, &["deps", "a/0_ext_test.go"]);
+  // `deps` keeps the import of the file that sorts first, which it dropped
+  // as a self-edge before, and points it at the package, not at the other
+  // test file: two test files pointing at each other made a false cycle.
+  for test_file in ["a/00_dot_test.go", "a/0_ext_test.go"] {
+    let (out, code) = run_in(root, &["deps", test_file, "--depth", "1"]);
+    assert_eq!(code, 0, "{}", out);
+    assert!(out.contains("a/a.go (import)"), "{test_file}: {}", out);
+  }
+  let (out, code) = run_in(root, &["cycles", "."]);
   assert_eq!(code, 0, "{}", out);
-  assert!(
-    out.contains("(import)") && !out.contains("no imports"),
-    "{}",
-    out
-  );
 }
 
 #[test]
