@@ -996,7 +996,7 @@ fn _call_site_from_call_scala<'a, D: Doc>(
   };
   Some(CallSite {
     name,
-    receiver,
+    receiver: crate::core::bounded_receiver(receiver),
     line,
     kind,
     receiver_scope: ReceiverScope::None,

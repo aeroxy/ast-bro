@@ -248,7 +248,8 @@ pub struct CallSite {
   pub name: String,
   /// Receiver expression text when the callee is method-like
   /// (`obj.bar()` → "obj"; `self.x()` → "self"; `Foo::baz()` → "Foo").
-  /// `None` for free-function calls.
+  /// `None` for free-function calls. Adapters pass it through
+  /// [`bounded_receiver`].
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub receiver: Option<String>,
   /// 1-indexed line of the call site.
@@ -325,6 +326,36 @@ pub enum ReceiverScope {
 
 fn _receiver_scope_is_default(s: &ReceiverScope) -> bool {
   matches!(s, ReceiverScope::None)
+}
+
+/// The most receiver text a call site keeps. Every call in a chain
+/// `b.step().step()…` has the whole chain before it as its receiver, so a
+/// chain of D links held about D²/2 links of text in the parse, the call
+/// graph and `graph.bin`: 168 MB for a 35 KB Java file (#165).
+const MAX_RECEIVER_BYTES: usize = 256;
+/// What a longer receiver keeps of its start and end. The resolver reads a
+/// receiver's first name (`receiver_head`), its last segment
+/// (`receiver_tail`) and whether it is a path, all of which sit in these.
+const RECEIVER_HEAD_BYTES: usize = 160;
+const RECEIVER_TAIL_BYTES: usize = 64;
+
+/// `receiver` cut to [`MAX_RECEIVER_BYTES`]: past it, its first and last
+/// bytes around an ellipsis, on character boundaries.
+pub fn bounded_receiver(receiver: Option<String>) -> Option<String> {
+  receiver.map(|r| {
+    if r.len() <= MAX_RECEIVER_BYTES {
+      return r;
+    }
+    let mut head = RECEIVER_HEAD_BYTES;
+    while !r.is_char_boundary(head) {
+      head -= 1;
+    }
+    let mut tail = r.len() - RECEIVER_TAIL_BYTES;
+    while !r.is_char_boundary(tail) {
+      tail += 1;
+    }
+    format!("{}…{}", &r[..head], &r[tail..])
+  })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2179,4 +2210,34 @@ fn _to_json<T: Serialize>(value: &T, pretty: bool) -> String {
     serde_json::to_string(value)
   }
   .unwrap_or_else(|e| format!("{{\"error\":\"{}\"}}", e))
+}
+
+#[cfg(test)]
+mod bounded_receiver_tests {
+  use super::bounded_receiver;
+
+  #[test]
+  fn a_short_receiver_is_kept_whole() {
+    let r = "self.inner.client".to_string();
+    assert_eq!(bounded_receiver(Some(r.clone())), Some(r));
+    assert_eq!(bounded_receiver(None), None);
+  }
+
+  #[test]
+  fn a_long_receiver_keeps_its_first_name_and_last_segment() {
+    let r = format!("client{}.last", ".step()".repeat(100));
+    let b = bounded_receiver(Some(r.clone())).unwrap();
+    assert!(b.len() < 260, "{} bytes", b.len());
+    assert!(b.starts_with("client.step()"), "{b}");
+    assert!(b.ends_with(".step().last"), "{b}");
+  }
+
+  #[test]
+  fn the_cut_falls_on_character_boundaries() {
+    // A three-byte character straddles both cut points.
+    let r = "é".repeat(200) + &"ü".repeat(200);
+    let b = bounded_receiver(Some(r)).unwrap();
+    assert!(b.contains('…'), "{b}");
+    assert!(b.starts_with('é') && b.ends_with('ü'), "{b}");
+  }
 }

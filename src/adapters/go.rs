@@ -1015,7 +1015,7 @@ fn _call_site_from_call_go<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option
   let line = node.start_pos().line() as u32 + 1;
   Some(CallSite {
     name,
-    receiver,
+    receiver: crate::core::bounded_receiver(receiver),
     line,
     kind,
     receiver_scope: ReceiverScope::None,

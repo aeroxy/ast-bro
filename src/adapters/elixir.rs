@@ -969,7 +969,7 @@ impl<'s> Walker<'s> {
         };
         out.push(CallSite {
           name,
-          receiver: Some(self.module_name(&to, module_fqn)),
+          receiver: crate::core::bounded_receiver(Some(self.module_name(&to, module_fqn))),
           line: node.start_pos().line() as u32 + 1,
           kind: CallKind::Call,
           receiver_scope: ReceiverScope::Absolute,
@@ -1267,7 +1267,7 @@ impl<'s> Walker<'s> {
     };
     CallSite {
       name,
-      receiver,
+      receiver: crate::core::bounded_receiver(receiver),
       line,
       kind,
       receiver_scope,
