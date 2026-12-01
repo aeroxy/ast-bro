@@ -7059,19 +7059,49 @@ fn python_a_dotted_module_call_keeps_its_free_function() {
 
 #[test]
 fn python_a_module_in_parentheses_keeps_its_free_function() {
-  // `(utils).run()` is `utils.run()`.
+  // `(utils).run()` is `utils.run()`, and so is `( utils ).run()` or a
+  // module name on a line of its own between the parentheses (#149).
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path();
   write(&root.join("utils.py"), "def run():\n    pass\n");
   write(&root.join("other.py"), "def run():\n    pass\n");
   write(
     &root.join("main.py"),
-    "import utils\n\ndef go():\n    (utils).run()\n",
+    "import utils\n\ndef go():\n    (utils).run()\n    ( utils ).run()\n    (\n        utils\n    ).run()\n    (a + b).run()\n",
   );
+  for line in [4, 5, 6] {
+    assert_eq!(
+      call_targets_on_line(root, line),
+      vec![pair("utils.py::run", "Inferred")],
+      "line {line}"
+    );
+  }
+  // An expression in parentheses is still an object.
   assert_eq!(
-    call_targets_on_line(root, 4),
-    vec![pair("utils.py::run", "Inferred")]
+    call_targets_on_line(root, 9),
+    vec![pair("[unresolved] run", "Ambiguous")]
   );
+}
+
+#[test]
+fn typescript_a_namespace_in_parentheses_keeps_its_free_function() {
+  // `( utils ).helper()` is `utils.helper()` through `import * as utils`
+  // (#149).
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("utils.ts"), "export function helper() {}\n");
+  write(&root.join("other.ts"), "export function helper() {}\n");
+  write(
+    &root.join("main.ts"),
+    "import * as utils from \"./utils\";\n\nexport function go() {\n  (utils).helper();\n  ( utils ).helper();\n  (\n    utils\n  ).helper();\n}\n",
+  );
+  for line in [4, 5, 6] {
+    assert_eq!(
+      call_targets_on_line(root, line),
+      vec![pair("utils.ts::helper", "Inferred")],
+      "line {line}"
+    );
+  }
 }
 
 #[test]
