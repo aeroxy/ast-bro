@@ -214,19 +214,26 @@ fn mcp_answers_after_a_deeply_nested_file() {
 
 #[test]
 fn markdown_nested_past_what_its_grammar_can_parse_is_left_out() {
-  // tree-sitter-md's scanner asserts, aborting the process, about 250
-  // quotes deep (#161).
+  // tree-sitter-md's scanner asserts, aborting the process, once 255
+  // blocks are open (#161). In `fenced.md` the backticks sit in an HTML
+  // block, so they open no code block and the quotes after it are real.
   let dir = fixture(&[
     ("deep.md", "> ".repeat(400) + "quote\n"),
+    (
+      "fenced.md",
+      format!("<div>\n```\n</div>\n\n{} quote\n```\n", ">".repeat(300)),
+    ),
     ("ok.md", "# Title\n\nSome text.\n".to_string()),
   ]);
   let out = run(dir.path(), &["map", "."]);
   assert!(out.status.success(), "stderr: {}", stderr(&out));
   assert!(stdout(&out).contains("Title"), "{}", stdout(&out));
-  assert!(!stdout(&out).contains("deep.md"), "{}", stdout(&out));
-  assert!(
-    stderr(&out).contains("deep.md") && stderr(&out).contains("nest"),
-    "the note names the file: {}",
-    stderr(&out)
-  );
+  for left_out in ["deep.md", "fenced.md"] {
+    assert!(!stdout(&out).contains(left_out), "{}", stdout(&out));
+    assert!(
+      stderr(&out).contains(left_out) && stderr(&out).contains("nest"),
+      "the note names the file: {}",
+      stderr(&out)
+    );
+  }
 }

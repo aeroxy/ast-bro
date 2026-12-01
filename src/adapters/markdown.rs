@@ -1,98 +1,107 @@
 use crate::core::{Declaration, DeclarationKind, ParseResult};
 use std::path::Path;
 
-/// The deepest blocks may nest before a file is not handed to the Markdown
-/// grammar. Its scanner saves the open blocks in 1,024 bytes and asserts,
-/// aborting the whole process, past that: about 250 nested `>` quotes or
-/// 275 list levels (#161). Real documents nest a handful.
-const MAX_NESTING: usize = 128;
+/// The most containers a line may leave open before a file is not handed
+/// to the Markdown grammar. Its scanner saves its open blocks in
+/// tree-sitter's 1,024-byte state buffer, 5 bytes and then 4 per block, and
+/// tree-sitter asserts, aborting the whole process, once a 255th block is
+/// open (#161). Those containers and the one code or HTML block that can
+/// sit on top of them stay well under that. Real documents nest a handful.
+const MAX_NESTING: usize = 200;
 
-/// The nesting of the deepest line in `source`, when it passes
+/// The count of the deepest line in `source`, when it passes
 /// [`MAX_NESTING`]. Lines end at LF, CR or CRLF, as the grammar reads them.
-/// A line nests a level per `>` and per list marker (`-`, `*`, `+`, `1.`,
-/// `1)` with a space after) in its leading run, and on a line that opens a
-/// list item also one per two columns of indentation before it, since a
-/// nested item is indented past its parent's text. Indentation alone is
-/// not counted, so an indented code line opens nothing, and inside a fenced
-/// code block only `>` counts. A rule written `-----` has no spaces after
-/// its dashes and counts nothing.
+///
+/// A line's count bounds the containers open after it. A `>` or a list
+/// marker (`-`, `*`, `+`, `1.` or `1)` before a space or the end of the
+/// line) in its leading run opens one at most. On a line that opens any, an
+/// earlier container stays open only where the line repeats its `>` or its
+/// indentation, two columns or more per list item, all before the line's
+/// first marker: so the line also counts one per two columns of whitespace
+/// there. A line that opens nothing leaves open at most what was open
+/// before it. A rule (`* * *`) opens nothing, unless indented four columns
+/// or more, where the grammar may take its marks for list items.
+///
+/// Code counts like any other text. Which lines are code depends on the
+/// whole block structure: backticks in an HTML block open no fence, and a
+/// blank line ends a fence opened in a quote. A wrong guess there lets
+/// through nesting that aborts the process, where a count too high only
+/// leaves out a file with a line nested 200 deep.
 pub(crate) fn nests_too_deep(source: &[u8]) -> Option<usize> {
-  let mut fence: Option<(u8, usize)> = None;
-  let mut deepest = 0;
-  for line in source.split(|&b| b == b'\n' || b == b'\r') {
-    let lead = Lead::of(line);
-    let depth = match fence {
-      Some((ch, len)) => {
-        if lead.fence.is_some_and(|(c, l)| c == ch && l >= len) {
-          fence = None;
-        }
-        lead.quotes
-      }
-      None => {
-        fence = lead.fence;
-        lead.quotes
-          + lead.markers
-          + if lead.markers > 0 {
-            lead.columns / 2
-          } else {
-            0
-          }
-      }
-    };
-    deepest = deepest.max(depth);
-  }
+  let deepest = source
+    .split(|&b| b == b'\n' || b == b'\r')
+    .map(containers_after)
+    .max()
+    .unwrap_or(0);
   (deepest > MAX_NESTING).then_some(deepest)
 }
 
-/// What a Markdown line opens before its text.
-struct Lead {
-  quotes: usize,
-  markers: usize,
-  columns: usize,
-  /// The code fence (character and length) the text starts with, if any.
-  fence: Option<(u8, usize)>,
+/// The most containers the grammar can hold open after `line`, as
+/// [`nests_too_deep`] counts them.
+fn containers_after(line: &[u8]) -> usize {
+  let ends_marker = |at: usize| matches!(line.get(at), None | Some(b' ' | b'\t'));
+  let (mut quotes, mut markers, mut columns, mut i) = (0, 0, 0, 0);
+  while let Some(&b) = line.get(i) {
+    match b {
+      b' ' | b'\t' if markers == 0 => columns += if b == b'\t' { 4 } else { 1 },
+      b' ' | b'\t' => {}
+      b'>' => quotes += 1,
+      b'-' | b'*' | b'+' if ends_marker(i + 1) => markers += 1,
+      b'0'..=b'9' => {
+        let digits = line[i..].iter().take_while(|d| d.is_ascii_digit()).count();
+        if digits > 9
+          || !matches!(line.get(i + digits), Some(b'.' | b')'))
+          || !ends_marker(i + digits + 1)
+        {
+          break;
+        }
+        markers += 1;
+        i += digits;
+      }
+      _ => break,
+    }
+    i += 1;
+  }
+  if markers > 0 && is_rule(line) {
+    markers = 0;
+  }
+  match quotes + markers {
+    0 => 0,
+    opens => opens + columns / 2,
+  }
 }
 
-impl Lead {
-  fn of(line: &[u8]) -> Self {
-    let spaced = |at: usize| matches!(line.get(at), Some(b' ' | b'\t'));
-    let (mut quotes, mut markers, mut columns, mut i) = (0, 0, 0, 0);
-    while let Some(&b) = line.get(i) {
-      match b {
-        b' ' => columns += 1,
-        b'\t' => columns += 4,
-        b'>' => quotes += 1,
-        b'-' | b'*' | b'+' if spaced(i + 1) => markers += 1,
-        b'0'..=b'9' => {
-          let digits = line[i..].iter().take_while(|d| d.is_ascii_digit()).count();
-          if digits > 9
-            || !matches!(line.get(i + digits), Some(b'.' | b')'))
-            || !spaced(i + digits + 1)
-          {
-            break;
-          }
-          markers += 1;
-          i += digits;
-        }
-        _ => break,
-      }
-      i += 1;
+/// `* * *`, `---`, `_ _ _`: three or more of one of those characters and
+/// nothing else but spaces, after any `>` and under four columns of
+/// whitespace. The grammar reads such a line as one rule, not as nested
+/// list items.
+fn is_rule(line: &[u8]) -> bool {
+  let start = line
+    .iter()
+    .position(|b| !matches!(b, b' ' | b'\t' | b'>'))
+    .unwrap_or(line.len());
+  let indent: usize = line[..start]
+    .iter()
+    .map(|&b| match b {
+      b' ' => 1,
+      b'\t' => 4,
+      _ => 0,
+    })
+    .sum();
+  let mut marks = line[start..]
+    .iter()
+    .filter(|&&b| !matches!(b, b' ' | b'\t'));
+  let Some(&first) = marks.next() else {
+    return false;
+  };
+  let mut count = 1;
+  for &b in marks {
+    if b != first {
+      return false;
     }
-    let rest = &line[i..];
-    let fence = rest
-      .first()
-      .filter(|&&c| c == b'`' || c == b'~')
-      .and_then(|&c| {
-        let len = rest.iter().take_while(|&&b| b == c).count();
-        (len >= 3).then_some((c, len))
-      });
-    Lead {
-      quotes,
-      markers,
-      columns,
-      fence,
-    }
+    count += 1;
   }
+  indent < 4 && matches!(first, b'-' | b'*' | b'_') && count >= 3
 }
 
 pub fn parse_markdown(path: &Path, source: &[u8]) -> Option<ParseResult> {
@@ -506,17 +515,34 @@ mod nesting_guard_tests {
     assert!(deep("1. ".repeat(300) + "x\n"));
     assert!(deep("1) ".repeat(300) + "x\n"));
     assert!(deep("# Title\r".to_string() + &">".repeat(300) + " x\r"));
+    // An empty item, its marker at the end of the line, opens a level too.
+    assert!(deep((0..300).map(|i| "  ".repeat(i) + "-\n").collect()));
+    // Quotes on a line whose indentation keeps 127 list items open.
+    let lists: String = (0..127).map(|i| "  ".repeat(i) + "- x\n").collect();
+    assert!(deep(format!(
+      "{lists}{}{} y\n",
+      " ".repeat(254),
+      ">".repeat(128)
+    )));
+    // What looks like a fence is no fence in an HTML block, or once a blank
+    // line has ended its quote: the nesting after it is counted.
+    let quotes = ">".repeat(300) + " x\n";
+    assert!(deep(format!("<div>\n```\n</div>\n\n{quotes}```\n")));
+    assert!(deep(format!("> ```\n> code\n\n{quotes}")));
+    // Indented four columns, a rule's marks may open list items.
+    assert!(deep(format!("p\n    {}\n", "* ".repeat(300))));
   }
 
   #[test]
   fn code_and_rules_are_not_nesting() {
     let indented = " ".repeat(300) + "let x = 1;\n";
     assert!(!deep(format!("# Title\n\n{indented}")));
-    assert!(!deep(format!(
-      "# Title\n\n```\n{}- item\n```\n",
-      " ".repeat(300)
-    )));
     assert!(!deep("-".repeat(300) + "\n"));
+    assert!(!deep(format!("# Title\n\n{}\n", "* ".repeat(300))));
+    assert!(!deep(format!("# Title\n\n> {}\n", "- ".repeat(300))));
+    assert!(!deep(format!("# Title\n\n{}\n", "_ ".repeat(300))));
+    // Code counts like other text, but a line has to nest 200 deep.
+    assert!(!deep(format!("```\n{} code\n```\n", ">".repeat(129))));
     assert!(!deep(
       "# Title\n\n> quote\n\n- a\n  - b\n    1. c\n".to_string()
     ));
