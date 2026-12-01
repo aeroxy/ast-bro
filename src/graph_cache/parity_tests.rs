@@ -38,35 +38,74 @@ fn copy_tree(from: &Path, to: &Path) {
   }
 }
 
-/// Sort what has no order by contract: map keys, and the members of the
-/// edge lists, sets and name tables a `HashMap` or a walk fills.
-fn normalize(v: Value) -> Value {
+/// Sort map keys, at every depth: `serde_json` keeps insertion order, and a
+/// `HashMap` inserts in no fixed order. Lists keep their order here.
+fn sort_keys(v: Value) -> Value {
   match v {
     Value::Object(m) => {
-      let mut pairs: Vec<(String, Value)> = m.into_iter().map(|(k, v)| (k, normalize(v))).collect();
+      let mut pairs: Vec<(String, Value)> = m.into_iter().map(|(k, v)| (k, sort_keys(v))).collect();
       pairs.sort_by(|a, b| a.0.cmp(&b.0));
       Value::Object(pairs.into_iter().collect())
     }
-    Value::Array(a) => {
-      let mut items: Vec<Value> = a.into_iter().map(normalize).collect();
-      items.sort_by_key(|x| x.to_string());
-      Value::Array(items)
-    }
+    Value::Array(a) => Value::Array(a.into_iter().map(sort_keys).collect()),
     other => other,
   }
 }
 
+fn sort_list(v: &mut Value) {
+  if let Value::Array(items) = v {
+    items.sort_by_key(|x| x.to_string());
+  }
+}
+
+/// Sort only the lists that have no order by contract: each value of the
+/// maps that collect qns or edges as the walk meets them, and the
+/// namespace set. A list inside an edge or a type keeps its order:
+/// `nesting` is searched innermost first, `candidates` is the order rows
+/// are shown in, and `bases` is the order a lookup tries.
+fn normalize(v: Value) -> Value {
+  let mut v = sort_keys(v);
+  let obj = v.as_object_mut().unwrap();
+  for map in [
+    "forward",
+    "reverse",
+    "symbol_table",
+    "type_by_name",
+    "implementors",
+  ] {
+    for list in obj[map].as_object_mut().unwrap().values_mut() {
+      sort_list(list);
+    }
+  }
+  sort_list(&mut obj["namespaces"]);
+  v
+}
+
+/// How the update reaches the cached graph.
+#[derive(Clone, Copy, Debug)]
+enum UpdatePath {
+  /// A new process: the CLI loads `graph.bin` and patches it.
+  Disk,
+  /// A long session (`ast-bro mcp`): the registry's graph from the previous
+  /// query is patched in memory.
+  Session,
+}
+
 /// The call graph as an answer: everything but the build's own bookkeeping
 /// (where and when it ran, how long it took).
-fn calls_answer(root: &Path, rebuild: bool) -> Value {
+fn calls_answer(root: &Path, rebuild: bool, via: UpdatePath) -> Value {
   // The root a query uses, as `load_for_symbol_query` finds it.
   let root = &crate::project_root::find_root_for(root).unwrap();
-  shared::forget(root);
   let graph = if rebuild {
+    shared::forget(root);
     ensure_with_calls(root, true).unwrap()
   } else {
-    // A cached graph without its calls half would be promoted by a fresh
-    // build, and the comparison would test nothing.
+    if let UpdatePath::Disk = via {
+      shared::forget(root);
+    }
+    // A failed patch falls back to a build without the calls half, which
+    // the query would then promote by a fresh build: the comparison would
+    // test nothing.
     let graph = get_or_init(root).unwrap();
     assert!(
       graph.calls.is_some(),
@@ -101,26 +140,33 @@ fn first_difference(path: &str, a: &Value, b: &Value) -> Option<String> {
   }
 }
 
-/// Build the cache with its call graph, then apply each step in turn. After
-/// each step, the updated call graph must equal a cold build of a copy of
-/// the same tree. The updates chain: step two patches what step one left.
-fn incremental_matches_cold(root: &Path, steps: &[&dyn Fn(&Path)]) {
-  calls_answer(root, true);
-  for (i, step) in steps.iter().enumerate() {
-    step(root);
-    assert!(
-      matches!(
-        cache::load_with_delta(root),
-        cache::LoadOutcome::Stale { .. }
-      ),
-      "step {i}: the cache saw no change, so the update was not exercised"
-    );
-    let incremental = calls_answer(root, false);
-    let copy = tempfile::tempdir().unwrap();
-    copy_tree(root, copy.path());
-    let cold = calls_answer(copy.path(), true);
-    if let Some(diff) = first_difference("calls", &incremental, &cold) {
-      panic!("step {i}: the update and a cold build differ at {diff}");
+/// For each update path: write the fixture with `setup` into a new
+/// directory, build the cache with its call graph, then apply each step in
+/// turn. After each step, the updated call graph must equal a cold build of
+/// a copy of the same tree. The updates chain: step two patches what step
+/// one left.
+fn incremental_matches_cold(setup: &dyn Fn(&Path), steps: &[&dyn Fn(&Path)]) {
+  for path in [UpdatePath::Disk, UpdatePath::Session] {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    setup(root);
+    calls_answer(root, true, path);
+    for (i, step) in steps.iter().enumerate() {
+      step(root);
+      assert!(
+        matches!(
+          cache::load_with_delta(root),
+          cache::LoadOutcome::Stale { .. }
+        ),
+        "{path:?}, step {i}: the cache saw no change, so the update was not exercised"
+      );
+      let incremental = calls_answer(root, false, path);
+      let copy = tempfile::tempdir().unwrap();
+      copy_tree(root, copy.path());
+      let cold = calls_answer(copy.path(), true, path);
+      if let Some(diff) = first_difference("calls", &incremental, &cold) {
+        panic!("{path:?}, step {i}: the update and a cold build differ at {diff}");
+      }
     }
   }
 }
@@ -129,16 +175,16 @@ fn incremental_matches_cold(root: &Path, steps: &[&dyn Fn(&Path)]) {
 fn a_go_package_added_after_its_importer() {
   // The importer calls through an alias of a package that does not exist
   // yet; the package then arrives, then leaves again.
-  let tmp = tempfile::tempdir().unwrap();
-  let root = tmp.path();
-  write(root, "go.mod", "module example.com/m\n\ngo 1.21\n");
-  write(
-    root,
-    "main.go",
-    "package main\n\nimport x \"example.com/m/util\"\n\nfunc main() { x.Helper() }\n",
-  );
+  let setup = |root: &Path| {
+    write(root, "go.mod", "module example.com/m\n\ngo 1.21\n");
+    write(
+      root,
+      "main.go",
+      "package main\n\nimport x \"example.com/m/util\"\n\nfunc main() { x.Helper() }\n",
+    );
+  };
   incremental_matches_cold(
-    root,
+    &setup,
     &[
       &|r| write(r, "util/u.go", "package util\n\nfunc Helper() {}\n"),
       &|r| remove(r, "util/u.go"),
@@ -148,17 +194,17 @@ fn a_go_package_added_after_its_importer() {
 
 #[test]
 fn a_typescript_import_whose_module_leaves_and_returns() {
-  let tmp = tempfile::tempdir().unwrap();
-  let root = tmp.path();
-  write(root, "package.json", "{\"name\": \"app\"}\n");
-  write(root, "src/a.ts", "export function real() {}\n");
-  write(
-    root,
-    "src/b.ts",
-    "import { real as alias } from './a';\nexport function go() { alias(); }\n",
-  );
+  let setup = |root: &Path| {
+    write(root, "package.json", "{\"name\": \"app\"}\n");
+    write(root, "src/a.ts", "export function real() {}\n");
+    write(
+      root,
+      "src/b.ts",
+      "import { real as alias } from './a';\nexport function go() { alias(); }\n",
+    );
+  };
   incremental_matches_cold(
-    root,
+    &setup,
     &[
       &|r| remove(r, "src/a.ts"),
       &|r| write(r, "src/a.ts", "export function real() {}\n"),
@@ -177,21 +223,21 @@ fn a_typescript_import_whose_module_leaves_and_returns() {
 fn a_python_class_named_like_its_import_through_unrelated_edits() {
   // The local subclass shadows the imported base; an edit elsewhere must
   // keep the binding pass A made in the caller's own file.
-  let tmp = tempfile::tempdir().unwrap();
-  let root = tmp.path();
-  write(
-    root,
-    "base.py",
-    "class Client:\n    def send(self):\n        pass\n",
-  );
-  write(
+  let setup = |root: &Path| {
+    write(
+      root,
+      "base.py",
+      "class Client:\n    def send(self):\n        pass\n",
+    );
+    write(
     root,
     "app.py",
     "from base import Client\n\nclass Client(Client):\n    def send(self):\n        pass\n\ndef run():\n    Client().send()\n",
   );
-  write(root, "other.py", "def noop():\n    pass\n");
+    write(root, "other.py", "def noop():\n    pass\n");
+  };
   incremental_matches_cold(
-    root,
+    &setup,
     &[
       &|r| write(r, "other.py", "def noop():\n    return 1\n"),
       &|r| {
