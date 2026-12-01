@@ -8,29 +8,91 @@ use std::path::Path;
 const MAX_NESTING: usize = 128;
 
 /// The nesting of the deepest line in `source`, when it passes
-/// [`MAX_NESTING`]: a level per `>` and per list marker (`-`, `*`, `+` and a
-/// space) in the line's leading run, and one per two columns of its
-/// indentation, since a nested list item is indented past its parent's text.
-/// A rule written `-----` has no spaces after its dashes and counts nothing.
+/// [`MAX_NESTING`]. Lines end at LF, CR or CRLF, as the grammar reads them.
+/// A line nests a level per `>` and per list marker (`-`, `*`, `+`, `1.`,
+/// `1)` with a space after) in its leading run, and on a line that opens a
+/// list item also one per two columns of indentation before it, since a
+/// nested item is indented past its parent's text. Indentation alone is
+/// not counted, so an indented code line opens nothing, and inside a fenced
+/// code block only `>` counts. A rule written `-----` has no spaces after
+/// its dashes and counts nothing.
 pub(crate) fn nests_too_deep(source: &[u8]) -> Option<usize> {
-  let deepest = source
-    .split(|&b| b == b'\n')
-    .map(|line| {
-      let (mut levels, mut columns) = (0, 0);
-      for (i, &b) in line.iter().enumerate() {
-        match b {
-          b' ' => columns += 1,
-          b'\t' => columns += 4,
-          b'>' => levels += 1,
-          b'-' | b'*' | b'+' if matches!(line.get(i + 1), Some(b' ' | b'\t')) => levels += 1,
-          _ => break,
+  let mut fence: Option<(u8, usize)> = None;
+  let mut deepest = 0;
+  for line in source.split(|&b| b == b'\n' || b == b'\r') {
+    let lead = Lead::of(line);
+    let depth = match fence {
+      Some((ch, len)) => {
+        if lead.fence.is_some_and(|(c, l)| c == ch && l >= len) {
+          fence = None;
         }
+        lead.quotes
       }
-      levels + columns / 2
-    })
-    .max()
-    .unwrap_or(0);
+      None => {
+        fence = lead.fence;
+        lead.quotes
+          + lead.markers
+          + if lead.markers > 0 {
+            lead.columns / 2
+          } else {
+            0
+          }
+      }
+    };
+    deepest = deepest.max(depth);
+  }
   (deepest > MAX_NESTING).then_some(deepest)
+}
+
+/// What a Markdown line opens before its text.
+struct Lead {
+  quotes: usize,
+  markers: usize,
+  columns: usize,
+  /// The code fence (character and length) the text starts with, if any.
+  fence: Option<(u8, usize)>,
+}
+
+impl Lead {
+  fn of(line: &[u8]) -> Self {
+    let spaced = |at: usize| matches!(line.get(at), Some(b' ' | b'\t'));
+    let (mut quotes, mut markers, mut columns, mut i) = (0, 0, 0, 0);
+    while let Some(&b) = line.get(i) {
+      match b {
+        b' ' => columns += 1,
+        b'\t' => columns += 4,
+        b'>' => quotes += 1,
+        b'-' | b'*' | b'+' if spaced(i + 1) => markers += 1,
+        b'0'..=b'9' => {
+          let digits = line[i..].iter().take_while(|d| d.is_ascii_digit()).count();
+          if digits > 9
+            || !matches!(line.get(i + digits), Some(b'.' | b')'))
+            || !spaced(i + digits + 1)
+          {
+            break;
+          }
+          markers += 1;
+          i += digits;
+        }
+        _ => break,
+      }
+      i += 1;
+    }
+    let rest = &line[i..];
+    let fence = rest
+      .first()
+      .filter(|&&c| c == b'`' || c == b'~')
+      .and_then(|&c| {
+        let len = rest.iter().take_while(|&&b| b == c).count();
+        (len >= 3).then_some((c, len))
+      });
+    Lead {
+      quotes,
+      markers,
+      columns,
+      fence,
+    }
+  }
 }
 
 pub fn parse_markdown(path: &Path, source: &[u8]) -> Option<ParseResult> {
@@ -424,4 +486,39 @@ fn _info_string_ts(fenced: tree_sitter::Node, src: &[u8]) -> Option<String> {
     }
   }
   None
+}
+
+#[cfg(test)]
+mod nesting_guard_tests {
+  use super::nests_too_deep;
+
+  fn deep(s: String) -> bool {
+    nests_too_deep(s.as_bytes()).is_some()
+  }
+
+  #[test]
+  fn the_nesting_the_grammar_aborts_on_is_caught() {
+    assert!(deep("> ".repeat(300) + "quote\n"));
+    assert!(deep(">".repeat(260) + " quote\n"));
+    assert!(deep(
+      (0..300).map(|i| "  ".repeat(i) + "- item\n").collect()
+    ));
+    assert!(deep("1. ".repeat(300) + "x\n"));
+    assert!(deep("1) ".repeat(300) + "x\n"));
+    assert!(deep("# Title\r".to_string() + &">".repeat(300) + " x\r"));
+  }
+
+  #[test]
+  fn code_and_rules_are_not_nesting() {
+    let indented = " ".repeat(300) + "let x = 1;\n";
+    assert!(!deep(format!("# Title\n\n{indented}")));
+    assert!(!deep(format!(
+      "# Title\n\n```\n{}- item\n```\n",
+      " ".repeat(300)
+    )));
+    assert!(!deep("-".repeat(300) + "\n"));
+    assert!(!deep(
+      "# Title\n\n> quote\n\n- a\n  - b\n    1. c\n".to_string()
+    ));
+  }
 }
