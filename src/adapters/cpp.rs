@@ -603,7 +603,7 @@ fn _call_site_from_call_cpp<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Optio
   let line = node.start_pos().line() as u32 + 1;
   Some(CallSite {
     name,
-    receiver,
+    receiver: crate::core::bounded_receiver(receiver),
     line,
     kind: CallKind::Call,
     receiver_scope: ReceiverScope::None,

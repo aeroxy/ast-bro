@@ -482,7 +482,7 @@ fn _call_site_from_function_call_php<'a, D: Doc>(
   let line = node.start_pos().line() as u32 + 1;
   Some(CallSite {
     name,
-    receiver,
+    receiver: crate::core::bounded_receiver(receiver),
     line,
     kind: CallKind::Call,
     receiver_scope: ReceiverScope::None,
@@ -502,7 +502,7 @@ fn _call_site_from_member_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
   let line = node.start_pos().line() as u32 + 1;
   Some(CallSite {
     name,
-    receiver,
+    receiver: crate::core::bounded_receiver(receiver),
     line,
     kind: CallKind::Call,
     receiver_scope: ReceiverScope::None,
@@ -542,7 +542,7 @@ fn _call_site_from_scoped_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
   let line = node.start_pos().line() as u32 + 1;
   Some(CallSite {
     name,
-    receiver,
+    receiver: crate::core::bounded_receiver(receiver),
     line,
     kind: CallKind::Call,
     receiver_scope: ReceiverScope::None,
