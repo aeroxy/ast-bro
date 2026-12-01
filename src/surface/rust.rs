@@ -84,7 +84,11 @@ impl ModuleGraph {
       message: "could not parse file".into(),
     })?;
     let src = std::str::from_utf8(&parse.source).unwrap_or("").to_string();
-    let imports = imports::extract_rust_imports(&src);
+    let imports = crate::parse::unless_gave_up(file, || imports::extract_rust_imports(&src))
+      .ok_or_else(|| SurfaceError::Parse {
+        path: file.to_path_buf(),
+        message: "parsing ran past its deadline and was given up".into(),
+      })?;
 
     // Record parent for `super::`.
     if segments.len() > 1 {

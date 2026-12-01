@@ -48,7 +48,11 @@ pub fn resolve(
       continue;
     }
     let src = std::str::from_utf8(&r.source).unwrap_or("").to_string();
-    let parsed_exports = imports::extract_scala_exports(&src);
+    let Some(parsed_exports) =
+      crate::parse::unless_gave_up(&r.path, || imports::extract_scala_exports(&src))
+    else {
+      continue;
+    };
     let pkg_from_clause = parsed_exports.package.clone().unwrap_or_default();
     // Walk top-level decls. The Scala adapter wraps everything under
     // a Namespace decl named for the package (`mypkg.internal`),

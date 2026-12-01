@@ -275,3 +275,25 @@ fn ts_star_mesh_is_walked_once_per_barrel() {
     );
   }
 }
+
+#[test]
+fn ts_star_mesh_across_folders_is_walked_once_per_file() {
+  // Barrels in sibling folders that `export *` from one another through
+  // `../` reach each file by a longer spelling on every lap
+  // (`a/../b/../a/…`), which memo keys taken from the spelling never
+  // matched: the walk ran to the depth cap down every route (#162).
+  let s = surface_within(
+    "tests/fixtures/surface/ts_star_dirs",
+    Duration::from_secs(30),
+  );
+  for f in ["fa", "fb", "fc", "fd"] {
+    assert!(
+      s.contains(&format!("ts_star_dirs.{f}")),
+      "{f} missing:\n{s}"
+    );
+  }
+  assert!(
+    s.matches("../").count() < 8,
+    "a file reached by a lap of the cycle:\n{s}"
+  );
+}

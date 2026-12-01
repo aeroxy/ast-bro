@@ -60,7 +60,8 @@ struct Walker {
   entries: Vec<SurfaceEntry>,
   seen_qualified: HashSet<String>,
   /// The shallowest depth at which `_follow_star` expanded each
-  /// (file, prefix, skip_default). Barrels that `export *` from one another
+  /// (file, prefix, skip_default), the file by its identity
+  /// (`file_identity`), since one file is reached by several spellings. Barrels that `export *` from one another
   /// reach the same file along every path, and expanding it again only emits
   /// names `seen_qualified` already holds, unless the walk now arrives with
   /// more depth to spare (#162).
@@ -256,7 +257,7 @@ impl Walker {
     chain: Vec<ReExportHop>,
   ) {
     let key = (
-      from_file.to_path_buf(),
+      crate::file_filter::file_identity(from_file),
       source_name.to_string(),
       exposed.to_string(),
       prefix.to_vec(),
@@ -353,7 +354,11 @@ impl Walker {
     if depth > self.max_depth {
       return;
     }
-    let key = (target.to_path_buf(), prefix.to_vec(), skip_default);
+    let key = (
+      crate::file_filter::file_identity(target),
+      prefix.to_vec(),
+      skip_default,
+    );
     if !first_at_depth(&mut self.star_expanded, key, depth) {
       return;
     }
@@ -450,20 +455,24 @@ impl Walker {
   }
 
   fn _load(&mut self, file: &Path) -> Option<&FileSnapshot> {
-    if !self.loaded.contains_key(file) {
+    // Keyed by the file, not by how this route spelled it: `a/../b.ts` and
+    // `b.ts` are one file (#162).
+    let id = crate::file_filter::file_identity(file);
+    if !self.loaded.contains_key(&id) {
       let parse = parse_file(file)?;
       let src = std::str::from_utf8(&parse.source).ok()?.to_string();
       let kind = TsKind::from_path(file).unwrap_or(TsKind::TypeScript);
-      let exports = imports::extract_ts_exports(&src, kind).items;
+      let exports =
+        crate::parse::unless_gave_up(file, || imports::extract_ts_exports(&src, kind))?.items;
       self.loaded.insert(
-        file.to_path_buf(),
+        id.clone(),
         FileSnapshot {
           decls: parse.declarations,
           exports,
         },
       );
     }
-    self.loaded.get(file)
+    self.loaded.get(&id)
   }
 
   fn _emit(
