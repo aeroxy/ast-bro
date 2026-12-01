@@ -248,23 +248,22 @@ fn build_with_records_by(
   let records = collect_file_records(root)?;
   let deps = build(root).map_err(std::io::Error::other)?;
   let graph = UnifiedGraph::from_deps(deps);
-  let stamp = stamp_after_save(root, save_checked(root, &graph, &records, None), None);
+  let stamp = stamp_after_save(save_checked(root, &graph, &records, None), None);
   Ok((graph, records, stamp))
 }
 
-/// The stamp a graph is held under after `saved`: the file written or kept,
-/// `None` after a race (so the next check reloads), and `before` when the
-/// save failed and the file is as it was.
-fn stamp_after_save(
-  root: &Path,
-  saved: std::io::Result<Saved>,
-  before: Option<DiskStamp>,
-) -> Option<DiskStamp> {
+/// The stamp a graph is held under after `saved`: that of the file written
+/// or kept, and otherwise `before`, the stamp it was loaded under. That one
+/// is a baseline, not proof the file holds the graph: after a lost race the
+/// file differs from it, so the next check reloads, and after a failed
+/// write the file is as it was. Never a stamp taken after a save that did
+/// not write, which could be another process's file (#164). A cold build
+/// that could not save has no baseline and holds none, so the next check
+/// loads whatever file there is.
+fn stamp_after_save(saved: std::io::Result<Saved>, before: Option<DiskStamp>) -> Option<DiskStamp> {
   match saved {
     Ok(Saved::Written(stamp)) | Ok(Saved::KeptNewer(stamp)) => stamp,
-    Ok(Saved::Raced) => None,
-    Err(_) if before.is_some() => before,
-    Err(_) => disk_stamp(root),
+    Ok(Saved::Raced) | Err(_) => before,
   }
 }
 
@@ -317,8 +316,10 @@ pub fn load_or_build_with_records(
   load_or_build_stamped(root, force_rebuild).map(|(graph, records, _)| (graph, records))
 }
 
-/// [`load_or_build_with_records`], with the stamp of the `graph.bin` the
-/// graph was read from or saved to, for a process that keeps the graph.
+/// The graph and the file records it reflects, loaded from `graph.bin` and
+/// patched for what changed since, or built and saved (`force_rebuild`:
+/// always built); with the stamp of the `graph.bin` the graph was read from
+/// or saved to, for a process that keeps the graph.
 pub fn load_or_build_stamped(root: &Path, force_rebuild: bool) -> std::io::Result<Stamped> {
   if force_rebuild {
     return build_with_records(root);
@@ -343,10 +344,11 @@ pub fn load_or_build_stamped(root: &Path, force_rebuild: bool) -> std::io::Resul
       // Best-effort: a write failure leaves the in-memory state correct
       // for this session; the next launch re-detects the delta and patches.
       // Saved only over the file this read, not over one another process
-      // wrote meanwhile (#164).
+      // wrote or removed meanwhile (#164). The graph patched here is still
+      // this call's answer; a process that keeps it reloads on its next
+      // check, since the file no longer has the stamp it is held under.
       let saved = save_checked(root, &graph, &new_records, Some(Some(stamp)));
-      let stamp = stamp_after_save(root, saved, Some(stamp));
-      Ok((graph, new_records, stamp))
+      Ok((graph, new_records, stamp_after_save(saved, Some(stamp))))
     }
     LoadOutcome::Missing => build_with_records(root),
   }
@@ -359,10 +361,11 @@ pub fn save(root: &Path, graph: &UnifiedGraph, files: &[FileRecord]) -> std::io:
   save_checked(root, graph, files, None).map(|_| ())
 }
 
-/// [`save`], and with `expected` set, only when `graph.bin` still has the
-/// stamp the caller last saw (`Some(None)`: there was none): checked under
-/// the lock, so a rebuild another process finished meanwhile is not
-/// overwritten (#164).
+/// Persist a graph + file fingerprints atomically, through `.tmp` + rename
+/// under an advisory exclusive lock; with `expected` set, only when
+/// `graph.bin` still has the stamp the caller last saw (`Some(None)`: there
+/// was none): checked under the lock, so a rebuild another process
+/// finished meanwhile is not overwritten (#164).
 pub fn save_checked(
   root: &Path,
   graph: &UnifiedGraph,
@@ -380,14 +383,15 @@ pub fn save_checked(
     .open(lock_path(root))?;
   lock.lock_exclusive()?;
 
-  // A cache a newer ast-bro wrote is left alone. A session started before
-  // an upgrade otherwise replaced it on every update, and the new binary,
-  // reading another version's cache as missing, rebuilt from scratch on
-  // every call (#164). This run keeps its graph in memory instead.
+  // Another process wrote or removed the file since the caller saw it.
   if expected.is_some_and(|stamp| stamp != disk_stamp(root)) {
     fs2::FileExt::unlock(&lock).ok();
     return Ok(Saved::Raced);
   }
+  // A cache a newer ast-bro wrote is left alone. A session started before
+  // an upgrade otherwise replaced it on every update, and the new binary,
+  // reading another version's cache as missing, rebuilt from scratch on
+  // every call (#164). This run keeps its graph in memory instead.
   let final_path = cache_path(root);
   if written_by_newer_version(&final_path) {
     static NOTED: std::sync::Once = std::sync::Once::new();
@@ -571,6 +575,27 @@ mod tests {
     let current = disk_stamp(tmp.path());
     let written = save_checked(tmp.path(), &graph, &records, Some(current)).expect("save");
     assert!(matches!(written, Saved::Written(Some(_))));
+  }
+
+  #[test]
+  fn a_save_that_did_not_write_keeps_the_stamp_the_graph_was_loaded_under() {
+    // Another process removed the file between a session's load and its
+    // save (#164). The session keeps the stamp it loaded under, so its
+    // next check finds the file changed and reloads.
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.py"), "def f():\n    return 1\n").unwrap();
+    let (graph, records) = load_or_build_with_records(tmp.path(), false).expect("build");
+    let loaded = disk_stamp(tmp.path());
+    std::fs::remove_file(cache_path(tmp.path())).unwrap();
+    let saved = save_checked(tmp.path(), &graph, &records, Some(loaded));
+    let held = stamp_after_save(saved, loaded);
+    assert!(held.is_some() && held != disk_stamp(tmp.path()));
+    // A failed write leaves the file as it was, and so the stamp. A cold
+    // build that could not save holds none, never a stamp taken after the
+    // failure, which could be another process's file.
+    let failed = || Err(std::io::Error::other("disk full"));
+    assert_eq!(stamp_after_save(failed(), loaded), loaded);
+    assert_eq!(stamp_after_save(failed(), None), None);
   }
 
   fn write(p: &Path, body: &str) {
