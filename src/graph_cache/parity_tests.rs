@@ -100,12 +100,16 @@ fn calls_answer(root: &Path, rebuild: bool, via: UpdatePath) -> Value {
     shared::forget(root);
     ensure_with_calls(root, true).unwrap()
   } else {
-    if let UpdatePath::Disk = via {
-      shared::forget(root);
+    match via {
+      UpdatePath::Disk => shared::forget(root),
+      // A failed in-memory patch falls back to loading `graph.bin` and
+      // patching that. With no file to load, the fallback is a build.
+      UpdatePath::Session => {
+        let _ = std::fs::remove_file(cache::cache_path(root));
+      }
     }
-    // A failed patch falls back to a build without the calls half, which
-    // the query would then promote by a fresh build: the comparison would
-    // test nothing.
+    // A build has no calls half, which the query would then promote by a
+    // fresh build: the comparison would test nothing.
     let graph = get_or_init(root).unwrap();
     assert!(
       graph.calls.is_some(),
