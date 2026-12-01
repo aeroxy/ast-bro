@@ -25,8 +25,10 @@ pub(crate) fn is_literal(lang: Option<Lang>, kind: CallKindCompat) -> bool {
 /// absolute path `file` and the function `source`, constructs. A directory
 /// can hold two packages (`models` and its external test package
 /// `models_test`): a bare name is looked up in the source's own package,
-/// and an import never names a type a `_test.go` file declares, which is
-/// no part of the package it compiles. A dot import brings in exported
+/// and an import names a type a `_test.go` file declares only from a test
+/// file of the same directory: `go test` compiles the package's own test
+/// files (`export_test.go`) into the package its external tests import,
+/// and no other import sees them. A dot import brings in exported
 /// names only. One type is `Exact`. None
 /// (a type from outside the project) leaves the edge unresolved by name;
 /// several (one declaration per build tag) leave it unresolved with them as
@@ -52,7 +54,10 @@ pub(crate) fn resolve_literal(
     .filter(|qn| crate::calls::resolve::qn_lang(qn) == Some(Lang::Go));
   let imports = deps.forward.get(file).map_or(&[][..], Vec::as_slice);
   let own_package = source.0.split("::").nth(1);
-  let importable = |qn: &Qn| !qn.file().ends_with("_test.go");
+  let in_test = file.to_string_lossy().ends_with("_test.go");
+  let importable = |qn: &Qn| {
+    !qn.file().ends_with("_test.go") || (in_test && dir_of(qn).as_deref() == file.parent())
+  };
   let exported = name.chars().next().is_some_and(char::is_uppercase);
   let aliased = aliased_dirs(deps, file, receiver);
   let mut found: Vec<Qn> = match receiver {
@@ -119,8 +124,8 @@ pub(crate) fn resolve_literal(
 /// The directories that `receiver` names as the alias of an import whose
 /// path `file` also imports under another name (`a "shop/m"`, `b "shop/m"`):
 /// the dep graph keeps one edge per target file, with the first import's
-/// name, so the edge of `b` is the one `a` made. An edge is matched to the
-/// import that made it by line and name.
+/// name, so the edge of `b` is the one `a` made. An edge carries its import
+/// path, which tells it apart from the other imports of its line.
 fn aliased_dirs(deps: &DepGraph, file: &Path, receiver: Option<&str>) -> Vec<PathBuf> {
   let (Some(alias), Some(raw)) = (receiver, deps.imports.get(file)) else {
     return Vec::new();
@@ -130,11 +135,9 @@ fn aliased_dirs(deps: &DepGraph, file: &Path, receiver: Option<&str>) -> Vec<Pat
     .iter()
     .filter(|i| i.local_name.as_deref() == Some(alias))
     .flat_map(|i| {
-      edges.iter().filter(move |e| {
-        raw
-          .iter()
-          .any(|j| j.spec == i.spec && j.line == e.line && j.local_name == e.local_name)
-      })
+      edges
+        .iter()
+        .filter(move |e| e.raw_path.as_deref() == Some(i.spec.as_str()))
     })
     .filter_map(|e| e.target.parent().map(Path::to_path_buf))
     .collect()

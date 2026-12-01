@@ -3005,6 +3005,36 @@ fn go_composite_literal_follows_the_import_that_names_its_package() {
     callee_targets(root, "Hidden", false),
     vec![("[unresolved] Fixture".to_string(), "Ambiguous".to_string())]
   );
+  // Imports on one line are told apart by path: `aa` names `shop/model`,
+  // not the other package of the line, whose `Cart` is no candidate.
+  write(
+    &root.join("other/other.go"),
+    "package other\n\ntype Cart struct{}\n",
+  );
+  write(
+    &root.join("line/line.go"),
+    "package line\n\nimport (\"shop/model\"; \"shop/other\"; aa \"shop/model\")\n\n\
+     var _, _ = model.Cart{}, other.Cart{}\n\n\
+     func OneLine() { _ = aa.Cart{} }\n",
+  );
+  assert_eq!(
+    callee_targets(root, "OneLine", false),
+    exact("model/model.go::model::Cart")
+  );
+  // `go test` compiles `model_internal_test.go` into the package that
+  // the directory's external tests import, so they see `Fixture`.
+  write(
+    &root.join("model/api_test.go"),
+    "package model_test\n\nimport \"shop/model\"\n\nfunc TestFixture() { _ = model.Fixture{} }\n",
+  );
+  assert_eq!(
+    callee_targets(root, "TestFixture", false),
+    exact("model/model_internal_test.go::model::Fixture")
+  );
+  assert_eq!(
+    callee_targets(root, "Hidden", false),
+    vec![("[unresolved] Fixture".to_string(), "Ambiguous".to_string())]
+  );
 }
 
 #[test]
