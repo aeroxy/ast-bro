@@ -7,7 +7,8 @@
 //! brittle to colour/whitespace changes and these are quick to read.
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn bin() -> PathBuf {
   // CARGO_BIN_EXE_<bin name> is set by cargo for integration tests.
@@ -23,6 +24,35 @@ fn surface(args: &[&str]) -> String {
   assert!(
     out.status.success(),
     "ast-bro surface failed: stderr={}",
+    String::from_utf8_lossy(&out.stderr)
+  );
+  String::from_utf8(out.stdout).expect("utf8 stdout")
+}
+
+/// `surface` on `fixture`, failing the test when it runs past `limit`: a
+/// re-export cycle used to overflow the stack or run for minutes (#162), and
+/// a test that waits forever reports neither.
+fn surface_within(fixture: &str, limit: Duration) -> String {
+  let mut child = Command::new(bin())
+    .args(["surface", fixture])
+    .env("NO_COLOR", "1")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("run ast-bro");
+  let start = Instant::now();
+  while child.try_wait().expect("poll ast-bro").is_none() {
+    if start.elapsed() > limit {
+      let _ = child.kill();
+      panic!("ast-bro surface {fixture} ran past {limit:?}");
+    }
+    std::thread::sleep(Duration::from_millis(20));
+  }
+  let out = child.wait_with_output().expect("collect ast-bro output");
+  assert!(
+    out.status.success(),
+    "ast-bro surface {fixture} failed ({}): stderr={}",
+    out.status,
     String::from_utf8_lossy(&out.stderr)
   );
   String::from_utf8(out.stdout).expect("utf8 stdout")
@@ -211,4 +241,37 @@ fn unknown_lang_errors_cleanly() {
     stderr.contains("unknown --lang") && stderr.contains("rust|python|fallback"),
     "expected error + expected-values hint on stderr:\n{stderr}"
   );
+}
+
+#[test]
+fn ts_star_cycle_ends_and_keeps_what_it_reaches() {
+  // `a.ts` and `b.ts` re-export each other with `export *`. Looking for a
+  // name neither declares (`ghost`) went round the cycle until the stack
+  // overflowed (#162); a name across the cycle (`fb`) is still found.
+  let s = surface_within(
+    "tests/fixtures/surface/ts_star_cycle",
+    Duration::from_secs(30),
+  );
+  assert!(s.contains("ts_star_cycle.fa"), "fa missing:\n{s}");
+  assert!(
+    s.contains("ts_star_cycle.fb"),
+    "fb, reached through the cycle, missing:\n{s}"
+  );
+  assert!(!s.contains("ghost"), "ghost has no declaration:\n{s}");
+}
+
+#[test]
+fn ts_star_mesh_is_walked_once_per_barrel() {
+  // Four barrels that each `export *` from the other three: walking every
+  // path down to the depth cap took minutes (#162).
+  let s = surface_within(
+    "tests/fixtures/surface/ts_star_mesh",
+    Duration::from_secs(30),
+  );
+  for f in ["f0", "f1", "f2", "f3"] {
+    assert!(
+      s.contains(&format!("ts_star_mesh.{f}")),
+      "{f} missing:\n{s}"
+    );
+  }
 }

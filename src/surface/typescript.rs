@@ -47,6 +47,8 @@ pub fn resolve(
     loaded: HashMap::new(),
     entries: Vec::new(),
     seen_qualified: HashSet::new(),
+    star_expanded: HashMap::new(),
+    chased: HashMap::new(),
   };
   walker.walk_file(&root_file, &[pkg_name], 0, vec![]);
   Ok(walker.entries)
@@ -57,6 +59,34 @@ struct Walker {
   loaded: HashMap<PathBuf, FileSnapshot>,
   entries: Vec<SurfaceEntry>,
   seen_qualified: HashSet<String>,
+  /// The shallowest depth at which `_follow_star` expanded each
+  /// (file, prefix, skip_default). Barrels that `export *` from one another
+  /// reach the same file along every path, and expanding it again only emits
+  /// names `seen_qualified` already holds, unless the walk now arrives with
+  /// more depth to spare (#162).
+  star_expanded: HashMap<(PathBuf, Vec<String>, bool), usize>,
+  /// The same for `_chase_indirect`, keyed by (file, name sought, name
+  /// exposed, prefix). It has no depth cap of its own, so an `export *`
+  /// cycle that never declares the name used to recurse until the stack
+  /// overflowed; a revisit inside a cycle is always deeper, so it ends (#162).
+  chased: HashMap<(PathBuf, String, String, Vec<String>), usize>,
+}
+
+/// Record that `key` is being expanded at `depth`. False when it was already
+/// expanded at that depth or shallower, which also ends a cycle: the lap back
+/// to a key arrives deeper than it started.
+fn first_at_depth<K: std::hash::Hash + Eq>(
+  seen: &mut HashMap<K, usize>,
+  key: K,
+  depth: usize,
+) -> bool {
+  match seen.get(&key) {
+    Some(&d) if d <= depth => false,
+    _ => {
+      seen.insert(key, depth);
+      true
+    }
+  }
 }
 
 struct FileSnapshot {
@@ -225,6 +255,15 @@ impl Walker {
     depth: usize,
     chain: Vec<ReExportHop>,
   ) {
+    let key = (
+      from_file.to_path_buf(),
+      source_name.to_string(),
+      exposed.to_string(),
+      prefix.to_vec(),
+    );
+    if !first_at_depth(&mut self.chased, key, depth) {
+      return;
+    }
     for ex in exports {
       match ex {
         TsExportItem::NamedFrom {
@@ -312,6 +351,10 @@ impl Walker {
     skip_default: bool,
   ) {
     if depth > self.max_depth {
+      return;
+    }
+    let key = (target.to_path_buf(), prefix.to_vec(), skip_default);
+    if !first_at_depth(&mut self.star_expanded, key, depth) {
       return;
     }
     let snap = match self._load(target) {
