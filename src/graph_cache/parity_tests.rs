@@ -150,11 +150,15 @@ fn first_difference(path: &str, a: &Value, b: &Value) -> Option<String> {
 /// a copy of the same tree. The updates chain: step two patches what step
 /// one left.
 fn incremental_matches_cold(setup: &dyn Fn(&Path), steps: &[&dyn Fn(&Path)]) {
-  for path in [UpdatePath::Disk, UpdatePath::Session] {
+  for via in [UpdatePath::Disk, UpdatePath::Session] {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
+    // `find_root_for` stops at the nearest `.git`, even past a manifest.
+    // Without one here, a temp directory inside a checkout would make the
+    // checkout the root, and the Session path would delete its cache.
+    std::fs::create_dir_all(root.join(".git")).unwrap();
     setup(root);
-    calls_answer(root, true, path);
+    calls_answer(root, true, via);
     for (i, step) in steps.iter().enumerate() {
       step(root);
       assert!(
@@ -162,14 +166,14 @@ fn incremental_matches_cold(setup: &dyn Fn(&Path), steps: &[&dyn Fn(&Path)]) {
           cache::load_with_delta(root),
           cache::LoadOutcome::Stale { .. }
         ),
-        "{path:?}, step {i}: the cache saw no change, so the update was not exercised"
+        "{via:?}, step {i}: the cache saw no change, so the update was not exercised"
       );
-      let incremental = calls_answer(root, false, path);
+      let incremental = calls_answer(root, false, via);
       let copy = tempfile::tempdir().unwrap();
       copy_tree(root, copy.path());
-      let cold = calls_answer(copy.path(), true, path);
+      let cold = calls_answer(copy.path(), true, via);
       if let Some(diff) = first_difference("calls", &incremental, &cold) {
-        panic!("{path:?}, step {i}: the update and a cold build differ at {diff}");
+        panic!("{via:?}, step {i}: the update and a cold build differ at {diff}");
       }
     }
   }
@@ -226,7 +230,8 @@ fn a_typescript_import_whose_module_leaves_and_returns() {
 #[test]
 fn a_python_class_named_like_its_import_through_unrelated_edits() {
   // The local subclass shadows the imported base; an edit elsewhere must
-  // keep the binding pass A made in the caller's own file.
+  // keep the binding pass A made in the caller's own file. The first two
+  // steps leave the graph as it is; the third adds a function.
   let setup = |root: &Path| {
     write(
       root,
@@ -249,6 +254,15 @@ fn a_python_class_named_like_its_import_through_unrelated_edits() {
           r,
           "base.py",
           "class Client:\n    def send(self):\n        return 1\n",
+        )
+      },
+      // A change the graph must show, so an update that keeps the old
+      // graph fails here too.
+      &|r| {
+        write(
+          r,
+          "base.py",
+          "class Client:\n    def send(self):\n        return 1\n\ndef helper():\n    pass\n",
         )
       },
     ],
