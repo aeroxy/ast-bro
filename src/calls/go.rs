@@ -28,8 +28,9 @@ pub(crate) fn is_literal(lang: Option<Lang>, kind: CallKindCompat) -> bool {
 /// and an import names a type a `_test.go` file declares only from a test
 /// file of the same directory: `go test` compiles the package's own test
 /// files (`export_test.go`) into the package its external tests import,
-/// and no other import sees them. The external test package's own types
-/// (`package models_test` in a `_test.go` file) are never imported. A dot
+/// and no other import sees them. A file never imports its own package,
+/// so the external test package's own types (`package models_test` in a
+/// `_test.go` file) are never imported, whatever the package is named. A dot
 /// import brings in exported
 /// names only. One type is `Exact`. None
 /// (a type from outside the project) leaves the edge unresolved by name;
@@ -59,9 +60,7 @@ pub(crate) fn resolve_literal(
   let in_test = file.to_string_lossy().ends_with("_test.go");
   let importable = |qn: &Qn| {
     !qn.file().ends_with("_test.go")
-      || (in_test
-        && dir_of(qn).as_deref() == file.parent()
-        && !package_of(qn).is_some_and(|p| p.ends_with("_test")))
+      || (in_test && dir_of(qn).as_deref() == file.parent() && package_of(qn) != own_package)
   };
   let exported = name.chars().next().is_some_and(char::is_uppercase);
   let aliased = aliased_dirs(deps, file, receiver);
