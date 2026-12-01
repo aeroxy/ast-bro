@@ -186,7 +186,24 @@ pub fn chunk_source(source: &str, file_path: &str, kind: ChunkerKind) -> Vec<Chu
     }
   };
 
-  let plan = build_split_plan(source, lang);
+  let Some(plan) = build_split_plan(source, lang) else {
+    // The parse gave up (#160): index the text as plain paragraphs rather
+    // than lose the file, and say so.
+    crate::parse::note_once(
+      std::path::Path::new(file_path),
+      "parsing ran past its deadline and was given up, so the file is indexed as plain text",
+    );
+    let points = paragraph_split_points(source);
+    return pack(
+      source,
+      file_path,
+      &lang_name,
+      &lines,
+      &points,
+      ChunkKind::Source,
+      "",
+    );
+  };
   let mut chunks = pack(
     source,
     file_path,
@@ -282,10 +299,9 @@ struct SplitPlan {
 /// Walk the parse once and collect everything the chunker needs: member
 /// boundaries, oversized members worth splitting further, and the member list
 /// the outline document is built from.
-fn build_split_plan(source: &str, lang: SupportLang) -> SplitPlan {
-  let Some(ast) = crate::parse::ast_grep(lang, source) else {
-    return SplitPlan::default();
-  };
+/// `None` when the parse gave up.
+fn build_split_plan(source: &str, lang: SupportLang) -> Option<SplitPlan> {
+  let ast = crate::parse::ast_grep(lang, source)?;
   let root = ast.root();
 
   let mut plan = SplitPlan {
@@ -303,7 +319,7 @@ fn build_split_plan(source: &str, lang: SupportLang) -> SplitPlan {
   if *plan.member_points.last().unwrap() < source.len() {
     plan.member_points.push(source.len());
   }
-  plan
+  Some(plan)
 }
 
 /// Maximum *narrowing* levels the member walk descends.
@@ -1272,6 +1288,20 @@ mod langs;
 
 #[cfg(test)]
 mod tests {
+
+  #[test]
+  fn a_file_whose_parse_gives_up_is_indexed_as_plain_text() {
+    // These 16 bytes loop the TSX grammar's error recovery (#160): the
+    // file's text stays searchable rather than drop out of the index.
+    let src = "export const Kept = 1;\n\n<a {{b:>c:d(e f)\n";
+    let chunks = chunk_source(src, "tiny.tsx", ChunkerKind::AstGrep(SupportLang::Tsx));
+    assert!(
+      chunks
+        .iter()
+        .any(|c| c.content.contains("export const Kept")),
+      "no chunk holds the text"
+    );
+  }
   use super::*;
   use std::path::PathBuf;
 

@@ -242,7 +242,10 @@ fn member_failure(f: &Fixture) -> Option<String> {
   let Expect::Members(want) = f.expect else {
     return None;
   };
-  let found = build_split_plan(&render(f), f.lang).members.len();
+  let found = build_split_plan(&render(f), f.lang)
+    .expect("parsed")
+    .members
+    .len();
   (found < want).then(|| format!("{:?}: found {found} members, want >= {want}", f.lang))
 }
 
@@ -424,6 +427,7 @@ fn an_oversized_callable_is_split_into_parts() {
     // Guard the fixture, not the chunker: a shape whose member stopped
     // clearing MAX_CHARS would pass the real assertion for the wrong reason.
     let biggest = build_split_plan(&src, s.lang)
+      .expect("parsed")
       .members
       .iter()
       .map(|m| m.end - m.start)
@@ -627,6 +631,7 @@ fn every_language_keeps_its_parameters_in_the_signature() {
   let mut failures = Vec::new();
   for c in sig_cases() {
     let got: Vec<String> = build_split_plan(c.src, c.lang)
+      .expect("parsed")
       .members
       .into_iter()
       .map(|m| m.signature)

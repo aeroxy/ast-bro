@@ -273,6 +273,7 @@ mod tests {
 
   fn members(src: &str) -> Vec<(String, String)> {
     build_split_plan(src, SupportLang::Elixir)
+      .expect("parsed")
       .members
       .into_iter()
       .map(|m| (m.breadcrumb, m.signature))
@@ -311,7 +312,7 @@ mod tests {
         ("A > f".to_string(), "defp f(x, y, z)".to_string()),
       ]
     );
-    let plan = build_split_plan(src, SupportLang::Elixir);
+    let plan = build_split_plan(src, SupportLang::Elixir).expect("parsed");
     // The folded entry spans both clauses of f/1.
     let f1 = &plan.members[1];
     assert_eq!(
@@ -439,7 +440,7 @@ mod tests {
   #[test]
   fn a_module_splits_only_at_its_members() {
     let src = "defmodule A do\n  use B\n  @x 1\n  def f, do: 1\n  plug :p\nend\n";
-    let plan = build_split_plan(src, SupportLang::Elixir);
+    let plan = build_split_plan(src, SupportLang::Elixir).expect("parsed");
     let at = |s: &str| src.find(s).unwrap() + s.len();
     // Inside the module only `def f` splits; then the module's end and the file's.
     assert_eq!(
