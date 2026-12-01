@@ -117,9 +117,11 @@ pub enum Saved {
   Raced,
 }
 
-/// Whether the cache at `path` was written by a newer ast-bro than this
-/// one, read from the header alone (the schema and version come first).
-fn written_by_newer_version(path: &Path) -> bool {
+/// The stamp of the cache at `path` when a newer ast-bro than this one
+/// wrote it, read from the header alone (the schema and version come
+/// first). The stamp comes from the handle the header was read through, so
+/// a removal right after still shows as a change.
+fn newer_version_stamp(path: &Path) -> Option<DiskStamp> {
   use std::io::Read;
   #[derive(Deserialize)]
   struct Header {
@@ -127,19 +129,14 @@ fn written_by_newer_version(path: &Path) -> bool {
     schema: String,
     version: String,
   }
+  let file = crate::file_filter::open_regular(path).ok()?;
+  let stamp = DiskStamp::of(&file.metadata().ok()?);
   let mut head = Vec::new();
-  let Ok(file) = crate::file_filter::open_regular(path) else {
-    return false;
-  };
-  if file.take(256).read_to_end(&mut head).is_err() {
-    return false;
-  }
+  file.take(256).read_to_end(&mut head).ok()?;
   // The limit bounds what a crafted length prefix can make the decoder
   // allocate: the header is two short strings.
   let config = bincode::config::standard().with_limit::<256>();
-  let Ok((h, _)) = decode_from_slice::<Header, _>(&head, config) else {
-    return false;
-  };
+  let (h, _) = decode_from_slice::<Header, _>(&head, config).ok()?;
   // Compared by the version's core, so a prerelease (`4.9.0-rc.1`) is newer
   // than the release before it.
   let parts = |v: &str| -> Option<Vec<u64>> {
@@ -147,8 +144,8 @@ fn written_by_newer_version(path: &Path) -> bool {
     core.split('.').map(|p| p.parse().ok()).collect()
   };
   match (parts(&h.version), parts(env!("CARGO_PKG_VERSION"))) {
-    (Some(theirs), Some(ours)) => theirs > ours,
-    _ => false,
+    (Some(theirs), Some(ours)) if theirs > ours => Some(stamp),
+    _ => None,
   }
 }
 
@@ -393,7 +390,7 @@ pub fn save_checked(
   // reading another version's cache as missing, rebuilt from scratch on
   // every call (#164). This run keeps its graph in memory instead.
   let final_path = cache_path(root);
-  if written_by_newer_version(&final_path) {
+  if let Some(kept) = newer_version_stamp(&final_path) {
     static NOTED: std::sync::Once = std::sync::Once::new();
     NOTED.call_once(|| {
       eprintln!(
@@ -401,9 +398,8 @@ pub fn save_checked(
         final_path.display()
       );
     });
-    let kept = disk_stamp(root);
     fs2::FileExt::unlock(&lock).ok();
-    return Ok(Saved::KeptNewer(kept));
+    return Ok(Saved::KeptNewer(Some(kept)));
   }
 
   let cf = CacheFile {
