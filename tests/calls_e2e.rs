@@ -3041,6 +3041,20 @@ fn go_composite_literal_follows_the_import_that_names_its_package() {
     callee_targets(root, "TestCart", false),
     exact("model/model.go::model::Cart")
   );
+  // A package can itself be named `odd_test`: its own test files belong
+  // to it, and its external tests (`odd_test_test`) see their types.
+  write(
+    &root.join("odd/odd_internal_test.go"),
+    "package odd_test\n\ntype Fixture struct{}\n",
+  );
+  write(
+    &root.join("odd/api_test.go"),
+    "package odd_test_test\n\nimport o \"shop/odd\"\n\nfunc TestOdd() { _ = o.Fixture{} }\n",
+  );
+  assert_eq!(
+    callee_targets(root, "TestOdd", false),
+    exact("odd/odd_internal_test.go::odd_test::Fixture")
+  );
   assert_eq!(
     callee_targets(root, "Hidden", false),
     vec![("[unresolved] Fixture".to_string(), "Ambiguous".to_string())]
