@@ -18,6 +18,9 @@ pub mod cache;
 pub mod delta;
 pub mod shared;
 
+#[cfg(test)]
+mod parity_tests;
+
 pub use shared::{get_or_init, promote_calls};
 
 use crate::calls::graph::CallGraph;
