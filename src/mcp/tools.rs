@@ -1607,7 +1607,7 @@ fn run_run(args: Value) -> CallResult {
         continue;
       }
     }
-    let source = match std::fs::read_to_string(path) {
+    let source = match crate::file_filter::read_regular_to_string(path) {
       Ok(s) => s,
       Err(e) => {
         let msg = format!("{}: read failed: {}", path.display(), e);
@@ -1914,7 +1914,7 @@ fn run_squeeze(args: Value) -> CallResult {
   // Explicit single file → read directly, no walk / no file_filter.
   // Non-UTF8 (read_to_string err) surfaces as a tool error rather than
   // squeezing raw bytes.
-  let text = match std::fs::read_to_string(&a.path) {
+  let text = match crate::file_filter::read_regular_to_string(&a.path) {
     Ok(s) => s,
     Err(e) => return CallResult::Error(format!("could not read {}: {}", a.path.display(), e)),
   };

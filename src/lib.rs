@@ -2223,7 +2223,7 @@ pub fn run() {
         }
         err.exit(*json);
       }
-      let text = match std::fs::read_to_string(path) {
+      let text = match crate::file_filter::read_regular_to_string(path) {
         Ok(t) => t,
         Err(e) => {
           // A directory is a wrong argument (exit 2); a read
@@ -2234,6 +2234,16 @@ pub fn run() {
               CliErrorKind::BadArgument,
               format!(
                 "`squeeze` expects a file, got a directory: {}",
+                path.display()
+              ),
+            )
+          } else if e.kind() == std::io::ErrorKind::InvalidInput {
+            // `read_regular_to_string` refused a FIFO, socket or device,
+            // which would otherwise block the read forever (#163).
+            (
+              CliErrorKind::BadArgument,
+              format!(
+                "`squeeze` expects a regular file, got a FIFO, socket or device: {}",
                 path.display()
               ),
             )

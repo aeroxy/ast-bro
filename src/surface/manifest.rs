@@ -67,7 +67,7 @@ pub const EXPORT_CONDITIONS: &[&str] = &[
 ];
 
 pub fn parse_cargo_toml(path: &Path) -> Option<CargoManifest> {
-  let raw = std::fs::read_to_string(path).ok()?;
+  let raw = crate::file_filter::read_regular_to_string(path).ok()?;
   let manifest_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
   let mut m = CargoManifest {
     manifest_dir,
@@ -140,7 +140,7 @@ pub fn parse_cargo_toml(path: &Path) -> Option<CargoManifest> {
 }
 
 pub fn parse_pyproject_toml(path: &Path) -> Option<PyProject> {
-  let raw = std::fs::read_to_string(path).ok()?;
+  let raw = crate::file_filter::read_regular_to_string(path).ok()?;
   let mut p = PyProject::default();
   let mut section = String::new();
   for raw_line in raw.lines() {
@@ -164,7 +164,7 @@ pub fn parse_pyproject_toml(path: &Path) -> Option<PyProject> {
 }
 
 pub fn parse_package_json(path: &Path) -> Option<PackageJson> {
-  let raw = std::fs::read_to_string(path).ok()?;
+  let raw = crate::file_filter::read_regular_to_string(path).ok()?;
   let v: Value = serde_json::from_str(&raw).ok()?;
   let manifest_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
 

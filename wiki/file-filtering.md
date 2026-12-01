@@ -80,6 +80,10 @@ These don't apply to map-family commands.
 
 The graph cache's freshness check (`compute_graph_delta`) uses the same walk. It tracks the contents of the deps inputs and of every file `detect_aliases` reads (`manifest::alias_sources`: the root `Cargo.toml`, `tsconfig.json`, `jsconfig.json` and `composer.json`, plus each config a root `tsconfig.json` extends), and only the existence of every other walked file, which a relative import may name (#123). It does not reuse the search corpus walk above: that one skips hidden and oversized files, and an edit to one of them alone kept the cached graph.
 
+### Files named rather than walked
+
+A walk keeps regular files only. A file named on the command line, in an MCP tool call, or by convention (the root `Cargo.toml`, `composer.json`, `go.mod`, `package.json`, `.git-blame-ignore-revs`) is opened through `file_filter::open_regular` or its two readers, which refuse anything else: opening a FIFO for reading waits for a writer that may never come (#163). `show` reports such a target as unparseable and `squeeze` as a wrong argument, both with exit 2. The ignore files are the exception: the `ignore` crate opens each directory's `.gitignore`, `.ignore` and `.ast-bro-ignore` itself as the walk enters it, so a FIFO under one of those names still blocks the walk, as it blocks `rg`.
+
 ## Overlapping roots
 
 The layers above decide *whether* a file is walked. A separate question is how
