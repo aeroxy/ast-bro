@@ -56,10 +56,16 @@ fn registry() -> &'static Registry {
   REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Record `graph` for `key`, stamped with `graph.bin` as it is now: call it
-/// right after the load or save the graph came from.
-fn store(key: PathBuf, graph: Arc<UnifiedGraph>, records: Arc<Vec<FileRecord>>) {
-  let disk = cache::disk_stamp(&key);
+/// Record `graph` for `key`, stamped `disk`: the stamp of the `graph.bin`
+/// it was read from or saved to, as that load or save reported it. A stat
+/// taken here instead could stamp this graph with a file another process
+/// wrote after it was loaded.
+fn store(
+  key: PathBuf,
+  graph: Arc<UnifiedGraph>,
+  records: Arc<Vec<FileRecord>>,
+  disk: Option<cache::DiskStamp>,
+) {
   registry().write().unwrap().insert(
     key,
     Entry {
@@ -115,21 +121,26 @@ pub fn get_or_init(root: &Path) -> std::io::Result<Arc<UnifiedGraph>> {
       if !delta.requires_rebuild() {
         return Ok(entry.graph);
       }
-      // Stale: patch the in-memory graph and swap. On patch failure, fall
-      // through to a disk reload / full rebuild.
-      if let Some((graph, records)) =
-        patch_in_memory(&entry.graph, entry.records.as_slice(), &key, &delta)
-      {
+      // Stale: patch the in-memory graph and swap. On patch failure, or when
+      // another process wrote `graph.bin` while this patched, fall through
+      // to a disk reload / full rebuild.
+      if let Some((graph, records, disk)) = patch_in_memory(
+        &entry.graph,
+        entry.records.as_slice(),
+        &key,
+        &delta,
+        entry.disk,
+      ) {
         let arc = Arc::new(graph);
-        store(key, arc.clone(), records);
+        store(key, arc.clone(), records, disk);
         return Ok(arc);
       }
     }
   }
 
-  let (graph, records) = cache::load_or_build_with_records(&key, false)?;
+  let (graph, records, disk) = cache::load_or_build_stamped(&key, false)?;
   let arc = Arc::new(graph);
-  store(key, arc.clone(), Arc::new(records));
+  store(key, arc.clone(), Arc::new(records), disk);
   Ok(arc)
 }
 
@@ -141,24 +152,34 @@ pub fn get_or_init(root: &Path) -> std::io::Result<Arc<UnifiedGraph>> {
 /// `key` is the canonical root: the walk, the delta, the patch, and the
 /// save all use it, as the cold build does, so a file keys the same way in
 /// all of them whatever path the caller named the root by.
+///
+/// The save goes through only while `graph.bin` still has the stamp `disk`
+/// the entry was held under; when another process wrote or removed it
+/// meanwhile, this returns `None` and the caller loads that instead (#164).
 fn patch_in_memory(
   graph: &UnifiedGraph,
   prev_records: &[FileRecord],
   key: &Path,
   delta: &Delta,
-) -> Option<(UnifiedGraph, Arc<Vec<FileRecord>>)> {
+  disk: Option<cache::DiskStamp>,
+) -> Option<(UnifiedGraph, Arc<Vec<FileRecord>>, Option<cache::DiskStamp>)> {
   let mut g = graph.clone();
   let new_records = cache::patch(&mut g, prev_records.to_vec(), key, delta)?;
-  let _ = cache::save(key, &g, &new_records);
-  Some((g, Arc::new(new_records)))
+  let disk = match cache::save_checked(key, &g, &new_records, Some(disk)) {
+    Ok(cache::Saved::Written(stamp)) | Ok(cache::Saved::KeptNewer(stamp)) => stamp,
+    Ok(cache::Saved::Raced) => return None,
+    // Not written, so the file is as it was.
+    Err(_) => disk,
+  };
+  Some((g, Arc::new(new_records), disk))
 }
 
 /// Force a rebuild from disk (drops the in-memory entry, ignores the cache).
 pub fn rebuild(root: &Path) -> std::io::Result<Arc<UnifiedGraph>> {
   let key = root_for(root);
-  let (graph, records) = cache::load_or_build_with_records(&key, true)?;
+  let (graph, records, disk) = cache::load_or_build_stamped(&key, true)?;
   let arc = Arc::new(graph);
-  store(key, arc.clone(), Arc::new(records));
+  store(key, arc.clone(), Arc::new(records), disk);
   Ok(arc)
 }
 
@@ -193,18 +214,22 @@ where
   // empty records make the next check update the whole graph once. (A
   // cross-thread promote would need the CAS-retry the `get_or_init` TOCTOU
   // lock uses; not reachable today, so not paid for.)
-  let records = registry()
+  let (records, before) = registry()
     .read()
     .unwrap()
     .get(&key)
-    .map(|e| e.records.clone())
+    .map(|e| (e.records.clone(), e.disk))
     .unwrap_or_default();
   // Best-effort persist; failure is non-fatal — the in-memory state is
-  // still correct for the rest of the session. Saved before it is stored,
-  // so the entry's stamp is this save's and the next call does not take
-  // its own write for another process's.
-  let _ = cache::save(&key, &promoted, records.as_slice());
-  store(key, promoted.clone(), records);
+  // still correct for the rest of the session. Saved only over the file
+  // `current` came from: when another process wrote or removed it
+  // meanwhile, the entry keeps the stamp it had, so the next call finds the
+  // file changed and loads it (#164).
+  let disk = match cache::save_checked(&key, &promoted, records.as_slice(), Some(before)) {
+    Ok(cache::Saved::Written(stamp)) | Ok(cache::Saved::KeptNewer(stamp)) => stamp,
+    Ok(cache::Saved::Raced) | Err(_) => before,
+  };
+  store(key, promoted.clone(), records, disk);
   Ok(promoted)
 }
 
