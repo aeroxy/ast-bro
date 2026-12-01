@@ -4,6 +4,7 @@ use crate::core::{
   ReceiverScope,
 };
 use ast_grep_core::{Doc, Node};
+use std::collections::HashMap;
 use std::path::Path;
 
 pub struct TypeScriptAdapter;
@@ -1064,42 +1065,62 @@ fn _walk_object_properties<'a, D: Doc>(
 /// later member of the same key replaces the property, and a spread or a
 /// computed key may replace any property before it.
 fn _object_names<'a, D: Doc>(object: &Node<'a, D>, src: &[u8]) -> Vec<(String, String)> {
+  enum Key {
+    /// A key a dot can name: `get` and `"get"`.
+    Name(String),
+    /// A number key, which no name key is: `404`.
+    Number,
+    /// A key whose name the source does not spell out: `[get]`, or one
+    /// with an escape (`"\u0067et"` is `get`).
+    Unknown,
+  }
   let text = |n: &Node<'a, D>| String::from_utf8_lossy(&src[n.range()]).to_string();
-  // A key as a dot can name it: `get` and `"get"`, not `[get]`.
-  let key = |n: &Node<'a, D>| match n.kind().as_ref() {
-    "property_identifier" => Some(text(n)),
-    "string" => Some(_unquote(&text(n))),
-    _ => None,
+  let key = |n: Option<Node<'a, D>>| {
+    let Some(n) = n else {
+      return Key::Unknown;
+    };
+    let t = text(&n);
+    match n.kind().as_ref() {
+      _ if t.contains('\\') => Key::Unknown,
+      "property_identifier" => Key::Name(t),
+      "string" => Key::Name(_unquote(&t)),
+      "number" => Key::Number,
+      _ => Key::Unknown,
+    }
   };
-  let mut props: Vec<(String, Option<String>)> = Vec::new();
-  let set = |props: &mut Vec<(String, Option<String>)>, k: String, v: Option<String>| {
-    props.retain(|(p, _)| *p != k);
-    props.push((k, v));
-  };
+  // `None` for a key whose value is no name: it replaces the property.
+  let mut props: HashMap<String, Option<String>> = HashMap::new();
   for member in object.children() {
     match member.kind().as_ref() {
-      "shorthand_property_identifier" => set(&mut props, text(&member), Some(text(&member))),
+      "shorthand_property_identifier" => {
+        props.insert(text(&member), Some(text(&member)));
+      }
       "pair" | "method_definition" => {
-        let k = member.field("key").or_else(|| member.field("name"));
-        match k.as_ref().and_then(key) {
-          Some(k) => {
+        let pair = member.kind() == "pair";
+        match key(member.field("key").or_else(|| member.field("name"))) {
+          // `__proto__: x` sets the prototype; it holds no property.
+          Key::Name(k) if pair && k == "__proto__" => {}
+          Key::Name(k) => {
             let v = member
               .field("value")
               .filter(|v| v.kind() == "identifier")
               .map(|v| text(&v));
-            set(&mut props, k, v);
+            props.insert(k, v);
           }
-          None => props.clear(),
+          Key::Number => {}
+          Key::Unknown => props.clear(),
         }
       }
       "spread_element" => props.clear(),
       _ => {}
     }
   }
-  props
+  let mut names: Vec<(String, String)> = props
     .into_iter()
     .filter_map(|(k, v)| Some((k, v?)))
-    .collect()
+    .collect();
+  names.sort();
+  names
 }
 
 fn _unquote(s: &str) -> String {

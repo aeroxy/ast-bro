@@ -7456,3 +7456,60 @@ fn typescript_a_call_through_a_local_object_follows_an_alias_and_an_earlier_spre
     vec![pair("src/lib.ts::fetchUser", "Exact")]
   );
 }
+
+#[test]
+fn typescript_a_call_through_a_local_object_named_cls_is_not_a_call_on_the_class() {
+  // `cls` is a self keyword in Python, not in TypeScript: `cls.get()` calls
+  // the imported `fetchUser`, not the class's own method of that name.
+  let tmp = local_object_project(
+    "import { fetchUser } from \"./lib\";\n\nconst cls = { get: fetchUser };\n\nexport class C {\n  fetchUser() {}\n  go() {\n    cls.get();\n  }\n}\n",
+  );
+  let root = tmp.path();
+  assert_eq!(
+    call_targets_of_on_line(root, "C.go", 8),
+    vec![pair("src/lib.ts::fetchUser", "Exact")]
+  );
+}
+
+#[test]
+fn typescript_a_call_through_a_local_object_of_an_external_import_takes_no_project_function() {
+  // `get` comes from an external package, so `api.get()` is no call to the
+  // project's `util.ts::get`, which the dep graph reaches.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(
+    &root.join("src/util.ts"),
+    "export function get() {}\nexport const x = 1;\n",
+  );
+  write(
+    &root.join("src/main.ts"),
+    "import { get } from \"axios\";\nimport { x } from \"./util\";\n\nconst api = { get };\n\nexport function go() {\n  api.get();\n}\n",
+  );
+  assert_eq!(
+    call_targets_on_line(root, 7),
+    vec![pair("[unresolved] get", "Ambiguous")]
+  );
+}
+
+#[test]
+fn typescript_a_call_through_a_local_object_reads_keys_as_javascript_does() {
+  // `"\u0067et"` is the key `get`, so it replaces the property before it; a
+  // number key replaces no name key; `__proto__: x` sets the prototype and
+  // holds no property.
+  let tmp = local_object_project(
+    "import { fetchUser, other } from \"./lib\";\n\nconst escaped = { get: fetchUser, \"\\u0067et\": other };\nconst numbered = { get: fetchUser, 404: other };\nconst proto = { __proto__: fetchUser };\n\nexport function go() {\n  escaped.get();\n  numbered.get();\n  proto.__proto__();\n}\n",
+  );
+  let root = tmp.path();
+  assert_eq!(
+    call_targets_on_line(root, 8),
+    vec![pair("[unresolved] get", "Ambiguous")]
+  );
+  assert_eq!(
+    call_targets_on_line(root, 9),
+    vec![pair("src/lib.ts::fetchUser", "Exact")]
+  );
+  assert_eq!(
+    call_targets_on_line(root, 10),
+    vec![pair("[unresolved] __proto__", "Ambiguous")]
+  );
+}
