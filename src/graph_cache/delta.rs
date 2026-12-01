@@ -300,10 +300,7 @@ pub fn apply_delta_to_calls(
             ) && e.receiver_scope == crate::core::ReceiverScope::None
               && resolve::drop_free_functions(
                 crate::deps::resolver::Lang::from_path(&e.file),
-                resolve::module_receiver(
-                  e.receiver.as_deref(),
-                  resolve::through_held_import(e.import.as_ref(), e.receiver_import.as_ref()),
-                ),
+                e.receiver.as_deref(),
                 vec![qn.clone()],
                 &calls.callable_meta,
                 |n| resolve::names_a_resolved_alias(deps, &root.join(&e.file), n),
