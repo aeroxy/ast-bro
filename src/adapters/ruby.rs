@@ -31,6 +31,7 @@ impl LanguageAdapter for RubyAdapter {
       declarations: decls,
       error_count: count_parse_errors(root.clone()),
       imports: Vec::new(),
+      object_properties: Vec::new(),
     }
   }
 }

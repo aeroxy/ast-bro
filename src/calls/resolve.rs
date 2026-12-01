@@ -132,9 +132,30 @@ pub fn run_with_table(
     // package it adds, and an external package never counts.
     let imports_name = |n: &str| import_lookup.contains_key(n);
     let resolved_alias = |n: &str| names_a_resolved_alias(deps, &fp.file, n);
+    // `(object, property) -> name` for the file's module-level objects.
+    let held_by: HashMap<(&str, &str), &str> = fp
+      .object_properties
+      .iter()
+      .map(|p| ((p.object.as_str(), p.property.as_str()), p.value.as_str()))
+      .collect();
 
     for mut raw in fp.raw_edges {
-      raw.object_receiver = receiver_is_object(raw.receiver.as_deref(), imports_name);
+      // A call through a property of a module-level object that holds an
+      // imported name is a call to that import (`api.get()` with
+      // `const api = { get: fetchUser }`, #147): the import block below
+      // resolves it as it resolves `fetchUser()`, so the edge carries the
+      // binding and an update resolves the import again.
+      let held = raw
+        .receiver
+        .as_deref()
+        .and_then(|recv| held_by.get(&(recv, raw.bare_name.as_str())))
+        .and_then(|name| import_lookup.get(*name))
+        .cloned();
+      if let Some(binding) = &held {
+        raw.bare_name = binding.local.clone();
+      }
+      raw.object_receiver =
+        held.is_none() && receiver_is_object(raw.receiver.as_deref(), imports_name);
       // A receiver that is an object but for an import binding: the binding
       // decides once its module is resolved (see `on_object`).
       raw.receiver_import = match raw.receiver.as_deref() {
@@ -391,8 +412,9 @@ pub fn run_with_table(
       // Same gate: `obj.parse()` must not bind to an imported free
       // function `parse`. Scope-shifting receivers bypass imports too:
       // `crate::helper()` explicitly names a path, not the imported
-      // `helper` binding.
-      if self_like && !scope_shifting {
+      // `helper` binding. A property of a module-level object that holds
+      // an import passes it (`held`).
+      if (self_like && !scope_shifting) || held.is_some() {
         if let Some(binding) = import_lookup.get(&raw.bare_name) {
           match resolve_via_imports(
             binding,
