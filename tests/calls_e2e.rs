@@ -3031,6 +3031,16 @@ fn go_composite_literal_follows_the_import_that_names_its_package() {
     callee_targets(root, "TestFixture", false),
     exact("model/model_internal_test.go::model::Fixture")
   );
+  // The external test package's own `Cart` is no type of `model`, which
+  // `m` imports.
+  write(
+    &root.join("model/cart_test.go"),
+    "package model_test\n\nimport m \"shop/model\"\n\ntype Cart struct{}\n\nfunc TestCart() { _ = m.Cart{} }\n",
+  );
+  assert_eq!(
+    callee_targets(root, "TestCart", false),
+    exact("model/model.go::model::Cart")
+  );
   assert_eq!(
     callee_targets(root, "Hidden", false),
     vec![("[unresolved] Fixture".to_string(), "Ambiguous".to_string())]
