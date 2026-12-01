@@ -73,27 +73,48 @@ pub fn cache_path(root: &Path) -> PathBuf {
 /// What a process last saw of `graph.bin`, so a long-lived one can tell when
 /// another process rewrote or removed it (`--rebuild`, another session's
 /// update, `rm -rf .ast-bro`) and load that instead of saving over it
-/// (#164). Every save replaces the file through a rename, so its inode
-/// changes even when its size and modification time come out the same.
+/// (#164). Every save replaces the file through a rename, so its inode (on
+/// Unix) and its creation time change even when its size and modification
+/// time come out the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiskStamp {
   len: u64,
   modified: Option<std::time::SystemTime>,
+  created: Option<std::time::SystemTime>,
   inode: u64,
+}
+
+impl DiskStamp {
+  fn of(meta: &fs::Metadata) -> Self {
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    DiskStamp {
+      len: meta.len(),
+      modified: meta.modified().ok(),
+      created: meta.created().ok(),
+      inode,
+    }
+  }
 }
 
 /// The [`DiskStamp`] of `root`'s `graph.bin`, `None` when there is none.
 pub fn disk_stamp(root: &Path) -> Option<DiskStamp> {
-  let meta = fs::metadata(cache_path(root)).ok()?;
-  #[cfg(unix)]
-  let inode = std::os::unix::fs::MetadataExt::ino(&meta);
-  #[cfg(not(unix))]
-  let inode = 0;
-  Some(DiskStamp {
-    len: meta.len(),
-    modified: meta.modified().ok(),
-    inode,
-  })
+  fs::metadata(cache_path(root))
+    .ok()
+    .map(|m| DiskStamp::of(&m))
+}
+
+/// What [`save_checked`] did.
+pub enum Saved {
+  /// Written; the stamp of the file it wrote.
+  Written(Option<DiskStamp>),
+  /// Left alone, because a newer ast-bro wrote it; that file's stamp.
+  KeptNewer(Option<DiskStamp>),
+  /// Not written: the file no longer matched the stamp the caller last saw,
+  /// so another process wrote or removed it since.
+  Raced,
 }
 
 /// Whether the cache at `path` was written by a newer ast-bro than this
@@ -107,16 +128,24 @@ fn written_by_newer_version(path: &Path) -> bool {
     version: String,
   }
   let mut head = Vec::new();
-  let Ok(file) = fs::File::open(path) else {
+  let Ok(file) = crate::file_filter::open_regular(path) else {
     return false;
   };
   if file.take(256).read_to_end(&mut head).is_err() {
     return false;
   }
-  let Ok((h, _)) = decode_from_slice::<Header, _>(&head, bincode::config::standard()) else {
+  // The limit bounds what a crafted length prefix can make the decoder
+  // allocate: the header is two short strings.
+  let config = bincode::config::standard().with_limit::<256>();
+  let Ok((h, _)) = decode_from_slice::<Header, _>(&head, config) else {
     return false;
   };
-  let parts = |v: &str| -> Option<Vec<u64>> { v.split('.').map(|p| p.parse().ok()).collect() };
+  // Compared by the version's core, so a prerelease (`4.9.0-rc.1`) is newer
+  // than the release before it.
+  let parts = |v: &str| -> Option<Vec<u64>> {
+    let core = v.split(['-', '+']).next().unwrap_or(v);
+    core.split('.').map(|p| p.parse().ok()).collect()
+  };
   match (parts(&h.version), parts(env!("CARGO_PKG_VERSION"))) {
     (Some(theirs), Some(ours)) => theirs > ours,
     _ => false,
@@ -136,6 +165,8 @@ pub enum LoadOutcome {
   Fresh {
     graph: UnifiedGraph,
     records: Vec<FileRecord>,
+    /// The stamp of the file this was read from.
+    stamp: DiskStamp,
   },
   /// Cache exists and schema matches, but files changed on disk. The
   /// `delta` distinguishes added / modified / removed / mtime_only so a
@@ -144,6 +175,7 @@ pub enum LoadOutcome {
     graph: UnifiedGraph,
     delta: Delta,
     prev_records: Vec<FileRecord>,
+    stamp: DiskStamp,
   },
   /// No cache, schema mismatch, or unreadable file — caller must rebuild.
   Missing,
@@ -153,9 +185,18 @@ pub enum LoadOutcome {
 /// the freshness decision (this fn) from the rebuild-vs-patch decision
 /// (the caller, in `load_or_build`).
 pub fn load_with_delta(root: &Path) -> LoadOutcome {
-  let path = cache_path(root);
-  let bytes = match fs::read(&path) {
-    Ok(b) => b,
+  // The stamp comes from the handle the bytes are read through, so it is
+  // the stamp of exactly the file read, whatever replaces it meanwhile.
+  let read = || -> std::io::Result<(Vec<u8>, DiskStamp)> {
+    use std::io::Read;
+    let mut file = crate::file_filter::open_regular(cache_path(root))?;
+    let stamp = DiskStamp::of(&file.metadata()?);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((bytes, stamp))
+  };
+  let (bytes, stamp) = match read() {
+    Ok(read) => read,
     Err(_) => return LoadOutcome::Missing,
   };
   let cf: CacheFile = match decode_from_slice(&bytes, bincode::config::standard()) {
@@ -170,21 +211,27 @@ pub fn load_with_delta(root: &Path) -> LoadOutcome {
     return LoadOutcome::Fresh {
       graph: cf.graph,
       records: cf.files,
+      stamp,
     };
   }
   LoadOutcome::Stale {
     graph: cf.graph,
     delta,
     prev_records: cf.files,
+    stamp,
   }
 }
 
 /// Build a fresh `UnifiedGraph` (deps half only — call graph is materialised
 /// later via `promote_calls`), persist it, and return it with the file
 /// fingerprints captured during the build.
-fn build_with_records(root: &Path) -> std::io::Result<(UnifiedGraph, Vec<FileRecord>)> {
+fn build_with_records(root: &Path) -> std::io::Result<Stamped> {
   build_with_records_by(root, build_graph)
 }
+
+/// A graph, the fingerprints it reflects, and the stamp of the `graph.bin`
+/// that holds it (`None` when none does).
+pub type Stamped = (UnifiedGraph, Vec<FileRecord>, Option<DiskStamp>);
 
 /// `build_with_records` with the build step passed in, so a test can edit a
 /// file while the build reads it.
@@ -197,12 +244,28 @@ fn build_with_records(root: &Path) -> std::io::Result<(UnifiedGraph, Vec<FileRec
 fn build_with_records_by(
   root: &Path,
   build: impl FnOnce(&Path) -> Result<crate::deps::DepGraph, crate::deps::DepError>,
-) -> std::io::Result<(UnifiedGraph, Vec<FileRecord>)> {
+) -> std::io::Result<Stamped> {
   let records = collect_file_records(root)?;
   let deps = build(root).map_err(std::io::Error::other)?;
   let graph = UnifiedGraph::from_deps(deps);
-  let _ = save(root, &graph, &records);
-  Ok((graph, records))
+  let stamp = stamp_after_save(root, save_checked(root, &graph, &records, None), None);
+  Ok((graph, records, stamp))
+}
+
+/// The stamp a graph is held under after `saved`: the file written or kept,
+/// `None` after a race (so the next check reloads), and `before` when the
+/// save failed and the file is as it was.
+fn stamp_after_save(
+  root: &Path,
+  saved: std::io::Result<Saved>,
+  before: Option<DiskStamp>,
+) -> Option<DiskStamp> {
+  match saved {
+    Ok(Saved::Written(stamp)) | Ok(Saved::KeptNewer(stamp)) => stamp,
+    Ok(Saved::Raced) => None,
+    Err(_) if before.is_some() => before,
+    Err(_) => disk_stamp(root),
+  }
 }
 
 /// Patch `graph` for `delta` and return the records it reflects; `None`
@@ -246,19 +309,31 @@ fn patch_by(
 /// the graph with the file records it reflects. The shared registry holds
 /// the records in memory so it can re-validate against the working tree
 /// later without re-reading `graph.bin`.
+#[cfg(test)]
 pub fn load_or_build_with_records(
   root: &Path,
   force_rebuild: bool,
 ) -> std::io::Result<(UnifiedGraph, Vec<FileRecord>)> {
+  load_or_build_stamped(root, force_rebuild).map(|(graph, records, _)| (graph, records))
+}
+
+/// [`load_or_build_with_records`], with the stamp of the `graph.bin` the
+/// graph was read from or saved to, for a process that keeps the graph.
+pub fn load_or_build_stamped(root: &Path, force_rebuild: bool) -> std::io::Result<Stamped> {
   if force_rebuild {
     return build_with_records(root);
   }
   match load_with_delta(root) {
-    LoadOutcome::Fresh { graph, records } => Ok((graph, records)),
+    LoadOutcome::Fresh {
+      graph,
+      records,
+      stamp,
+    } => Ok((graph, records, Some(stamp))),
     LoadOutcome::Stale {
       mut graph,
       delta,
       prev_records,
+      stamp,
     } => {
       // A failed patch (e.g. an extractor erroring) falls back to a full
       // rebuild, so the user's query still succeeds.
@@ -267,8 +342,11 @@ pub fn load_or_build_with_records(
       };
       // Best-effort: a write failure leaves the in-memory state correct
       // for this session; the next launch re-detects the delta and patches.
-      let _ = save(root, &graph, &new_records);
-      Ok((graph, new_records))
+      // Saved only over the file this read, not over one another process
+      // wrote meanwhile (#164).
+      let saved = save_checked(root, &graph, &new_records, Some(Some(stamp)));
+      let stamp = stamp_after_save(root, saved, Some(stamp));
+      Ok((graph, new_records, stamp))
     }
     LoadOutcome::Missing => build_with_records(root),
   }
@@ -276,7 +354,21 @@ pub fn load_or_build_with_records(
 
 /// Persist a graph + file fingerprints atomically. Writes via `.tmp` +
 /// rename, holds an advisory exclusive lock during the write.
+#[cfg(test)]
 pub fn save(root: &Path, graph: &UnifiedGraph, files: &[FileRecord]) -> std::io::Result<()> {
+  save_checked(root, graph, files, None).map(|_| ())
+}
+
+/// [`save`], and with `expected` set, only when `graph.bin` still has the
+/// stamp the caller last saw (`Some(None)`: there was none): checked under
+/// the lock, so a rebuild another process finished meanwhile is not
+/// overwritten (#164).
+pub fn save_checked(
+  root: &Path,
+  graph: &UnifiedGraph,
+  files: &[FileRecord],
+  expected: Option<Option<DiskStamp>>,
+) -> std::io::Result<Saved> {
   let dir = cache_dir(root);
   fs::create_dir_all(&dir)?;
   write_gitignore(&dir)?;
@@ -292,6 +384,10 @@ pub fn save(root: &Path, graph: &UnifiedGraph, files: &[FileRecord]) -> std::io:
   // an upgrade otherwise replaced it on every update, and the new binary,
   // reading another version's cache as missing, rebuilt from scratch on
   // every call (#164). This run keeps its graph in memory instead.
+  if expected.is_some_and(|stamp| stamp != disk_stamp(root)) {
+    fs2::FileExt::unlock(&lock).ok();
+    return Ok(Saved::Raced);
+  }
   let final_path = cache_path(root);
   if written_by_newer_version(&final_path) {
     static NOTED: std::sync::Once = std::sync::Once::new();
@@ -301,8 +397,9 @@ pub fn save(root: &Path, graph: &UnifiedGraph, files: &[FileRecord]) -> std::io:
         final_path.display()
       );
     });
+    let kept = disk_stamp(root);
     fs2::FileExt::unlock(&lock).ok();
-    return Ok(());
+    return Ok(Saved::KeptNewer(kept));
   }
 
   let cf = CacheFile {
@@ -320,9 +417,11 @@ pub fn save(root: &Path, graph: &UnifiedGraph, files: &[FileRecord]) -> std::io:
     f.sync_all()?;
   }
   fs::rename(&tmp, &final_path)?;
+  // Under the lock, so no other save can come between the write and this.
+  let written = disk_stamp(root);
 
   fs2::FileExt::unlock(&lock).ok();
-  Ok(())
+  Ok(Saved::Written(written))
 }
 
 fn write_gitignore(dir: &Path) -> std::io::Result<()> {
@@ -454,6 +553,25 @@ pub(crate) fn mtime_nanos(meta: &fs::Metadata) -> i128 {
 mod tests {
   use super::*;
   use crate::graph_cache::shared;
+
+  #[test]
+  fn a_checked_save_leaves_a_file_another_process_wrote_since() {
+    // A session's save went over a rebuild another process finished while
+    // the session patched (#164): the stamp is checked under the lock.
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.py"), "def f():\n    return 1\n").unwrap();
+    let (graph, records) = load_or_build_with_records(tmp.path(), false).expect("build");
+    let seen = disk_stamp(tmp.path());
+    assert!(seen.is_some());
+    save(tmp.path(), &graph, &records).expect("another process's save");
+    let theirs = std::fs::read(cache_path(tmp.path())).unwrap();
+    let raced = save_checked(tmp.path(), &graph, &records, Some(seen)).expect("save");
+    assert!(matches!(raced, Saved::Raced));
+    assert_eq!(std::fs::read(cache_path(tmp.path())).unwrap(), theirs);
+    let current = disk_stamp(tmp.path());
+    let written = save_checked(tmp.path(), &graph, &records, Some(current)).expect("save");
+    assert!(matches!(written, Saved::Written(Some(_))));
+  }
 
   fn write(p: &Path, body: &str) {
     if let Some(parent) = p.parent() {
@@ -797,6 +915,7 @@ mod tests {
       mut graph,
       delta,
       prev_records,
+      ..
     } = load_with_delta(&root)
     else {
       panic!("the edit to c.py is a delta");
@@ -820,6 +939,7 @@ mod tests {
       mut graph,
       delta,
       prev_records,
+      ..
     } = load_with_delta(&root)
     else {
       panic!("the edit is a delta");

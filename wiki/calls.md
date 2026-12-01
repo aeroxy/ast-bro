@@ -323,10 +323,14 @@ that matters — every `tools/call` goes through `get_or_init`, which:
   lock with a double-check, so concurrent callers can't both load a stale
   graph and race on the on-disk write, and
 - checks `graph.bin` itself as well (`cache::DiskStamp`: size, modification
-  time and inode, stamped on every load and save): when another process
-  rewrote or removed it — a terminal `--rebuild`, another session's update,
-  `rm -rf .ast-bro` — the entry is reloaded from disk instead of patched
-  and saved over the newer file (#164).
+  and creation time, and inode on Unix): when another process rewrote or
+  removed it — a terminal `--rebuild`, another session's update, `rm -rf
+  .ast-bro` — the entry is reloaded from disk instead of patched and saved
+  over the newer file (#164). An entry holds the stamp its own load or save
+  reported: a load takes it from the handle the bytes were read through,
+  and `cache::save_checked` compares the caller's stamp under the save lock
+  and returns the stamp of what it wrote, so a rebuild that lands while a
+  session patches is not overwritten either.
 
 `save` also leaves alone a cache written by a newer ast-bro: a session that
 started before an upgrade would otherwise replace the new binary's cache on
