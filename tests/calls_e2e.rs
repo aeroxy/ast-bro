@@ -7551,6 +7551,31 @@ fn typescript_a_call_through_a_local_object_reads_keys_as_javascript_does() {
 }
 
 #[test]
+fn typescript_a_call_through_a_local_object_reads_quoted_keys_and_methods() {
+  // `"get"` and `'get'` are the key `get`. A method or a getter named `get`
+  // replaces the property before it, so the object no longer holds the
+  // import under that key.
+  let tmp = local_object_project(
+    "import { fetchUser } from \"./lib\";\n\nconst double = { \"get\": fetchUser };\nconst single = { 'get': fetchUser };\nconst method = { get: fetchUser, get() {} };\nconst getter = { get: fetchUser, get get() { return 1; } };\n\nexport function go() {\n  double.get();\n  single.get();\n  method.get();\n  getter.get();\n}\n",
+  );
+  let root = tmp.path();
+  for line in [9, 10] {
+    assert_eq!(
+      call_targets_on_line(root, line),
+      vec![pair("src/lib.ts::fetchUser", "Exact")],
+      "line {line}"
+    );
+  }
+  for line in [11, 12] {
+    assert_eq!(
+      call_targets_on_line(root, line),
+      vec![pair("[unresolved] get", "Ambiguous")],
+      "line {line}"
+    );
+  }
+}
+
+#[test]
 fn typescript_a_held_external_import_takes_no_function_of_the_module_the_object_is_named_after() {
   // `util` is an object, not the module `util.ts`: a project function is no
   // candidate for `get` from "axios" because the object shares a file's name.
