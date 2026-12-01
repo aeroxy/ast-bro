@@ -25,7 +25,9 @@ pub(crate) fn is_literal(lang: Option<Lang>, kind: CallKindCompat) -> bool {
 /// absolute path `file` and the function `source`, constructs. A directory
 /// can hold two packages (`models` and its external test package
 /// `models_test`): a bare name is looked up in the source's own package,
-/// and an import never names a `_test` package. One type is `Exact`. None
+/// and an import never names a type a `_test.go` file declares, which is
+/// no part of the package it compiles. A dot import brings in exported
+/// names only. One type is `Exact`. None
 /// (a type from outside the project) leaves the edge unresolved by name;
 /// several (one declaration per build tag) leave it unresolved with them as
 /// candidates.
@@ -50,7 +52,9 @@ pub(crate) fn resolve_literal(
     .filter(|qn| crate::calls::resolve::qn_lang(qn) == Some(Lang::Go));
   let imports = deps.forward.get(file).map_or(&[][..], Vec::as_slice);
   let own_package = source.0.split("::").nth(1);
-  let importable = |qn: &Qn| !package_of(qn).is_some_and(|p| p.ends_with("_test"));
+  let importable = |qn: &Qn| !qn.file().ends_with("_test.go");
+  let exported = name.chars().next().is_some_and(char::is_uppercase);
+  let aliased = aliased_dirs(deps, file, receiver);
   let mut found: Vec<Qn> = match receiver {
     // A dot import (`import . "shop/a"`) brings its package's names in bare.
     None => go
@@ -58,6 +62,7 @@ pub(crate) fn resolve_literal(
         let dir = dir_of(qn);
         (dir.as_deref() == file.parent() && package_of(qn) == own_package)
           || (importable(qn)
+            && exported
             && imports
               .iter()
               .any(|e| e.local_name.as_deref() == Some(".") && e.target.parent() == dir.as_deref()))
@@ -75,6 +80,7 @@ pub(crate) fn resolve_literal(
             };
             binds && e.target.parent() == dir.as_deref()
           })
+          || (importable(qn) && dir.as_ref().is_some_and(|d| aliased.contains(d)))
       })
       .cloned()
       .collect(),
@@ -108,6 +114,30 @@ pub(crate) fn resolve_literal(
       found,
     ),
   }
+}
+
+/// The directories that `receiver` names as the alias of an import whose
+/// path `file` also imports under another name (`a "shop/m"`, `b "shop/m"`):
+/// the dep graph keeps one edge per target file, with the first import's
+/// name, so the edge of `b` is the one `a` made. An edge is matched to the
+/// import that made it by line and name.
+fn aliased_dirs(deps: &DepGraph, file: &Path, receiver: Option<&str>) -> Vec<PathBuf> {
+  let (Some(alias), Some(raw)) = (receiver, deps.imports.get(file)) else {
+    return Vec::new();
+  };
+  let edges = deps.forward.get(file).map_or(&[][..], Vec::as_slice);
+  raw
+    .iter()
+    .filter(|i| i.local_name.as_deref() == Some(alias))
+    .flat_map(|i| {
+      edges.iter().filter(move |e| {
+        raw
+          .iter()
+          .any(|j| j.spec == i.spec && j.line == e.line && j.local_name == e.local_name)
+      })
+    })
+    .filter_map(|e| e.target.parent().map(Path::to_path_buf))
+    .collect()
 }
 
 /// The package a Go type's qn declares it in (`a/a.go::a::Config` → `a`).
