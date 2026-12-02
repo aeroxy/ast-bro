@@ -534,6 +534,45 @@ fn _function_to_decl<'a, D: Doc>(
 // ---------------------------------------------------------------------------
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
+  _walk_calls(node, src, out, 0);
+}
+
+/// The standard macros whose arguments are ordinary Rust expressions. The
+/// grammar leaves a macro's arguments as a flat token tree with no call nodes
+/// in it, so for these the arguments are parsed again as an expression and
+/// walked like any other code (#180): Rust tests call the code under test
+/// inside `assert_eq!`, and a function used only inside `format!` would read as
+/// unused. A project's own `macro_rules!`, `quote!` or `sqlx::query!` takes
+/// input that need not be Rust expressions, and stays a call to the macro alone.
+const EXPRESSION_MACROS: &[&str] = &[
+  "assert",
+  "assert_eq",
+  "assert_ne",
+  "dbg",
+  "debug_assert",
+  "debug_assert_eq",
+  "debug_assert_ne",
+  "eprint",
+  "eprintln",
+  "format",
+  "format_args",
+  "panic",
+  "print",
+  "println",
+  "todo",
+  "unimplemented",
+  "unreachable",
+  "vec",
+  "write",
+  "writeln",
+];
+
+/// How many of these macros deep their arguments are read inside one another's
+/// (`format!("{}", vec![f()])`), each level one more parse.
+const MACRO_DEPTH: usize = 8;
+
+/// [`_walk_calls_in_body`] at `depth` macros deep.
+fn _walk_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>, depth: usize) {
   crate::adapters::base::walk_preorder(node, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
@@ -562,11 +601,58 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
       }
     } else if kind == "macro_invocation" {
       if let Some(cs) = _call_site_from_macro(node, src) {
+        let expands = depth < MACRO_DEPTH && EXPRESSION_MACROS.contains(&cs.name.as_str());
         out.push(cs);
+        if expands {
+          _calls_in_macro_arguments(node, out, depth + 1);
+        }
       }
     }
     true
   });
+}
+
+/// The calls among the arguments of an [`EXPRESSION_MACROS`] invocation, on the
+/// lines they are written on.
+///
+/// The token tree is parsed as the value of a `let` in a function of its own,
+/// opened on the tree's first line so a call's line in the parse is its line in
+/// the file. Parentheses read as a tuple and brackets as an array, either form
+/// of `vec!` included; braces read as a block, so they are swapped for
+/// parentheses, one byte for one. A parse that gives up costs the arguments'
+/// calls and nothing else: it is not taken for the file's own.
+fn _calls_in_macro_arguments<'a, D: Doc>(
+  node: &Node<'a, D>,
+  out: &mut Vec<CallSite>,
+  depth: usize,
+) {
+  use ast_grep_language::SupportLang;
+  let Some(args) = node.children().find(|c| c.kind() == "token_tree") else {
+    return;
+  };
+  let text = args.text();
+  let tokens = match text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+    Some(inner) => format!("({inner})"),
+    None => text.to_string(),
+  };
+  let snippet = format!("fn _f() {{ let _ = {tokens}; }}");
+  let (grep, _) =
+    crate::parse::gave_up_during(|| crate::parse::ast_grep(SupportLang::Rust, &snippet));
+  let Some(body) = grep.as_ref().and_then(|g| {
+    g.root()
+      .children()
+      .find(|c| c.kind() == "function_item")
+      .and_then(|f| f.field("body"))
+  }) else {
+    return;
+  };
+  let first_line = args.start_pos().line() as u32;
+  let mut found = Vec::new();
+  _walk_calls(&body, snippet.as_bytes(), &mut found, depth);
+  for mut cs in found {
+    cs.line += first_line;
+    out.push(cs);
+  }
 }
 
 fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
