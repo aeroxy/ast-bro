@@ -133,7 +133,7 @@ pub fn children_through_conditionals<'r, D: Doc>(node: &Node<'r, D>) -> Vec<Node
 
 /// How many siblings [`walk_back`] steps back over with `prev` before it reads
 /// the rest of the run forward.
-const STEP_BACK_LIMIT: usize = 64;
+const STEP_BACK_LIMIT: usize = 16;
 
 /// Hand `step` the siblings before `node`, nearest first, for as long as
 /// `kind_ok` accepts each one's kind and `step` returns `true`: the walk that
@@ -145,8 +145,7 @@ const STEP_BACK_LIMIT: usize = 64;
 /// list of declarations is, but comments are extras, and a run of them is one
 /// flat list: stepping back through n comments cost n², 0.75 s for 6,600
 /// lines of `//` above one function (#196). So past `STEP_BACK_LIMIT` steps,
-/// the rest of the run comes from one forward pass over the parent's
-/// children.
+/// the rest of the run is read forward ([`run_through`]).
 pub fn walk_back<'r, D: Doc>(
   node: &Node<'r, D>,
   kind_ok: impl Fn(&str) -> bool,
@@ -170,11 +169,96 @@ pub fn walk_back<'r, D: Doc>(
   before
 }
 
+/// One parent's children as [`run_through`] last listed them, by node id and
+/// kind, with the parent they belong to. A container's declarations are
+/// walked one after another, so listing the parent once makes each long run
+/// cost its own length, where listing it per run cost every sibling before
+/// it, once per run.
+struct Siblings {
+  /// The tree's root, the parent's id and its byte range.
+  key: (usize, usize, std::ops::Range<usize>),
+  children: Vec<(usize, Box<str>)>,
+  position: std::collections::HashMap<usize, usize>,
+}
+
+thread_local! {
+  static SIBLINGS: std::cell::RefCell<Option<Siblings>> = const { std::cell::RefCell::new(None) };
+}
+
 /// `node` and the siblings right before it whose kind `kind_ok` accepts, in
-/// source order, read in one forward pass over the parent's children, with
-/// the sibling before them; the run is empty when `kind_ok` rejects `node`
-/// itself, and `node` is then the sibling before it.
+/// source order, with the sibling before them; the run is empty when
+/// `kind_ok` rejects `node` itself, and `node` is then the sibling before it.
+///
+/// The bounds come from the listing of the parent's children, and the nodes
+/// from one forward walk over them. Every node is checked against the
+/// listing, so one left over from another tree can only send the walk to
+/// [`run_through_slowly`].
 fn run_through<'r, D: Doc>(
+  node: &Node<'r, D>,
+  kind_ok: &impl Fn(&str) -> bool,
+) -> (Option<Node<'r, D>>, Vec<Node<'r, D>>) {
+  let Some(parent) = node.parent() else {
+    return (None, Vec::new());
+  };
+  let key = (
+    node.root() as *const _ as usize,
+    parent.node_id(),
+    parent.range(),
+  );
+  // The run is `first..=at`; `first - 1`, when there is one, ends it.
+  let listed = SIBLINGS.with(|cell| {
+    let mut cell = cell.borrow_mut();
+    if cell.as_ref().is_none_or(|c| c.key != key) {
+      let children: Vec<(usize, Box<str>)> = parent
+        .children()
+        .map(|c| (c.node_id(), c.kind().as_ref().into()))
+        .collect();
+      let position = children
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| (*id, i))
+        .collect();
+      *cell = Some(Siblings {
+        key,
+        children,
+        position,
+      });
+    }
+    let c = cell.as_ref()?;
+    let at = *c.position.get(&node.node_id())?;
+    let mut first = at + 1;
+    while first > 0 && kind_ok(&c.children[first - 1].1) {
+      first -= 1;
+    }
+    let from = first.saturating_sub(1);
+    Some((first, at, from, c.children[from..=at].to_vec()))
+  });
+  let Some((first, at, from, listed)) = listed else {
+    return run_through_slowly(node, kind_ok);
+  };
+  let Some(start) = parent.child(from) else {
+    return run_through_slowly(node, kind_ok);
+  };
+  let nodes: Vec<Node<'r, D>> = std::iter::once(start.clone())
+    .chain(start.next_all())
+    .take(at - from + 1)
+    .collect();
+  let matches = nodes.len() == listed.len()
+    && nodes
+      .iter()
+      .zip(&listed)
+      .all(|(n, (id, kind))| n.node_id() == *id && n.kind().as_ref() == kind.as_ref());
+  if !matches {
+    return run_through_slowly(node, kind_ok);
+  }
+  let mut nodes = nodes;
+  let run = nodes.split_off(first - from);
+  (nodes.pop(), run)
+}
+
+/// [`run_through`] in one forward pass over the parent's children, without
+/// the listing.
+fn run_through_slowly<'r, D: Doc>(
   node: &Node<'r, D>,
   kind_ok: &impl Fn(&str) -> bool,
 ) -> (Option<Node<'r, D>>, Vec<Node<'r, D>>) {
