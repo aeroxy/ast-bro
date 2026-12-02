@@ -89,6 +89,54 @@ fn a_parse_that_never_ends_is_given_up_and_the_file_left_out() {
 }
 
 #[test]
+fn a_long_run_of_comments_above_a_declaration_costs_its_length() {
+  // Stepping back through a run of comments one `prev_sibling` at a time
+  // rescanned the run on every step: 26,000 lines took 12 s to `map` in a
+  // release build (#196).
+  let n = 20_000;
+  let comments = |prefix: &str, suffix: &str| -> String {
+    (0..n)
+      .map(|i| format!("{prefix} comment line {i}{suffix}\n"))
+      .collect()
+  };
+  let dir = fixture(&[
+    (
+      "big.rs",
+      comments("//", "") + "pub fn target() -> i64 { 1 }\n",
+    ),
+    (
+      "big.ts",
+      comments("//", "") + "export function target(): number { return 1; }\n",
+    ),
+    (
+      "big.go",
+      "package p\n".to_string() + &comments("//", "") + "func target() int { return 1 }\n",
+    ),
+    (
+      "Big.cs",
+      "public class A {\n".to_string()
+        + &comments("  ///", "")
+        + "  public int Target() { return 1; } }\n",
+    ),
+    (
+      "Big.java",
+      "class A {\n".to_string() + &comments("  /**", " */") + "  int target() { return 1; } }\n",
+    ),
+  ]);
+  let started = std::time::Instant::now();
+  let out = run(dir.path(), &["map", "."]);
+  let took = started.elapsed();
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+  assert_eq!(
+    stdout(&out).to_lowercase().matches("target()").count(),
+    5,
+    "{}",
+    stdout(&out)
+  );
+  assert!(took < Duration::from_secs(20), "took {took:?}");
+}
+
+#[test]
 fn surface_gives_up_on_a_file_once_however_many_re_exports_name_it() {
   // Each named re-export loads its file again, and a parse that never ends
   // cost its deadline every time: ten of them took half a minute (#160).

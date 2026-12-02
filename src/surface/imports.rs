@@ -212,10 +212,14 @@ fn _consume_mod<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut RustImports
 }
 
 fn _find_path_attr<'a, D: Doc>(node: &Node<'a, D>, _src: &str) -> Option<String> {
-  let mut current = node.prev();
-  while let Some(prev) = current {
-    let kind = prev.kind();
-    if kind == "attribute_item" {
+  let mut found = None;
+  crate::adapters::base::walk_back(
+    node,
+    |k| matches!(k, "attribute_item" | "line_comment" | "block_comment"),
+    |prev| {
+      if prev.kind() != "attribute_item" {
+        return true;
+      }
       let text = prev.text().into_owned();
       // Look for #[path = "..."]
       if let Some(start) = text.find("path") {
@@ -223,20 +227,15 @@ fn _find_path_attr<'a, D: Doc>(node: &Node<'a, D>, _src: &str) -> Option<String>
         if let Some(eq) = after.find('=') {
           let rest = after[eq + 1..].trim();
           if let Some(s) = rest.strip_prefix('"').and_then(|s| s.split('"').next()) {
-            return Some(s.to_string());
+            found = Some(s.to_string());
+            return false;
           }
         }
       }
-      current = prev.prev();
-      continue;
-    }
-    if kind == "line_comment" || kind == "block_comment" {
-      current = prev.prev();
-      continue;
-    }
-    break;
-  }
-  None
+      true
+    },
+  );
+  found
 }
 
 fn _rust_visibility<'a, D: Doc>(node: &Node<'a, D>) -> String {
