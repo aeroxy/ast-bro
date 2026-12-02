@@ -1748,29 +1748,118 @@ pub struct SymbolMatch {
   pub ancestor_signatures: Vec<String>,
 }
 
-/// The segments of a qualified name, whichever separator its language
-/// writes: `A.B` in C#, `A::B` in C++, `App\Lib` in PHP.
-///
-/// A declaration keeps its name as the source spells it; this is what lets
-/// the qualified paths built from it be spelled in dots only, and what lets
-/// `show` take back the source's own spelling as well as the dotted one.
+/// Splits a namespace path on dotted, C++, and PHP separators.
 pub fn qualified_segments(name: &str) -> impl Iterator<Item = &str> {
   name.split("::").flat_map(|s| s.split(['.', '\\']))
 }
 
-/// `name` spelled as a dotted qualified path. See [`qualified_segments`].
+/// Spells a qualified namespace path with dots. See [`qualified_segments`].
 pub fn dotted(name: &str) -> String {
   qualified_segments(name).collect::<Vec<_>>().join(".")
 }
 
+/// Returns the declaration path shared by symbol lookup and revision history.
+pub(crate) fn declaration_trail(
+  language: &str,
+  parents: &[String],
+  d: &Declaration,
+) -> Vec<String> {
+  if let Some(path) = qualified_path(language, parents, d) {
+    return path
+      .iter()
+      .flat_map(|p| p.split('.').filter(|s| !s.is_empty()))
+      .map(str::to_string)
+      .collect();
+  }
+
+  let mut trail = parents.to_vec();
+  match d.kind {
+    DeclarationKind::Namespace => trail.extend(
+      qualified_segments(&d.name)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string),
+    ),
+    DeclarationKind::Heading if !d.name.is_empty() => trail.push(d.name.clone()),
+    _ => {
+      // Dotted names such as SQL's schema-qualified tables provide several
+      // segments. An operator made of dots still occupies one segment.
+      trail.extend(
+        d.name
+          .split('.')
+          .filter(|s| !s.is_empty())
+          .map(str::to_string),
+      );
+      if trail.len() == parents.len() && !d.name.is_empty() {
+        trail.push(d.name.clone());
+      }
+    }
+  }
+  trail
+}
+
+enum SymbolQuery<'a> {
+  Markdown(Vec<&'a str>),
+  Code { name: &'a str, anchored: bool },
+}
+
+impl<'a> SymbolQuery<'a> {
+  fn new(language: &str, name: &'a str) -> Self {
+    if language == "markdown" {
+      return Self::Markdown(name.split('.').collect());
+    }
+
+    let anchored = match language {
+      "cpp" => name.strip_prefix("::"),
+      "php" => name.strip_prefix('\\'),
+      _ => None,
+    };
+    Self::Code {
+      name: anchored.unwrap_or(name),
+      anchored: anchored.is_some(),
+    }
+  }
+
+  fn matches(&self, trail: &[String], kind: &DeclarationKind) -> bool {
+    match self {
+      Self::Markdown(parts) => {
+        let Some(start) = trail.len().checked_sub(parts.len()) else {
+          return false;
+        };
+        trail[start..].iter().zip(parts).all(|(segment, part)| {
+          if *kind == DeclarationKind::Heading {
+            segment.to_lowercase().contains(&part.to_lowercase())
+          } else {
+            segment == part
+          }
+        })
+      }
+      Self::Code { name, anchored } => {
+        // Consume separators only between declaration names, since C++
+        // conversion operators can contain them inside their names.
+        let mut remaining = *name;
+        for (index, segment) in trail.iter().enumerate().rev() {
+          let Some(prefix) = remaining.strip_suffix(segment) else {
+            return false;
+          };
+          if prefix.is_empty() {
+            return !anchored || index == 0;
+          }
+          let Some(prefix) = prefix
+            .strip_suffix("::")
+            .or_else(|| prefix.strip_suffix(['.', '\\']))
+          else {
+            return false;
+          };
+          remaining = prefix;
+        }
+        false
+      }
+    }
+  }
+}
+
 pub fn find_symbols(result: &ParseResult, symbol: &str) -> Vec<SymbolMatch> {
-  // A heading is prose, where `std::fs` is one phrase to look for rather
-  // than two segments of a path.
-  let parts: Vec<&str> = if result.language == "markdown" {
-    symbol.split('.').collect()
-  } else {
-    qualified_segments(symbol).collect()
-  };
+  let query = SymbolQuery::new(result.language, symbol);
   let mut matches = Vec::new();
   _search_walk(
     &result.declarations,
@@ -1778,7 +1867,7 @@ pub fn find_symbols(result: &ParseResult, symbol: &str) -> Vec<SymbolMatch> {
     result.language,
     Vec::new(),
     Vec::new(),
-    &parts,
+    &query,
     &mut matches,
   );
   matches
@@ -1790,47 +1879,12 @@ fn _search_walk(
   language: &str,
   trail: Vec<String>,
   ancestors: Vec<&Declaration>,
-  parts: &[&str],
+  query: &SymbolQuery<'_>,
   out: &mut Vec<SymbolMatch>,
 ) {
   for d in decls {
-    let mut new_trail = trail.clone();
-    if let Some(path) = qualified_path(language, &trail, d) {
-      new_trail = path
-        .iter()
-        .flat_map(|p| p.split('.').filter(|s| !s.is_empty()))
-        .map(str::to_string)
-        .collect();
-    } else if d.kind == DeclarationKind::Namespace {
-      new_trail.extend(qualified_segments(&d.name).map(str::to_string));
-    } else if d.kind == DeclarationKind::Heading {
-      if !d.name.is_empty() {
-        new_trail.push(d.name.clone());
-      }
-    } else {
-      // A dotted declaration name (Elixir `defmodule Foo.Bar`, C#
-      // `namespace A.B`) is one segment per dot, the way the query is
-      // split — otherwise `Foo.Bar` and `Bar.baz` can never match it.
-      // A name that is nothing but dots (Elixir's `..` operator) stays
-      // whole, so it cannot collapse onto its parent's trail.
-      let before = new_trail.len();
-      new_trail.extend(
-        d.name
-          .split('.')
-          .filter(|s| !s.is_empty())
-          .map(str::to_string),
-      );
-      if new_trail.len() == before && !d.name.is_empty() {
-        new_trail.push(d.name.clone());
-      }
-    }
-
-    // For markdown headings, fall back to case-insensitive substring
-    // per dotted part so `show README.md install` matches `## Installation`.
-    // Code symbols stay on exact suffix-equality — substring there would
-    // collide too easily (`new` matching `is_new`, `renew`, …).
-    let heading_relax = matches!(d.kind, DeclarationKind::Heading);
-    if !d.name.is_empty() && _trail_matches(&new_trail, parts, heading_relax) {
+    let new_trail = declaration_trail(language, &trail, d);
+    if !d.name.is_empty() && query.matches(&new_trail, &d.kind) {
       let start = if d.doc_start_byte > 0 {
         std::cmp::max(d.doc_start_byte, d.start_byte)
       } else {
@@ -1858,30 +1912,11 @@ fn _search_walk(
         language,
         new_trail,
         new_ancestors,
-        parts,
+        query,
         out,
       );
     }
   }
-}
-
-fn _trail_matches(trail: &[String], parts: &[&str], substring: bool) -> bool {
-  if parts.len() > trail.len() {
-    return false;
-  }
-  let start = trail.len() - parts.len();
-  for (i, p) in parts.iter().enumerate() {
-    let segment = &trail[start + i];
-    let hit = if substring {
-      segment.to_lowercase().contains(&p.to_lowercase())
-    } else {
-      segment == p
-    };
-    if !hit {
-      return false;
-    }
-  }
-  true
 }
 
 fn _digest_markdown(

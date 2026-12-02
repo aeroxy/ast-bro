@@ -1978,21 +1978,35 @@ fn run_show(
       .extra("targets", serde_json::json!(targets.len())),
     );
   }
-  // A mistyped path in the symbol slot must be diagnosed as a path,
-  // not answered as an absent symbol. At a revision, "mistyped" means
-  // absent there, or a glob that matched nothing there (one that matched
-  // would be a target).
-  let misread = match &tree {
-    None => crate::show::misread_path(&symbols),
-    Some(_) => symbols
-      .iter()
-      .enumerate()
-      .find(|(j, s)| {
-        matches!(kinds[targets.len() + j], At::Missing | At::Glob)
-          && crate::show::looks_like_path(Path::new(s.as_str()))
-      })
-      .map(|(_, s)| s.as_str()),
-  };
+  // Multi-target mode: anything other than one explicit file. Its
+  // answer carries a coverage header, because a caller who did not
+  // name the file cannot otherwise tell an absent symbol from a
+  // capped display.
+  let multi = targets.len() > 1 || targets.iter().any(|t| !t.is_file());
+  let mut results = crate::show::collect(&targets);
+  if let Some(t) = &tree {
+    t.remap(&mut results);
+    results.sort_by(|a, b| a.path.cmp(&b.path));
+  }
+  let outcome = crate::show::resolve(results, &symbols, limit, multi);
+  // Check paths after lookup so a namespace or heading can contain a
+  // directory separator. Missing paths keep their path diagnostic.
+  let misread = outcome
+    .per_symbol
+    .iter()
+    .enumerate()
+    .find_map(|(i, count)| {
+      let name = count.symbol.as_str();
+      let path = Path::new(name);
+      if count.total > 0 || !crate::show::looks_like_path(path) {
+        return None;
+      }
+      let missing = match &tree {
+        None => !path.exists(),
+        Some(_) => matches!(kinds[targets.len() + i], At::Missing | At::Glob),
+      };
+      missing.then_some(name)
+    });
   if let Some(bad) = misread {
     let mut hint = "This argument reads as a path, not a symbol, so it was not searched for.\n\
                      Fix the path, or drop it if you meant a symbol."
@@ -2015,11 +2029,6 @@ fn run_show(
     );
   }
 
-  // Multi-target mode: anything other than one explicit file. Its
-  // answer carries a coverage header, because a caller who did not
-  // name the file cannot otherwise tell an absent symbol from a
-  // capped display.
-  let multi = targets.len() > 1 || targets.iter().any(|t| !t.is_file());
   if targets.len() > 1 && targets.iter().all(|t| t.is_file()) {
     eprintln!(
       "# note: {} file argument(s) — searching '{}' across all of them. \
@@ -2029,12 +2038,7 @@ fn run_show(
     );
   }
 
-  let mut results = crate::show::collect(&targets);
-  if let Some(t) = &tree {
-    t.remap(&mut results);
-    results.sort_by(|a, b| a.path.cmp(&b.path));
-  }
-  if results.is_empty() {
+  if outcome.files_scanned == 0 {
     return Err(
       CliError::new(
         "show",
@@ -2048,7 +2052,6 @@ fn run_show(
     );
   }
 
-  let outcome = crate::show::resolve(results, &symbols, limit, multi);
   if outcome.total == 0 {
     // No requested symbol exists anywhere in scope: the query
     // could not run as asked. An empty payload would read as

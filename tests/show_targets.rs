@@ -530,13 +530,136 @@ fn a_namespace_resolves_in_its_own_spelling() {
   }
 }
 
-/// A backslash is PHP's namespace separator, and outside Windows no path
-/// carries one, so `App\Base` is a symbol rather than a missing file.
-#[cfg(not(windows))]
 #[test]
 fn a_php_namespace_with_a_backslash_is_a_symbol() {
   let file = "tests/fixtures/implements_collision/namespace_separators/php/base.php";
   let (code, stdout, stderr) = run(&["show", file, "App\\Base\\Root"]);
   assert_eq!(code, Some(0), "{stderr}");
   assert!(stdout.contains("class Root"), "{stdout}");
+}
+
+fn cpp_conversion_fixture() -> tempfile::TempDir {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::write(
+    dir.path().join("types.cpp"),
+    "namespace Widget { struct Handle { operator std::string() const; operator api::detail::token() const; }; }",
+  )
+  .unwrap();
+  dir
+}
+
+fn assert_cpp_conversion(expected: &str, owner: &str) {
+  let dir = cpp_conversion_fixture();
+  let (code, out, err) = run_in(dir.path(), &["map", "types.cpp", "--json"]);
+  assert_eq!(code, Some(0), "{err}");
+  let outline: serde_json::Value = serde_json::from_str(&out).unwrap();
+  let converters = outline["files"][0]["declarations"][0]["children"][0]["children"]
+    .as_array()
+    .unwrap();
+  let name = converters
+    .iter()
+    .filter_map(|decl| decl["name"].as_str())
+    .find(|name| *name == expected)
+    .unwrap_or_else(|| panic!("map omitted {expected:?} from {converters:?}"));
+
+  let query = format!("{owner}{name}");
+  let (code, out, err) = run_in(dir.path(), &["show", "types.cpp", &query, "--json"]);
+  assert_eq!(code, Some(0), "{query}: {err}");
+  let shown: serde_json::Value = serde_json::from_str(&out).unwrap();
+  assert_eq!(shown["total"], 1, "{shown}");
+  assert_eq!(
+    shown["files"][0]["matches"][0]["qualified_name"],
+    format!("Widget.Handle.{name}"),
+    "{shown}"
+  );
+}
+
+#[test]
+fn a_bare_cpp_conversion_operator_keeps_the_type_scope() {
+  assert_cpp_conversion("operator std::string", "");
+}
+
+#[test]
+fn a_dotted_cpp_owner_qualifies_a_conversion_operator() {
+  assert_cpp_conversion("operator api::detail::token", "Widget.Handle.");
+}
+
+#[test]
+fn a_native_cpp_owner_qualifies_a_conversion_operator() {
+  assert_cpp_conversion("operator api::detail::token", "Widget::Handle::");
+}
+
+#[test]
+fn a_cpp_conversion_type_keeps_its_literal_separators() {
+  let dir = cpp_conversion_fixture();
+  let query = "Handle.operator api.detail.token";
+  let (code, _, err) = run_in(dir.path(), &["show", "types.cpp", query]);
+  assert_eq!(code, Some(2), "{query}: {err}");
+  assert!(err.contains("no symbol matching"), "{err}");
+}
+
+fn assert_show_names(file: &str, source: &str, query: &str, expected: &[&str]) {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::write(dir.path().join(file), source).unwrap();
+  let (code, out, err) = run_in(dir.path(), &["show", file, query, "--json"]);
+  assert_eq!(code, Some(0), "{query}: {err}");
+  let shown: serde_json::Value = serde_json::from_str(&out).unwrap();
+  let mut names: Vec<_> = shown["files"][0]["matches"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|matched| matched["qualified_name"].as_str().unwrap())
+    .collect();
+  names.sort_unstable();
+  assert_eq!(names, expected, "{query}: {shown}");
+}
+
+const CPP_NAMESPACES: &str =
+  "namespace A::B { struct Root {}; } namespace Other::A::B { struct Root {}; }";
+const PHP_NAMESPACES: &str =
+  r"<?php namespace A\B { class Root {} } namespace Other\A\B { class Root {} }";
+
+#[test]
+fn a_cpp_global_scope_qualifier_requires_the_full_path() {
+  assert_show_names("types.cpp", CPP_NAMESPACES, "::A::B::Root", &["A.B.Root"]);
+}
+
+#[test]
+fn an_unanchored_cpp_name_matches_a_suffix() {
+  assert_show_names(
+    "types.cpp",
+    CPP_NAMESPACES,
+    "A::B::Root",
+    &["A.B.Root", "Other.A.B.Root"],
+  );
+}
+
+#[test]
+fn a_php_global_scope_qualifier_requires_the_full_path() {
+  assert_show_names("types.php", PHP_NAMESPACES, r"\A\B\Root", &["A.B.Root"]);
+}
+
+#[test]
+fn an_unanchored_php_name_matches_a_suffix() {
+  assert_show_names(
+    "types.php",
+    PHP_NAMESPACES,
+    r"A\B\Root",
+    &["A.B.Root", "Other.A.B.Root"],
+  );
+}
+
+#[test]
+fn a_dotted_php_name_matches_a_suffix() {
+  assert_show_names(
+    "types.php",
+    PHP_NAMESPACES,
+    "A.B.Root",
+    &["A.B.Root", "Other.A.B.Root"],
+  );
+}
+
+#[test]
+fn a_heading_with_a_directory_separator_stays_a_symbol() {
+  assert_show_names("guide.md", "## lib/module\n", "lib/module", &["lib/module"]);
 }

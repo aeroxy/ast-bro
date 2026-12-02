@@ -84,20 +84,8 @@ pub fn looks_like_glob(p: &Path) -> bool {
   p.to_string_lossy().contains(['*', '?', '['])
 }
 
-/// True if `arg` reads as a path the caller meant to name, whether or not it
-/// exists: it carries this platform's directory separator, or its extension
-/// is one an adapter handles.
-///
-/// Needed because a non-existent path and a symbol are both "not a target",
-/// and collapsing them means `show a.rs missing.rs greet` searches for a
-/// *symbol* called `missing.rs` and reports it as absent — diagnosing the
-/// wrong thing about the wrong argument. A symbol never contains a separator,
-/// and `Type.method` (the suffix form) has no source extension, so the two
-/// cases separate cleanly.
-///
-/// A backslash is a separator on Windows only. Elsewhere it is PHP's
-/// namespace separator, and reading `App\Base` as a path rejected the very
-/// name `map` prints for a PHP namespace.
+/// Whether an unmatched positional contains a directory separator or uses
+/// an extension handled by an adapter.
 pub fn looks_like_path(arg: &Path) -> bool {
   let s = arg.to_string_lossy();
   if s.contains(std::path::is_separator) {
@@ -166,24 +154,6 @@ pub fn partition(args: &[String]) -> (Vec<PathBuf>, Vec<String>) {
   }
   let symbols = args[targets.len()..].to_vec();
   (targets, symbols)
-}
-
-/// The first "symbol" that is really a path the caller got wrong, if any.
-///
-/// Partition classifies anything that isn't a usable target as a symbol, which
-/// silently rewrites a mistyped path into an absent symbol: `show a.rs
-/// missing.rs greet` would answer "no symbol matching 'missing.rs'". Naming
-/// the argument as a path restores the right diagnosis — exit 2, path not
-/// found, with a repair hint — instead of a confident claim about a symbol
-/// nobody asked for.
-pub fn misread_path(symbols: &[String]) -> Option<&str> {
-  symbols
-    .iter()
-    .find(|s| {
-      let p = Path::new(s.as_str());
-      !p.exists() && looks_like_path(p)
-    })
-    .map(|s| s.as_str())
 }
 
 /// Parse every target into a `ParseResult`, deduped and in path order.
