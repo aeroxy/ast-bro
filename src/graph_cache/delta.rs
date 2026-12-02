@@ -162,6 +162,14 @@ pub fn apply_delta_to_calls(
     .filter_map(|file| extract_file(root, file))
     .collect();
 
+  // The names the changed files define now, for step 8: a call elsewhere
+  // that pass B bound to the one function of such a name may have just
+  // gained a homonym.
+  let fresh_names: HashSet<String> = new_passes
+    .iter()
+    .flat_map(|fp| fp.defined.iter().map(|qn| qn.name().to_string()))
+    .collect();
+
   // 6. Splice new qns into the live indices before resolving — so when
   //    pass A/B looks up the global symbol_table for a new edge, the
   //    targets newly defined in this same delta are visible.
@@ -300,6 +308,18 @@ pub fn apply_delta_to_calls(
       let demote = match &e.target {
         CallTarget::Resolved(qn) => {
           !known_targets.contains(qn)
+            // A homonym of the target that a changed file now defines:
+            // pass B bound the call to the one function of its name, and a
+            // cold build sees two candidates now (#239). Step 9 resolves it
+            // again by the cold rules. Only when the name has another
+            // candidate, so an edit to a file many call stays cheap; a
+            // same-file match is pass A's, and an import was handled above.
+            || (Path::new(qn.file()) != e.file
+              && fresh_names.contains(qn.name())
+              && calls
+                .symbol_table
+                .get(qn.name())
+                .is_some_and(|cands| cands.iter().any(|c| c != qn)))
             // A production call matched by name to what is now test code
             // (#177): its module may have become test-only with no edit to
             // either file. Step 9 resolves it by the cold rules. An import
