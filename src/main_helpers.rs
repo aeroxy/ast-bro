@@ -106,12 +106,14 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
   if matches!(ext, "sql" | "ddl" | "dml") {
     let mut r = crate::adapters::sql::parse_sql(path, &source);
     crate::core::populate_markers(&mut r.declarations, r.language);
+    crate::core::normalize_doc_line_endings(&mut r.declarations);
     return Some(r);
   }
 
   if matches!(ext, "md" | "markdown" | "mdx" | "mdown") {
     let mut r = crate::adapters::markdown::parse_markdown(path, source.as_bytes())?;
     crate::core::populate_markers(&mut r.declarations, r.language);
+    crate::core::normalize_doc_line_endings(&mut r.declarations);
     return Some(r);
   }
 
@@ -142,5 +144,6 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
   // `modifiers`, and `deprecated` derived from the language's source
   // conventions. Adapters stay focused on tree traversal.
   crate::core::populate_markers(&mut result.declarations, result.language);
+  crate::core::normalize_doc_line_endings(&mut result.declarations);
   Some(result)
 }
