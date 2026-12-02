@@ -1983,6 +1983,20 @@ fn run_show(
       })
       .map(|(_, s)| s.as_str()),
   };
+
+  // Multi-target mode: anything other than one explicit file. Its
+  // answer carries a coverage header, because a caller who did not
+  // name the file cannot otherwise tell an absent symbol from a
+  // capped display.
+  let multi = targets.len() > 1 || targets.iter().any(|t| !t.is_file());
+  let mut results = crate::show::collect(&targets);
+  if let Some(t) = &tree {
+    t.remap(&mut results);
+    results.sort_by(|a, b| a.path.cmp(&b.path));
+  }
+  // A "path" the targets declare as a name is a symbol after all: a
+  // Markdown heading carries slashes routinely, and `map` lists it (#55).
+  let misread = misread.filter(|bad| !crate::show::declares_name(&results, bad));
   if let Some(bad) = misread {
     let mut hint = "This argument reads as a path, not a symbol, so it was not searched for.\n\
                      Fix the path, or drop it if you meant a symbol."
@@ -2004,12 +2018,6 @@ fn run_show(
       .hint(hint),
     );
   }
-
-  // Multi-target mode: anything other than one explicit file. Its
-  // answer carries a coverage header, because a caller who did not
-  // name the file cannot otherwise tell an absent symbol from a
-  // capped display.
-  let multi = targets.len() > 1 || targets.iter().any(|t| !t.is_file());
   if targets.len() > 1 && targets.iter().all(|t| t.is_file()) {
     eprintln!(
       "# note: {} file argument(s) — searching '{}' across all of them. \
@@ -2019,11 +2027,6 @@ fn run_show(
     );
   }
 
-  let mut results = crate::show::collect(&targets);
-  if let Some(t) = &tree {
-    t.remap(&mut results);
-    results.sort_by(|a, b| a.path.cmp(&b.path));
-  }
   if results.is_empty() {
     return Err(
       CliError::new(

@@ -182,6 +182,20 @@ pub fn misread_path(symbols: &[String]) -> Option<&str> {
     .map(|s| s.as_str())
 }
 
+/// Does any of `results` declare a name exactly equal to `name`? Used to tell
+/// a symbol that holds a separator — a Markdown heading routinely does
+/// (`## Config (src/main.rs)`, a date, `and/or`) — from a mistyped path
+/// (#55). Exact on purpose: a path that only appears inside a heading's text
+/// is still a mistyped path.
+pub fn declares_name(results: &[ParseResult], name: &str) -> bool {
+  fn walk(decls: &[crate::core::Declaration], name: &str) -> bool {
+    decls
+      .iter()
+      .any(|d| d.name == name || walk(&d.children, name))
+  }
+  results.iter().any(|r| walk(&r.declarations, name))
+}
+
 /// Parse every target into a `ParseResult`, deduped and in path order.
 ///
 /// Explicitly named files are parsed directly rather than walked: a file the

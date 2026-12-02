@@ -1821,23 +1821,35 @@ fn _search_walk(
   }
 }
 
+/// Do the query's dotted `parts` match the end of `trail`? Each segment
+/// takes one part, or several joined back with `.` when the segment itself
+/// holds a dot: a heading keeps its name whole (`Release 1.2`), while the
+/// query is split at every dot (`Release 1`, `2`), so the two only line up
+/// that way (#146). A code segment never holds a dot, so it takes one part.
 fn _trail_matches(trail: &[String], parts: &[&str], substring: bool) -> bool {
-  if parts.len() > trail.len() {
-    return false;
+  let Some((segment, rest)) = trail.split_last() else {
+    return parts.is_empty();
+  };
+  if parts.is_empty() {
+    return true;
   }
-  let start = trail.len() - parts.len();
-  for (i, p) in parts.iter().enumerate() {
-    let segment = &trail[start + i];
-    let hit = if substring {
+  let hit = |p: &str| {
+    if substring {
       segment.to_lowercase().contains(&p.to_lowercase())
     } else {
       segment == p
-    };
-    if !hit {
-      return false;
+    }
+  };
+  for taken in 1..=parts.len() {
+    if taken > 1 && !segment.contains('.') {
+      break;
+    }
+    let (head, tail) = parts.split_at(parts.len() - taken);
+    if hit(&tail.join(".")) && _trail_matches(rest, head, substring) {
+      return true;
     }
   }
-  true
+  false
 }
 
 /// Whether any *type* declaration in `results` matches `target` — the gate
