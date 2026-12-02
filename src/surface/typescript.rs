@@ -256,7 +256,8 @@ impl Walker {
     depth: usize,
     chain: Vec<ReExportHop>,
   ) {
-    if depth > self.max_depth {
+    // Everything this finds is a hop further, at `depth + 1`.
+    if depth >= self.max_depth {
       return;
     }
     let key = (
