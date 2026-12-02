@@ -57,3 +57,28 @@ fn the_typescript_source_wins_over_a_js_file_beside_it() {
   assert!(out.contains("src/both.ts"), "{out}");
   assert!(!out.contains("src/both.js"), "{out}");
 }
+
+#[test]
+fn a_js_specifier_reaches_a_declaration_file_through_base_url_and_jsx() {
+  // `baseUrl` candidates pass a cheap index check before the probe, which
+  // missed the key a declaration file has (`types.d`); and tsc tries
+  // `.d.ts` for a `.jsx` specifier as well as `.tsx`.
+  let r = Repo::new();
+  r.write(
+    "tsconfig.json",
+    "{ \"compilerOptions\": { \"baseUrl\": \"src\" } }\n",
+  );
+  r.write("src/types.d.ts", "export type T = number;\n");
+  r.write("src/widget.d.ts", "export declare const W: number;\n");
+  r.write(
+    "src/main.ts",
+    "import type { T } from \"types.js\"\n\
+     import { W } from \"./widget.jsx\"\n\
+     export function go(): T { return W }\n",
+  );
+  let out = deps(&r, "src/main.ts");
+  for file in ["src/types.d.ts", "src/widget.d.ts"] {
+    assert!(out.contains(file), "{file}: {out}");
+  }
+  assert!(!out.contains("[external]"), "{out}");
+}
