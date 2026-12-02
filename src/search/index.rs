@@ -1048,18 +1048,10 @@ impl Index {
     dep_depth: usize,
     query_scope: Option<&str>,
   ) -> Option<Vec<SearchHit>> {
-    let source_id = resolve_chunk(&self.chunks, file_path, line)?;
-    let source = &self.chunks[source_id as usize];
-
-    // Build language-restricted + self-excluding (+ scope-filtered + live) mask.
     let live = self.live_mask.as_deref();
-    let mut mask = vec![false; self.chunks.len()];
-    for (i, c) in self.chunks.iter().enumerate() {
-      mask[i] = i as u32 != source_id
-        && c.language == source.language
-        && scope_matches(query_scope, &c.file_path)
-        && live.is_none_or(|m| m[i]);
-    }
+    let source_id = resolve_chunk(&self.chunks, file_path, line, live)?;
+    let source = &self.chunks[source_id as usize];
+    let mask = related_mask(&self.chunks, source_id, live, query_scope);
 
     // Pull a wider candidate window when boosting so the boost can
     // promote items that wouldn't be in the top-k by raw similarity.
@@ -1257,12 +1249,20 @@ fn top_k_indices(scores: &[f32], k: usize) -> Vec<(u32, f32)> {
     .collect()
 }
 
-/// Find the chunk that best contains `file_path:line`.
-fn resolve_chunk(chunks: &[Chunk], file_path: &str, line: u32) -> Option<u32> {
+/// Find the live chunk that best contains `file_path:line`. An update
+/// keeps a modified file's old chunks in place, as tombstones, ahead of the
+/// new ones until the next rebuild, so a dead chunk is skipped: its text is
+/// the file before the edit (#118).
+fn resolve_chunk(
+  chunks: &[Chunk],
+  file_path: &str,
+  line: u32,
+  live: Option<&[bool]>,
+) -> Option<u32> {
   let normalised = file_path.replace('\\', "/");
   let mut fallback: Option<u32> = None;
   for (i, c) in chunks.iter().enumerate() {
-    if c.file_path != normalised {
+    if c.file_path != normalised || live.is_some_and(|m| !m[i]) {
       continue;
     }
     if c.start_line <= line && line < c.end_line {
@@ -1273,6 +1273,35 @@ fn resolve_chunk(chunks: &[Chunk], file_path: &str, line: u32) -> Option<u32> {
     }
   }
   fallback
+}
+
+/// Which chunks `find-related` may return for the source chunk `source_id`:
+/// live ones, in the source's language and the query scope, other than the
+/// source's own code. Chunks overlap (a file's `(file outline)` beside one
+/// chunk per member, a long member's parts), so every chunk of the source's
+/// file that shares a line with it is the source too, and ranked first as
+/// the same code (#118). A chunk of the same file that shares no line with
+/// it, such as a sibling function, can still be related.
+fn related_mask(
+  chunks: &[Chunk],
+  source_id: u32,
+  live: Option<&[bool]>,
+  query_scope: Option<&str>,
+) -> Vec<bool> {
+  let source = &chunks[source_id as usize];
+  chunks
+    .iter()
+    .enumerate()
+    .map(|(i, c)| {
+      let overlaps_source = c.file_path == source.file_path
+        && c.start_line <= source.end_line
+        && source.start_line <= c.end_line;
+      !overlaps_source
+        && c.language == source.language
+        && scope_matches(query_scope, &c.file_path)
+        && live.is_none_or(|m| m[i])
+    })
+    .collect()
 }
 
 /// Above this, a chunk is indexed lexically but not embedded. The count is
@@ -1724,15 +1753,61 @@ mod tests {
       kind: ChunkKind::Source,
     };
     let chunks = vec![mk(1, 10), mk(20, 30), mk(40, 50)];
-    assert_eq!(resolve_chunk(&chunks, "f.rs", 5), Some(0));
-    assert_eq!(resolve_chunk(&chunks, "f.rs", 25), Some(1));
-    assert_eq!(resolve_chunk(&chunks, "f.rs", 9), Some(0));
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 5, None), Some(0));
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 25, None), Some(1));
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 9, None), Some(0));
     // line == end_line: fallback path.
-    assert_eq!(resolve_chunk(&chunks, "f.rs", 50), Some(2));
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 50, None), Some(2));
     // No matching file.
-    assert_eq!(resolve_chunk(&chunks, "other.rs", 5), None);
+    assert_eq!(resolve_chunk(&chunks, "other.rs", 5, None), None);
     // Out-of-range line.
-    assert_eq!(resolve_chunk(&chunks, "f.rs", 60), None);
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 60, None), None);
+  }
+
+  fn chunk(file: &str, sl: u32, el: u32, language: &str) -> Chunk {
+    Chunk {
+      content: String::new(),
+      file_path: file.to_string(),
+      start_line: sl,
+      end_line: el,
+      start_byte: 0,
+      end_byte: 0,
+      language: language.to_string(),
+      breadcrumb: String::new(),
+      kind: ChunkKind::Source,
+    }
+  }
+
+  #[test]
+  fn resolve_chunk_skips_a_tombstoned_chunk() {
+    // An update tombstones the old chunk in place and appends the new one.
+    let chunks = vec![
+      chunk("f.rs", 1, 10, "rust"),
+      chunk("g.rs", 1, 10, "rust"),
+      chunk("f.rs", 1, 10, "rust"),
+    ];
+    let live = [false, true, true];
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 5, Some(&live)), Some(2));
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 10, Some(&live)), Some(2));
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 5, None), Some(0));
+  }
+
+  #[test]
+  fn related_mask_leaves_out_the_source_s_own_code() {
+    let chunks = vec![
+      chunk("a.rs", 1, 12, "rust"),  // the file outline
+      chunk("a.rs", 2, 4, "rust"),   // the source
+      chunk("a.rs", 6, 8, "rust"),   // a sibling function
+      chunk("a.rs", 4, 5, "rust"),   // a part sharing the source's last line
+      chunk("b.rs", 2, 4, "rust"),   // another file, same lines
+      chunk("c.py", 1, 3, "python"), // another language
+      chunk("d.rs", 1, 3, "rust"),   // tombstoned
+    ];
+    let live = [true, true, true, true, true, true, false];
+    let mask = related_mask(&chunks, 1, Some(&live), None);
+    assert_eq!(mask, vec![false, false, true, false, true, false, false]);
+    let mask = related_mask(&chunks, 1, None, Some("b.rs"));
+    assert_eq!(mask, vec![false, false, false, false, true, false, false]);
   }
 
   #[test]
