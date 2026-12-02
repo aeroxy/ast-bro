@@ -84,6 +84,14 @@ end
      def both_at_once
   Conf.level, x = 1, 2
 end
+
+def nested
+  (Conf.level, x), y = [1, 2], 3
+end
+
+def splat
+  *Conf.level = 1, 2
+end
 ",
   );
   let set_it = ok(&r, &["callees", "set_it", "."]);
@@ -102,7 +110,7 @@ end
     "{bump_it}"
   );
   let setter = ok(&r, &["callers", "Conf.level=", "."]);
-  for caller in ["set_it", "bump_it", "both_at_once"] {
+  for caller in ["set_it", "bump_it", "both_at_once", "nested", "splat"] {
     assert!(setter.contains(caller), "{caller}: {setter}");
   }
   let getter = ok(&r, &["callers", "Conf.level", "."]);
@@ -113,7 +121,7 @@ end
   for caller in ["read_it", "bump_it"] {
     assert!(getter.contains(caller), "{caller}: {getter}");
   }
-  for writer in ["set_it", "both_at_once"] {
+  for writer in ["set_it", "both_at_once", "nested", "splat"] {
     assert!(!getter.contains(writer), "{writer}: {getter}");
   }
 }

@@ -543,7 +543,7 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
 /// How an attribute call is written to, if it is the target of an
 /// assignment rather than a read.
 enum AttributeWrite {
-  /// `a.b = x`, or one target of `a.b, c.d = x, y`.
+  /// `a.b = x`, or one target of a multiple assignment (`a.b, c.d = x, y`).
   Set,
   /// `a.b += x`, `a.b ||= x`: a read, then a write.
   Update,
@@ -559,7 +559,11 @@ fn _attribute_write<'a, D: Doc>(node: &Node<'a, D>) -> Option<AttributeWrite> {
   match parent.kind().as_ref() {
     "assignment" if is_left() => Some(AttributeWrite::Set),
     "operator_assignment" if is_left() => Some(AttributeWrite::Update),
-    "left_assignment_list" => Some(AttributeWrite::Set),
+    // One target of a multiple assignment, including a nested
+    // `(a.b, x), y = …` and a splat `*a.b = …`.
+    "left_assignment_list" | "destructured_left_assignment" | "rest_assignment" => {
+      Some(AttributeWrite::Set)
+    }
     _ => None,
   }
 }
