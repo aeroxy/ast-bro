@@ -921,7 +921,7 @@ fn _resolve_base(
       if let Some(one) = _one_type(types, &candidates) {
         return BaseRef::One(one);
       }
-      _nearest_source_root(types, from, &mut candidates);
+      _nearest_source_root(imports, types, from, base, &mut candidates);
       match candidates.as_slice() {
         [one] => BaseRef::One(*one),
         _ => BaseRef::Several {
@@ -935,19 +935,37 @@ fn _resolve_base(
 }
 
 /// Keep the nearest copies of a qualified type declared in several source trees.
-fn _nearest_source_root(types: &[TypeEntry<'_>], from: usize, candidates: &mut Vec<usize>) {
+fn _nearest_source_root(
+  imports: &ImportIndex<'_>,
+  types: &[TypeEntry<'_>],
+  from: usize,
+  base: &str,
+  candidates: &mut Vec<usize>,
+) {
   let Some(&first) = candidates.first() else {
     return;
   };
   let first = &types[first];
-  // File-based modules can print the same name for unrelated types.
-  if _module_is_a_file(first.lang)
-    || !candidates.iter().all(|&i| {
-      let t = &types[i];
-      t.qname == first.qname && t.type_parameter_count == first.type_parameter_count
-    })
-  {
+  if !candidates.iter().all(|&i| {
+    let t = &types[i];
+    t.qname == first.qname && t.type_parameter_count == first.type_parameter_count
+  }) {
     return;
+  }
+  if _module_is_a_file(first.lang) {
+    // The declaration name omits its module. Only a reference that identifies
+    // the same module path for every candidate can select between source roots.
+    let simple = _normalize_type_name(&first.decl.name);
+    let Some(spelling) = _spelled_reference(imports, types, from, base, &simple) else {
+      return;
+    };
+    if spelling.len() <= first.qname.split('.').count()
+      || !candidates
+        .iter()
+        .all(|&i| _qualifiers_agree(&types[i], &spelling))
+    {
+      return;
+    }
   }
   let from_dir = types[from].path.parent().unwrap_or(Path::new(""));
   let shared = |i: &usize| {

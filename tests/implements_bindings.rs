@@ -121,3 +121,31 @@ fn javascript_object_member_resolves_the_name_stored_in_the_property() {
   assert_children(dir.path(), "a.Base", &["Plain"]);
   assert_children(dir.path(), "b.Base", &["ThroughObject"]);
 }
+
+#[test]
+fn absolute_module_import_prefers_its_own_source_root() {
+  let dir = project(&[
+    (
+      "desktop/pkg/base.py",
+      "class Desktop: pass\nclass Root(Desktop): pass",
+    ),
+    (
+      "mobile/pkg/base.py",
+      "class Mobile: pass\nclass Root(Mobile): pass",
+    ),
+    (
+      "desktop/child.py",
+      "from pkg.base import Root\nclass DeskChild(Root): pass",
+    ),
+    (
+      "mobile/child.py",
+      "import pkg.base\nclass MobileChild(pkg.base.Root): pass",
+    ),
+    (
+      "shared/child.py",
+      "from pkg.base import Root\nclass Shared(Root): pass",
+    ),
+  ]);
+  assert_children(dir.path(), "Desktop", &["DeskChild", "Root"]);
+  assert_children(dir.path(), "Mobile", &["MobileChild", "Root"]);
+}
