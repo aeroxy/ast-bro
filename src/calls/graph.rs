@@ -234,6 +234,10 @@ pub struct CallableMeta {
   /// tells functions apart by it (Elixir). Empty elsewhere.
   #[serde(default)]
   pub arities: Vec<Arity>,
+  /// Only its own file can call it: a C++ free function declared `static`
+  /// or in an unnamed namespace, which has internal linkage (#172).
+  #[serde(default)]
+  pub file_local: bool,
 }
 
 /// The argument counts one definition accepts, `min..=max`, and whether an
@@ -266,7 +270,8 @@ impl CallableMeta {
 }
 
 /// Record `meta` for `qn`. Elixir's `f/1` and `f/2` share a qn, so the
-/// arities of each definition add up.
+/// arities of each definition add up, and so do C++ overloads: a qn is
+/// file-local only when every definition under it is.
 pub(crate) fn add_callable(
   callable_meta: &mut HashMap<Qn, CallableMeta>,
   qn: &Qn,
@@ -275,6 +280,7 @@ pub(crate) fn add_callable(
   let mut meta = meta.clone();
   if let Some(old) = callable_meta.get(qn) {
     meta.arities.extend(&old.arities);
+    meta.file_local &= old.file_local;
   }
   callable_meta.insert(qn.clone(), meta);
 }

@@ -249,6 +249,42 @@ fn a_go_bare_call_whose_package_gains_and_loses_its_target() {
 }
 
 #[test]
+fn a_cpp_function_that_gains_and_loses_internal_linkage() {
+  // `b.cpp` calls the `log_it` it declares, which `a.cpp` defines, then
+  // makes `static`, then moves into an unnamed namespace, then exposes
+  // again: only the first and the last take the call (#172).
+  let exposed = "int log_it(int x) { return x; }\nint use_a() { return log_it(1); }\n";
+  let setup = move |root: &Path| {
+    write(root, "a.cpp", exposed);
+    write(
+      root,
+      "b.cpp",
+      "int log_it(int x);\nint use_b() { return log_it(3); }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "a.cpp",
+          "static int log_it(int x) { return x; }\nint use_a() { return log_it(1); }\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "a.cpp",
+          "namespace {\nint log_it(int x) { return x; }\n}\nint use_a() { return log_it(1); }\n",
+        )
+      },
+      &move |r| write(r, "a.cpp", exposed),
+    ],
+  );
+}
+
+#[test]
 fn a_python_bare_call_whose_only_function_arrives_and_leaves() {
   // A method of the name stays throughout; a bare call never reaches it,
   // so the call binds only while the function exists (#167, #109).

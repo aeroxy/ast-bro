@@ -331,6 +331,11 @@ pub fn apply_delta_to_calls(
                 .symbol_table
                 .get(qn.name())
                 .is_some_and(|cands| cands.iter().any(|c| c != qn)))
+            // A call from another file to what only its own file can now
+            // call (#172): a C++ function made `static`, or moved into an
+            // unnamed namespace, with no edit to the caller. Step 9
+            // resolves it by the cold rules.
+            || !resolve::admits_by_linkage(&e.file, qn, &calls.callable_meta)
             // A production call matched by name to what is now test code
             // (#177): its module may have become test-only with no edit to
             // either file. Step 9 resolves it by the cold rules. An import
@@ -501,6 +506,8 @@ pub fn apply_delta_to_calls(
         cands,
         &calls.callable_meta,
       );
+      // Pass B's linkage rule for a C++ function only its file can call.
+      let cands = crate::calls::resolve::drop_file_local(&e.file, cands, &calls.callable_meta);
       // Pass B's builtin rule for a Python call.
       let src_abs = root.join(&e.file);
       let cands = crate::calls::resolve::drop_builtin_namesakes(
