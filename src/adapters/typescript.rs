@@ -905,6 +905,61 @@ fn _walk_imports<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Impor
     let line = child.start_pos().line() as u32 + 1;
     if kind == "import_statement" {
       _handle_import_stmt(&child, src, line, out);
+    } else if matches!(kind, "lexical_declaration" | "variable_declaration") {
+      _handle_require_decl(&child, src, line, out);
+    }
+  }
+}
+
+/// `const x = require('./m')` binds `x` to the whole module, as
+/// `import * as x` does; `const { a, b: c } = require('./m')` binds each
+/// name, as `import { a, b as c }` does (#153).
+fn _handle_require_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  line: u32,
+  out: &mut Vec<ImportBinding>,
+) {
+  let text = |n: &Node<'a, D>| String::from_utf8_lossy(&src[n.range()]).to_string();
+  for decl in node.children() {
+    if decl.kind() != "variable_declarator" {
+      continue;
+    }
+    let Some(module) = decl
+      .field("value")
+      .and_then(|v| crate::deps::extract::ts_require_spec(&v))
+    else {
+      continue;
+    };
+    let Some(name) = decl.field("name") else {
+      continue;
+    };
+    match name.kind().as_ref() {
+      "identifier" => out.push(ImportBinding {
+        local: text(&name),
+        module,
+        imported: None,
+        line,
+      }),
+      "object_pattern" => {
+        for prop in name.children() {
+          let (local, imported) = match prop.kind().as_ref() {
+            "shorthand_property_identifier_pattern" => (text(&prop), text(&prop)),
+            "pair_pattern" => match (prop.field("key"), prop.field("value")) {
+              (Some(k), Some(v)) if v.kind() == "identifier" => (text(&v), text(&k)),
+              _ => continue,
+            },
+            _ => continue,
+          };
+          out.push(ImportBinding {
+            local,
+            module: module.clone(),
+            imported: Some(imported),
+            line,
+          });
+        }
+      }
+      _ => {}
     }
   }
 }
