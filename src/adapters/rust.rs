@@ -973,21 +973,20 @@ fn _expand_use_tree<'a, D: Doc>(
         line,
       });
     }
-    "use_list" | "scoped_use_list" => {
-      let mut new_prefix = prefix.clone();
-      if let Some(path) = node.field("path") {
-        _collect_scope_segments(&path, src, &mut new_prefix);
-      }
+    "use_list" => {
       for child in node.children() {
         let ck = child.kind();
         let ck: &str = ck.as_ref();
         if matches!(ck, "{" | "}" | ",") {
           continue;
         }
-        _expand_use_tree(&child, src, &new_prefix, line, out);
+        _expand_use_tree(&child, src, prefix, line, out);
       }
     }
-    "scoped_use_tree" => {
+    // `a::b::{x}`: the path is a prefix, not a name the list imports, so
+    // only the list is expanded. Expanding every child also bound `b`, to
+    // `a::b::a::b`, which replaced a real import of `b` (#136).
+    "scoped_use_list" | "scoped_use_tree" => {
       let mut new_prefix = prefix.clone();
       if let Some(path) = node.field("path") {
         _collect_scope_segments(&path, src, &mut new_prefix);
