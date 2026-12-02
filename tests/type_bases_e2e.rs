@@ -129,7 +129,27 @@ fn a_base_through_a_generic_outer_type_is_the_inner_type() {
   assert!(boxed.contains("# 0 match(es)"), "{boxed}");
   let part = ok(r.run(&["implements", "Part", "."]));
   assert!(part.contains("class Sub2"), "{part}");
-  // The call graph keys bases the same way.
-  let ancestors = ok(r.run(&["callees", "Sub", "."]));
-  assert!(ancestors.contains("Inner"), "{ancestors}");
+  // The call graph keys bases the same way, and resolves the base to the
+  // declared inner class rather than leaving it external.
+  let ancestors = ok(r.run(&["callees", "Sub", ".", "--hide-external"]));
+  assert!(ancestors.contains("class Inner"), "{ancestors}");
+}
+
+/// A Scala type projection is recorded as a base, by its inner type; a Rust
+/// trait whose arguments hold a function arrow keeps its own name.
+#[test]
+fn projections_and_arrows_keep_the_base_they_name() {
+  let r = Repo::new();
+  r.write(
+    "P.scala",
+    "class Outer[T] { class Inner }\nclass Sub extends Outer[Int]#Inner\n",
+  );
+  r.write(
+    "lib.rs",
+    "pub trait Base<F> {}\npub struct Sub;\nimpl Base<fn() -> u32> for Sub {}\n",
+  );
+  let inner = ok(r.run(&["implements", "Inner", "."]));
+  assert!(inner.contains("class Sub"), "{inner}");
+  let base = ok(r.run(&["implements", "Base", "."]));
+  assert!(base.contains("Sub"), "{base}");
 }

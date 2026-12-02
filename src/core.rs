@@ -1934,14 +1934,23 @@ fn _impl_match(path: &std::path::Path, d: &Declaration, via: Vec<String>) -> Imp
 /// names the base, so the base matched the wrong type.
 pub(crate) fn normalize_type_name(name: &str) -> String {
   let mut flat = String::with_capacity(name.len());
+  // Inside the arguments, a `>` that ends an arrow (`fn() -> u32`, `Int =>
+  // Int`) closes nothing, and neither does a comparison in parentheses, which
+  // is how C++ writes one there (`Base<(N > 3)>`).
   let mut depth = 0usize;
+  let mut parens = 0usize;
+  let mut prev = ' ';
   for c in name.trim().chars() {
     match c {
-      '<' | '[' => depth += 1,
-      '>' | ']' => depth = depth.saturating_sub(1),
+      '(' if depth > 0 => parens += 1,
+      ')' if depth > 0 => parens = parens.saturating_sub(1),
+      '<' | '[' if parens == 0 => depth += 1,
+      '>' if parens == 0 && prev != '-' && prev != '=' => depth = depth.saturating_sub(1),
+      ']' if parens == 0 => depth = depth.saturating_sub(1),
       _ if depth == 0 => flat.push(c),
       _ => {}
     }
+    prev = c;
   }
   let flat = flat.trim();
   let start = [
@@ -2341,6 +2350,12 @@ mod normalize_type_name_tests {
       ("typing.List[int]", "List"),
       ("Outer[Int]#Inner", "Inner"),
       ("  ns::Shape  ", "Shape"),
+      // An arrow's `>` closes no argument list, nor does a comparison in
+      // parentheses.
+      ("Base<fn() -> u32>", "Base"),
+      ("Handler[Int => String]", "Handler"),
+      ("Box<(N > 3)>::type", "type"),
+      ("Box<(a < b)>::type", "type"),
     ] {
       assert_eq!(super::normalize_type_name(written), bare, "{written}");
     }
