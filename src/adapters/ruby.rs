@@ -82,6 +82,10 @@ fn _module_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
       if !child.is_named() {
         continue;
       }
+      if child.kind() == "singleton_class" {
+        children.extend(_singleton_class_decls(&child, src));
+        continue;
+      }
       if let Some(decl) = _node_to_decl(&child, src) {
         children.push(decl);
       }
@@ -134,6 +138,12 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
     let mut current_vis = String::new();
     for child in b.children() {
       if !child.is_named() {
+        continue;
+      }
+      // A `class << self` block keeps its own visibility scope: the class
+      // body's `private` does not reach the methods inside it.
+      if child.kind() == "singleton_class" {
+        children.extend(_singleton_class_decls(&child, src));
         continue;
       }
       if child.kind() == "identifier" {
@@ -194,6 +204,59 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
     children,
     calls: Vec::new(),
   })
+}
+
+/// The declarations of a `class << self` block, as the enclosing class's or
+/// module's own (#85). A `def` inside it defines the same method as
+/// `def self.name`, so it reads the same in the outline and joins the call
+/// graph under the same qualified name; `attr_*` and the rest are read as in
+/// any body. `private` / `protected` / `public` set the visibility of the
+/// methods that follow, as in a class body. `class << other` opens another
+/// object's singleton class and is left out, as before.
+fn _singleton_class_decls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
+  let mut out = Vec::new();
+  if node.field("value").is_none_or(|v| v.kind() != "self") {
+    return out;
+  }
+  let Some(body) = node.field("body") else {
+    return out;
+  };
+  let mut current_vis = String::new();
+  for child in body.children() {
+    if !child.is_named() {
+      continue;
+    }
+    if child.kind() == "identifier" {
+      let text = collapse_ws(&child.text()).trim().to_string();
+      if matches!(text.as_str(), "private" | "protected" | "public") {
+        current_vis = if text == "public" {
+          String::new()
+        } else {
+          text
+        };
+        continue;
+      }
+    }
+    let decl = if child.kind() == "method" {
+      _method_to_decl(&child, src).map(|mut d| {
+        if let Some(rest) = d.signature.strip_prefix("def ") {
+          d.signature = format!("def self.{rest}");
+        }
+        d.native_kind = Some("singleton_method".to_string());
+        d
+      })
+    } else {
+      _node_to_decl(&child, src)
+    };
+    if let Some(mut decl) = decl {
+      if matches!(decl.kind, DeclarationKind::Method) && !current_vis.is_empty() {
+        decl.visibility = current_vis.clone();
+        decl.signature = format!("{} {}", current_vis, decl.signature);
+      }
+      out.push(decl);
+    }
+  }
+  out
 }
 
 fn _method_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
