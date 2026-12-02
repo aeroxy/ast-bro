@@ -1368,28 +1368,41 @@ fn read_meta(path: &Path) -> io::Result<Meta> {
 fn write_bincode<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
   let bytes =
     bincode::serde::encode_to_vec(value, bincode::config::standard()).map_err(io::Error::other)?;
-  write_atomic(path, &bytes)
+  write_atomic(path, &crate::search::cache::seal(bytes))
 }
 
 fn read_bincode<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
   let bytes = fs::read(path)?;
-  let (value, _): (T, _) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+  let (value, _): (T, _) =
+    bincode::serde::decode_from_slice(unsealed(path, &bytes)?, bincode::config::standard())
+      .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
   Ok(value)
+}
+
+/// The bytes a write sealed, or the error that sends the open to a rebuild:
+/// a damaged stretch that still decodes was loaded as the index (#202).
+fn unsealed<'b>(path: &Path, bytes: &'b [u8]) -> io::Result<&'b [u8]> {
+  crate::search::cache::unseal(bytes).ok_or_else(|| {
+    io::Error::new(
+      io::ErrorKind::InvalidData,
+      format!("{} does not match its checksum", path.display()),
+    )
+  })
 }
 
 fn write_embeddings(path: &Path, values: &[f32]) -> io::Result<()> {
   // Header-less, contiguous little-endian f32. Length is known from
   // chunk_count × DIM in meta.json.
-  let mut bytes = Vec::with_capacity(values.len() * 4);
+  let mut bytes = Vec::with_capacity(values.len() * 4 + 8);
   for v in values {
     bytes.extend_from_slice(&v.to_le_bytes());
   }
-  write_atomic(path, &bytes)
+  write_atomic(path, &crate::search::cache::seal(bytes))
 }
 
 fn read_embeddings(path: &Path) -> io::Result<Vec<f32>> {
   let bytes = fs::read(path)?;
+  let bytes = unsealed(path, &bytes)?;
   if bytes.len() % 4 != 0 {
     return Err(io::Error::new(
       io::ErrorKind::InvalidData,
@@ -1648,6 +1661,37 @@ mod tests {
     assert_eq!(chunks2, chunks);
     assert_eq!(files2, files);
     assert_eq!(emb2, embeddings);
+  }
+
+  /// An index file damaged where it still decodes fails to load, which
+  /// sends the open to a rebuild, as a truncated one does (#202).
+  #[test]
+  fn a_damaged_index_file_does_not_load() {
+    let dir = tmp_repo();
+    let path = dir.path().join("files.bin");
+    let files = vec![FileRecord {
+      path: "a.rs".to_string(),
+      mtime_ns: 0,
+      size: 5,
+      content_hash: 0,
+      chunk_start: 0,
+      chunk_end: 1,
+    }];
+    write_bincode(&path, &files).unwrap();
+    assert_eq!(read_bincode::<Vec<FileRecord>>(&path).unwrap(), files);
+    let mut bytes = fs::read(&path).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"a.rs").unwrap();
+    bytes[at] = b'b';
+    fs::write(&path, &bytes).unwrap();
+    assert!(read_bincode::<Vec<FileRecord>>(&path).is_err());
+
+    let emb = dir.path().join("embeddings.f32");
+    write_embeddings(&emb, &[1.0, 2.0]).unwrap();
+    assert_eq!(read_embeddings(&emb).unwrap(), [1.0, 2.0]);
+    let mut bytes = fs::read(&emb).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&emb, &bytes).unwrap();
+    assert!(read_embeddings(&emb).is_err());
   }
 
   /// A meta whose model id differs from the active model must be rejected

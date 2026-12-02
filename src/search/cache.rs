@@ -193,6 +193,23 @@ pub fn delta_from_files(
   delta
 }
 
+/// `bytes` with an xxh3-64 of them after them, for [`unseal`] to check. A
+/// cache file damaged in a way that still decodes was served as it was,
+/// where a truncated one is rebuilt (#202).
+pub fn seal(mut bytes: Vec<u8>) -> Vec<u8> {
+  let sum = xxhash_rust::xxh3::xxh3_64(&bytes);
+  bytes.extend_from_slice(&sum.to_le_bytes());
+  bytes
+}
+
+/// The bytes [`seal`] wrote, or `None` when the file does not hold them as
+/// it wrote them.
+pub fn unseal(bytes: &[u8]) -> Option<&[u8]> {
+  let at = bytes.len().checked_sub(8)?;
+  let (body, sum) = bytes.split_at(at);
+  (xxhash_rust::xxh3::xxh3_64(body).to_le_bytes() == sum).then_some(body)
+}
+
 /// Compute xxhash3-64 of file contents.
 pub fn hash_file(path: &Path) -> std::io::Result<u64> {
   use std::io::Read;
@@ -367,5 +384,16 @@ mod tests {
     let delta = compute_delta(dir.path(), dir.path(), &[]);
     assert_eq!(delta.added.len(), 1);
     assert!(delta.added[0].ends_with("main.rs"));
+  }
+
+  #[test]
+  fn a_sealed_file_is_read_back_only_as_written() {
+    let sealed = seal(b"payload".to_vec());
+    assert_eq!(unseal(&sealed), Some(&b"payload"[..]));
+    let mut damaged = sealed.clone();
+    damaged[2] ^= 1;
+    assert_eq!(unseal(&damaged), None);
+    assert_eq!(unseal(&sealed[..sealed.len() - 1]), None);
+    assert_eq!(unseal(b"short"), None);
   }
 }

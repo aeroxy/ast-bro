@@ -395,7 +395,7 @@ insertion order and demanding bit-identical scores.
     └── lock                 # advisory exclusive lock during writes
 ```
 
-Loader refuses if `meta.json.schema != "ast-bro.search-index.v4"`, the model id, token window or pooling mismatches, `ast_bro_version` differs from the binary, `meta.json.chunk_count != chunks.len()`, or `chunks.len() × 256 × 4 != len(embeddings.f32)`. Each binary is read via bincode with `serde::Deserialize`. Embeddings are read into memory (mmap is a later swap that won't change the format).
+Each binary ends in an xxh3-64 of the bytes before it (`search::cache::seal`), and the loader refuses one that does not match, as it refuses one that does not decode: a damaged stretch that still decoded was loaded as the index (#202). Loader refuses if `meta.json.schema != "ast-bro.search-index.v4"`, the model id, token window or pooling mismatches, `ast_bro_version` differs from the binary, `meta.json.chunk_count != chunks.len()`, or `chunks.len() × 256 × 4 != len(embeddings.f32)`. Each binary is read via bincode with `serde::Deserialize`. Embeddings are read into memory (mmap is a later swap that won't change the format).
 
 Schema v2 adds `breadcrumb` and `kind` to `Chunk`, which changes the bincode
 layout of `chunks.bin`. A v1 index cannot be decoded, so the loader rejects it
