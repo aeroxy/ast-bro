@@ -5,6 +5,38 @@ use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult,
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
 
+/// The source with each export or visibility macro between `class`,
+/// `struct` or `union` and the type's name (`class MYLIB_API Env {`)
+/// blanked to spaces of its own length, or `None` when it holds none.
+/// tree-sitter reads such a declaration as a function, so the type, its
+/// members and its bases were lost (#184). Blanked, it parses as written,
+/// and every offset and line stays where it was, so the adapter still reads
+/// the file's own bytes.
+///
+/// A macro is an upper-case word with the type's name and a `{`, `:`,
+/// `final` or `<` after it, a place only a macro can hold. A `;` after the
+/// name does not count: `struct FOO bar;` declares a variable in C.
+pub(crate) fn blank_export_macros(source: &str) -> Option<String> {
+  static TYPE_WITH_MACROS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+      r"\b(?:class|struct|union)\s+((?:[A-Z][A-Z0-9_]*\s+)+)[A-Za-z_][A-Za-z0-9_]*\s*(?:final\b|\{|<|:[^:])",
+    )
+    .unwrap()
+  });
+  let mut out: Option<Vec<u8>> = None;
+  for caps in TYPE_WITH_MACROS.captures_iter(source) {
+    let macros = caps.get(1)?;
+    let bytes = out.get_or_insert_with(|| source.as_bytes().to_vec());
+    for b in &mut bytes[macros.range()] {
+      if !b.is_ascii_whitespace() {
+        *b = b' ';
+      }
+    }
+  }
+  // Only ASCII letters, digits and `_` were replaced, by spaces.
+  out.map(|b| String::from_utf8(b).expect("ASCII replaced by ASCII"))
+}
+
 pub struct CppAdapter;
 
 impl LanguageAdapter for CppAdapter {
