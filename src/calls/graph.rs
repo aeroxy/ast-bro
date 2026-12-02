@@ -396,12 +396,20 @@ impl CallGraph {
   }
 }
 
-/// Whether a type of one qn may implement or extend the other's. Elixir
-/// keys a module by its full name and the other languages by the last
-/// segment, so a one-segment Elixir `Service` and a Rust `Service` share a
-/// key without naming each other.
+/// Whether a type of one qn may implement or extend the other's: the two are
+/// in one language family, as a bare call and its target must be (#96). A
+/// TypeScript class extending `Base` from a package met a Python `Base`
+/// that shares its key, and each listed the other (#176). Elixir keys a
+/// module by its full name and the rest by the last segment, and is a
+/// family of its own. A language not known on either side rules nothing
+/// out.
 pub(crate) fn same_type_space(a: &Qn, b: &Qn) -> bool {
-  (qn_lang(a) == Some(Lang::Elixir)) == (qn_lang(b) == Some(Lang::Elixir))
+  match (qn_lang(a), qn_lang(b)) {
+    (Some(x), Some(y)) => {
+      crate::calls::resolve::lang_family(x) == crate::calls::resolve::lang_family(y)
+    }
+    _ => true,
+  }
 }
 
 /// The key the type `type_qn`, of kind `kind`, is indexed by. An Elixir
