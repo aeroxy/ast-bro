@@ -31,6 +31,7 @@ mod search;
 mod show;
 mod squeeze;
 mod surface;
+mod test_marks;
 
 use crate::core::{DigestOptions, MapOptions, ParseResult};
 
@@ -468,10 +469,11 @@ enum Commands {
     /// the reported total is exact.
     #[arg(long, default_value_t = crate::defaults::LIMIT)]
     limit: usize,
-    /// Show only importers from test files (path heuristic: tests/, __tests__/, *_test.*, *.spec.*, …).
+    /// Show only importers from test files (path heuristic: tests/, __tests__/, *_test.*, *.spec.*, …;
+    /// or a Rust module loaded with `#[cfg(test)] mod name;`).
     #[arg(long)]
     tests: bool,
-    /// Exclude importers from test files (same path heuristic as --tests).
+    /// Exclude importers from test files (same rule as --tests).
     #[arg(long, conflicts_with = "tests")]
     exclude_tests: bool,
     /// Force a fresh dep-graph build.
@@ -590,10 +592,11 @@ enum Commands {
     /// (Deprecated — ambiguous matches are shown by default now.)
     #[arg(long, hide = true)]
     include_ambiguous: bool,
-    /// Show only callers in test files (path heuristic: tests/, __tests__/, *_test.*, *.spec.*, …).
+    /// Show only test callers: in a test file (path heuristic: tests/, __tests__/, *_test.*,
+    /// *.spec.*, …) or a test themselves (`#[test]`, inside a `#[cfg(test)]` module, `@Test`).
     #[arg(long)]
     tests: bool,
-    /// Exclude callers from test files (same path heuristic as --tests).
+    /// Exclude test callers (same rule as --tests).
     #[arg(long, conflicts_with = "tests")]
     exclude_tests: bool,
     /// Force a fresh call-graph build.
@@ -704,10 +707,11 @@ enum Commands {
     /// Shown by default (tagged red); set this flag to drop them.
     #[arg(long)]
     hide_ambiguous: bool,
-    /// Show only test files (path heuristic: tests/, __tests__/, *_test.*, *.spec.*, …).
+    /// Show only test code: test files (path heuristic: tests/, __tests__/, *_test.*, *.spec.*, …)
+    /// and tests in other files (`#[test]`, inside a `#[cfg(test)]` module, `@Test`).
     #[arg(long)]
     tests: bool,
-    /// Exclude test files from the output (same path heuristic as --tests).
+    /// Exclude test code from the output (same rule as --tests).
     #[arg(long, conflicts_with = "tests")]
     exclude_tests: bool,
     /// Force a fresh call-graph build.

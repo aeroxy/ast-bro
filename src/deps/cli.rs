@@ -108,7 +108,16 @@ pub fn run_reverse_deps(
     Ok(r) => r,
     Err(e) => return CliError::new("reverse-deps", ErrorKind::PathNotFound, e).emit(json),
   };
-  let unified = match load_unified(&root, rebuild) {
+  // `--tests` and `--exclude-tests` read the call graph as well: a Rust
+  // module its parent loads with `#[cfg(test)] mod tests;` is a test file,
+  // though its path does not say so (#186).
+  let test_flags = tests || exclude_tests;
+  let loaded = if test_flags {
+    graph_cache::ensure_with_calls(&root, rebuild)
+  } else {
+    load_unified(&root, rebuild)
+  };
+  let unified = match loaded {
     Ok(g) => g,
     Err(e) => {
       return CliError::new("reverse-deps", ErrorKind::IndexError, e.to_string()).emit(json)
@@ -129,16 +138,19 @@ pub fn run_reverse_deps(
   // Walk unbounded so the output can report the true total; `--limit`
   // trims the display below (issue #32).
   let depth = depth.max(1);
+  let marks = unified
+    .calls
+    .as_ref()
+    .map(crate::test_marks::TestMarks::new);
   let walk = traverse::reverse_info(&graph, &canonical, depth, |e| {
-    if !tests && !exclude_tests {
+    if !test_flags {
       return true;
     }
-    let is_test = crate::file_filter::is_test_file(&e.target, &root);
-    if exclude_tests {
-      !is_test
-    } else {
-      is_test
-    }
+    let is_test = match &marks {
+      Some(m) => m.is_test_file(&e.target),
+      None => crate::file_filter::is_test_file(&e.target, &root),
+    };
+    is_test != exclude_tests
   });
   let mut hits = walk.hits;
   let total = hits.len();

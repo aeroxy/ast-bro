@@ -35,7 +35,7 @@ pub fn run_callers(
   json: bool,
   pretty: bool,
 ) -> i32 {
-  let (root, graph) = match graph_cache::load_for_symbol_query("callers", path, rebuild, json) {
+  let (_, graph) = match graph_cache::load_for_symbol_query("callers", path, rebuild, json) {
     Ok(pair) => pair,
     Err(code) => return code,
   };
@@ -45,6 +45,10 @@ pub fn run_callers(
   if candidates.is_empty() {
     return crate::cli_error::symbol_not_found("callers", target, json);
   }
+  // Test code is decided per caller, not per file: a Rust test module sits
+  // in the file it tests (#186).
+  let marks = crate::test_marks::TestMarks::new(calls);
+  let wanted = |is_test: bool| is_test != exclude_tests;
 
   let mut hits = Vec::new();
   let mut frontier_truncated = false;
@@ -58,17 +62,7 @@ pub fn run_callers(
           if !include_ambiguous && matches!(edge.confidence, Confidence::Ambiguous) {
             return false;
           }
-          if tests || exclude_tests {
-            let is_test = crate::file_filter::is_test_file(&root.join(&edge.file), &root);
-            if exclude_tests {
-              if is_test {
-                return false;
-              }
-            } else if !is_test {
-              return false;
-            }
-          }
-          true
+          !(tests || exclude_tests) || wanted(marks.is_test(&edge.file, &edge.source))
         });
         frontier_truncated |= info.frontier_truncated;
         hits.extend(info.hits);
@@ -79,16 +73,12 @@ pub fn run_callers(
         // hits above — implementations and constructions both
         // carry repo-relative file paths.
         if tests || exclude_tests {
-          let keep = |file: &Path| {
-            let is_test = crate::file_filter::is_test_file(&root.join(file), &root);
-            if exclude_tests {
-              !is_test
-            } else {
-              is_test
-            }
-          };
-          group.implementations.retain(|i| keep(&i.file));
-          group.constructions.retain(|e| keep(&e.file));
+          group
+            .implementations
+            .retain(|i| wanted(marks.is_test(&i.file, &i.qn)));
+          group
+            .constructions
+            .retain(|e| wanted(marks.is_test(&e.file, &e.source)));
           // The filter narrows the query itself; totals report
           // the post-filter truth (display truncation below
           // leaves them untouched).
@@ -113,30 +103,33 @@ pub fn run_callers(
   // goes to production rows first, across all the sections in their order,
   // and to test rows only with what is left, so a test implementation cannot
   // take the slot of a production construction listed after it (#191).
-  let is_test =
-    |file: &std::path::Path| crate::file_filter::is_test_file(&calls.root.join(file), &calls.root);
-  traverse::production_first(&mut hits, &calls.root);
+  traverse::production_first(&mut hits, &marks);
   for g in &mut type_groups {
-    g.implementations.sort_by_cached_key(|h| is_test(&h.file));
-    g.constructions.sort_by_cached_key(|e| is_test(&e.file));
+    g.implementations
+      .sort_by_cached_key(|h| marks.is_test(&h.file, &h.qn));
+    g.constructions
+      .sort_by_cached_key(|e| marks.is_test(&e.file, &e.source));
   }
   // Each list is sorted production first, so (production, test) counts
   // describe it whole, and keeping `p + t` of it keeps exactly those rows.
   let sections: Vec<(usize, usize)> = std::iter::once(&hits)
     .map(|h| {
-      let production = h.iter().take_while(|h| !is_test(&h.edge.file)).count();
+      let production = h
+        .iter()
+        .take_while(|h| !marks.is_test(&h.edge.file, &h.edge.source))
+        .count();
       (production, h.len() - production)
     })
     .chain(type_groups.iter().flat_map(|g| {
       let implementations = g
         .implementations
         .iter()
-        .take_while(|h| !is_test(&h.file))
+        .take_while(|h| !marks.is_test(&h.file, &h.qn))
         .count();
       let constructions = g
         .constructions
         .iter()
-        .take_while(|e| !is_test(&e.file))
+        .take_while(|e| !marks.is_test(&e.file, &e.source))
         .count();
       [
         (implementations, g.implementations.len() - implementations),
@@ -173,15 +166,7 @@ pub fn run_callers(
     .collect();
   let facts =
     render::UnattributedFacts::collect(calls, &callable_qns, include_ambiguous, limit, &|e| {
-      if !(tests || exclude_tests) {
-        return true;
-      }
-      let is_test = crate::file_filter::is_test_file(&root.join(&e.file), &root);
-      if exclude_tests {
-        !is_test
-      } else {
-        is_test
-      }
+      !(tests || exclude_tests) || wanted(marks.is_test(&e.file, &e.source))
     });
   if let Some(note) = facts.hidden_note(target, "--hide-ambiguous") {
     eprintln!("{note}");
