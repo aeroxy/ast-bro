@@ -140,6 +140,9 @@ pub fn run_with_table(
       .collect();
 
     let lang = Lang::from_path(&fp.file);
+    // For pass B's scope rule (`drop_unbound`).
+    let caller_file = file_rel(root, &fp.file);
+    let star_import = has_star_import(deps, &fp.file);
     // The flag reads only the file's import bindings, which no other file
     // changes. An import name without a binding (Go's `import x "…/util"`,
     // `pkg` in Python's `import pkg.sub`) is checked against the dep graph
@@ -569,6 +572,14 @@ pub fn run_with_table(
         cands,
       );
       let cands = drop_methods(lang, raw.receiver.as_deref(), cands, callable_meta);
+      let cands = drop_unbound(
+        lang,
+        raw.receiver.as_deref(),
+        raw.import.is_some(),
+        star_import,
+        &caller_file,
+        cands,
+      );
       let cands = if on_object(
         raw.object_receiver,
         raw.receiver_import.as_ref(),
@@ -857,6 +868,40 @@ pub(crate) fn drop_methods(
     .into_iter()
     .filter(|qn| admits_by_method_rule(lang, recv, qn, callable_meta))
     .collect()
+}
+
+/// Pass B's rule for a Python call without a receiver that no import binds
+/// (#166). Python looks a bare name up in the caller's own module, then its
+/// imports, then the builtins. Pass A has tried the module and the imports,
+/// so a function of another module is not the target however unique its
+/// name: what is left is a builtin (`open()`), a parameter (`cb()`) or a
+/// local. A star import (`from m import *`) brings names in without a
+/// binding, so a file that has one (`star_import`) keeps every candidate.
+/// `caller_file` is the caller's file as a qn names it.
+pub(crate) fn drop_unbound(
+  lang: Option<Lang>,
+  recv: Option<&str>,
+  imported: bool,
+  star_import: bool,
+  caller_file: &str,
+  cands: Vec<Qn>,
+) -> Vec<Qn> {
+  if lang != Some(Lang::Python) || recv.is_some() || imported || star_import {
+    return cands;
+  }
+  cands
+    .into_iter()
+    .filter(|qn| qn.file() == caller_file)
+    .collect()
+}
+
+/// Whether `file` star-imports a module (`from m import *`), which brings
+/// names in without a binding.
+pub(crate) fn has_star_import(deps: &DepGraph, file: &Path) -> bool {
+  deps
+    .imports
+    .get(file)
+    .is_some_and(|imports| imports.iter().any(|i| i.kind == ImportKind::StarFrom))
 }
 
 /// `cands` without the free functions a call on the object `recv` cannot

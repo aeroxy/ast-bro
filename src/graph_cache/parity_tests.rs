@@ -270,6 +270,30 @@ fn a_python_bare_call_whose_only_function_arrives_and_leaves() {
 }
 
 #[test]
+fn a_python_bare_call_beside_a_module_that_gains_the_name() {
+  // No import binds `helper`, so a module that comes to define one is no
+  // target; a star import of it then is (#166).
+  let setup = |root: &Path| {
+    write(root, "app.py", "def go():\n    return helper()\n");
+    write(root, "other.py", "def unrelated():\n    return 1\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "tools.py", "def helper():\n    return 2\n"),
+      &|r| {
+        write(
+          r,
+          "app.py",
+          "from tools import *\n\n\ndef go():\n    return helper()\n",
+        )
+      },
+      &|r| remove(r, "tools.py"),
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_import_whose_module_leaves_and_returns() {
   let setup = |root: &Path| {
     write(root, "package.json", "{\"name\": \"app\"}\n");
