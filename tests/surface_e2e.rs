@@ -345,7 +345,8 @@ fn a_file_reached_through_a_link_is_parsed_as_the_file_it_is() {
 fn a_named_re_export_is_chased_through_stars_no_deeper_than_max_depth() {
   // The chase through `export *` files for a named re-export took no depth
   // bound, unlike the other walks, and recursed once per file of a chain.
-  for (files, found) in [(5, true), (40, false)] {
+  // It stops where `export *` itself does: 16 files deep, the default.
+  for (files, found) in [(5, true), (16, true), (17, false), (40, false)] {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     std::fs::create_dir(root.join(".git")).unwrap();
