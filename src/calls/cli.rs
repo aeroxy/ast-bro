@@ -151,6 +151,13 @@ pub(crate) fn collect_callers(
       }
       SymbolKind::Type => {
         let mut group = collect_type_callers(calls, &c.qn);
+        // `--hide-ambiguous` drops an ambiguous construction as it drops
+        // an ambiguous call above: both are call edges.
+        if !q.include_ambiguous {
+          group
+            .constructions
+            .retain(|e| !matches!(e.confidence, Confidence::Ambiguous));
+        }
         // Same --tests / --exclude-tests semantics as the callable
         // hits above — implementations and constructions both
         // carry repo-relative file paths.
@@ -161,12 +168,12 @@ pub(crate) fn collect_callers(
           group
             .constructions
             .retain(|e| wanted(marks.is_test(&e.file, &e.source)));
-          // The filter narrows the query itself; totals report
-          // the post-filter truth (display truncation below
-          // leaves them untouched).
-          group.implementations_total = group.implementations.len();
-          group.constructions_total = group.constructions.len();
         }
+        // The filters narrow the query itself; totals report the
+        // post-filter truth (display truncation below leaves them
+        // untouched).
+        group.implementations_total = group.implementations.len();
+        group.constructions_total = group.constructions.len();
         type_groups.push(group);
       }
     }
@@ -354,7 +361,13 @@ pub(crate) fn collect_callees(
         });
       }
       SymbolKind::Type => {
-        type_groups.push(collect_type_callees(calls, &c.qn, depth));
+        let mut group = collect_type_callees(calls, &c.qn, depth);
+        // `--hide-external` narrows the query, so a base outside the
+        // project goes in JSON as it already did in text.
+        if !external {
+          group.unresolved_bases.clear();
+        }
+        type_groups.push(group);
       }
     }
   }

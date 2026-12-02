@@ -180,12 +180,14 @@ pub fn run_callees_text(
       true,
     ))
   } else {
-    Ok(render::render_callees_text(
-      target,
-      &groups,
-      &type_groups,
-      total,
-      external,
+    // Same note as the CLI's stderr line; MCP's one channel is the text.
+    let frontier_note = render::frontier_note(depth, frontier_truncated)
+      .map(|n| format!("{n}\n"))
+      .unwrap_or_default();
+    Ok(format!(
+      "{}{}",
+      frontier_note,
+      render::render_callees_text(target, &groups, &type_groups, total, external)
     ))
   }
 }
