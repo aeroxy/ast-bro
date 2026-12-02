@@ -240,3 +240,115 @@ fn rust_symlinked_modules_resolve_children_from_the_declared_module_directory() 
     ["NestedChild"]
   );
 }
+
+#[test]
+fn rust_library_uses_the_configured_crate_root() {
+  let d = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    (
+      "Cargo.toml",
+      "[package]\nname = 'probe'\nversion = '0.1.0'\n[lib]\npath = 'code/start.rs'\n",
+    ),
+    (
+      "code/start.rs",
+      "#[path = \"api_impl.rs\"] pub mod api; pub mod consumer;",
+    ),
+    ("code/api_impl.rs", "pub trait Base {}"),
+    (
+      "code/consumer.rs",
+      "pub struct Child; impl crate::api::Base for Child {}",
+    ),
+  ] {
+    write(d.path(), path, source);
+  }
+  assert_eq!(children(d.path(), "Base"), ["Child"]);
+}
+
+#[test]
+fn rust_configured_binary_keeps_its_own_crate_root_beside_a_library() {
+  let d = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    ("Cargo.toml", "[package]\nname = 'probe'\nversion = '0.1.0'\n[[bin]]\nname = 'other'\npath = 'code/start.rs'\n"),
+    ("src/lib.rs", "pub mod api { pub trait Base {} } pub struct Library; impl crate::api::Base for Library {}"),
+    ("code/start.rs", "#[path = \"api_impl.rs\"] mod api; mod consumer; fn main() {}"),
+    ("code/api_impl.rs", "pub trait Base {}"),
+    ("code/consumer.rs", "pub struct Binary; impl crate::api::Base for Binary {}"),
+  ] {
+    write(d.path(), path, source);
+  }
+  assert_eq!(children(d.path(), "api_impl.Base"), ["Binary"]);
+  assert_eq!(children(d.path(), "lib.api.Base"), ["Library"]);
+}
+
+#[test]
+fn rust_module_named_lib_belongs_to_the_crate_that_declares_it() {
+  let d = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    (
+      "Cargo.toml",
+      "[package]\nname = 'probe'\nversion = '0.1.0'\n",
+    ),
+    ("src/lib.rs", "#[path = \"storage/lib.rs\"] mod api;"),
+    (
+      "src/storage/lib.rs",
+      "pub trait Root {} pub struct Child; impl crate::api::Root for Child {}",
+    ),
+  ] {
+    write(d.path(), path, source);
+  }
+  assert_eq!(children(d.path(), "Root"), ["Child"]);
+}
+
+#[test]
+fn rust_disabled_binary_discovery_keeps_bin_files_in_the_library() {
+  let d = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    (
+      "Cargo.toml",
+      "[package]\nname = 'probe'\nversion = '0.1.0'\nautobins = false\n",
+    ),
+    ("src/lib.rs", "mod bin;"),
+    (
+      "src/bin/mod.rs",
+      "pub trait Base {} pub struct Child; impl crate::bin::Base for Child {}",
+    ),
+  ] {
+    write(d.path(), path, source);
+  }
+  assert_eq!(children(d.path(), "Base"), ["Child"]);
+}
+
+#[test]
+fn rust_named_binary_without_path_still_uses_its_conventional_root() {
+  let d = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    ("Cargo.toml", "[package]\nname = 'probe'\nversion = '0.1.0'\nautobins = false\n[[bin]]\nname = 'chosen'\n"),
+    ("src/bin/chosen/main.rs", "#[path = \"api_impl.rs\"] mod api; struct Child; impl crate::api::Base for Child {} fn main() {}"),
+    ("src/bin/chosen/api_impl.rs", "pub trait Base {}"),
+  ] {
+    write(d.path(), path, source);
+  }
+  assert_eq!(children(d.path(), "Base"), ["Child"]);
+}
+
+#[test]
+fn rust_disabled_library_discovery_keeps_lib_files_in_the_binary() {
+  let d = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    (
+      "Cargo.toml",
+      "[package]\nname = 'probe'\nversion = '0.1.0'\nautolib = false\n",
+    ),
+    (
+      "src/main.rs",
+      "#[path = \"lib.rs\"] mod library_code; fn main() {}",
+    ),
+    (
+      "src/lib.rs",
+      "pub trait Base {} pub struct Child; impl crate::library_code::Base for Child {}",
+    ),
+  ] {
+    write(d.path(), path, source);
+  }
+  assert_eq!(children(d.path(), "Base"), ["Child"]);
+}

@@ -14,6 +14,7 @@
 //! gracefully — unrecognized lines just get ignored.
 
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone)]
@@ -24,6 +25,65 @@ pub struct CargoManifest {
   pub workspace_members: Vec<String>,
   pub workspace_exclude: Vec<String>,
   pub manifest_dir: PathBuf,
+}
+
+impl CargoManifest {
+  pub(crate) fn configured_library_path(&self) -> Option<PathBuf> {
+    self
+      .lib_path
+      .as_ref()
+      .map(|path| self.manifest_dir.join(path))
+  }
+
+  pub(crate) fn configured_binary_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+    self
+      .bins
+      .iter()
+      .filter_map(|bin| bin.path.as_ref())
+      .map(|path| self.manifest_dir.join(path))
+  }
+}
+
+pub(crate) struct CargoTargetDiscovery {
+  pub(crate) manifest: CargoManifest,
+  autolib: bool,
+  autobins: bool,
+  library_table: bool,
+}
+
+impl CargoTargetDiscovery {
+  pub(crate) fn library_path(&self) -> Option<PathBuf> {
+    self.manifest.configured_library_path().or_else(|| {
+      (self.autolib || self.library_table).then(|| self.manifest.manifest_dir.join("src/lib.rs"))
+    })
+  }
+
+  pub(crate) fn infers_binary_at(&self, path: &Path) -> bool {
+    self.binary_name_at(path).is_some_and(|name| {
+      self
+        .manifest
+        .bins
+        .iter()
+        .find(|bin| bin.name.as_deref().map(OsStr::new) == Some(name))
+        .map_or(self.autobins, |bin| bin.path.is_none())
+    })
+  }
+
+  fn binary_name_at<'a>(&'a self, path: &'a Path) -> Option<&'a OsStr> {
+    let relative = path.strip_prefix(&self.manifest.manifest_dir).ok()?;
+    if relative == Path::new("src/main.rs") {
+      return self.manifest.package_name.as_deref().map(OsStr::new);
+    }
+    let path_in_bin = relative.strip_prefix("src/bin").ok()?;
+    let parent = path_in_bin.parent()?;
+    if parent.as_os_str().is_empty() {
+      path_in_bin.file_stem()
+    } else if path_in_bin.ends_with("main.rs") && parent.components().count() == 1 {
+      parent.file_name()
+    } else {
+      None
+    }
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +127,10 @@ pub const EXPORT_CONDITIONS: &[&str] = &[
 ];
 
 pub fn parse_cargo_toml(path: &Path) -> Option<CargoManifest> {
+  parse_cargo_targets(path).map(|config| config.manifest)
+}
+
+pub(crate) fn parse_cargo_targets(path: &Path) -> Option<CargoTargetDiscovery> {
   let raw = crate::file_filter::read_regular_to_string(path).ok()?;
   let manifest_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
   let mut m = CargoManifest {
@@ -76,6 +140,9 @@ pub fn parse_cargo_toml(path: &Path) -> Option<CargoManifest> {
 
   let mut section = String::new();
   let mut current_bin: Option<BinTarget> = None;
+  let mut autolib = true;
+  let mut autobins = true;
+  let mut library_table = false;
 
   for raw_line in raw.lines() {
     let line = _strip_comment(raw_line).trim();
@@ -92,6 +159,7 @@ pub fn parse_cargo_toml(path: &Path) -> Option<CargoManifest> {
         }
       }
       section = format!("[{}]", hdr);
+      library_table |= hdr == "lib";
       if hdr == "[bin]" {
         section = "[[bin]]".to_string();
         current_bin = Some(BinTarget {
@@ -109,9 +177,12 @@ pub fn parse_cargo_toml(path: &Path) -> Option<CargoManifest> {
     };
 
     match section.as_str() {
-      "[package]" if key == "name" => {
-        m.package_name = _unquote(value);
-      }
+      "[package]" => match key {
+        "name" => m.package_name = _unquote(value),
+        "autolib" => autolib = value != "false",
+        "autobins" => autobins = value != "false",
+        _ => {}
+      },
       "[lib]" if key == "path" => {
         m.lib_path = _unquote(value).map(PathBuf::from);
       }
@@ -136,7 +207,12 @@ pub fn parse_cargo_toml(path: &Path) -> Option<CargoManifest> {
     m.bins.push(b);
   }
 
-  Some(m)
+  Some(CargoTargetDiscovery {
+    manifest: m,
+    autolib,
+    autobins,
+    library_table,
+  })
 }
 
 pub fn parse_pyproject_toml(path: &Path) -> Option<PyProject> {

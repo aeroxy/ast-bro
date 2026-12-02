@@ -1,6 +1,7 @@
 use crate::core::{Declaration, DeclarationKind, ParseResult};
 use crate::file_filter::file_identity;
-use std::collections::HashMap;
+use crate::surface::manifest::{parse_cargo_targets, CargoTargetDiscovery};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use syn::parse::Parser;
@@ -79,74 +80,165 @@ pub(super) fn index(results: &[ParseResult]) -> Vec<Option<Rc<Module>>> {
     .collect();
   let mut modules = vec![None; results.len()];
   let mut visits = vec![0; results.len()];
-  for (identity, &i) in &files {
-    let root = &results[i].path;
-    let Some(dir) = root.parent() else { continue };
-    if !matches!(
-      root.file_name().and_then(|n| n.to_str()),
-      Some("lib.rs" | "main.rs")
-    ) && !dir.ends_with("src/bin")
-    {
+  let mut package_by_dir = HashMap::new();
+  let mut package_by_file = vec![None; results.len()];
+  for &file in files.values() {
+    if let Some(dir) = results[file].path.parent() {
+      let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+      } else {
+        dir
+      };
+      package_by_file[file] = cargo_package(&file_identity(dir), &mut package_by_dir);
+    }
+  }
+
+  let mut roots = BTreeMap::new();
+  let mut seen_packages = HashSet::new();
+  let mut walked_packages = HashSet::new();
+  for package in package_by_file.iter().flatten() {
+    let manifest = &package.manifest;
+    if !seen_packages.insert(&manifest.manifest_dir) {
       continue;
     }
-    let mut pending = vec![(
-      i,
-      Module {
-        root: Rc::from(identity.as_path()),
-        path: Vec::new(),
-      },
-      ModuleDirectory::new(dir),
-    )];
-    while let Some((file, module, dir)) = pending.pop() {
-      if visits[file] == 2 {
-        continue;
+    let configured = package
+      .library_path()
+      .into_iter()
+      .chain(manifest.configured_binary_paths());
+    for path in configured {
+      if let Some(&file) = files.get(&file_identity(&path)) {
+        roots.entry(file).or_insert(path);
+        walked_packages.insert(&package.manifest.manifest_dir);
       }
-      visits[file] += 1;
-      modules[file] = (visits[file] == 1).then(|| Rc::new(module.clone()));
-      children(
-        &results[file],
-        &results[file].declarations,
-        &module,
-        &dir,
+    }
+  }
+  let mut inferred = Vec::new();
+  for (identity, &file) in &files {
+    if let Some(package) = &package_by_file[file] {
+      if package.infers_binary_at(identity) {
+        roots
+          .entry(file)
+          .or_insert_with(|| results[file].path.clone());
+        walked_packages.insert(&package.manifest.manifest_dir);
+      }
+    } else {
+      let path = &results[file].path;
+      if path.ends_with("lib.rs")
+        || path.ends_with("main.rs")
+        || path
+          .parent()
+          .is_some_and(|parent| parent.ends_with("src/bin"))
+      {
+        inferred.push(file);
+      }
+    }
+  }
+  for (file, root) in roots {
+    visit_crate(file, &root, results, &files, &mut visits, &mut modules);
+  }
+  inferred.sort_by_key(|&file| (results[file].path.components().count(), &results[file].path));
+  for file in inferred {
+    if visits[file] == 0 {
+      visit_crate(
+        file,
+        &results[file].path,
+        results,
         &files,
-        &mut pending,
+        &mut visits,
+        &mut modules,
       );
     }
   }
   for file in files.into_values() {
-    if visits[file] == 0 {
-      let path = &results[file].path;
-      // A partial walk may omit lib.rs and its mod statements. Preserve the
-      // conventional file module relative to src, or to the fragment's directory.
-      let Some(parent) = path.parent() else {
-        continue;
-      };
-      let root = parent
-        .ancestors()
-        .find(|p| p.file_name().is_some_and(|s| s == "src"))
-        .unwrap_or_else(|| {
-          if path.ends_with("mod.rs") {
-            parent.parent().unwrap_or(parent)
-          } else {
-            parent
-          }
-        });
-      let mut segments: Vec<_> = parent
-        .strip_prefix(root)
-        .unwrap_or(parent)
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-      if !path.ends_with("mod.rs") {
-        segments.extend(path.file_stem().map(|s| s.to_string_lossy().into_owned()));
-      }
-      modules[file] = Some(Rc::new(Module {
-        root: Rc::from(root),
-        path: segments,
-      }));
+    if visits[file] == 0
+      && !package_by_file[file]
+        .as_ref()
+        .is_some_and(|package| walked_packages.contains(&package.manifest.manifest_dir))
+    {
+      modules[file] = fallback_module(&results[file].path).map(Rc::new);
     }
   }
   modules
+}
+
+fn cargo_package(
+  dir: &Path,
+  by_dir: &mut HashMap<PathBuf, Option<Rc<CargoTargetDiscovery>>>,
+) -> Option<Rc<CargoTargetDiscovery>> {
+  if let Some(package) = by_dir.get(dir) {
+    return package.clone();
+  }
+  let package = parse_cargo_targets(&dir.join("Cargo.toml"))
+    .filter(|config| config.manifest.package_name.is_some())
+    .map(Rc::new)
+    .or_else(|| {
+      dir
+        .parent()
+        .and_then(|parent| cargo_package(parent, by_dir))
+    });
+  by_dir.insert(dir.to_path_buf(), package.clone());
+  package
+}
+
+fn visit_crate(
+  file: usize,
+  root: &Path,
+  results: &[ParseResult],
+  files: &HashMap<PathBuf, usize>,
+  visits: &mut [usize],
+  modules: &mut [Option<Rc<Module>>],
+) {
+  let Some(dir) = root.parent() else { return };
+  let mut pending = vec![(
+    file,
+    Module {
+      root: Rc::from(file_identity(root).into_boxed_path()),
+      path: Vec::new(),
+    },
+    ModuleDirectory::new(dir),
+  )];
+  while let Some((file, module, dir)) = pending.pop() {
+    if visits[file] == 2 {
+      continue;
+    }
+    visits[file] += 1;
+    modules[file] = (visits[file] == 1).then(|| Rc::new(module.clone()));
+    children(
+      &results[file],
+      &results[file].declarations,
+      &module,
+      &dir,
+      files,
+      &mut pending,
+    );
+  }
+}
+
+fn fallback_module(path: &Path) -> Option<Module> {
+  let parent = path.parent()?;
+  let root = parent
+    .ancestors()
+    .find(|p| p.file_name().is_some_and(|s| s == "src"))
+    .unwrap_or_else(|| {
+      if path.ends_with("mod.rs") {
+        parent.parent().unwrap_or(parent)
+      } else {
+        parent
+      }
+    });
+  let mut segments: Vec<_> = parent
+    .strip_prefix(root)
+    .unwrap_or(parent)
+    .iter()
+    .map(|p| p.to_string_lossy().into_owned())
+    .collect();
+  if !path.ends_with("mod.rs") {
+    segments.extend(path.file_stem().map(|s| s.to_string_lossy().into_owned()));
+  }
+  Some(Module {
+    root: Rc::from(root),
+    path: segments,
+  })
 }
 
 /// Rust searches a conventional `foo.rs`'s submodules under `foo/`, but
