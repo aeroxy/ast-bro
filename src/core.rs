@@ -440,6 +440,9 @@ pub struct ImportBinding {
   /// Module specifier as written: `crate::net::Bar`, `numpy.linalg`,
   /// `./helpers`, `com.foo.Bar`.
   pub module: String,
+  /// True for a JavaScript or TypeScript default import, including `{ default as Local }`.
+  #[serde(skip)]
+  pub is_default: bool,
   /// The name the module declares, when the binding is one of its
   /// declarations: `real` in `use a::real as alias`,
   /// `import { real as alias }` and `from a import real as alias`. `None`
@@ -489,6 +492,9 @@ pub struct ParseResult {
   /// Generic C# types by declaration start byte, with their number of type parameters.
   #[serde(skip)]
   pub type_parameter_counts: std::collections::HashMap<usize, usize>,
+  /// Local declaration exported as the JavaScript or TypeScript module's default.
+  #[serde(skip)]
+  pub default_export: Option<String>,
 }
 
 /// A property of a module-level `const` object literal whose value is a

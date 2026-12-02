@@ -598,7 +598,7 @@ enum Bind {
   Name(String),
   /// Imports a module without identifying which names it contributes.
   Module,
-  /// A local name for a module or its default export.
+  /// A namespace import binds a module for qualified references.
   ModuleName(String),
   /// A wildcard: `import a.b.*`, `from a.b import *`, `export * from …`.
   /// Ranks below the referring file's own package, in the resolver as in
@@ -635,15 +635,39 @@ struct FileImport {
 /// languages share their extractor with the dependency graph.
 struct ImportIndex<'a> {
   results: &'a [ParseResult],
+  ts_defaults: HashMap<PathBuf, Option<&'a str>>,
   cache: RefCell<HashMap<usize, std::rc::Rc<Vec<FileImport>>>>,
 }
 
 impl<'a> ImportIndex<'a> {
   fn new(results: &'a [ParseResult]) -> Self {
+    let mut ts_defaults = HashMap::new();
+    for file in results.iter().filter(|file| file.language == "typescript") {
+      let module = file.path.with_extension("");
+      let directory = (module.file_name().and_then(|n| n.to_str()) == Some("index"))
+        .then(|| module.parent())
+        .flatten();
+      for path in std::iter::once(module.as_path()).chain(directory) {
+        ts_defaults
+          .entry(path.to_owned())
+          .and_modify(|name| *name = None)
+          .or_insert(file.default_export.as_deref());
+      }
+    }
     Self {
       results,
+      ts_defaults,
       cache: RefCell::new(HashMap::new()),
     }
+  }
+
+  fn ts_default_name(&self, module: &Option<(PathBuf, usize)>) -> &str {
+    module
+      .as_ref()
+      .and_then(|(path, _)| self.ts_defaults.get(path))
+      .copied()
+      .flatten()
+      .unwrap_or("default")
   }
 
   /// Can an import written at `import_line` be seen from `decl_line`?
@@ -740,7 +764,11 @@ impl<'a> ImportIndex<'a> {
         .iter()
         .map(|binding| {
           let mut segments = _module_segments(&binding.module);
-          let binds = if let Some(item) = &binding.imported {
+          let resolved = _relative_module(&binding.module, path);
+          let binds = if binding.is_default {
+            segments.push(self.ts_default_name(&resolved).to_owned());
+            Bind::Name(binding.local.clone())
+          } else if let Some(item) = &binding.imported {
             segments.push(item.clone());
             Bind::Name(binding.local.clone())
           } else {
@@ -749,7 +777,7 @@ impl<'a> ImportIndex<'a> {
           FileImport {
             binds,
             segments,
-            resolved: _relative_module(&binding.module, path),
+            resolved,
             line: binding.line,
             scope_span: usize::MAX,
           }
@@ -769,6 +797,10 @@ impl<'a> ImportIndex<'a> {
 }
 
 impl FileImport {
+  fn imported_type(&self) -> Option<&[String]> {
+    matches!(&self.binds, Bind::Name(_)).then_some(self.segments.as_slice())
+  }
+
   fn from_raw(
     raw: &crate::deps::extract::RawImport,
     from: &Path,
@@ -1105,12 +1137,23 @@ fn _resolve_base_by_rules(
   base: &str,
 ) -> BaseRef {
   let base = imports.base_spelling(types[from].file, base);
-  let simple = _normalize_type_name(base);
   let lang = types[from].lang;
   let file = types[from].file;
   let mut segments = _type_ref_segments(base);
   let qualified = segments.len() > 1;
   let visible = imports.visible_from(file, types[from].decl.start_line);
+  if lang == "php" && segments.first().is_some_and(|s| s == "namespace") {
+    // PHP's `namespace\Root` means "Root in this file's namespace", the
+    // way `self::` does elsewhere. The keyword is reserved, so a leading
+    // segment spelling it is never a real qualifier.
+    segments.remove(0);
+  }
+  let expanded = if segments.len() > 1 {
+    _expand_alias_qualifier(imports, &visible, &mut segments)
+  } else {
+    None
+  };
+  let simple = segments.last().cloned().unwrap_or_default();
   let mut live = _candidates_for(types, index, from, &simple);
   if !qualified {
     if let Some(member) = _lexical_member(types, &live, from) {
@@ -1136,14 +1179,7 @@ fn _resolve_base_by_rules(
   //
   // A module qualifier is matched against the declaration's file after
   // expanding any import of its leading segment.
-  if lang == "php" && segments.first().is_some_and(|s| s == "namespace") {
-    // PHP's `namespace\Root` means "Root in this file's namespace", the
-    // way `self::` does elsewhere. The keyword is reserved, so a leading
-    // segment spelling it is never a real qualifier.
-    segments.remove(0);
-  }
   if segments.len() > 1 {
-    let expanded = _expand_alias_qualifier(&visible, &mut segments);
     if let Some(binding) = expanded {
       live.retain(|&c| _matches_import_path(&types[c], binding, &segments));
     } else {
@@ -1342,7 +1378,7 @@ fn _resolved(candidates: Vec<usize>) -> BaseRef {
 fn _bindings<'a>(visible: &'a [FileImport], name: &str) -> Vec<&'a FileImport> {
   let mut named = visible
     .iter()
-    .filter(|i| matches!(&i.binds, Bind::Name(n) if n == name))
+    .filter(|i| matches!(&i.binds, Bind::Name(n) | Bind::ModuleName(n) if n == name))
     .peekable();
   let Some(span) = named.peek().map(|i| i.scope_span) else {
     return Vec::new();
@@ -1369,10 +1405,10 @@ fn _resolve_binding(
   let mut considered = 0;
   let mut contributed = 0;
   for imp in at_scope {
-    let Some(real) = imp.segments.last() else {
+    considered += 1;
+    let Some(real) = imp.imported_type().and_then(|path| path.last()) else {
       continue;
     };
-    considered += 1;
     let before = live.len();
     for c in _candidates_for(types, index, from, real) {
       if _import_names(&types[c], imp, real) {
@@ -1412,6 +1448,7 @@ fn _resolve_binding(
 /// two such types in different packages were reported as ambiguous when
 /// the import had pinned one of them all along.
 fn _expand_alias_qualifier<'a>(
+  imports: &ImportIndex<'_>,
   visible: &'a [FileImport],
   segments: &mut Vec<String>,
 ) -> Option<&'a FileImport> {
@@ -1419,6 +1456,9 @@ fn _expand_alias_qualifier<'a>(
   let import = visible
     .iter()
     .find(|i| matches!(&i.binds, Bind::Name(name) | Bind::ModuleName(name) if name == head))?;
+  if matches!(import.binds, Bind::ModuleName(_)) && segments[1] == "default" {
+    segments[1] = imports.ts_default_name(&import.resolved).to_owned();
+  }
   segments.splice(..1, import.segments.clone());
   Some(import)
 }
@@ -1428,7 +1468,7 @@ fn _imported(t: &TypeEntry<'_>, imports: &[FileImport], simple: &str, on_demand:
     let applies = match &i.binds {
       Bind::OnDemand => on_demand,
       Bind::Module => !on_demand,
-      Bind::ModuleName(n) => !on_demand && n == simple,
+      Bind::ModuleName(_) => false,
       Bind::Name(_) => false,
     };
     applies && _import_names(t, i, simple)
@@ -1499,14 +1539,16 @@ fn _spelled_reference(
   let mut segments = _type_ref_segments(imports.base_spelling(types[from].file, base));
   let visible = imports.visible_from(types[from].file, types[from].decl.start_line);
   if segments.len() > 1 {
-    _expand_alias_qualifier(&visible, &mut segments);
+    _expand_alias_qualifier(imports, &visible, &mut segments);
   } else {
-    let bindings = _bindings(&visible, segments.first()?);
+    let name = segments.first()?;
+    let bindings = _bindings(&visible, name);
     if let Some(first) = bindings.first() {
-      if bindings.iter().any(|b| b.segments != first.segments) {
+      let path = first.imported_type()?;
+      if bindings.iter().any(|b| b.imported_type() != Some(path)) {
         return None;
       }
-      segments = first.segments.clone();
+      segments = path.to_vec();
     }
   }
   (segments.last()?.as_str() == simple).then_some(segments)

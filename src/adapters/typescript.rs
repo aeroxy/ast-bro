@@ -30,6 +30,7 @@ impl LanguageAdapter for TypeScriptAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties,
+      default_export: crate::surface::imports::ts_local_default(&root),
       type_parameter_counts: Default::default(),
     }
   }
@@ -962,6 +963,7 @@ fn _handle_import_stmt<'a, D: Doc>(
           "identifier" => {
             let local = String::from_utf8_lossy(&src[inner.range()]).to_string();
             out.push(ImportBinding {
+              is_default: true,
               local,
               module: source.clone(),
               imported: None,
@@ -974,6 +976,7 @@ fn _handle_import_stmt<'a, D: Doc>(
               if matches!(ns.kind().as_ref(), "identifier") {
                 let local = String::from_utf8_lossy(&src[ns.range()]).to_string();
                 out.push(ImportBinding {
+                  is_default: false,
                   local,
                   module: source.clone(),
                   imported: None,
@@ -997,21 +1000,19 @@ fn _handle_import_stmt<'a, D: Doc>(
                 // declared name to look up, as for `import x from`. A
                 // quoted name (`{ "real" as x }`, ES2022) is the name it
                 // quotes.
-                let imported = name
-                  .as_ref()
-                  .map(|n| {
-                    let text = String::from_utf8_lossy(&src[n.range()]).to_string();
-                    match text.get(1..text.len().saturating_sub(1)) {
-                      Some(inner) if n.kind().as_ref() as &str == "string" => inner.to_string(),
-                      _ => text,
-                    }
-                  })
-                  .filter(|n| n != "default");
+                let imported = name.as_ref().map(|n| {
+                  let text = String::from_utf8_lossy(&src[n.range()]).to_string();
+                  match text.get(1..text.len().saturating_sub(1)) {
+                    Some(inner) if n.kind().as_ref() as &str == "string" => inner.to_string(),
+                    _ => text,
+                  }
+                });
                 if let Some(local) = local {
                   out.push(ImportBinding {
+                    is_default: imported.as_deref() == Some("default"),
                     local,
                     module: source.clone(),
-                    imported,
+                    imported: imported.filter(|n| n != "default"),
                     line,
                   });
                 }

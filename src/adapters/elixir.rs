@@ -71,6 +71,7 @@ impl LanguageAdapter for ElixirAdapter {
       .directives
       .into_iter()
       .map(|d| ImportBinding {
+        is_default: false,
         local: d.local,
         module: d.module,
         imported: None,
@@ -86,6 +87,7 @@ impl LanguageAdapter for ElixirAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties: Vec::new(),
+      default_export: None,
       type_parameter_counts: Default::default(),
     }
   }

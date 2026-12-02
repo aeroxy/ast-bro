@@ -472,6 +472,36 @@ pub fn extract_ts_exports(src: &str, ts_kind: TsKind) -> TsExports {
   TsExports { items }
 }
 
+/// The local name supplied by a default export. Re-exports and expressions
+/// whose value has no local name cannot identify a declaration in this file.
+pub(crate) fn ts_local_default<'a, D: Doc>(root: &Node<'a, D>) -> Option<String> {
+  for node in root.children().filter(|n| n.kind() == "export_statement") {
+    if node.children().any(|c| c.kind() == "default") {
+      return _ts_default_name(&node);
+    }
+    if node.field("source").is_some() {
+      continue;
+    }
+    if let Some(clause) = node.children().find(|c| c.kind() == "export_clause") {
+      if let Some(binding) = _parse_export_clause(&clause)
+        .into_iter()
+        .find(|b| b.alias.as_deref() == Some("default"))
+      {
+        return Some(binding.name);
+      }
+    }
+  }
+  None
+}
+
+fn _ts_default_name<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
+  node
+    .field("declaration")
+    .and_then(|d| d.field("name"))
+    .or_else(|| node.field("value").filter(|v| v.kind() == "identifier"))
+    .map(|name| name.text().into_owned())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum TsKind {
   TypeScript,
@@ -573,26 +603,7 @@ fn _consume_export<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut Vec<TsEx
 
   if is_default {
     // `export default class Foo {}` — try to name it.
-    let name = node
-      .children()
-      .filter(|c| c.is_named())
-      .find_map(|c| {
-        let kind = c.kind();
-        if matches!(
-          kind.as_ref(),
-          "class_declaration"
-            | "function_declaration"
-            | "abstract_class_declaration"
-            | "identifier"
-        ) {
-          c.field("name")
-            .map(|f| f.text().into_owned())
-            .or_else(|| Some(c.text().into_owned()))
-        } else {
-          None
-        }
-      })
-      .unwrap_or_else(|| "default".to_string());
+    let name = _ts_default_name(node).unwrap_or_else(|| "default".to_string());
     out.push(TsExportItem::Default { name, line });
     return;
   }

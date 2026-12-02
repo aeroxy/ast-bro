@@ -228,3 +228,59 @@ fn a_base_clause_cannot_see_members_declared_in_its_own_type_body() {
   assert_children(dir.path(), "p.Base", &["Child"]);
   assert_children(dir.path(), "p.Child.Base", &[]);
 }
+
+#[test]
+fn typescript_external_default_import_claims_its_local_name() {
+  let dir = project(&[
+    ("b.ts", "export class Root {}"),
+    (
+      "direct.ts",
+      "import Root from 'external';\nclass Direct extends Root {}",
+    ),
+    (
+      "brace.ts",
+      "import {default as Root} from 'external';\nclass Brace extends Root {}",
+    ),
+  ]);
+  assert_children(dir.path(), "b.Root", &[]);
+  assert_children(dir.path(), "external.default", &["Brace", "Direct"]);
+}
+
+#[test]
+fn typescript_default_and_named_import_select_different_exports() {
+  for export in [
+    "export default class Actual {}",
+    "class Actual {}\nexport default Actual;",
+    "class Actual {}\nexport {Actual as default};",
+  ] {
+    let source = format!("export class Root {{}}\n{export}");
+    let dir = project(&[
+      ("api.ts", &source),
+      ("other.ts", "export class Root {}"),
+      ("app.ts", "import Root, {Root as Named} from './api';\nimport { default as Renamed } from './api';\nimport * as ns from './other';\nimport * as api from './api';\nclass NamespaceDefault extends api.default {}\nclass ByDefault extends Root {}\nclass ByBrace extends Renamed {}\nclass ByName extends Named {}\nclass ByNamespace extends ns.Root {}"),
+    ]);
+
+    assert_children(
+      dir.path(),
+      "api.Actual",
+      &["ByBrace", "ByDefault", "NamespaceDefault"],
+    );
+    assert_children(dir.path(), "api.Root", &["ByName"]);
+    assert_children(dir.path(), "other.Root", &["ByNamespace"]);
+  }
+}
+
+#[test]
+fn unresolved_default_export_does_not_adopt_a_named_export() {
+  let dir = project(&[
+    (
+      "api.ts",
+      "export class Root {}\nexport {Unknown as default} from 'external';",
+    ),
+    (
+      "app.ts",
+      "import Root from './api';\nclass Child extends Root {}",
+    ),
+  ]);
+  assert_children(dir.path(), "api.Root", &[]);
+}
