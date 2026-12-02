@@ -633,6 +633,35 @@ fn _call_site_from_object_creation<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
   })
 }
 
+/// The text of a receiver, with each `?.` link of a conditional access read as
+/// the `.` member access it guards: `a?.B` is `a.B`. Built from the tree, so a
+/// `?.` inside a string literal stays as written, and in a loop, so a long
+/// chain costs no stack.
+fn _member_chain<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
+  let mut members = Vec::new();
+  let mut current = node.clone();
+  while current.kind() == "conditional_access_expression" {
+    let Some(name) = current
+      .children()
+      .find(|c| c.kind() == "member_binding_expression")
+      .and_then(|b| b.field("name"))
+    else {
+      break;
+    };
+    let Some(condition) = current.field("condition") else {
+      break;
+    };
+    members.push(String::from_utf8_lossy(&src[name.range()]).to_string());
+    current = condition;
+  }
+  let mut out = collapse_ws(&String::from_utf8_lossy(&src[current.range()]));
+  for member in members.iter().rev() {
+    out.push('.');
+    out.push_str(member);
+  }
+  out
+}
+
 fn _split_callee<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<(String, Option<String>)> {
   let kind = node.kind();
   let kind: &str = kind.as_ref();
@@ -662,16 +691,19 @@ fn _split_callee<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<(String, 
     }
     // `s?.Compute()`: the name is the member bound after `?.`, the receiver
     // what comes before it, itself a conditional access in `a?.B?.C()`
-    // (#185). The receiver reads as the member chain it is, `a.B`.
-    "conditional_access_expression" => {
+    // (#185), read as the member chain it is, `a.B`. Any other binding
+    // (`actions?[0]()`) keeps its text, as before.
+    "conditional_access_expression"
+      if node
+        .children()
+        .any(|c| c.kind() == "member_binding_expression") =>
+    {
       let binding = node
         .children()
         .find(|c| c.kind() == "member_binding_expression")?;
       let name_node = binding.field("name")?;
       let raw = String::from_utf8_lossy(&src[name_node.range()]).to_string();
-      let recv = node
-        .field("condition")
-        .map(|c| collapse_ws(&String::from_utf8_lossy(&src[c.range()])).replace("?.", "."));
+      let recv = node.field("condition").map(|c| _member_chain(&c, src));
       Some((_strip_generics(&raw), recv))
     }
     _ => {
