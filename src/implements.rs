@@ -139,6 +139,11 @@ pub fn find_implementations(
   if absolute_target {
     roots.retain(|&c| types[c].lang == "php" && types[c].qname == target_segments.join("."));
   }
+  let csharp_global_target = _csharp_global(type_name).map(TypeReference::parse);
+  if let Some(target) = &csharp_global_target {
+    let qname = target.segments.join(".");
+    roots.retain(|&c| types[c].lang != "csharp" || types[c].qname == qname);
+  }
   roots.sort_unstable();
 
   // Resolve every supertype reference once, up front: which declaration it
@@ -190,8 +195,15 @@ pub fn find_implementations(
   // is what keeps `implements no.such.TextCodec` a rejection while
   // `implements java.lang.Runnable` still answers next to an unrelated
   // `mylib.Runnable`.
-  let applies =
-    |path: &Spelling| path.matches(&target_reference, absolute_target, declared.is_some());
+  let applies = |path: &Spelling| {
+    if path.lang == "csharp" {
+      if let Some(target) = &csharp_global_target {
+        return target.segments == path.reference.segments
+          && target.matches_spelling(&path.reference, path.lang);
+      }
+    }
+    path.matches(&target_reference, absolute_target, declared.is_some())
+  };
   let mut spellings = Vec::new();
   let direct: Vec<usize> = if roots.is_empty() {
     let mut found = Vec::new();
@@ -626,6 +638,7 @@ struct FileImport {
   /// "codec", "TextCodec"]`, or `["helpers"]` for `from './helpers'`.
   segments: Vec<String>,
   csharp_arities: Vec<usize>,
+  csharp_global: bool,
   /// 1-indexed line the import was written on, which is what places it
   /// inside or outside a namespace body.
   line: u32,
@@ -647,6 +660,7 @@ struct FileImport {
 /// languages share their extractor with the dependency graph.
 struct ImportIndex<'a> {
   results: &'a [ParseResult],
+  csharp_namespaces: HashSet<String>,
   ts_defaults: HashMap<PathBuf, Option<&'a str>>,
   cache: RefCell<HashMap<usize, std::rc::Rc<Vec<FileImport>>>>,
 }
@@ -666,8 +680,13 @@ impl<'a> ImportIndex<'a> {
           .or_insert(file.default_export.as_deref());
       }
     }
+    let mut csharp_namespaces = HashSet::new();
+    for file in results.iter().filter(|file| file.language == "csharp") {
+      _csharp_namespaces(&file.declarations, "", &mut csharp_namespaces);
+    }
     Self {
       results,
+      csharp_namespaces,
       ts_defaults,
       cache: RefCell::new(HashMap::new()),
     }
@@ -788,6 +807,7 @@ impl<'a> ImportIndex<'a> {
             binds,
             segments,
             csharp_arities: Vec::new(),
+            csharp_global: false,
             resolved,
             line: binding.line,
             scope_span: usize::MAX,
@@ -815,12 +835,13 @@ impl FileImport {
   ) -> Self {
     use crate::deps::graph::ImportKind::{Glob, StarFrom};
     let path = raw.raw_path.as_deref().unwrap_or(&raw.spec);
-    let (mut segments, csharp_arities) =
-      if matches!(lang, Some(crate::deps::resolver::build::Lang::CSharp)) {
-        let reference = TypeReference::parse(path);
-        (reference.segments, reference.arities)
+    let (mut segments, csharp_arities, csharp_global) =
+      if lang == Some(crate::deps::resolver::build::Lang::CSharp) {
+        let absolute = _csharp_global(path);
+        let reference = TypeReference::parse(absolute.unwrap_or(path));
+        (reference.segments, reference.arities, absolute.is_some())
       } else {
-        (_module_segments(path), Vec::new())
+        (_module_segments(path), Vec::new(), false)
       };
     let binds = if lang == Some(crate::deps::resolver::build::Lang::Python)
       && raw.kind == crate::deps::graph::ImportKind::Bare
@@ -863,6 +884,7 @@ impl FileImport {
     };
     Self {
       csharp_arities,
+      csharp_global,
       binds,
       line: raw.line,
       resolved: _relative_module(module_spec, from),
@@ -988,6 +1010,28 @@ fn _innermost_namespace(decls: &[Declaration], line: usize) -> Option<(usize, us
     return _innermost_namespace(&d.children, line).or(Some((d.start_line, d.end_line)));
   }
   None
+}
+
+fn _csharp_global(name: &str) -> Option<&str> {
+  name
+    .trim_start()
+    .strip_prefix("global")?
+    .trim_start()
+    .strip_prefix("::")
+}
+
+fn _csharp_namespaces(declarations: &[Declaration], parent: &str, names: &mut HashSet<String>) {
+  for d in declarations
+    .iter()
+    .filter(|d| d.kind == DeclarationKind::Namespace)
+  {
+    let mut path = parent.to_owned();
+    for name in crate::core::qualified_segments(&d.name) {
+      path = _join_dot(&path, name);
+      names.insert(path.clone());
+    }
+    _csharp_namespaces(&d.children, &path, names);
+  }
 }
 
 /// The declarations a reference written on `from` may even consider.
@@ -1219,14 +1263,17 @@ impl Lookup<'_, '_> {
       lang,
       module: None,
     };
+    if lang == "csharp" {
+      if let Some(path) = _csharp_global(base) {
+        return self.csharp_absolute(TypeReference::parse(path), spelling);
+      }
+      return self.resolve_csharp(&visible, spelling);
+    }
     let mut live = self.candidates(&reference);
     if !php_global && !php_relative {
       if !qualified {
         if let Some(members) = _lexical_member(types, &live, from) {
           return self.finish(members, spelling);
-        }
-        if lang == "csharp" {
-          return self.resolve_csharp(&visible, live, spelling);
         }
       }
       if let Some(bound) = self.bound(visible.iter(), &reference) {
@@ -1324,7 +1371,7 @@ impl Lookup<'_, '_> {
     self.finish(live, spelling)
   }
 
-  /// Resolve an unqualified C# type name the way the compiler does.
+  /// Resolve the first name of a C# base reference in its enclosing type and namespaces.
   ///
   /// C# walks outward one namespace at a time, starting at the namespace that
   /// holds the reference. At each level it looks first at the types that
@@ -1340,15 +1387,19 @@ impl Lookup<'_, '_> {
   /// A reference that no level names falls back to whatever the walk
   /// declares under the name, which covers a type made visible by something
   /// the walk cannot see, such as a `global using` in another file.
-  fn resolve_csharp(
-    &self,
-    visible: &[FileImport],
-    candidates: Vec<usize>,
-    spelling: Spelling,
-  ) -> BaseRef {
+  fn resolve_csharp(&self, visible: &[FileImport], spelling: Spelling) -> BaseRef {
     let types = self.types;
     let from = self.from;
-    let simple = &spelling.reference.segments[0];
+    let reference = &spelling.reference;
+    let simple = &reference.segments[0];
+    let head = TypeReference {
+      segments: vec![simple.clone()],
+      arities: vec![reference.arities[0]],
+    };
+    let candidates = self.candidates(&head);
+    if let Some(members) = _lexical_member(types, &candidates, from) {
+      return self.csharp_nested(members, spelling);
+    }
     let file = types[from].file;
     let mut level = Some(types[from].package.clone());
     while let Some(namespace) = level {
@@ -1358,14 +1409,30 @@ impl Lookup<'_, '_> {
         .filter(|&c| types[c].owner.is_none() && types[c].package == namespace)
         .collect();
       if !members.is_empty() {
-        return self.finish(members, spelling);
+        return self.csharp_nested(members, spelling);
+      }
+      if head.arities[0] == 0
+        && self
+          .imports
+          .csharp_namespaces
+          .contains(&_join_dot(&namespace, simple))
+      {
+        if reference.segments.len() == 1 {
+          return BaseRef::None;
+        }
+        let mut path = TypeReference::parse(&namespace);
+        path.segments.extend_from_slice(&reference.segments);
+        path.arities.extend_from_slice(&reference.arities);
+        return self.csharp_absolute(path, spelling);
       }
       let directives: Vec<&FileImport> = visible
         .iter()
         .filter(|i| self.imports.namespace_at(file, i.line as usize) == namespace)
         .collect();
-      if let Some(bound) = self.bound(directives.iter().copied(), &spelling.reference) {
-        return bound;
+      if head.arities[0] == 0 {
+        if let Some(bound) = self.bound(directives.iter().copied(), reference) {
+          return bound;
+        }
       }
       let imported: Vec<usize> = candidates
         .iter()
@@ -1377,7 +1444,7 @@ impl Lookup<'_, '_> {
         })
         .collect();
       if !imported.is_empty() {
-        return self.finish(imported, spelling);
+        return self.csharp_nested(imported, spelling);
       }
       level = (!namespace.is_empty()).then(|| {
         namespace
@@ -1385,13 +1452,81 @@ impl Lookup<'_, '_> {
           .map_or(String::new(), |(outer, _)| outer.to_string())
       });
     }
-    self.finish(
+    self.csharp_nested(
       candidates
         .into_iter()
         .filter(|&c| types[c].owner.is_none())
         .collect(),
       spelling,
     )
+  }
+
+  fn csharp_absolute(&self, path: TypeReference, mut spelling: Spelling) -> BaseRef {
+    let qname = path.segments.join(".");
+    let mut live = self.candidates(&path);
+    live.retain(|&i| self.types[i].qname == qname);
+    spelling.reference = path;
+    self.finish(live, spelling)
+  }
+
+  /// Follow the remaining names as members of the type selected for the head.
+  fn csharp_nested(&self, mut heads: Vec<usize>, spelling: Spelling) -> BaseRef {
+    let reference = &spelling.reference;
+    if heads.is_empty() || reference.segments.len() == 1 {
+      return self.finish(heads, spelling);
+    }
+    _nearest_source_root(self.types, self.from, &reference.segments[..1], &mut heads);
+    for h in &mut heads {
+      *h = self.types[*h].identity;
+    }
+    heads.sort_unstable();
+    heads.dedup();
+    let tied = heads.len() > 1;
+    let mut candidates = Vec::new();
+    let mut outside = Vec::new();
+    for head in heads {
+      let mut parents = HashSet::from([head]);
+      for (name, arity) in reference.segments.iter().zip(&reference.arities).skip(1) {
+        parents = self
+          .index
+          .get(name)
+          .into_iter()
+          .flatten()
+          .filter_map(|&i| {
+            let t = &self.types[i];
+            (t.type_parameter_count == *arity && t.owner.is_some_and(|o| parents.contains(&o)))
+              .then_some(t.identity)
+          })
+          .collect();
+      }
+      if parents.is_empty() {
+        let mut path = TypeReference::parse(&self.types[head].qname);
+        for (arity, i) in path
+          .arities
+          .iter_mut()
+          .rev()
+          .zip(std::iter::successors(Some(head), |&i| self.types[i].owner))
+        {
+          *arity = self.types[i].type_parameter_count;
+        }
+        path.segments.extend_from_slice(&reference.segments[1..]);
+        path.arities.extend_from_slice(&reference.arities[1..]);
+        outside.push(Spelling {
+          reference: path,
+          ..spelling.clone()
+        });
+      } else {
+        candidates.extend(parents.into_iter().filter(|&i| i != self.from));
+      }
+    }
+    if tied {
+      BaseRef::Several {
+        candidates,
+        outside,
+      }
+    } else {
+      self.finish(candidates, outside.pop().unwrap_or(spelling))
+    }
   }
 
   /// Expand the innermost bindings of the head, keeping every meaning at that scope.
@@ -1665,6 +1800,9 @@ fn _import_names(t: &TypeEntry<'_>, imp: &FileImport, simple: &str) -> bool {
 }
 
 fn _matches_import_path(t: &TypeEntry<'_>, imp: &FileImport, full: &[String]) -> bool {
+  if imp.csharp_global {
+    return t.qname == full.join(".");
+  }
   if let Some((dir, prefix_len)) = &imp.resolved {
     // The relative module pins a file. The rest names the exported type
     // or, for Python's `from . import submodule`, the submodule and type.
