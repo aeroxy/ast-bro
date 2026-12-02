@@ -328,7 +328,9 @@ fn _receiver_scope_is_default(s: &ReceiverScope) -> bool {
   matches!(s, ReceiverScope::None)
 }
 
-/// The most receiver text a call site keeps. Every call in a chain
+/// The longest receiver a call site keeps whole; a longer one is cut to
+/// about this, under 300 bytes, since each cut moves out to the edge of
+/// the name it falls in while that stays near the cap. Every call in a chain
 /// `b.step().step()…` has the whole chain before it as its receiver, so a
 /// chain of D links held about D²/2 links of text in the parse, the call
 /// graph and `graph.bin`: 168 MB for a 35 KB Java file (#165).
