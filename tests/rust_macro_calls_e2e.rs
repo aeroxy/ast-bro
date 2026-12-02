@@ -102,12 +102,23 @@ fn matches_reads_its_scrutinee_alone() {
      pub fn current() -> Option<Shape> { None }\n\
      pub fn is_shape() -> bool { matches!(current(), Some(Shape { .. })) }\n\
      pub fn pick<A, B>(s: Option<Shape>) -> Option<Shape> { s }\n\
-     pub fn picked() -> bool { matches!(pick::<u8, u16>(current()), Some(s) if s.sides > 2) }\n",
+     pub fn picked() -> bool { matches!(pick::<u8, u16>(current()), Some(s) if s.sides > 2) }\n\
+     pub fn bracketed() -> bool { matches![current(), Some(Shape { sides: 3 })] }\n\
+     pub fn commented() -> bool { matches!(/* why */ current(), Some(_)) }\n",
   );
   let current = ok(r.run(&["callers", "current", "."]));
   assert!(current.contains("src/lib.rs::is_shape"), "{current}");
-  // A turbofish's comma does not end the scrutinee, nor does a guard.
-  assert!(current.contains("src/lib.rs::picked"), "{current}");
+  // A turbofish's comma does not end the scrutinee, nor does a guard, and
+  // brackets or a comment before it change nothing.
+  for caller in ["picked", "bracketed", "commented"] {
+    assert!(
+      current.contains(&format!("src/lib.rs::{caller}")),
+      "{caller}: {current}"
+    );
+  }
   let shape = ok(r.run(&["callers", "Shape", "."]));
-  assert!(!shape.contains("is_shape"), "{shape}");
+  assert!(
+    !shape.contains("is_shape") && !shape.contains("bracketed"),
+    "{shape}"
+  );
 }
