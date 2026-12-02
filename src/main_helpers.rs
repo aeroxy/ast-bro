@@ -83,8 +83,7 @@ fn is_supported_adapter(lang: SupportLang) -> bool {
 }
 
 pub fn parse_file_for_hook(path: &Path) -> Option<ParseResult> {
-  let source = crate::file_filter::read_source(path).ok()?;
-  parse_source(path, source)
+  parse_file_with_php(path, PhpAdapter::Scoped)
 }
 
 /// Parse `source` the way the file at `path` would be parsed: `path` picks
@@ -96,8 +95,12 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
 }
 
 pub(crate) fn parse_map_file(path: &Path) -> Option<ParseResult> {
-  let source = crate::file_filter::read_regular_to_string(path).ok()?;
-  parse_source_with_php(path, source, PhpAdapter::MapV1)
+  parse_file_with_php(path, PhpAdapter::MapV1)
+}
+
+fn parse_file_with_php(path: &Path, php: PhpAdapter) -> Option<ParseResult> {
+  let source = crate::file_filter::read_source(path).ok()?;
+  parse_source_with_php(path, source, php)
 }
 
 fn parse_source_with_php(path: &Path, source: String, php: PhpAdapter) -> Option<ParseResult> {
