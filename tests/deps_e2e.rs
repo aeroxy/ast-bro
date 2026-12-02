@@ -1824,3 +1824,63 @@ fn a_paths_import_finds_each_file_form_the_probe_tries() {
     assert!(has_edge(&edges, "app/main.ts", target), "{target}: {edges}");
   }
 }
+
+#[test]
+fn paths_keys_match_as_tsc_matches_them() {
+  // #141, checked against `tsc --traceResolution`: every target is tried in
+  // order, a `*` may stand anywhere in the key, a key without one takes
+  // only the specifier equal to it, and of two keys that take a specifier
+  // the one with the longer prefix wins.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "gen/x.ts", "export const x = 1;\n");
+  write_in(root, "src/util2.ts", "export const u = 2;\n");
+  write_in(root, "src/config.ts", "export const c = 3;\n");
+  write_in(root, "src/config-dev.ts", "export const d = 4;\n");
+  write_in(root, "src/foo/lib.ts", "export const l = 5;\n");
+  write_in(root, "src/app/shared/x.ts", "export const y = 1;\n");
+  write_in(root, "libs/shared/x.ts", "export const y = 2;\n");
+  write_in(
+    root,
+    "main.ts",
+    "import { x } from '@app/x';\nimport { u } from 'util2';\nimport { c } from '@cfg';\n\
+     import { l } from '@lib/foo/lib';\nimport { y } from '@sh/shared/x';\n",
+  );
+  write_in(root, "dev.ts", "import { d } from '@cfg-dev';\n");
+  write_in(
+    root,
+    "tsconfig.json",
+    r#"{ "compilerOptions": { "baseUrl": ".", "paths": {
+      "@app/*": ["src/*", "gen/*"],
+      "*": ["src/*"],
+      "@cfg": ["src/config"],
+      "@lib/*/lib": ["src/*/lib"],
+      "@sh/*": ["src/app/*"],
+      "@sh/shared/*": ["libs/shared/*"] } } }"#,
+  );
+  let edges = incremental_matches_cold(root, |root| write_in(root, "src/d.ts", "\n"));
+  // The second target, a key that is all `*`, an exact key, a `*` inside
+  // the key, and the longer of two prefixes.
+  for target in [
+    "gen/x.ts",
+    "src/util2.ts",
+    "src/config.ts",
+    "src/foo/lib.ts",
+    "libs/shared/x.ts",
+  ] {
+    assert!(has_edge(&edges, "main.ts", target), "{target}: {edges}");
+  }
+  // The shorter of two prefixes loses.
+  assert!(
+    !has_edge(&edges, "main.ts", "src/app/shared/x.ts"),
+    "{edges}"
+  );
+  // `@cfg` is no prefix of `@cfg-dev`, which names no file at all.
+  let from_dev = edges
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter(|e| e["from"] == "dev.ts")
+    .count();
+  assert_eq!(from_dev, 0, "{edges}");
+}
