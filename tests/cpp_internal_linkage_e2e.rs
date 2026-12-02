@@ -105,10 +105,13 @@ fn a_static_prototype_reaches_a_definition_that_respells_its_types() {
     "static int cst(int);\nint cst(const int x) { return x; }\n\
      static int arr(int[]);\nint arr(int* a) { return *a; }\n\
      static int (par)(int);\nint par(int x) { return x; }\n\
-     static int pc(const char*);\nint pc(char* s) { return 0; }\n",
+     static int pc(const char*);\nint pc(char* s) { return 0; }\n\
+     static int nil(void);\nint nil() { return 0; }\n\
+     static int ccst(const int);\nint ccst(int x) { return x; }\n\
+     static int one(int), two(int);\nint two(int x) { return x; }\n",
   );
   let public = ok(&r, &["map", "w.cpp", "--no-private"]);
-  for name in ["cst", "arr", "par"] {
+  for name in ["cst", "arr", "par", "nil", "ccst", "two"] {
     assert!(!public.contains(name), "{name}: {public}");
   }
   assert!(public.contains("int pc(char* s)"), "{public}");
