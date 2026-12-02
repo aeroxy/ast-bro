@@ -2326,10 +2326,17 @@ pub fn run() {
           crate::core::render_json_implements(target, &matches, transitive, !(*compact),)
         );
       } else {
+        // Same header as the MCP tool: "(incl. transitive)" only when the
+        // walk was transitive, which `--direct` turns off (#80).
         println!(
-          "# {} match(es) for '{}' (incl. transitive):",
+          "# {} match(es) for '{}'{}:",
           matches.len(),
-          target
+          target,
+          if transitive {
+            " (incl. transitive)"
+          } else {
+            ""
+          }
         );
         for m in matches {
           let via = if m.via.is_empty() {

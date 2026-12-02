@@ -201,3 +201,28 @@ fn a_comment_inside_a_python_base_list_is_no_base() {
   assert!(map.contains("class A(Base, Other)"), "{map}");
   assert!(!map.contains("Inspectable"), "{map}");
 }
+
+#[test]
+fn direct_implements_does_not_claim_transitive_matches() {
+  // The CLI header said "(incl. transitive)" under --direct too (#80); MCP
+  // already said it only for a transitive walk.
+  let r = Repo::new();
+  r.write(
+    "A.java",
+    "interface Base {}\nclass Mid implements Base {}\nclass Leaf extends Mid {}\n",
+  );
+  let direct = ok(r.run(&["implements", "Base", ".", "--direct"]));
+  assert!(
+    direct.starts_with("# 1 match(es) for 'Base':\n"),
+    "{direct}"
+  );
+  assert!(
+    direct.contains("class Mid") && !direct.contains("Leaf"),
+    "{direct}"
+  );
+  let all = ok(r.run(&["implements", "Base", "."]));
+  assert!(
+    all.starts_with("# 2 match(es) for 'Base' (incl. transitive):\n"),
+    "{all}"
+  );
+}
