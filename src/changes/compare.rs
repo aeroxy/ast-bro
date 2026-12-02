@@ -529,7 +529,10 @@ pub fn compare(bv: &Version, b: &Declaration, hv: &Version, h: &Declaration) -> 
 
   let b_own = own_ranges(bv, b);
   let h_own = own_ranges(hv, h);
-  let raw_same = own_text(bv, &b_own) == own_text(hv, &h_own);
+  // A line ending is no change either, for a file with no syntax tree to
+  // compare tokens on (SQL, Markdown) as for one with (#189).
+  let raw_same =
+    own_text(bv, &b_own).replace("\r\n", "\n") == own_text(hv, &h_own).replace("\r\n", "\n");
   if raw_same {
     return parts;
   }
@@ -1023,10 +1026,11 @@ fn tokens_blanking<D: Doc>(
           blanked = true;
           toks.push(Tok::Leaf(String::new()));
         } else {
-          // Without carriage returns, so a token holding a line end (a
+          // With `\r\n` read as `\n`, so a token holding a line end (a
           // docstring, a multi-line string) reads the same in a CRLF file,
-          // as `git diff --ignore-cr-at-eol` reads it (#189).
-          toks.push(Tok::Leaf(n.text().replace('\r', "")));
+          // as `git diff --ignore-cr-at-eol` reads it (#189). A lone `\r` is
+          // part of the value and stays: adding one to a string is an edit.
+          toks.push(Tok::Leaf(n.text().replace("\r\n", "\n")));
         }
       }
       continue;

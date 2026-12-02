@@ -34,6 +34,11 @@ const FILES: &[(&str, &str)] = &[
     "a.py",
     "def a():\n    \"\"\"Adds.\n\n    Twice.\n    \"\"\"\n    return 1\n",
   ),
+  // No syntax tree to compare tokens on: its own text is compared.
+  (
+    "q.sql",
+    "CREATE TABLE users (\n  id INT,\n  name TEXT\n);\n",
+  ),
 ];
 
 #[test]
@@ -47,10 +52,28 @@ fn a_line_ending_conversion_changes_no_declaration() {
     r.write(path, &text.replace('\n', "\r\n"));
   }
   let diff = ok(r.run(&["diff"]));
+  // The diff saw every file change, and found no declaration changed.
+  assert!(
+    diff.contains("6 file(s), 0 declaration(s) changed"),
+    "{diff}"
+  );
   for part in ["  docs", "  body", "  sig"] {
     assert!(!diff.contains(part), "{part}: {diff}");
   }
   let json = ok(r.run(&["map", "a.go", "--json"]));
   assert!(json.contains("\"// A does a\""), "{json}");
   assert!(!json.contains("\\r"), "{json}");
+}
+
+/// A carriage return that is not a line ending is part of a string's value,
+/// so adding one to a literal is an edit, not formatting.
+#[test]
+fn a_lone_carriage_return_in_a_string_is_an_edit() {
+  let r = Repo::new();
+  r.write("s.py", "def a():\n    return \"ab\"\n");
+  r.commit("plain");
+  std::fs::write(r.path().join("s.py"), b"def a():\n    return \"a\rb\"\n").unwrap();
+  let diff = ok(r.run(&["diff"]));
+  assert!(diff.contains("function a"), "{diff}");
+  assert!(diff.contains("body"), "{diff}");
 }
