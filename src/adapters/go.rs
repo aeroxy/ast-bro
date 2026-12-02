@@ -999,7 +999,7 @@ fn _named_type_go<'a, D: Doc>(ty: &Node<'a, D>, src: &[u8]) -> Option<(String, O
 fn _construct_go<'a, D: Doc>(name: String, receiver: Option<String>, at: &Node<'a, D>) -> CallSite {
   CallSite {
     name,
-    receiver,
+    receiver: crate::core::bounded_receiver(receiver),
     line: at.start_pos().line() as u32 + 1,
     kind: CallKind::Construct,
     receiver_scope: ReceiverScope::None,
