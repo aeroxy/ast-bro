@@ -272,7 +272,13 @@ fn _function_key<'a, D: Doc>(
   path: &[String],
 ) -> Option<(Vec<String>, Vec<String>)> {
   let (func, _) = _function_declarator(&item.field("declarator")?)?;
-  let name = func.field("declarator")?.text().to_string();
+  // `int (f)(int)` keeps a macro `f` from expanding and names `f`.
+  let name: String = func
+    .field("declarator")?
+    .text()
+    .chars()
+    .filter(|c| !c.is_whitespace() && *c != '(' && *c != ')')
+    .collect();
   let mut segments = path.to_vec();
   segments.extend(name.split("::").filter(|s| !s.is_empty()).map(String::from));
   let types = func
@@ -291,26 +297,57 @@ fn _function_key<'a, D: Doc>(
 
 /// A parameter's type as written, without its name, its default value or
 /// whitespace (`const char *s = nullptr` is `constchar*`): a prototype and
-/// a definition of one function seldom name a parameter alike.
+/// a definition of one function seldom name a parameter alike. A `const`
+/// or `volatile` on the parameter itself is left out too, since it does
+/// not change the function's type (`int` and `const int x` are one
+/// function, `const char*` and `char*` are not), and an array parameter
+/// is the pointer it decays to (`int a[]` is `int*`). Two spellings of one
+/// type through a typedef stay apart: telling them apart needs the types.
 fn _param_type<'a, D: Doc>(param: &Node<'a, D>) -> String {
   let start = param.range().start;
   let end = param
     .children()
     .find(|c| c.kind() == "=")
     .map_or(param.range().end, |eq| eq.range().start);
+  let top = param.field("declarator");
+  let mut left_out: Vec<std::ops::Range<usize>> = Vec::new();
+  let mut suffix = "";
+  let qualifiers = |n: &Node<'a, D>| {
+    n.children()
+      .filter(|c| c.kind() == "type_qualifier")
+      .map(|c| c.range())
+      .collect::<Vec<_>>()
+  };
+  match top.as_ref() {
+    None => left_out.extend(qualifiers(param)),
+    Some(t) => match t.kind().as_ref() {
+      "identifier" => left_out.extend(qualifiers(param)),
+      "pointer_declarator" | "abstract_pointer_declarator" => left_out.extend(qualifiers(t)),
+      "array_declarator" | "abstract_array_declarator" => {
+        let brackets = t
+          .field("declarator")
+          .map_or(t.range().start, |d| d.range().end);
+        left_out.push(brackets..t.range().end);
+        suffix = "*";
+      }
+      _ => {}
+    },
+  }
   // The identifier a declarator ends at, past `*`, `&` and `[]`.
-  let mut name = param.field("declarator");
+  let mut name = top;
   while let Some(d) = name.clone().filter(|d| d.kind() != "identifier") {
     name = d
       .field("declarator")
       .or_else(|| d.children().find(|c| c.is_named()));
   }
-  let name = name.map(|n| n.range());
-  param.text()[..end - start]
+  left_out.extend(name.map(|n| n.range()));
+  let mut ty: String = param.text()[..end - start]
     .char_indices()
-    .filter(|(i, c)| !c.is_whitespace() && name.as_ref().is_none_or(|n| !n.contains(&(start + i))))
+    .filter(|(i, c)| !c.is_whitespace() && !left_out.iter().any(|r| r.contains(&(start + i))))
     .map(|(_, c)| c)
-    .collect()
+    .collect();
+  ty.push_str(suffix);
+  ty
 }
 
 /// The declarations one item of a translation unit or a namespace body makes.

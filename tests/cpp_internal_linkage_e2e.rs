@@ -96,6 +96,25 @@ fn a_static_prototype_reaches_a_reopened_namespace_a_qualified_definition_and_a_
 }
 
 #[test]
+fn a_static_prototype_reaches_a_definition_that_respells_its_types() {
+  // A `const` on the parameter itself, an array for a pointer, and
+  // parentheses around the name change nothing; a `const` pointee does.
+  let r = repo();
+  r.write(
+    "w.cpp",
+    "static int cst(int);\nint cst(const int x) { return x; }\n\
+     static int arr(int[]);\nint arr(int* a) { return *a; }\n\
+     static int (par)(int);\nint par(int x) { return x; }\n\
+     static int pc(const char*);\nint pc(char* s) { return 0; }\n",
+  );
+  let public = ok(&r, &["map", "w.cpp", "--no-private"]);
+  for name in ["cst", "arr", "par"] {
+    assert!(!public.contains(name), "{name}: {public}");
+  }
+  assert!(public.contains("int pc(char* s)"), "{public}");
+}
+
+#[test]
 fn a_static_prototype_leaves_other_overloads_external() {
   let r = repo();
   r.write(
