@@ -112,7 +112,7 @@ pub fn callees_info(
   max_depth: usize,
   include_external: bool,
 ) -> TraversalInfo {
-  let edges_at = |qn: &Qn| graph.forward.get(qn).cloned().unwrap_or_default();
+  let edges_at = |qn: &Qn| out_edges(graph, qn);
   bfs(
     start,
     max_depth,
@@ -452,7 +452,18 @@ fn ambiguity_breadth(graph: &CallGraph, e: &CallEdge) -> usize {
 /// the `callees` text renderer where we want to surface unresolved targets
 /// even when traversal can't recurse into them.
 pub fn callees_one_hop(graph: &CallGraph, start: &Qn) -> Vec<CallEdge> {
-  graph.forward.get(start).cloned().unwrap_or_default()
+  out_edges(graph, start)
+}
+
+/// A function's calls in source order. The graph stores them in resolution
+/// order: a cold build writes a call that needed pass C after the others,
+/// and an incremental update re-resolves it in place, so stored order put
+/// `callees` rows out of line order and let the two builds disagree (#90).
+/// The sort is stable, so calls on one line keep their stored order.
+fn out_edges(graph: &CallGraph, qn: &Qn) -> Vec<CallEdge> {
+  let mut edges = graph.forward.get(qn).cloned().unwrap_or_default();
+  edges.sort_by_key(|e| e.line);
+  edges
 }
 
 fn bfs<F, P>(start: &Qn, max_depth: usize, limit: usize, edges_at: F, predicate: P) -> TraversalInfo
