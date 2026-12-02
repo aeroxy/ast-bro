@@ -95,3 +95,19 @@ fn rust_tests_are_judged_by_their_marks() {
   let run = ok(r.run(&["callees", "run", "."]));
   assert!(run.contains("[unresolved] shared"), "{run}");
 }
+
+/// A module that turns test-only through an edit to its parent alone loses
+/// its production callers on the incremental update, as on a cold build.
+#[test]
+fn a_module_turned_test_only_loses_its_production_callers_on_update() {
+  let r = Repo::new();
+  r.write("src/lib.rs", "pub mod app;\nmod support;\n");
+  r.write("src/support.rs", "pub fn shared() -> i32 { 1 }\n");
+  r.write("src/app.rs", "pub fn run() -> i32 { shared() }\n");
+  let before = ok(r.run(&["callees", "run", "."]));
+  assert!(before.contains("src/support.rs::shared"), "{before}");
+
+  r.write("src/lib.rs", "pub mod app;\n#[cfg(test)]\nmod support;\n");
+  let after = ok(r.run(&["callees", "run", "."]));
+  assert!(after.contains("[unresolved] shared"), "{after}");
+}
