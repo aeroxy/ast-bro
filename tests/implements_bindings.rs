@@ -110,3 +110,14 @@ fn rust_crate_path_ignores_the_bare_import() {
   assert_children(dir.path(), "a.Base", &["Plain"]);
   assert_children(dir.path(), "b.Base", &["Qualified"]);
 }
+
+#[test]
+fn javascript_object_member_resolves_the_name_stored_in_the_property() {
+  let dir = project(&[
+    ("a.js", "export class Base {}"),
+    ("b.js", "export class Base {}"),
+    ("app.js", "import {Base} from './a.js';\nimport {Base as Other} from './b.js';\nconst ns = {Base: Other};\nclass ThroughObject extends ns.Base {}\nclass Plain extends Base {}"),
+  ]);
+  assert_children(dir.path(), "a.Base", &["Plain"]);
+  assert_children(dir.path(), "b.Base", &["ThroughObject"]);
+}

@@ -608,6 +608,17 @@ impl<'a> ImportIndex<'a> {
     _namespace_at(&self.results[file].declarations, line, "")
   }
 
+  fn base_spelling<'b>(&'b self, file: usize, base: &'b str) -> &'b str {
+    if let Some((object, property)) = base.split_once('.') {
+      for binding in &self.results[file].object_properties {
+        if binding.object == object && binding.property == property {
+          return &binding.value;
+        }
+      }
+    }
+    base
+  }
+
   /// The imports of `file` that a declaration at `line` can see, innermost
   /// scope first.
   ///
@@ -1002,6 +1013,7 @@ fn _resolve_base_by_rules(
   from: usize,
   base: &str,
 ) -> BaseRef {
+  let base = imports.base_spelling(types[from].file, base);
   let simple = _normalize_type_name(base);
   let lang = types[from].lang;
   let file = types[from].file;
@@ -1411,7 +1423,7 @@ fn _spelled_reference(
   base: &str,
   simple: &str,
 ) -> Option<Vec<String>> {
-  let mut segments = _type_ref_segments(base);
+  let mut segments = _type_ref_segments(imports.base_spelling(types[from].file, base));
   let visible = imports.visible_from(types[from].file, types[from].decl.start_line);
   if segments.len() > 1 {
     _expand_alias_qualifier(&visible, &mut segments);
