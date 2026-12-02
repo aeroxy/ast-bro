@@ -397,10 +397,13 @@ impl Index {
           );
           if !compact && !delta.requires_rebuild() {
             eprintln!("ast-bro: loaded the index another process just built");
-            drop(lock_file);
+            // Refreshed under the lock this already holds: released first,
+            // a search for another directory could widen the index in
+            // between, and the refresh would write this narrower one over it.
             if !delta.mtime_only.is_empty() {
-              built.apply_delta(&delta)?;
+              built.apply_delta_holding_lock(&delta)?;
             }
+            drop(lock_file);
             return Ok(built);
           }
         } else {
@@ -544,6 +547,12 @@ impl Index {
   /// partially updated; the caller (Index::open) treats this as a hard
   /// failure and falls back to a full rebuild.
   fn apply_delta(&mut self, delta: &crate::search::cache::Delta) -> io::Result<()> {
+    let _lock = acquire_lock(&self.paths)?;
+    self.apply_delta_holding_lock(delta)
+  }
+
+  /// [`Index::apply_delta`] for a caller that already holds the index lock.
+  fn apply_delta_holding_lock(&mut self, delta: &crate::search::cache::Delta) -> io::Result<()> {
     use std::collections::HashSet;
 
     let started = std::time::Instant::now();
@@ -675,7 +684,6 @@ impl Index {
     //         next open will see either the old or new consistent state
     //         once we add directory-rename atomicity). ---
     ensure_gitignore(&self.paths)?;
-    let _lock = acquire_lock(&self.paths)?;
     write_bincode(&self.paths.chunks_bin, &self.chunks)?;
     write_bincode(&self.paths.files_bin, &self.files)?;
     write_bincode(&self.paths.bm25_bin, &self.bm25)?;
