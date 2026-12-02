@@ -337,13 +337,14 @@ impl Index {
           if let Ok(old) = read_meta(&paths.meta_json) {
             let requested = relative_posix(path_arg, &home).unwrap_or_default();
             let corpus = rebuild_corpus(&old.indexed_corpus, &requested);
-            return Self::build_with_corpus(path_arg, cwd, &corpus);
+            return Self::build_unless_built(path_arg, cwd, &corpus);
           }
         }
       }
     }
 
-    Self::build(path_arg, cwd)
+    let corpus = relative_posix(path_arg, &home).unwrap_or_default();
+    Self::build_unless_built(path_arg, cwd, &corpus)
   }
 
   /// Force a full rebuild from scratch. Corpus = `path_arg` relative to
@@ -358,6 +359,19 @@ impl Index {
   /// reconciliation logic in `run_index` and by `Index::open` when
   /// rebuilding a stale index (preserves the recorded corpus).
   pub fn build_with_corpus(path_arg: &Path, cwd: &Path, corpus: &str) -> io::Result<Self> {
+    Self::build_locked(path_arg, cwd, corpus, false)
+  }
+
+  /// The build `open` falls back to when it finds no index it can use. It
+  /// decided to build before it held the lock, so once it holds it, an index
+  /// another process finished in the meantime is loaded instead of built
+  /// again: several first searches started together built the index once
+  /// each, in turn (#200).
+  fn build_unless_built(path_arg: &Path, cwd: &Path, corpus: &str) -> io::Result<Self> {
+    Self::build_locked(path_arg, cwd, corpus, true)
+  }
+
+  fn build_locked(path_arg: &Path, cwd: &Path, corpus: &str, reuse: bool) -> io::Result<Self> {
     let (home, _) = resolve_home(path_arg, cwd, Marker::SearchIndex);
     let paths = IndexPaths::from_repo(&home);
     fs::create_dir_all(&paths.index_dir)?;
@@ -366,6 +380,15 @@ impl Index {
     ensure_gitignore(&paths)?;
 
     let lock_file = acquire_lock(&paths)?;
+    if reuse {
+      if let Ok(built) = Self::load_unlocked(&paths) {
+        let corpus_dir = corpus_walk_dir(&paths.root, &built.meta.indexed_corpus);
+        if !compute_delta(&corpus_dir, &paths.root, &built.files).requires_rebuild() {
+          eprintln!("ast-bro: loaded the index another process just built");
+          return Ok(built);
+        }
+      }
+    }
 
     let started = std::time::Instant::now();
     let walk_dir = corpus_walk_dir(&paths.root, corpus);
