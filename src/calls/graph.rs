@@ -404,27 +404,15 @@ pub(crate) fn type_key_of(type_qn: &Qn, kind: &str) -> String {
 }
 
 /// The key a type and a base are indexed by in `type_by_name` and
-/// `implementors`. It mirrors `core::_normalize_type_name`: generics,
-/// brackets and the scope are dropped, so `crate::base::LanguageAdapter`,
-/// `LanguageAdapter<T>`, and `LanguageAdapter` share one. An Elixir module
-/// keeps its full name: its bases are written in full once aliases are
-/// expanded, and `Shop.Repo` is not `Ecto.Repo`.
+/// `implementors`: [`crate::core::normalize_type_name`], the same rule
+/// `implements` matches by, so `crate::base::LanguageAdapter`,
+/// `LanguageAdapter<T>`, and `LanguageAdapter` share one, and
+/// `Outer<String>.Inner` is `Inner`. An Elixir module keeps its full name:
+/// its bases are written in full once aliases are expanded, and `Shop.Repo`
+/// is not `Ecto.Repo`.
 pub(crate) fn type_key(lang: Option<Lang>, name: &str) -> String {
-  let mut name = name.trim();
   if lang == Some(Lang::Elixir) {
-    return name.to_string();
+    return name.trim().to_string();
   }
-  if let Some(i) = name.find('<') {
-    name = &name[..i];
-  }
-  if let Some(i) = name.find('[') {
-    name = &name[..i];
-  }
-  if let Some(i) = name.rfind('.') {
-    name = &name[i + 1..];
-  }
-  if let Some(i) = name.rfind("::") {
-    name = &name[i + 2..];
-  }
-  name.to_string()
+  crate::core::normalize_type_name(name)
 }

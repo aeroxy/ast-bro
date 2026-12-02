@@ -1846,7 +1846,7 @@ pub fn find_implementations(
   type_name: &str,
   transitive: bool,
 ) -> Vec<ImplMatch> {
-  let target = _normalize_type_name(type_name);
+  let target = normalize_type_name(type_name);
   let mut all_types: Vec<(&std::path::Path, &Declaration)> = Vec::new();
   for r in results {
     _collect_candidate_types(&r.declarations, &r.path, &mut all_types);
@@ -1855,7 +1855,7 @@ pub fn find_implementations(
   let mut direct = Vec::new();
   for (path, d) in &all_types {
     for b in &d.bases {
-      if _normalize_type_name(b) == target {
+      if normalize_type_name(b) == target {
         direct.push(_impl_match(path, d, Vec::new()));
         break;
       }
@@ -1876,14 +1876,14 @@ pub fn find_implementations(
   while !frontier.is_empty() {
     let mut next_frontier = Vec::new();
     for parent in frontier {
-      let parent_name = _normalize_type_name(&parent.name);
+      let parent_name = normalize_type_name(&parent.name);
       for (path, d) in &all_types {
         let key = (path.to_string_lossy().to_string(), d.start_line);
         if seen.contains(&key) {
           continue;
         }
         for b in &d.bases {
-          if _normalize_type_name(b) == parent_name {
+          if normalize_type_name(b) == parent_name {
             let mut chain = parent.via.clone();
             chain.push(parent.name.clone());
             let m = _impl_match(path, d, chain);
@@ -1926,21 +1926,34 @@ fn _impl_match(path: &std::path::Path, d: &Declaration, via: Vec<String>) -> Imp
   }
 }
 
-fn _normalize_type_name(name: &str) -> String {
-  let mut name = name.trim();
-  if let Some(i) = name.find('<') {
-    name = &name[..i];
+/// The bare name a type reference names, which is what `implements` and the
+/// call graph match a base by: generic arguments dropped wherever they appear,
+/// then the last `.`, `::` or `#` segment. `Outer<String>.Inner` is `Inner`,
+/// `Box<int>::type` is `type` and `Map<K, List<V>>` is `Map` (#212). Cutting
+/// at the first `<` instead kept the outer type and lost the segment that
+/// names the base, so the base matched the wrong type.
+pub(crate) fn normalize_type_name(name: &str) -> String {
+  let mut flat = String::with_capacity(name.len());
+  let mut depth = 0usize;
+  for c in name.trim().chars() {
+    match c {
+      '<' | '[' => depth += 1,
+      '>' | ']' => depth = depth.saturating_sub(1),
+      _ if depth == 0 => flat.push(c),
+      _ => {}
+    }
   }
-  if let Some(i) = name.find('[') {
-    name = &name[..i];
-  }
-  if let Some(i) = name.rfind('.') {
-    name = &name[i + 1..];
-  }
-  if let Some(i) = name.rfind("::") {
-    name = &name[i + 2..];
-  }
-  name.to_string()
+  let flat = flat.trim();
+  let start = [
+    flat.rfind('.').map(|i| i + 1),
+    flat.rfind("::").map(|i| i + 2),
+    flat.rfind('#').map(|i| i + 1),
+  ]
+  .into_iter()
+  .flatten()
+  .max()
+  .unwrap_or(0);
+  flat[start..].trim().to_string()
 }
 
 fn _digest_markdown(
@@ -2252,6 +2265,7 @@ fn _to_json<T: Serialize>(value: &T, pretty: bool) -> String {
 
 #[cfg(test)]
 mod bounded_receiver_tests {
+
   use super::bounded_receiver;
 
   #[test]
@@ -2310,5 +2324,25 @@ mod bounded_receiver_tests {
     assert!(b.contains('…'), "{b}");
     assert!(b.starts_with(&first), "{b}");
     assert!(b.ends_with(&format!(".{last}")), "{b}");
+  }
+}
+
+#[cfg(test)]
+mod normalize_type_name_tests {
+  #[test]
+  fn a_type_name_is_its_last_segment_past_every_generic_argument() {
+    for (written, bare) in [
+      ("LanguageAdapter", "LanguageAdapter"),
+      ("crate::base::LanguageAdapter", "LanguageAdapter"),
+      ("LanguageAdapter<T>", "LanguageAdapter"),
+      ("Map<K, List<V>>", "Map"),
+      ("Outer<String>.Inner", "Inner"),
+      ("Box<int>::type", "type"),
+      ("typing.List[int]", "List"),
+      ("Outer[Int]#Inner", "Inner"),
+      ("  ns::Shape  ", "Shape"),
+    ] {
+      assert_eq!(super::normalize_type_name(written), bare, "{written}");
+    }
   }
 }
