@@ -398,6 +398,32 @@ pub fn save_checked(
   files: &[FileRecord],
   expected: Option<Option<DiskStamp>>,
 ) -> std::io::Result<Saved> {
+  let saved = write_checked(root, graph, files, expected);
+  if let Err(e) = &saved {
+    // Every caller saves best-effort, so a cache that cannot be written
+    // cost nothing visible: in a read-only checkout each command rebuilt
+    // the whole graph from scratch and said nothing, 764 ms a call where a
+    // warm one takes 47 (#201). Once per process is enough to explain it.
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    NOTED.call_once(|| {
+      let dir = cache_dir(root);
+      let shown = dir.strip_prefix(root).unwrap_or(&dir);
+      eprintln!(
+        "# note: the graph cache could not be written to {}: {e}; every command rebuilds the graph from scratch",
+        shown.display()
+      );
+    });
+  }
+  saved
+}
+
+/// [`save_checked`]'s write, whose error it reports.
+fn write_checked(
+  root: &Path,
+  graph: &UnifiedGraph,
+  files: &[FileRecord],
+  expected: Option<Option<DiskStamp>>,
+) -> std::io::Result<Saved> {
   let dir = cache_dir(root);
   fs::create_dir_all(&dir)?;
   write_gitignore(&dir)?;
