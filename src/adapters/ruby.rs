@@ -516,25 +516,23 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
     }
 
     if kind == "call" {
-      let write = _attribute_write(node);
-      if let Some(cs) = _call_site_from_call_ruby(node, src, write.is_some()) {
-        match write {
-          None => out.push(cs),
-          // `Conf.level = 3` runs the setter `level=`, not the getter (#87).
-          Some(AttributeWrite::Set) => out.push(CallSite {
-            name: format!("{}=", cs.name),
-            ..cs
-          }),
-          // `Conf.level += 1` reads through the getter, then writes
-          // through the setter.
-          Some(AttributeWrite::Update) => {
-            let setter = CallSite {
-              name: format!("{}=", cs.name),
-              ..cs.clone()
-            };
-            out.push(cs);
-            out.push(setter);
-          }
+      // The setter a write runs: `Conf.level = 3` runs `level=`, not the
+      // getter (#87), and `Factory.new = x` runs `new=`, not a construction.
+      let setter = || {
+        _call_site_from_call_ruby(node, src, true).map(|cs| CallSite {
+          name: format!("{}=", cs.name),
+          ..cs
+        })
+      };
+      match _attribute_write(node) {
+        None => out.extend(_call_site_from_call_ruby(node, src, false)),
+        Some(AttributeWrite::Set) => out.extend(setter()),
+        // `Conf.level += 1` reads through the getter, then writes through
+        // the setter; the read keeps its own reading, so
+        // `Factory.new ||= x` still constructs a `Factory`.
+        Some(AttributeWrite::Update) => {
+          out.extend(_call_site_from_call_ruby(node, src, false));
+          out.extend(setter());
         }
       }
     }
