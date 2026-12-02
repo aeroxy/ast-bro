@@ -159,22 +159,13 @@ pub fn run_context(target: &str, path: &Path, opts: &ContextOptions, rebuild: bo
     return crate::cli_error::symbol_not_found("context", target, opts.json);
   }
 
-  let c = &candidates[0];
-  if candidates.len() > 1 {
-    eprintln!(
-            "# note: '{}' matched {} symbols; showing '{}'. Use a more specific suffix (e.g. 'Type.method') to pick another.",
-            target,
-            candidates.len(),
-            c.qn.as_str()
-        );
+  if let Some(note) = ambiguity_note(target, &candidates) {
+    eprintln!("{note}");
   }
-  let report = build_context(c, calls, &root, opts);
+  let report = build_context(&candidates[0], calls, &root, opts);
 
   if opts.json {
-    let doc = json!({
-        "schema": "ast-bro.context.v1",
-        "report": report,
-    });
+    let doc = context_doc(&report, &candidates);
     let json_str = if opts.pretty {
       serde_json::to_string_pretty(&doc)
     } else {
@@ -185,6 +176,37 @@ pub fn run_context(target: &str, path: &Path, opts: &ContextOptions, rebuild: bo
     print!("{}", render_text(&report));
   }
   0
+}
+
+/// The note for a target that matched more than one symbol, naming the one
+/// the report is about.
+fn ambiguity_note(target: &str, candidates: &[ResolvedTarget]) -> Option<String> {
+  (candidates.len() > 1).then(|| {
+    format!(
+      "# note: '{}' matched {} symbols; showing '{}'. Use a more specific suffix (e.g. 'Type.method') to pick another.",
+      target,
+      candidates.len(),
+      candidates[0].qn.as_str()
+    )
+  })
+}
+
+/// The `ast-bro.context.v1` document. `candidates` lists every symbol the
+/// target matched, the reported one first, and is present only when there
+/// was more than one.
+fn context_doc(report: &ContextReport, candidates: &[ResolvedTarget]) -> serde_json::Value {
+  let mut doc = json!({
+      "schema": "ast-bro.context.v1",
+      "report": report,
+  });
+  if candidates.len() > 1 {
+    doc["candidates"] = candidates
+      .iter()
+      .map(|c| c.qn.as_str())
+      .collect::<Vec<_>>()
+      .into();
+  }
+  doc
 }
 
 fn build_context(
@@ -796,23 +818,16 @@ pub mod mcp {
       json: true,
       pretty: true,
     };
-    if candidates.len() > 1 {
-      eprintln!(
-                "# note: '{}' matched {} symbols; showing '{}'. Use a more specific suffix (e.g. 'Type.method') to pick another.",
-                a.target,
-                candidates.len(),
-                candidates[0].qn.as_str()
-            );
-    }
     let report = build_context(&candidates[0], calls, &root, &opts);
+    // MCP has one channel, so the note the CLI puts on stderr rides the
+    // response: prepended to text, as `candidates` in JSON.
     let body = if a.json {
-      let doc = json!({
-          "schema": "ast-bro.context.v1",
-          "report": report,
-      });
-      serde_json::to_string_pretty(&doc).unwrap_or_default()
+      serde_json::to_string_pretty(&context_doc(&report, &candidates)).unwrap_or_default()
     } else {
-      render_text(&report)
+      match ambiguity_note(&a.target, &candidates) {
+        Some(note) => format!("{note}\n{}", render_text(&report)),
+        None => render_text(&report),
+      }
     };
     crate::mcp::tools::CallResult::Text(body)
   }

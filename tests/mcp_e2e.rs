@@ -942,3 +942,52 @@ fn a_cache_written_by_a_newer_version_is_left_alone() {
     "a newer version's graph.bin was replaced"
   );
 }
+
+#[test]
+fn mcp_context_carries_the_ambiguity_note_in_the_response() {
+  // MCP has no stderr a client reads (#192): when the target matches more
+  // than one symbol, text mode leads with the note and JSON lists the
+  // candidates, the reported one first.
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::create_dir(tmp.path().join(".git")).unwrap();
+  std::fs::write(tmp.path().join("a.py"), "def run():\n    return 1\n").unwrap();
+  std::fs::write(tmp.path().join("b.py"), "def run():\n    return 2\n").unwrap();
+
+  let resp = call_tool(tmp.path(), "context", serde_json::json!({"target": "run"}));
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(
+    text.starts_with("# note: 'run' matched 2 symbols; showing '"),
+    "{text}"
+  );
+
+  let resp = call_tool(
+    tmp.path(),
+    "context",
+    serde_json::json!({"target": "run", "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  let candidates = doc["candidates"].as_array().expect("candidates listed");
+  assert_eq!(candidates.len(), 2, "{text}");
+  assert_eq!(candidates[0], doc["report"]["symbol"], "{text}");
+}
+
+#[test]
+fn mcp_context_of_a_unique_target_has_no_note() {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::create_dir(tmp.path().join(".git")).unwrap();
+  std::fs::write(tmp.path().join("a.py"), "def run():\n    return 1\n").unwrap();
+  let resp = call_tool(tmp.path(), "context", serde_json::json!({"target": "run"}));
+  let (_, _, text) = result_of(&resp);
+  assert!(!text.starts_with("# note"), "{text}");
+  let resp = call_tool(
+    tmp.path(),
+    "context",
+    serde_json::json!({"target": "run", "json": true}),
+  );
+  let (_, _, text) = result_of(&resp);
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  assert!(doc.get("candidates").is_none(), "{text}");
+}
