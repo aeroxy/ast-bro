@@ -863,7 +863,7 @@ pub(crate) fn qn_lang(qn: &Qn) -> Option<Lang> {
 /// The languages whose bare calls reach one another's functions: TypeScript,
 /// TSX and JavaScript are one family, Java, Kotlin and Scala another, and
 /// every other language is on its own.
-fn lang_family(lang: Lang) -> Lang {
+pub(crate) fn lang_family(lang: Lang) -> Lang {
   match lang {
     Lang::Tsx | Lang::JavaScript => Lang::TypeScript,
     Lang::Kotlin | Lang::Scala => Lang::Java,

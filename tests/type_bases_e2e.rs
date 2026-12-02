@@ -153,3 +153,35 @@ fn projections_and_arrows_keep_the_base_they_name() {
   let base = ok(r.run(&["implements", "Base", "."]));
   assert!(base.contains("Sub"), "{base}");
 }
+
+/// A type meets its bases and implementors only in its language family, as
+/// a bare call meets its target (#176): a TypeScript class extending a
+/// package's `Base` does not meet a Python `Base`. Kotlin extending Java is
+/// one family.
+#[test]
+fn bases_stay_in_their_language_family() {
+  let r = Repo::new();
+  r.write(
+    "base.py",
+    "class Base:\n    def save(self):\n        pass\n",
+  );
+  r.write(
+    "child.ts",
+    "import { Base } from \"some-lib\";\nexport class Child extends Base {\n  run() { return 1; }\n}\n",
+  );
+  r.write("sub.py", "class Sub(Base):\n    pass\n");
+  r.write(
+    "Animal.java",
+    "public class Animal { public void eat() {} }\n",
+  );
+  r.write("Dog.kt", "class Dog : Animal()\n");
+
+  let child = ok(r.run(&["callees", "Child", "."]));
+  assert!(child.contains("[external] Base"), "{child}");
+  assert!(!child.contains("base.py"), "{child}");
+  let base = ok(r.run(&["callers", "Base", "."]));
+  assert!(base.contains("sub.py"), "{base}");
+  assert!(!base.contains("child.ts"), "{base}");
+  let animal = ok(r.run(&["callers", "Animal", "."]));
+  assert!(animal.contains("Dog.kt"), "{animal}");
+}
