@@ -26,9 +26,10 @@ fn an_unwritable_cache_is_said_once() {
   std::fs::set_permissions(r.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
   let _restore = Restore(r.path());
   // Running as root, the directory is writable anyway, and there is
-  // nothing to test.
+  // nothing to test; say so rather than pass in silence.
   if std::fs::write(r.path().join("probe"), "").is_ok() {
     let _ = std::fs::remove_file(r.path().join("probe"));
+    eprintln!("skipped: the read-only directory is writable here (running as root?)");
     return;
   }
 
@@ -42,5 +43,6 @@ fn an_unwritable_cache_is_said_once() {
     "{err}"
   );
   assert!(err.contains(".ast-bro"), "{err}");
+  assert!(err.contains("not kept between runs"), "{err}");
   assert!(!r.path().join(".ast-bro").exists());
 }

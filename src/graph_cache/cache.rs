@@ -403,16 +403,25 @@ pub fn save_checked(
     // Every caller saves best-effort, so a cache that cannot be written
     // cost nothing visible: in a read-only checkout each command rebuilt
     // the whole graph from scratch and said nothing, 764 ms a call where a
-    // warm one takes 47 (#201). Once per process is enough to explain it.
-    static NOTED: std::sync::Once = std::sync::Once::new();
-    NOTED.call_once(|| {
-      let dir = cache_dir(root);
-      let shown = dir.strip_prefix(root).unwrap_or(&dir);
-      eprintln!(
-        "# note: the graph cache could not be written to {}: {e}; every command rebuilds the graph from scratch",
-        shown.display()
+    // warm one takes 47 (#201). Said once per cache directory, which a
+    // long-lived MCP session serving several roots can meet more than once;
+    // stderr that cannot be written costs the note, never the answer.
+    static NOTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+      std::sync::OnceLock::new();
+    let dir = cache_dir(root);
+    let first = NOTED
+      .get_or_init(Default::default)
+      .lock()
+      .map(|mut noted| noted.insert(dir.clone()))
+      .unwrap_or(false);
+    if first {
+      use std::io::Write;
+      let _ = writeln!(
+        std::io::stderr(),
+        "# note: the graph cache could not be written to {}: {e}; it is not kept between runs, so the next run builds the graph again",
+        dir.display()
       );
-    });
+    }
   }
   saved
 }
