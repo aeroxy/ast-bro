@@ -34,6 +34,67 @@ pub fn production_first(hits: &mut [CallHit], marks: &crate::test_marks::TestMar
   hits.sort_by_cached_key(|h| marks.is_test(&h.edge.file, &h.edge.source));
 }
 
+/// How many rows of a list sorted by `production_first` are production and
+/// how many are test, the input `share_budget` takes.
+pub fn production_split(hits: &[CallHit], marks: &crate::test_marks::TestMarks) -> (usize, usize) {
+  let production = hits
+    .iter()
+    .take_while(|h| !marks.is_test(&h.edge.file, &h.edge.source))
+    .count();
+  (production, hits.len() - production)
+}
+
+/// Splits a `--limit` display budget across the sections of one answer, each
+/// given as its (production, test) row counts. Production rows of every
+/// section go first, in section order, then test rows with what is left, so
+/// a test row in one section cannot take the slot of a production row in a
+/// later one (#191). Returns how many rows each section keeps; a section
+/// with no test rows, `(n, 0)`, simply fills in order.
+pub fn share_budget(sections: &[(usize, usize)], limit: usize) -> Vec<usize> {
+  let mut remaining = limit;
+  let mut keep = vec![0usize; sections.len()];
+  for pass in 0..2 {
+    for (i, (production, test)) in sections.iter().enumerate() {
+      let available = if pass == 0 { *production } else { *test };
+      let take = available.min(remaining);
+      keep[i] += take;
+      remaining -= take;
+    }
+  }
+  keep
+}
+
+/// One definition's rows for `callees`: its direct callees at `--depth 1`, a
+/// walk deeper, and whether `--depth` stopped a walk that had edges left.
+/// Shared by the CLI and MCP so the two can't drift.
+pub fn callee_rows(
+  graph: &CallGraph,
+  start: &Qn,
+  depth: usize,
+  include_external: bool,
+) -> (Vec<CallEdge>, bool) {
+  let (mut edges, frontier_truncated) = if depth <= 1 {
+    // The one-hop fast path must still report the frontier: a resolved
+    // direct callee with outgoing calls of its own means --depth 1 stopped
+    // a walk that had edges left. JSON consumers read this flag at any
+    // depth, and under --hide-external only visible continuations count.
+    let edges = callees_one_hop(graph, start);
+    let frontier = one_hop_frontier(graph, &edges, include_external);
+    (edges, frontier)
+  } else {
+    let info = callees_info(graph, start, depth, include_external);
+    let edges = info.hits.into_iter().map(|h| h.edge).collect();
+    (edges, info.frontier_truncated)
+  };
+  // `--hide-external` narrows the *query*, so it applies before any
+  // counting: otherwise the text header, the stderr note and the JSON
+  // `total` each describe a slightly different population (PR #38 review).
+  if !include_external {
+    edges.retain(|e| matches!(e.target, CallTarget::Resolved(_)));
+  }
+  (edges, frontier_truncated)
+}
+
 /// Forward — what does `start` call (transitively, deduped by target qn).
 pub fn callees(graph: &CallGraph, start: &Qn, max_depth: usize) -> Vec<CallHit> {
   callees_info(graph, start, max_depth, true).hits

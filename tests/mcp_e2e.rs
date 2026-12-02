@@ -1028,3 +1028,79 @@ fn mcp_context_of_a_unique_target_has_no_note() {
   let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
   assert!(doc.get("candidates").is_none(), "{text}");
 }
+
+/// Two Rust functions named `parse`, each with a callee of its own and a
+/// loader calling it.
+fn two_parsers_fixture() -> tempfile::TempDir {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::create_dir(dir.path().join("src")).unwrap();
+  std::fs::write(
+    dir.path().join("Cargo.toml"),
+    "[package]\nname = \"p\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("src/lib.rs"),
+    "pub mod json;\npub mod toml;\n\
+     pub fn load_json() -> i32 { json::parse() }\n\
+     pub fn load_toml() -> i32 { toml::parse() }\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("src/json.rs"),
+    "pub fn parse() -> i32 { j_helper() }\nfn j_helper() -> i32 { 1 }\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("src/toml.rs"),
+    "pub fn parse() -> i32 { t_helper() }\nfn t_helper() -> i32 { 2 }\n",
+  )
+  .unwrap();
+  dir
+}
+
+#[test]
+fn mcp_callees_and_callers_answer_a_shared_name_per_definition() {
+  // The MCP tools answer a name two functions share the way the CLI does
+  // (#192): a section per definition in text, `definitions` in JSON.
+  let dir = two_parsers_fixture();
+  let resp = call_tool(
+    dir.path(),
+    "callees",
+    serde_json::json!({"target": "parse"}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(
+    text.starts_with("# 2 callee(s) for 'parse' across 2 definitions:\n"),
+    "{text}"
+  );
+  let toml = &text[text
+    .find("## 1 callee(s) of src/toml.rs::parse:")
+    .expect("toml section")..];
+  assert!(
+    toml.contains("t_helper") && !toml.contains("j_helper"),
+    "{text}"
+  );
+
+  let resp = call_tool(
+    dir.path(),
+    "callers",
+    serde_json::json!({"target": "parse", "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  assert_eq!(
+    doc["definitions"],
+    serde_json::json!([
+      {"qn": "src/json.rs::parse", "kind": "callable", "total": 1},
+      {"qn": "src/toml.rs::parse", "kind": "callable", "total": 1},
+    ]),
+    "{text}"
+  );
+  for m in doc["matches"].as_array().unwrap() {
+    assert_eq!(m["definition"], m["target"], "a depth-1 row: {text}");
+  }
+}

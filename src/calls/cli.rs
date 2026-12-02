@@ -50,7 +50,9 @@ pub fn run_callers(
   let marks = crate::test_marks::TestMarks::new(calls);
   let wanted = |is_test: bool| is_test != exclude_tests;
 
-  let mut hits = Vec::new();
+  // One section per matched callable definition, so a name two functions
+  // share never files a caller under the wrong one (#192).
+  let mut groups: Vec<render::DefinitionRows<traverse::CallHit>> = Vec::new();
   let mut frontier_truncated = false;
   let mut type_groups: Vec<TypeCallersGroup> = Vec::new();
   for c in &candidates {
@@ -65,7 +67,13 @@ pub fn run_callers(
           !(tests || exclude_tests) || wanted(marks.is_test(&edge.file, &edge.source))
         });
         frontier_truncated |= info.frontier_truncated;
-        hits.extend(info.hits);
+        let mut rows = info.hits;
+        traverse::production_first(&mut rows, &marks);
+        groups.push(render::DefinitionRows {
+          qn: c.qn.clone(),
+          total: rows.len(),
+          rows,
+        });
       }
       SymbolKind::Type => {
         let mut group = collect_type_callers(calls, &c.qn);
@@ -97,13 +105,13 @@ pub fn run_callers(
     .iter()
     .map(|g| g.implementations.len() + g.constructions.len())
     .sum();
-  let total = hits.len() + group_total;
-  // Every section shares the --limit display budget; their true totals stay
-  // on the group (implementations_total / constructions_total). The budget
-  // goes to production rows first, across all the sections in their order,
-  // and to test rows only with what is left, so a test implementation cannot
-  // take the slot of a production construction listed after it (#191).
-  traverse::production_first(&mut hits, &marks);
+  let total = groups.iter().map(|g| g.total).sum::<usize>() + group_total;
+  // Every section shares the --limit display budget — each callable
+  // definition's hits, then each type's implementations and constructions;
+  // their true totals stay on the section. The budget goes to production
+  // rows first, across all the sections in their order, and to test rows
+  // only with what is left, so a test implementation cannot take the slot of
+  // a production construction listed after it (#191).
   for g in &mut type_groups {
     g.implementations
       .sort_by_cached_key(|h| marks.is_test(&h.file, &h.qn));
@@ -112,14 +120,9 @@ pub fn run_callers(
   }
   // Each list is sorted production first, so (production, test) counts
   // describe it whole, and keeping `p + t` of it keeps exactly those rows.
-  let sections: Vec<(usize, usize)> = std::iter::once(&hits)
-    .map(|h| {
-      let production = h
-        .iter()
-        .take_while(|h| !marks.is_test(&h.edge.file, &h.edge.source))
-        .count();
-      (production, h.len() - production)
-    })
+  let sections: Vec<(usize, usize)> = groups
+    .iter()
+    .map(|g| traverse::production_split(&g.rows, &marks))
     .chain(type_groups.iter().flat_map(|g| {
       let implementations = g
         .implementations
@@ -137,18 +140,12 @@ pub fn run_callers(
       ]
     }))
     .collect();
-  let mut remaining = limit;
-  let mut keep = vec![0usize; sections.len()];
-  for pass in 0..2 {
-    for (i, (production, test)) in sections.iter().enumerate() {
-      let available = if pass == 0 { *production } else { *test };
-      let take = available.min(remaining);
-      keep[i] += take;
-      remaining -= take;
-    }
+  let keep = traverse::share_budget(&sections, limit);
+  let (callable_keep, type_keep) = keep.split_at(groups.len());
+  for (g, kept) in groups.iter_mut().zip(callable_keep) {
+    g.rows.truncate(*kept);
   }
-  hits.truncate(keep[0]);
-  for (g, kept) in type_groups.iter_mut().zip(keep[1..].chunks(2)) {
+  for (g, kept) in type_groups.iter_mut().zip(type_keep.chunks(2)) {
     g.implementations.truncate(kept[0]);
     g.constructions.truncate(kept[1]);
   }
@@ -180,10 +177,10 @@ pub fn run_callers(
   if json {
     println!(
       "{}",
-      render::render_callers_json_extended(
+      render::render_callers_json(
         target,
         depth.max(1),
-        &hits,
+        &groups,
         &type_groups,
         &unattributed,
         &trunc,
@@ -193,7 +190,7 @@ pub fn run_callers(
   } else {
     print!(
       "{}",
-      render::render_callers_text_extended(target, &hits, &type_groups, &unattributed, &trunc,)
+      render::render_callers_text(target, &groups, &type_groups, &unattributed, &trunc)
     );
   }
   0
@@ -226,59 +223,48 @@ pub fn run_callees(
     return crate::cli_error::symbol_not_found("callees", target, json);
   }
 
-  // Split the candidates: callables go through normal call-edge traversal;
-  // types expand into their member methods (each method becomes its own
-  // callable target, grouped under the type in the output).
-  let mut all_edges = Vec::new();
+  // Split the candidates: callables go through normal call-edge traversal,
+  // one section per definition so a callee is never filed under a function
+  // that does not call it (#192); types expand into their ancestors.
+  let mut groups: Vec<render::DefinitionRows<CallEdge>> = Vec::new();
   let mut frontier_truncated = false;
   let mut type_groups: Vec<TypeCalleesGroup> = Vec::new();
   for c in &candidates {
     match c.kind {
       SymbolKind::Callable => {
-        if depth <= 1 {
-          let edges = traverse::callees_one_hop(calls, &c.qn);
-          // The one-hop fast path must still report the frontier:
-          // a resolved direct callee with outgoing calls of its
-          // own means --depth 1 stopped a walk that had edges
-          // left. JSON consumers read this flag at any depth, and
-          // under --hide-external only visible continuations count.
-          frontier_truncated |= traverse::one_hop_frontier(calls, &edges, external);
-          all_edges.extend(edges);
-        } else {
-          let info = traverse::callees_info(calls, &c.qn, depth.max(1), external);
-          frontier_truncated |= info.frontier_truncated;
-          for h in info.hits {
-            all_edges.push(h.edge);
-          }
-        }
+        let (rows, frontier) = traverse::callee_rows(calls, &c.qn, depth, external);
+        frontier_truncated |= frontier;
+        groups.push(render::DefinitionRows {
+          qn: c.qn.clone(),
+          total: rows.len(),
+          rows,
+        });
       }
       SymbolKind::Type => {
         type_groups.push(collect_type_callees(calls, &c.qn, depth));
       }
     }
   }
-  // `--hide-external` narrows the *query*, so drop those edges before any
-  // counting: otherwise the text header, the stderr note and the JSON
-  // `total` each describe a slightly different population (PR #38 review).
-  if !external {
-    all_edges.retain(|e| matches!(e.target, CallTarget::Resolved(_)));
-  }
   // Ancestor groups are part of the answer, so they count toward the total
   // and share the display budget — the same rule `callers <Type>` follows,
   // otherwise `truncated` in `ast-bro.callees.v1` describes only `matches`.
-  let group_total: usize = type_groups.iter().map(|g| g.ancestors.len()).sum();
-  let total = all_edges.len() + group_total;
-  if all_edges.len() > limit {
-    all_edges.truncate(limit);
+  // The budget fills the sections in order: each definition's callees, then
+  // each type's ancestors.
+  let sections: Vec<(usize, usize)> = groups
+    .iter()
+    .map(|g| (g.rows.len(), 0))
+    .chain(type_groups.iter().map(|g| (g.ancestors.len(), 0)))
+    .collect();
+  let total: usize = sections.iter().map(|(n, _)| n).sum();
+  let keep = traverse::share_budget(&sections, limit);
+  let (callable_keep, type_keep) = keep.split_at(groups.len());
+  for (g, kept) in groups.iter_mut().zip(callable_keep) {
+    g.rows.truncate(*kept);
   }
-  let mut remaining = limit.saturating_sub(all_edges.len());
-  for g in &mut type_groups {
-    if g.ancestors.len() > remaining {
-      g.ancestors.truncate(remaining);
-    }
-    remaining -= g.ancestors.len();
+  for (g, kept) in type_groups.iter_mut().zip(type_keep) {
+    g.ancestors.truncate(*kept);
   }
-  let shown = all_edges.len() + type_groups.iter().map(|g| g.ancestors.len()).sum::<usize>();
+  let shown: usize = keep.iter().sum();
   if let Some(note) = render::frontier_note(depth, frontier_truncated) {
     eprintln!("{}", note);
   }
@@ -296,13 +282,12 @@ pub fn run_callees(
   if json {
     println!(
       "{}",
-      render::render_callees_json_extended(
+      render::render_callees_json(
         &first,
         depth.max(1),
-        &all_edges,
+        &groups,
         &type_groups,
         total,
-        shown,
         frontier_truncated,
         pretty,
       )
@@ -310,15 +295,7 @@ pub fn run_callees(
   } else {
     print!(
       "{}",
-      render::render_callees_text_extended(
-        calls,
-        &first,
-        &all_edges,
-        &type_groups,
-        total,
-        shown,
-        external,
-      )
+      render::render_callees_text(target, &groups, &type_groups, total, external)
     );
   }
   0
