@@ -135,7 +135,9 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
           Some(after) => format!("{before}{star}{after}"),
           None => before.clone(),
         };
-        if let Some(p) = join_in_root("", &target).and_then(under_root) {
+        // Joined once whole: `configs/../src/x` is `src/x`, and a target
+        // that leaves the root names no project file.
+        if let Some(p) = join_in_root(&alias.base, &target).and_then(under_root) {
           return Some(p);
         }
       }

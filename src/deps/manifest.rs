@@ -51,9 +51,14 @@ pub struct PathAlias {
   pub prefix: String,
   /// The key after its `*`; `None` for a key without one.
   pub suffix: Option<String>,
-  /// The targets in order, under the effective `baseUrl`, root-relative
-  /// and normalised: each the text before its `*` and the text after it,
-  /// or the whole target and `None` when it has no `*`.
+  /// The directory the targets resolve against, root-relative: the
+  /// effective `baseUrl`, or the directory of the config that sets `paths`
+  /// when there is none.
+  pub base: String,
+  /// The targets in order, as written: each the text before its `*` and
+  /// the text after it, or the whole target and `None` when it has no `*`.
+  /// A target is joined to `base` only once the matched part is in place,
+  /// so normalising cannot eat a character the part needs (`src/.*`).
   pub targets: Vec<(String, Option<String>)>,
 }
 
@@ -317,30 +322,20 @@ impl TsConfig {
       let Some((prefix, suffix)) = split_star(key) else {
         continue;
       };
+      // A key stays even when none of its targets can name a project file:
+      // `tsc` still picks it over a less specific key, then tries
+      // `baseUrl`, not another key.
       let targets: Vec<(String, Option<String>)> = targets
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|t| t.as_str())
-        .filter_map(|t| {
-          let (before, after) = split_star(t)?;
-          // `configs/../src/` is the index key `src/`. A target that leaves
-          // the root names no project file.
-          let mut joined = join_in_root(base, &before)?;
-          // What comes after is the matched part, so the directory the
-          // part ends keeps its separator: `src/*` under `.` is `src/`.
-          if after.is_some() && (before.is_empty() || before.ends_with('/')) && !joined.is_empty() {
-            joined.push('/');
-          }
-          Some((joined, after))
-        })
+        .filter_map(split_star)
         .collect();
-      if targets.is_empty() {
-        continue;
-      }
       out.push(PathAlias {
         prefix,
         suffix,
+        base: base.to_string(),
         targets,
       });
     }
@@ -534,6 +529,34 @@ mod tests {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join(TSCONFIG_JSON), json).unwrap();
     read_ts_config(tmp.path()).base_url.flatten()
+  }
+
+  #[test]
+  fn paths_targets_are_kept_as_written_and_every_key_stays() {
+    // A target is joined only after the matched part is in place, so
+    // `src/.*` keeps the dot before its `*`, and a key whose only target
+    // leaves the root stays to outrank `*` (#141).
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+      tmp.path().join(TSCONFIG_JSON),
+      r#"{ "compilerOptions": { "baseUrl": "./lib", "paths": {
+        "@dot/*": ["src/.*"], "@out": ["../../outside/x"], "*": ["src/*"], "@bad/*/*": ["x/*"] } } }"#,
+    )
+    .unwrap();
+    let aliases = read_ts_config(tmp.path()).path_aliases();
+    let find = |prefix: &str| aliases.iter().find(|a| a.prefix == prefix);
+    let dot = find("@dot/").expect("the `@dot/*` key");
+    assert_eq!(dot.base, "lib");
+    assert_eq!(
+      dot.targets,
+      vec![("src/.".to_string(), Some(String::new()))]
+    );
+    assert_eq!(
+      best_path_alias(&aliases, "@out").map(|(a, _)| a.prefix.as_str()),
+      Some("@out")
+    );
+    // Two `*`s in a key is a key `tsc` rejects.
+    assert!(find("@bad/").is_none(), "{aliases:?}");
   }
 
   #[test]

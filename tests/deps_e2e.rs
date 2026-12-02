@@ -1847,6 +1847,9 @@ fn paths_keys_match_as_tsc_matches_them() {
      import { l } from '@lib/foo/lib';\nimport { y } from '@sh/shared/x';\n",
   );
   write_in(root, "dev.ts", "import { d } from '@cfg-dev';\n");
+  // A key whose one target leaves the root still beats `*`.
+  write_in(root, "src/@out.ts", "export const o = 6;\n");
+  write_in(root, "out.ts", "import { o } from '@out';\n");
   write_in(
     root,
     "tsconfig.json",
@@ -1854,6 +1857,7 @@ fn paths_keys_match_as_tsc_matches_them() {
       "@app/*": ["src/*", "gen/*"],
       "*": ["src/*"],
       "@cfg": ["src/config"],
+      "@out": ["../outside/x"],
       "@lib/*/lib": ["src/*/lib"],
       "@sh/*": ["src/app/*"],
       "@sh/shared/*": ["libs/shared/*"] } } }"#,
@@ -1875,12 +1879,15 @@ fn paths_keys_match_as_tsc_matches_them() {
     !has_edge(&edges, "main.ts", "src/app/shared/x.ts"),
     "{edges}"
   );
-  // `@cfg` is no prefix of `@cfg-dev`, which names no file at all.
-  let from_dev = edges
-    .as_array()
-    .unwrap()
-    .iter()
-    .filter(|e| e["from"] == "dev.ts")
-    .count();
-  assert_eq!(from_dev, 0, "{edges}");
+  // `@cfg` is no prefix of `@cfg-dev`, which names no file at all, and
+  // `@out` is its own key, whose target is outside the project.
+  for importer in ["dev.ts", "out.ts"] {
+    let from = edges
+      .as_array()
+      .unwrap()
+      .iter()
+      .filter(|e| e["from"] == importer)
+      .count();
+    assert_eq!(from, 0, "{importer}: {edges}");
+  }
 }
