@@ -304,7 +304,10 @@ pub(crate) fn ts_require_spec<'a, D: Doc>(call: &Node<'a, D>) -> Option<String> 
   if call.kind() != "call_expression" || call.field("function")?.text() != "require" {
     return None;
   }
-  let first = call.field("arguments")?.children().find(|c| c.is_named())?;
+  let first = call
+    .field("arguments")?
+    .children()
+    .find(|c| c.is_named() && c.kind() != "comment")?;
   if first.kind() != "string" {
     return None;
   }
