@@ -119,8 +119,16 @@ pub fn run_with_table(
     // graph quadratic (#197).
     let defined_qns: HashSet<&str> = fp.defined.iter().map(|q| q.0.as_str()).collect();
     let mut defined_by_name: HashMap<&str, Vec<&Qn>> = HashMap::new();
+    // The file's last definition of each name, and its last that is no
+    // method, for the fallback below: one lookup per call (#197).
+    let mut last_by_name: HashMap<&str, &Qn> = HashMap::new();
+    let mut last_non_method_by_name: HashMap<&str, &Qn> = HashMap::new();
     for q in &fp.defined {
       defined_by_name.entry(q.name()).or_default().push(q);
+      last_by_name.insert(q.name(), q);
+      if callable_meta.get(q).is_none_or(|m| m.kind != "method") {
+        last_non_method_by_name.insert(q.name(), q);
+      }
     }
     let local = |want: String| defined_qns.contains(want.as_str()).then(|| Qn::new(want));
 
@@ -295,29 +303,24 @@ pub fn run_with_table(
           // A call without a receiver reaches no method where the language
           // calls a method only through one; see `bare_call_reaches_methods`.
           let no_method = raw.receiver.is_none() && !bare_call_reaches_methods(lang);
-          let reachable =
-            |q: &Qn| !no_method || callable_meta.get(q).is_none_or(|m| m.kind != "method");
           // Prefer the sibling under the caller's own scope:
           // `self.shared()` inside `Greeter::caller` is
           // `Greeter::shared`, not a same-file homonym from
           // another class. Otherwise the file's last definition of the
           // name.
+          let fallback = if no_method {
+            &last_non_method_by_name
+          } else {
+            &last_by_name
+          };
           raw
             .source
             .0
             .rfind("::")
             .map(|i| format!("{}::{}", &raw.source.0[..i], raw.bare_name))
             .and_then(local)
-            .filter(|q| reachable(q))
-            .or_else(|| {
-              defined_by_name
-                .get(raw.bare_name.as_str())
-                .into_iter()
-                .flatten()
-                .rev()
-                .find(|q| reachable(q))
-                .map(|q| (*q).clone())
-            })
+            .filter(|q| admits_by_method_rule(lang, raw.receiver.as_deref(), q, callable_meta))
+            .or_else(|| fallback.get(raw.bare_name.as_str()).map(|q| (*q).clone()))
         } else {
           raw.receiver.as_deref().and_then(|recv| {
             // Receivers can arrive namespace-qualified
@@ -828,20 +831,31 @@ pub(crate) fn bare_call_reaches_methods(lang: Option<Lang>) -> bool {
   )
 }
 
+/// Whether a call with the receiver `recv`, written in `lang`, can reach
+/// `qn` by the method rule: anything through a receiver, and no method
+/// without one where a bare call reaches none ([`bare_call_reaches_methods`]).
+pub(crate) fn admits_by_method_rule(
+  lang: Option<Lang>,
+  recv: Option<&str>,
+  qn: &Qn,
+  callable_meta: &HashMap<Qn, CallableMeta>,
+) -> bool {
+  recv.is_some()
+    || bare_call_reaches_methods(lang)
+    || callable_meta.get(qn).is_none_or(|m| m.kind != "method")
+}
+
 /// `cands` without the methods a call with no receiver (`recv`) cannot reach
-/// in `lang`; see [`bare_call_reaches_methods`].
+/// in `lang`; see [`admits_by_method_rule`].
 pub(crate) fn drop_methods(
   lang: Option<Lang>,
   recv: Option<&str>,
   cands: Vec<Qn>,
   callable_meta: &HashMap<Qn, CallableMeta>,
 ) -> Vec<Qn> {
-  if recv.is_some() || bare_call_reaches_methods(lang) {
-    return cands;
-  }
   cands
     .into_iter()
-    .filter(|qn| callable_meta.get(qn).is_none_or(|m| m.kind != "method"))
+    .filter(|qn| admits_by_method_rule(lang, recv, qn, callable_meta))
     .collect()
 }
 
