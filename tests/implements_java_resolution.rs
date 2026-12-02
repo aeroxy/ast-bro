@@ -11,9 +11,13 @@ fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
 }
 
 fn query(dir: &Path, target: &str) -> serde_json::Value {
+  query_paths(&[dir], target)
+}
+
+fn query_paths(paths: &[&Path], target: &str) -> serde_json::Value {
   let output = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
     .args(["implements", target, "--json"])
-    .arg(dir)
+    .args(paths)
     .output()
     .unwrap();
   assert!(
@@ -402,15 +406,26 @@ fn java_static_import_ignores_a_private_member_type_with_a_public_namesake() {
 }
 
 #[test]
-fn java_fully_qualified_external_path_keeps_its_package_beside_wildcards() {
+fn an_unwalked_java_path_and_wildcard_imports_can_both_supply_the_base() {
   let dir = project(&[
     ("dep/Marker.java", "package dep; public class Marker {}"),
     ("other/Flag.java", "package other; public class Flag {}"),
     (
       "app/Child.java",
-      "package app; import dep.*; import other.*; public class Child extends java.util.ArrayList<String> {}",
+      "package app; import dep.*; import other.*; public class Child extends java.util.ArrayList {}",
     ),
   ]);
+  for imported in ["dep.java.util.ArrayList", "other.java.util.ArrayList"] {
+    assert_outside_walk_ambiguity(&[dir.path()], "java.util.ArrayList", imported);
+  }
+}
+
+#[test]
+fn a_fully_qualified_external_java_base_resolves_without_a_wildcard() {
+  let dir = project(&[(
+    "app/Child.java",
+    "package app; public class Child extends java.util.ArrayList<String> {}",
+  )]);
   assert_matches(dir.path(), "java.util.ArrayList", &["Child"]);
 }
 
@@ -464,4 +479,59 @@ fn java_keeps_an_omitted_on_demand_head_uncertain_even_when_it_is_lowercase() {
   assert_eq!(doc["matches"], serde_json::json!([]), "{doc}");
   assert_eq!(doc["ambiguous"][0]["outside_walk"], true, "{doc}");
   assert_matches(dir.path(), "dep.outer.Nested", &["Child"]);
+}
+
+#[test]
+fn a_walked_java_package_marker_does_not_bind_an_unwalked_base() {
+  let dir = project(&[
+    (
+      "dep/known.java",
+      "package dep; public class known { public static class api { public static class Base {} } }",
+    ),
+    (
+      "known/api/Marker.java",
+      "package known.api; public class Marker {}",
+    ),
+    (
+      "app/Child.java",
+      "package app; import dep.*; public class Child extends known.api.Base { dep.known.api.Base control = this; }",
+    ),
+  ]);
+  let child = dir.path().join("app/Child.java");
+  let marker = dir.path().join("known/api/Marker.java");
+
+  assert_outside_walk_ambiguity(&[&child, &marker], "known.api.Base", "dep.known.api.Base");
+  assert_matches(dir.path(), "dep.known.api.Base", &["Child"]);
+}
+
+#[test]
+fn a_java_qualifier_can_name_an_unwalked_imported_type() {
+  let dir = project(&[
+    (
+      "dep/java.java",
+      "package dep; public class java { public static class Base {} }",
+    ),
+    (
+      "app/Child.java",
+      "package app; import dep.*; public class Child extends java.Base { dep.java.Base control = this; }",
+    ),
+  ]);
+  let child = dir.path().join("app/Child.java");
+
+  assert_outside_walk_ambiguity(&[&child], "java.Base", "dep.java.Base");
+  assert_matches(dir.path(), "dep.java.Base", &["Child"]);
+}
+
+fn assert_outside_walk_ambiguity(paths: &[&Path], written: &str, imported: &str) {
+  for target in [written, imported] {
+    let doc = query_paths(paths, target);
+    assert_eq!(doc["matches"], serde_json::json!([]), "{target}: {doc}");
+    let ambiguity = doc["ambiguous"]
+      .as_array()
+      .unwrap_or_else(|| panic!("{target}: {doc}"));
+    assert_eq!(ambiguity.len(), 1, "{target}: {doc}");
+    assert_eq!(ambiguity[0]["name"], "Child", "{target}: {doc}");
+    assert_eq!(ambiguity[0]["base"], written, "{target}: {doc}");
+    assert_eq!(ambiguity[0]["outside_walk"], true, "{target}: {doc}");
+  }
 }

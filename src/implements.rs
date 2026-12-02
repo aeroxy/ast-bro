@@ -681,7 +681,6 @@ struct ImportIndex<'a> {
   rust_modules: Vec<Option<Rc<Module>>>,
   native_scopes: native_scope::Index,
   results: &'a [ParseResult],
-  java_packages: HashSet<&'a str>,
   csharp_namespaces: HashSet<String>,
   csharp_projects: Vec<CSharpProject>,
   csharp_globals: HashMap<CSharpProject, Vec<FileImport>>,
@@ -692,13 +691,6 @@ struct ImportIndex<'a> {
 impl<'a> ImportIndex<'a> {
   fn new(results: &'a [ParseResult]) -> Self {
     let ts_modules = TsModules::new(results);
-    let java_packages = results
-      .iter()
-      .filter(|file| file.language == "java")
-      .flat_map(|file| &file.declarations)
-      .filter(|declaration| declaration.kind == DeclarationKind::Namespace)
-      .map(|declaration| declaration.name.as_str())
-      .collect();
     let mut projects = CSharpProjects::default();
     let mut csharp_namespaces = HashSet::new();
     let csharp_projects: Vec<_> = results
@@ -729,7 +721,6 @@ impl<'a> ImportIndex<'a> {
     }
     Self {
       results,
-      java_packages,
       csharp_namespaces,
       csharp_projects,
       csharp_globals,

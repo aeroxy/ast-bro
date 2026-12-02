@@ -23,12 +23,7 @@ impl Lookup<'_, '_> {
     }
     if segments.len() > 1 {
       let absolute = self.absolute_type(spelling.clone());
-      let package = segments[..segments.len() - 1].join(".");
-      if possible.is_empty()
-        || !matches!(absolute, BaseRef::External(_))
-        || self.imports.java_packages.contains(package.as_str())
-        || segments.first().is_some_and(|head| head == "java")
-      {
+      if possible.is_empty() || !matches!(absolute, BaseRef::External(_)) {
         return absolute;
       }
       let mut alternatives = Heads::default();
