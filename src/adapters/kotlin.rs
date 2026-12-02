@@ -315,13 +315,19 @@ fn _primary_ctor_fields<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Decla
   let mut out = Vec::new();
   let pc = node.children().find(|c| c.kind() == "primary_constructor");
   if let Some(pc_node) = pc {
-    let params = pc_node.children().find(|c| c.kind() == "class_parameters");
-    if let Some(p_node) = params {
-      for cp in p_node.children() {
-        if cp.kind() == "class_parameter" {
-          if let Some(decl) = _class_parameter_to_field(&cp, src) {
-            out.push(decl);
-          }
+    // The grammar ast-bro bundles puts each `class_parameter` straight
+    // under `primary_constructor`; another wraps them in `class_parameters`.
+    let params = pc_node.children().flat_map(|c| {
+      if c.kind() == "class_parameters" {
+        c.children().collect::<Vec<_>>()
+      } else {
+        vec![c]
+      }
+    });
+    for cp in params {
+      if cp.kind() == "class_parameter" {
+        if let Some(decl) = _class_parameter_to_field(&cp, src) {
+          out.push(decl);
         }
       }
     }
@@ -330,18 +336,18 @@ fn _primary_ctor_fields<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Decla
 }
 
 fn _class_parameter_to_field<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
-  let mut is_prop = false;
-  for c in node.children() {
-    if c.kind() == "val" || c.kind() == "var" {
-      is_prop = true;
-      break;
-    }
-  }
+  // `val` or `var` makes the parameter a property, written straight under
+  // the parameter or, in the bundled grammar, in a `binding_pattern_kind`.
+  let is_prop = node
+    .children()
+    .any(|c| matches!(c.kind().as_ref(), "val" | "var" | "binding_pattern_kind"));
   if !is_prop {
     return None;
   }
 
-  let name_node = node.children().find(|c| c.kind() == "identifier")?;
+  let name_node = node
+    .children()
+    .find(|c| matches!(c.kind().as_ref(), "identifier" | "simple_identifier"))?;
   let name = name_node.text().into_owned();
   let attrs = _annotations(node, src);
   let sig = collapse_ws(&_strip_leading_annotations(&node.text()));
@@ -497,7 +503,7 @@ fn _property_name<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
   for c in node.children() {
     if c.kind() == "variable_declaration" || c.kind() == "multi_variable_declaration" {
       for cc in c.children() {
-        if cc.kind() == "identifier" {
+        if matches!(cc.kind().as_ref(), "identifier" | "simple_identifier") {
           return Some(cc.text().into_owned());
         }
       }
@@ -507,7 +513,9 @@ fn _property_name<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
 }
 
 fn _enum_entry_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
-  let name_node = node.children().find(|c| c.kind() == "identifier")?;
+  let name_node = node
+    .children()
+    .find(|c| matches!(c.kind().as_ref(), "identifier" | "simple_identifier"))?;
   let name = name_node.text().into_owned();
   let attrs = _annotations(node, src);
   let docs = _kdocs(node);
@@ -540,7 +548,9 @@ fn _enum_entry_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
 }
 
 fn _type_alias_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
-  let name_node = node.children().find(|c| c.kind() == "identifier")?;
+  let name_node = node
+    .children()
+    .find(|c| matches!(c.kind().as_ref(), "identifier" | "type_identifier"))?;
   let name = name_node.text().into_owned();
   let attrs = _annotations(node, src);
   let docs = _kdocs(node);
