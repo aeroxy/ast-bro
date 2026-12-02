@@ -41,22 +41,9 @@ pub fn ast_grep_within<L: LanguageExt>(
   src: &str,
   limit: Duration,
 ) -> Option<AstGrep<StrDoc<L>>> {
-  let ts_lang = lang.get_ts_language();
-  let key = (
-    ts_lang.clone(),
-    xxhash_rust::xxh3::xxh3_64(src.as_bytes()),
-    limit,
-  );
-  if given_up().lock().unwrap().contains(&key) {
-    GAVE_UP.with(|g| g.set(true));
-    return None;
-  }
   let mut parser = tree_sitter::Parser::new();
-  parser.set_language(&ts_lang).ok()?;
-  let Some(tree) = parse_within(&mut parser, src.as_bytes(), limit) else {
-    given_up().lock().unwrap().insert(key);
-    return None;
-  };
+  parser.set_language(&lang.get_ts_language()).ok()?;
+  let tree = parse_within(&mut parser, src.as_bytes(), limit)?;
   Some(AstGrep::doc(StrDoc {
     src: src.to_string(),
     lang,
@@ -75,12 +62,27 @@ fn given_up() -> &'static Mutex<HashSet<(tree_sitter::Language, u64, Duration)>>
   GIVEN_UP.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// `parser.parse(src, None)`, or `None` when it ran past `limit`.
+/// `parser.parse(src, None)`, or `None` when it ran past `limit`, or when
+/// a parse of the same source did before (see [`given_up`]).
 pub fn parse_within(
   parser: &mut tree_sitter::Parser,
   src: &[u8],
   limit: Duration,
 ) -> Option<tree_sitter::Tree> {
+  let key = parser.language().map(|lang| {
+    (
+      tree_sitter::Language::clone(&lang),
+      xxhash_rust::xxh3::xxh3_64(src),
+      limit,
+    )
+  });
+  if key
+    .as_ref()
+    .is_some_and(|key| given_up().lock().unwrap().contains(key))
+  {
+    GAVE_UP.with(|g| g.set(true));
+    return None;
+  }
   let deadline = Instant::now() + limit;
   let mut past_deadline = |_: &tree_sitter::ParseState| {
     if Instant::now() > deadline {
@@ -97,6 +99,9 @@ pub fn parse_within(
   );
   if tree.is_none() {
     GAVE_UP.with(|g| g.set(true));
+    if let Some(key) = key {
+      given_up().lock().unwrap().insert(key);
+    }
   }
   tree
 }
@@ -162,6 +167,21 @@ mod tests {
     );
     assert!(ast.is_none());
     assert!(started.elapsed() < Duration::from_secs(5));
+  }
+
+  #[test]
+  fn a_parse_through_the_parser_gives_up_at_once_the_next_time_too() {
+    // Markdown is parsed through `parse_within` itself, not `ast_grep`.
+    let src = b"const direct = 2;\n<a {{b:>c:d(e f)";
+    let limit = Duration::from_millis(300);
+    let mut parser = tree_sitter::Parser::new();
+    parser
+      .set_language(&SupportLang::Tsx.get_ts_language())
+      .unwrap();
+    assert!(parse_within(&mut parser, src, limit).is_none());
+    let started = Instant::now();
+    assert!(parse_within(&mut parser, src, limit).is_none());
+    assert!(started.elapsed() < Duration::from_millis(100));
   }
 
   #[test]
