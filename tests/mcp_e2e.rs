@@ -971,7 +971,11 @@ fn mcp_context_carries_the_ambiguity_note_in_the_response() {
   let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
   let candidates = doc["candidates"].as_array().expect("candidates listed");
   assert_eq!(candidates.len(), 2, "{text}");
-  assert_eq!(candidates[0], doc["report"]["symbol"], "{text}");
+  assert_eq!(
+    candidates[0]["qualified_name"], doc["report"]["symbol"],
+    "{text}"
+  );
+  assert_eq!(candidates[0]["kind"], "callable", "{text}");
   assert_eq!(doc["candidates_total"], 2, "{text}");
   assert_eq!(doc["candidates_truncated"], false, "{text}");
 }

@@ -82,8 +82,9 @@ JSON mode returns `ast-bro.context.v1` wrapped as `{"schema": "...", "report": {
 so MCP and CLI consumers see the same structure. Every entry carries `tokens`
 so the agent can decide whether to re-fetch at a larger budget. When the
 target matched more than one symbol, the report is about the first, a
-`# note:` on stderr says so, and the envelope gains `candidates`: the
-qualified names that matched, the reported one first, so a consumer can ask
+`# note:` on stderr says so, and the envelope gains `candidates`: each
+match's `qualified_name` and `kind` (`callable` or `type`, since a PHP
+`function Foo` and `class Foo` share a name), the reported one first, so a consumer can ask
 again with one of them. The list stops at 25, since a bare `new` matches
 hundreds of symbols in a large repository; `candidates_total` carries the
 true count and `candidates_truncated` says whether the list was cut.
