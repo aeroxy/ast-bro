@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::calls::cli_helpers::{resolve_target_full, stands_for_type, SymbolKind};
+use crate::calls::cli_helpers::{resolve_target_full, stands_for_type, ResolvedTarget, SymbolKind};
 use crate::calls::graph::{
   same_type_space, type_key, type_key_of, CallEdge, CallGraph, CallKindCompat, CallTarget,
   Confidence, Qn,
@@ -45,26 +45,99 @@ pub fn run_callers(
   if candidates.is_empty() {
     return crate::cli_error::symbol_not_found("callers", target, json);
   }
+  let answer = collect_callers(
+    calls,
+    &candidates,
+    &CallersQuery {
+      depth,
+      limit,
+      include_ambiguous,
+      tests,
+      exclude_tests,
+    },
+  );
+  if let Some(note) = render::frontier_note(depth, answer.trunc.frontier_truncated) {
+    eprintln!("{}", note);
+  }
+  if let Some(note) = answer.unattributed.hidden_note(target, "--hide-ambiguous") {
+    eprintln!("{note}");
+  }
+  let unattributed = answer.unattributed.view();
+  if json {
+    println!(
+      "{}",
+      render::render_callers_json(
+        target,
+        depth.max(1),
+        &answer.groups,
+        &answer.type_groups,
+        &unattributed,
+        &answer.trunc,
+        pretty,
+      )
+    );
+  } else {
+    print!(
+      "{}",
+      render::render_callers_text(
+        target,
+        &answer.groups,
+        &answer.type_groups,
+        &unattributed,
+        &answer.trunc
+      )
+    );
+  }
+  0
+}
+
+/// What `callers` asks beyond the target, on either surface.
+pub(crate) struct CallersQuery {
+  pub depth: usize,
+  pub limit: usize,
+  pub include_ambiguous: bool,
+  /// `--tests` / `--exclude-tests`, which only the CLI takes so far (#58).
+  pub tests: bool,
+  pub exclude_tests: bool,
+}
+
+/// `callers` answered, before rendering: a section per matched callable
+/// definition, a group per matched type, the unresolved call sites naming
+/// the target, and the truncation facts. One collection for the CLI and MCP,
+/// so a type target cannot answer differently on the two (#97); each surface
+/// only decides how to deliver the notes.
+pub(crate) struct CallersAnswer {
+  pub groups: Vec<render::DefinitionRows<traverse::CallHit>>,
+  pub type_groups: Vec<TypeCallersGroup>,
+  pub unattributed: render::UnattributedFacts,
+  pub trunc: render::Truncation,
+}
+
+pub(crate) fn collect_callers(
+  calls: &CallGraph,
+  candidates: &[ResolvedTarget],
+  q: &CallersQuery,
+) -> CallersAnswer {
   // Test code is decided per caller, not per file: a Rust test module sits
   // in the file it tests (#186).
   let marks = crate::test_marks::TestMarks::new(calls);
-  let wanted = |is_test: bool| is_test != exclude_tests;
+  let wanted = |is_test: bool| is_test != q.exclude_tests;
 
   // One section per matched callable definition, so a name two functions
   // share never files a caller under the wrong one (#192).
   let mut groups: Vec<render::DefinitionRows<traverse::CallHit>> = Vec::new();
   let mut frontier_truncated = false;
   let mut type_groups: Vec<TypeCallersGroup> = Vec::new();
-  for c in &candidates {
+  for c in candidates {
     match c.kind {
       SymbolKind::Callable => {
         // Walk unbounded so the header can report the true total;
         // `--limit` trims the *display* below (issue #32).
-        let info = traverse::callers_info(calls, &c.qn, depth.max(1), UNLIMITED, |edge| {
-          if !include_ambiguous && matches!(edge.confidence, Confidence::Ambiguous) {
+        let info = traverse::callers_info(calls, &c.qn, q.depth.max(1), UNLIMITED, |edge| {
+          if !q.include_ambiguous && matches!(edge.confidence, Confidence::Ambiguous) {
             return false;
           }
-          !(tests || exclude_tests) || wanted(marks.is_test(&edge.file, &edge.source))
+          !(q.tests || q.exclude_tests) || wanted(marks.is_test(&edge.file, &edge.source))
         });
         frontier_truncated |= info.frontier_truncated;
         let mut rows = info.hits;
@@ -81,7 +154,7 @@ pub fn run_callers(
         // Same --tests / --exclude-tests semantics as the callable
         // hits above — implementations and constructions both
         // carry repo-relative file paths.
-        if tests || exclude_tests {
+        if q.tests || q.exclude_tests {
           group
             .implementations
             .retain(|i| wanted(marks.is_test(&i.file, &i.qn)));
@@ -141,7 +214,7 @@ pub fn run_callers(
       ]
     }))
     .collect();
-  let keep = traverse::share_budget(&sections, limit);
+  let keep = traverse::share_budget(&sections, q.limit);
   let (callable_keep, type_keep) = keep.split_at(groups.len());
   for (g, kept) in groups.iter_mut().zip(callable_keep) {
     g.rows.truncate(*kept);
@@ -150,10 +223,6 @@ pub fn run_callers(
     g.implementations.truncate(kept[0]);
     g.constructions.truncate(kept[1]);
   }
-  if let Some(note) = render::frontier_note(depth, frontier_truncated) {
-    eprintln!("{}", note);
-  }
-
   // Bare edges naming the target never enter the reverse index, so the
   // BFS above cannot count them. Surface them (or say they were hidden)
   // so the caller count is never silently low — issue #31.
@@ -162,39 +231,20 @@ pub fn run_callers(
     .filter(|c| matches!(c.kind, SymbolKind::Callable))
     .map(|c| c.qn.clone())
     .collect();
-  let facts =
-    render::UnattributedFacts::collect(calls, &callable_qns, include_ambiguous, limit, &|e| {
-      !(tests || exclude_tests) || wanted(marks.is_test(&e.file, &e.source))
+  let unattributed =
+    render::UnattributedFacts::collect(calls, &callable_qns, q.include_ambiguous, q.limit, &|e| {
+      !(q.tests || q.exclude_tests) || wanted(marks.is_test(&e.file, &e.source))
     });
-  if let Some(note) = facts.hidden_note(target, "--hide-ambiguous") {
-    eprintln!("{note}");
-  }
-  let unattributed = facts.view();
 
-  let trunc = render::Truncation {
-    total,
-    frontier_truncated,
-  };
-  if json {
-    println!(
-      "{}",
-      render::render_callers_json(
-        target,
-        depth.max(1),
-        &groups,
-        &type_groups,
-        &unattributed,
-        &trunc,
-        pretty,
-      )
-    );
-  } else {
-    print!(
-      "{}",
-      render::render_callers_text(target, &groups, &type_groups, &unattributed, &trunc)
-    );
+  CallersAnswer {
+    groups,
+    type_groups,
+    unattributed,
+    trunc: render::Truncation {
+      total,
+      frontier_truncated,
+    },
   }
-  0
 }
 
 /// Display cap for the unresolved-call-site section. Small on purpose: the
@@ -224,13 +274,74 @@ pub fn run_callees(
     return crate::cli_error::symbol_not_found("callees", target, json);
   }
 
+  let CalleesAnswer {
+    groups,
+    type_groups,
+    total,
+    shown,
+    frontier_truncated,
+  } = collect_callees(calls, &candidates, depth, limit, external);
+  if let Some(note) = render::frontier_note(depth, frontier_truncated) {
+    eprintln!("{}", note);
+  }
+  if total > shown {
+    eprintln!(
+      "# note: {} callee(s) total; showing {} (raise --limit to see the rest)",
+      total, shown
+    );
+  }
+
+  let first = candidates
+    .first()
+    .map(|c| c.qn.clone())
+    .unwrap_or_else(|| Qn::new(target.to_string()));
+  if json {
+    println!(
+      "{}",
+      render::render_callees_json(
+        &first,
+        depth.max(1),
+        &groups,
+        &type_groups,
+        total,
+        frontier_truncated,
+        pretty,
+      )
+    );
+  } else {
+    print!(
+      "{}",
+      render::render_callees_text(target, &groups, &type_groups, total, external)
+    );
+  }
+  0
+}
+
+/// `callees` answered, before rendering: a section per matched callable
+/// definition, a group per matched type, and the counts. Shared by the CLI
+/// and MCP (#97).
+pub(crate) struct CalleesAnswer {
+  pub groups: Vec<render::DefinitionRows<CallEdge>>,
+  pub type_groups: Vec<TypeCalleesGroup>,
+  pub total: usize,
+  pub shown: usize,
+  pub frontier_truncated: bool,
+}
+
+pub(crate) fn collect_callees(
+  calls: &CallGraph,
+  candidates: &[ResolvedTarget],
+  depth: usize,
+  limit: usize,
+  external: bool,
+) -> CalleesAnswer {
   // Split the candidates: callables go through normal call-edge traversal,
   // one section per definition so a callee is never filed under a function
   // that does not call it (#192); types expand into their ancestors.
   let mut groups: Vec<render::DefinitionRows<CallEdge>> = Vec::new();
   let mut frontier_truncated = false;
   let mut type_groups: Vec<TypeCalleesGroup> = Vec::new();
-  for c in &candidates {
+  for c in candidates {
     match c.kind {
       SymbolKind::Callable => {
         let (rows, frontier) = traverse::callee_rows(calls, &c.qn, depth, external);
@@ -267,40 +378,13 @@ pub fn run_callees(
     g.ancestors.truncate(*kept);
   }
   let shown: usize = keep.iter().sum();
-  if let Some(note) = render::frontier_note(depth, frontier_truncated) {
-    eprintln!("{}", note);
+  CalleesAnswer {
+    groups,
+    type_groups,
+    total,
+    shown,
+    frontier_truncated,
   }
-  if total > shown {
-    eprintln!(
-      "# note: {} callee(s) total; showing {} (raise --limit to see the rest)",
-      total, shown
-    );
-  }
-
-  let first = candidates
-    .first()
-    .map(|c| c.qn.clone())
-    .unwrap_or_else(|| Qn::new(target.to_string()));
-  if json {
-    println!(
-      "{}",
-      render::render_callees_json(
-        &first,
-        depth.max(1),
-        &groups,
-        &type_groups,
-        total,
-        frontier_truncated,
-        pretty,
-      )
-    );
-  } else {
-    print!(
-      "{}",
-      render::render_callees_text(target, &groups, &type_groups, total, external)
-    );
-  }
-  0
 }
 
 /// Aggregate "callers" of a type: implementations + constructions. Designed

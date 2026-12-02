@@ -1132,9 +1132,8 @@ fn mcp_callees_and_callers_answer_a_shared_name_per_definition() {
 
 #[test]
 fn mcp_callees_names_each_class_a_shared_name_matched() {
-  // MCP renders no type sections (#242), so a class matched only through
-  // its constructions keeps its own section: the answer names every
-  // definition its header counts, even with nothing to list.
+  // Every definition the header counts is named, each class by its own
+  // type section now that MCP renders those (#97), as the CLI does.
   let dir = tempfile::tempdir().unwrap();
   std::fs::create_dir(dir.path().join(".git")).unwrap();
   std::fs::write(
@@ -1158,9 +1157,93 @@ fn mcp_callees_names_each_class_a_shared_name_matched() {
   assert!(!is_error, "{resp}");
   assert!(text.contains("across 2 definitions"), "{text}");
   for class in [
-    "## 0 callee(s) of a.ts::Foo:",
-    "## 0 callee(s) of b.ts::Foo:",
+    "## class a.ts::Foo has no ancestors in this project.",
+    "## class b.ts::Foo has no ancestors in this project.",
   ] {
     assert!(text.contains(class), "{class}: {text}");
+  }
+  assert_eq!(text, cli_stdout(dir.path(), &["callees", "Foo", "."]));
+}
+
+/// The CLI's stdout for `args`, run in `dir`.
+fn cli_stdout(dir: &std::path::Path, args: &[&str]) -> String {
+  let out = Command::new(bin())
+    .args(args)
+    .current_dir(dir)
+    .env("NO_COLOR", "1")
+    .output()
+    .expect("run cli");
+  String::from_utf8(out.stdout).expect("utf8")
+}
+
+/// #97's fixture: an interface, a class implementing it, a construction.
+fn shapes_fixture() -> tempfile::TempDir {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::create_dir(dir.path().join("src")).unwrap();
+  std::fs::write(
+    dir.path().join("src/shapes.ts"),
+    "interface Shape { area(): number; }
+     export class Circle implements Shape {
+  area() { return 1; }
+}
+     export function mk() { return new Circle(); }
+",
+  )
+  .unwrap();
+  dir
+}
+
+#[test]
+fn mcp_callers_and_callees_answer_a_type_as_the_cli_does() {
+  // MCP used to walk every match as a function, so a type answered
+  // `# 0 caller(s)` (#97). It now goes through the CLI's own collection.
+  let dir = shapes_fixture();
+  for (tool, target, expect) in [
+    (
+      "callers",
+      "Shape",
+      "## 1 implementation(s) of interface Shape:",
+    ),
+    ("callers", "Circle", "## 1 construction(s) of class Circle:"),
+    ("callees", "Circle", "ancestor(s) of class Circle"),
+  ] {
+    let resp = call_tool(dir.path(), tool, serde_json::json!({"target": target}));
+    let (_, is_error, text) = result_of(&resp);
+    assert!(!is_error, "{tool} {target}: {resp}");
+    assert!(text.contains(expect), "{tool} {target}: {text}");
+    assert_eq!(
+      text,
+      cli_stdout(dir.path(), &[tool, target, "."]),
+      "{tool} {target}"
+    );
+  }
+  let resp = call_tool(
+    dir.path(),
+    "callers",
+    serde_json::json!({"target": "Shape", "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  assert_eq!(
+    doc["types"][0]["implementations"][0]["qn"], "src/shapes.ts::Circle",
+    "{text}"
+  );
+}
+
+#[test]
+fn mcp_callers_and_callees_reject_a_symbol_that_does_not_exist() {
+  // "0 callers" for a name nothing declares reads as authoritative; it is a
+  // rejected call, as on the CLI (exit 2) and MCP `impact` / `context`.
+  let dir = shapes_fixture();
+  for tool in ["callers", "callees"] {
+    let resp = call_tool(dir.path(), tool, serde_json::json!({"target": "zzz_nope"}));
+    let (_, is_error, text) = result_of(&resp);
+    assert!(is_error, "{tool}: {resp}");
+    assert!(
+      text.contains("no symbol matches 'zzz_nope'"),
+      "{tool}: {text}"
+    );
   }
 }
