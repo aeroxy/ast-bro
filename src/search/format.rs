@@ -542,6 +542,7 @@ mod tests {
       tombstones: vec![],
       indexed_corpus: "packages".to_string(),
       oversized: Vec::new(),
+      sums: None,
     };
     let home = Path::new("/r");
     let v: Value = serde_json::from_str(&render_index_stats_json(&meta, 3, home, true)).unwrap();
@@ -584,6 +585,7 @@ mod tests {
       tombstones: vec![],
       indexed_corpus: String::new(),
       oversized: vec!["big.rs".to_string(), "dist/app.js".to_string()],
+      sums: None,
     };
     let home = Path::new("/r");
     let text = render_index_stats_text(&meta, 1, home);
@@ -608,6 +610,7 @@ mod tests {
       tombstones: vec![],
       indexed_corpus: String::new(),
       oversized: Vec::new(),
+      sums: None,
     };
     let out = render_index_stats_text(&meta, 0, Path::new("/r"));
     assert!(out.contains("Home:"));
