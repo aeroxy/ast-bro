@@ -51,3 +51,33 @@ fn a_relative_binding_resolves_exact_like_an_absolute_one() {
     );
   }
 }
+
+#[test]
+fn a_dots_only_import_binds_the_package_s_own_name() {
+  // `from . import helper` names `helper` in the package itself, here its
+  // `__init__.py`. The binding module was `..helper`, a dot joined after the
+  // dot, which reads as the parent package's; it is `.helper` now, and
+  // `from .. import helper as hh` is `..helper`.
+  let r = Repo::new();
+  r.write("pkg/__init__.py", "def helper():\n    pass\n");
+  r.write("pkg/other.py", "def helper():\n    pass\n");
+  r.write("pkg/sub/__init__.py", "");
+  r.write(
+    "pkg/dot.py",
+    "from . import helper\ndef go():\n    helper()\n",
+  );
+  r.write(
+    "pkg/sub/up.py",
+    "from .. import helper as hh\ndef go():\n    hh()\n",
+  );
+  for file in ["pkg/dot.py", "pkg/sub/up.py"] {
+    let target = format!("{file}::go");
+    let out = r.run(&["callees", &target, "."]);
+    assert!(out.status.success(), "{file}: stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+      text.contains("pkg/__init__.py::helper  (Exact)"),
+      "{file}: {text}"
+    );
+  }
+}
