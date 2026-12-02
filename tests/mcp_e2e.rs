@@ -1444,6 +1444,12 @@ fn mcp_context_kind_picks_either_half_of_a_shared_qualified_name() {
     .find(|e| e["label"] == "target")
     .expect("target entry");
   assert_eq!(target["kind"], "interface", "{text}");
+  assert!(
+    target["body"]
+      .as_str()
+      .is_some_and(|b| b.starts_with("interface Job")),
+    "{text}"
+  );
 
   let resp = call_tool(
     dir.path(),

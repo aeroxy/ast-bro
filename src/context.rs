@@ -367,7 +367,8 @@ fn build_context(
   let mut parse_cache: ParsedFileCache = std::collections::HashMap::new();
 
   if c.kind == SymbolKind::Callable {
-    let (body, sig, file_abs, line, kind) = resolve_qn_source(&c.qn, calls, root, &mut parse_cache);
+    let (body, sig, file_abs, line, kind) =
+      resolve_qn_source(&c.qn, SymbolKind::Callable, calls, root, &mut parse_cache);
 
     let (omitted, unavailable) = push_target_entry(
       c.qn.as_str(),
@@ -398,8 +399,13 @@ fn build_context(
       if !seen_qns.insert(callee_qn.as_str().to_string()) {
         continue;
       }
-      let (body, sig, file_str, line, kind) =
-        resolve_qn_source(callee_qn, calls, root, &mut parse_cache);
+      let (body, sig, file_str, line, kind) = resolve_qn_source(
+        callee_qn,
+        SymbolKind::Callable,
+        calls,
+        root,
+        &mut parse_cache,
+      );
       let had_body = body.is_some();
       if let Some(b) = body {
         let tok = estimate_tokens(b.len());
@@ -571,7 +577,7 @@ fn build_context(
     // Type target: show the type definition, its implementors, and callers
     // of its methods / constructors.
     let (body_text, sig_text, file_rel, line, _) =
-      resolve_qn_source(&c.qn, calls, root, &mut parse_cache);
+      resolve_qn_source(&c.qn, SymbolKind::Type, calls, root, &mut parse_cache);
     // resolve_qn_source falls back to "function" when metadata is absent;
     // a type target wants "type" (mirrors the implementor handling below).
     let kind = calls
@@ -605,7 +611,7 @@ fn build_context(
           continue;
         }
         let (impl_body, impl_sig, impl_file, impl_line, _) =
-          resolve_qn_source(impl_qn, calls, root, &mut parse_cache);
+          resolve_qn_source(impl_qn, SymbolKind::Type, calls, root, &mut parse_cache);
         let impl_kind = calls
           .types
           .get(impl_qn)
@@ -674,8 +680,13 @@ fn build_context(
       if !seen_qns.insert(method_qn.as_str().to_string()) {
         continue;
       }
-      let (body, sig, meth_file, meth_line, meth_kind) =
-        resolve_qn_source(method_qn, calls, root, &mut parse_cache);
+      let (body, sig, meth_file, meth_line, meth_kind) = resolve_qn_source(
+        method_qn,
+        SymbolKind::Callable,
+        calls,
+        root,
+        &mut parse_cache,
+      );
       let had_body = body.is_some();
       let rel_file = meth_file;
       if let Some(b) = body {
@@ -780,27 +791,43 @@ fn build_context(
 /// Joins against the freshly-resolved `root`, not `calls.root`: the latter
 /// is an absolute path deserialised from graph.bin and goes stale when the
 /// repository directory is moved or renamed.
+/// Where `qn` is declared, as the kind of declaration `want` names. A
+/// function and a type can share a qn (Kotlin's `fun Job()` beside
+/// `interface Job`), and then each side must read its own declaration, not
+/// whichever the lookup tries first (#192).
 fn meta_location(
   calls: &CallGraph,
   qn: &crate::calls::graph::Qn,
   root: &Path,
+  want: SymbolKind,
 ) -> (PathBuf, u32, String) {
-  if let Some(m) = calls.callable_meta.get(qn) {
-    (root.join(&m.file), m.line, m.kind.clone())
-  } else if let Some(t) = calls.types.get(qn) {
-    (root.join(&t.file), t.line, t.kind.clone())
-  } else {
-    (root.join(qn.file()), 0, "function".to_string())
-  }
+  let callable = || {
+    calls
+      .callable_meta
+      .get(qn)
+      .map(|m| (root.join(&m.file), m.line, m.kind.clone()))
+  };
+  let typed = || {
+    calls
+      .types
+      .get(qn)
+      .map(|t| (root.join(&t.file), t.line, t.kind.clone()))
+  };
+  let found = match want {
+    SymbolKind::Callable => callable().or_else(typed),
+    SymbolKind::Type => typed().or_else(callable),
+  };
+  found.unwrap_or_else(|| (root.join(qn.file()), 0, "function".to_string()))
 }
 
 fn resolve_qn_source(
   qn: &crate::calls::graph::Qn,
+  want: SymbolKind,
   calls: &CallGraph,
   root: &Path,
   cache: &mut ParsedFileCache,
 ) -> (Option<String>, Option<String>, String, u32, String) {
-  let (file_abs, line, kind) = meta_location(calls, qn, root);
+  let (file_abs, line, kind) = meta_location(calls, qn, root, want);
   let rel = crate::project_root::relative_posix(&file_abs, root)
     .unwrap_or_else(|| file_abs.display().to_string());
   let name = qn.name();
@@ -837,7 +864,7 @@ fn signature_from_meta(
   root: &Path,
   cache: &mut ParsedFileCache,
 ) -> Option<String> {
-  let (file_abs, line, _) = meta_location(calls, qn, root);
+  let (file_abs, line, _) = meta_location(calls, qn, root, SymbolKind::Callable);
   let name = qn.name();
   let pr = match parse_file_cached(&file_abs, cache) {
     Some(p) => p,

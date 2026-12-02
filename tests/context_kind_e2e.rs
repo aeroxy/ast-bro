@@ -14,16 +14,19 @@ fn json_of(r: &Repo, args: &[&str]) -> serde_json::Value {
   serde_json::from_str(&stdout(&out)).expect("JSON payload")
 }
 
-/// The kind of the declaration the report is about.
-fn target_kind(doc: &serde_json::Value) -> String {
+/// The entry for the declaration the report is about.
+fn target(doc: &serde_json::Value) -> &serde_json::Value {
   doc["report"]["entries"]
     .as_array()
     .unwrap()
     .iter()
     .find(|e| e["label"] == "target")
-    .and_then(|e| e["kind"].as_str())
     .unwrap_or_else(|| panic!("no target entry: {doc}"))
-    .to_string()
+}
+
+/// The kind of the declaration the report is about.
+fn target_kind(doc: &serde_json::Value) -> String {
+  target(doc)["kind"].as_str().unwrap_or_default().to_string()
 }
 
 /// Kotlin's factory-function idiom: `fun Job()` builds the `interface Job`
@@ -74,10 +77,25 @@ fn kind_picks_either_half_of_the_pair() {
   let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
   assert_eq!(target_kind(&doc), "interface", "{doc}");
   assert!(doc.get("candidates").is_none(), "{doc}");
+  // The interface's own declaration, not the function sharing its qn.
+  assert_eq!(target(&doc)["line"], 3, "{doc}");
+  assert!(
+    target(&doc)["body"]
+      .as_str()
+      .is_some_and(|b| b.starts_with("interface Job")),
+    "{doc}"
+  );
 
   let doc = json_of(&r, &["context", "Job", "--kind", "callable", "--json", "."]);
   assert_eq!(target_kind(&doc), "function", "{doc}");
   assert!(doc.get("candidates").is_none(), "{doc}");
+  assert_eq!(target(&doc)["line"], 7, "{doc}");
+  assert!(
+    target(&doc)["body"]
+      .as_str()
+      .is_some_and(|b| b.starts_with("fun Job()")),
+    "{doc}"
+  );
 }
 
 #[test]
