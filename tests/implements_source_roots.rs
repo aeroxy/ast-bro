@@ -38,7 +38,11 @@ fn duplicate_qualified_names_prefer_the_closest_source_root() {
       .arg(tree.path())
       .output()
       .unwrap();
-    assert!(output.status.success());
+    assert!(
+      output.status.success(),
+      "{}",
+      String::from_utf8_lossy(&output.stderr)
+    );
     let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let matches = doc["matches"].as_array().unwrap();
     assert!(
@@ -61,7 +65,11 @@ fn duplicate_qualified_names_prefer_the_closest_source_root() {
     .arg(tree.path())
     .output()
     .unwrap();
-  assert!(all.status.success());
+  assert!(
+    all.status.success(),
+    "{}",
+    String::from_utf8_lossy(&all.stderr)
+  );
   let matches = String::from_utf8(all.stdout).unwrap();
   assert!(
     matches.contains("DeskChild") && matches.contains("MobileChild"),
@@ -112,7 +120,11 @@ fn partial_types_share_their_children_within_each_csharp_project() {
       .arg(tree.path())
       .output()
       .unwrap();
-    assert!(output.status.success());
+    assert!(
+      output.status.success(),
+      "{}",
+      String::from_utf8_lossy(&output.stderr)
+    );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let matches = report["matches"].as_array().unwrap();
     assert!(matches.iter().any(|m| m["name"] == child), "{report}");
@@ -143,7 +155,11 @@ fn partial_types_without_a_unique_csharp_project_remain_ambiguous() {
     .arg(tree.path())
     .output()
     .unwrap();
-  assert!(output.status.success());
+  assert!(
+    output.status.success(),
+    "{}",
+    String::from_utf8_lossy(&output.stderr)
+  );
   let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
   assert!(report["matches"].as_array().unwrap().is_empty(), "{report}");
   assert_eq!(report["ambiguous"][0]["name"], "Child", "{report}");

@@ -1831,8 +1831,7 @@ struct JsonImplementsDoc<'a> {
   target: &'a str,
   transitive: bool,
   matches: &'a [ImplMatch],
-  /// Supertype references left out of `matches` because the name they
-  /// spelled is declared in more than one package. Absent when empty.
+  /// Unresolved supertype references that could add a match to this answer.
   #[serde(skip_serializing_if = "<[_]>::is_empty")]
   ambiguous: &'a [AmbiguousBase],
   /// Present only when the target name itself matched several
