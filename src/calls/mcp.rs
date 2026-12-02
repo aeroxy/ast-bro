@@ -52,6 +52,7 @@ pub fn run_callers_text(
     hits.extend(info.hits);
   }
   let total = hits.len();
+  traverse::production_first(&mut hits, &calls.root);
   if hits.len() > limit {
     hits.truncate(limit);
   }

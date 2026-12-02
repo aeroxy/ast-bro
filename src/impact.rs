@@ -767,6 +767,7 @@ fn build_callers_section(
   // list exceeds the per-section limit the appended BFS callers are trimmed,
   // not the type-specific dependents. (No-op for callable targets.)
   let total = hits.len();
+  crate::calls::traverse::production_first(&mut hits, root);
   let truncated = hits.len() > opts.limit;
   if truncated {
     hits.truncate(opts.limit);
