@@ -108,29 +108,56 @@ pub fn run_callers(
     .map(|g| g.implementations.len() + g.constructions.len())
     .sum();
   let total = hits.len() + group_total;
-  traverse::production_first(&mut hits, &calls.root);
-  if hits.len() > limit {
-    hits.truncate(limit);
-  }
-  // Type groups share the --limit display budget; their true totals stay
-  // on the group (implementations_total / constructions_total). Production
-  // first there too (#191).
+  // Every section shares the --limit display budget; their true totals stay
+  // on the group (implementations_total / constructions_total). The budget
+  // goes to production rows first, across all the sections in their order,
+  // and to test rows only with what is left, so a test implementation cannot
+  // take the slot of a production construction listed after it (#191).
   let is_test =
     |file: &std::path::Path| crate::file_filter::is_test_file(&calls.root.join(file), &calls.root);
+  traverse::production_first(&mut hits, &calls.root);
   for g in &mut type_groups {
     g.implementations.sort_by_cached_key(|h| is_test(&h.file));
     g.constructions.sort_by_cached_key(|e| is_test(&e.file));
   }
-  let mut remaining = limit.saturating_sub(hits.len());
-  for g in &mut type_groups {
-    if g.implementations.len() > remaining {
-      g.implementations.truncate(remaining);
+  // Each list is sorted production first, so (production, test) counts
+  // describe it whole, and keeping `p + t` of it keeps exactly those rows.
+  let sections: Vec<(usize, usize)> = std::iter::once(&hits)
+    .map(|h| {
+      let production = h.iter().take_while(|h| !is_test(&h.edge.file)).count();
+      (production, h.len() - production)
+    })
+    .chain(type_groups.iter().flat_map(|g| {
+      let implementations = g
+        .implementations
+        .iter()
+        .take_while(|h| !is_test(&h.file))
+        .count();
+      let constructions = g
+        .constructions
+        .iter()
+        .take_while(|e| !is_test(&e.file))
+        .count();
+      [
+        (implementations, g.implementations.len() - implementations),
+        (constructions, g.constructions.len() - constructions),
+      ]
+    }))
+    .collect();
+  let mut remaining = limit;
+  let mut keep = vec![0usize; sections.len()];
+  for pass in 0..2 {
+    for (i, (production, test)) in sections.iter().enumerate() {
+      let available = if pass == 0 { *production } else { *test };
+      let take = available.min(remaining);
+      keep[i] += take;
+      remaining -= take;
     }
-    remaining -= g.implementations.len();
-    if g.constructions.len() > remaining {
-      g.constructions.truncate(remaining);
-    }
-    remaining -= g.constructions.len();
+  }
+  hits.truncate(keep[0]);
+  for (g, kept) in type_groups.iter_mut().zip(keep[1..].chunks(2)) {
+    g.implementations.truncate(kept[0]);
+    g.constructions.truncate(kept[1]);
   }
   if let Some(note) = render::frontier_note(depth, frontier_truncated) {
     eprintln!("{}", note);

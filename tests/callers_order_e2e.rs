@@ -60,9 +60,38 @@ fn a_capped_impact_keeps_the_production_callers() {
     called_by.contains("function billing") && called_by.contains("function shipping"),
     "{called_by}"
   );
+  // Three rows: both production callers and the first test, not fewer.
+  assert_eq!(called_by.matches("→ function").count(), 3, "{called_by}");
+  assert!(called_by.contains("function testOne"), "{called_by}");
   // The tests are still all in their own section.
   let tests = out.split("affected tests").nth(1).unwrap_or("");
   for t in ["testOne", "testTwo", "testThree"] {
     assert!(tests.contains(t), "{t}: {out}");
   }
+}
+
+/// Every section of `callers <Type>` shares the budget, and production rows
+/// get it first across all of them: a test calling `Base()`, listed in the
+/// first section, does not take the only slot from a production subclass
+/// listed under implementations after it.
+#[test]
+fn a_test_caller_does_not_crowd_out_a_production_implementation() {
+  let r = Repo::new();
+  r.write("src/base.py", "class Base:\n    pass\n");
+  r.write(
+    "src/impl.py",
+    "from base import Base\n\n\nclass Impl(Base):\n    pass\n",
+  );
+  r.write(
+    "tests/test_base.py",
+    "from base import Base\n\n\ndef test_make():\n    return Base()\n",
+  );
+  let all = ok(r.run(&["callers", "Base"]));
+  assert!(
+    all.contains("test_make") && all.contains("class Impl"),
+    "{all}"
+  );
+  let capped = ok(r.run(&["callers", "Base", "--limit", "1"]));
+  assert!(capped.contains("class Impl"), "{capped}");
+  assert!(!capped.contains("test_make"), "{capped}");
 }
