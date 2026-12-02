@@ -196,7 +196,13 @@ pub fn load_with_delta(root: &Path) -> LoadOutcome {
   };
   let (bytes, stamp) = match read() {
     Ok(read) => read,
-    // Not read, so stamped by a lookup: none when there is no file.
+    // Seen not to be there: a file another process writes meanwhile is
+    // not the one this found.
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      return LoadOutcome::Missing { stamp: None };
+    }
+    // There but not readable: stamped by a lookup, so the rebuild can
+    // replace it.
     Err(_) => {
       return LoadOutcome::Missing {
         stamp: disk_stamp(root),
