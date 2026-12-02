@@ -174,3 +174,36 @@ fn braced_namespaces_keep_nested_types_and_native_digest_names_in_v1() {
     Some(r"class App\Billing.Invoice")
   );
 }
+
+fn assert_utf16_statement_namespace_outline(tool: &str) {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("billing.php");
+  let source = "<?php\nnamespace App\\Billing;\nclass FactureÉté {}\n";
+  let mut utf16 = vec![0xFF, 0xFE];
+  utf16.extend(source.encode_utf16().flat_map(u16::to_le_bytes));
+  std::fs::write(&path, utf16).unwrap();
+
+  let output = run(&[tool, path.to_str().unwrap(), "--json"]);
+  let doc: serde_json::Value = serde_json::from_str(&output).unwrap();
+  assert_eq!(doc["schema"], "ast-bro.map.v1");
+  let declarations = doc["files"][0]["declarations"].as_array().unwrap();
+  let outline: Vec<_> = declarations
+    .iter()
+    .map(|decl| (decl["signature"].as_str().unwrap(), decl.get("children")))
+    .collect();
+  assert_eq!(
+    outline,
+    [(r"namespace App\Billing", None), ("class FactureÉté", None)],
+    "{doc}"
+  );
+}
+
+#[test]
+fn map_v1_decodes_a_utf16_php_statement_namespace() {
+  assert_utf16_statement_namespace_outline("map");
+}
+
+#[test]
+fn digest_v1_decodes_a_utf16_php_statement_namespace() {
+  assert_utf16_statement_namespace_outline("digest");
+}
