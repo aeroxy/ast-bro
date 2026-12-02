@@ -211,45 +211,60 @@ pub fn find_implementations(
       }
     }
   }
-  let exact = |path: &Spelling| {
+  let exact_spelling = |path: &Spelling| {
     let target = csharp_global_target
       .as_ref()
       .filter(|_| path.lang == "csharp")
       .unwrap_or(&target_reference);
-    target.segments == path.reference.segments
+    (!absolute_target || path.lang == "php")
+      && target.segments == path.reference.segments
       && target.matches_spelling(&path.reference, path.lang)
   };
-  let prefer_exact = target_segments.len() > 1
+  let exact_declaration = |index: usize| {
+    let ty = &types[index];
+    let target = csharp_global_target
+      .as_ref()
+      .filter(|_| ty.lang == "csharp")
+      .unwrap_or(&target_reference);
+    ty.qname
+      .split('.')
+      .eq(target.segments.iter().map(String::as_str))
+  };
+  let qualified = target_segments.len() > 1;
+  let external_exact = qualified
     && external
       .iter()
       .map(|(_, path)| path)
       .chain(unpinned.iter().flat_map(|(_, _, _, outside)| outside))
-      .any(exact);
+      .any(exact_spelling);
+  let prefer_exact = qualified && (external_exact || roots.iter().copied().any(exact_declaration));
+  if prefer_exact {
+    roots.retain(|&root| exact_declaration(root));
+  }
   let applies = |path: &Spelling| {
     if csharp_global_target.is_some() {
-      return exact(path);
+      return exact_spelling(path);
     }
     if prefer_exact && path.reference.segments.len() > 1 {
-      return exact(path);
+      return exact_spelling(path);
     }
     path.matches(&target_reference, absolute_target, declared.is_some())
   };
 
   let root_ids: HashSet<_> = roots.iter().map(|&r| types[r].identity).collect();
+  let applies_external =
+    |path: &Spelling| (root_ids.is_empty() || (qualified && exact_spelling(path))) && applies(path);
   let mut spellings = Vec::new();
   let mut direct = Vec::new();
-  if root_ids.is_empty() {
-    for (subtype, path) in external {
-      if applies(&path) {
-        direct.push((subtype, None));
-        if path.reference.segments.len() > 1 && target_segments.len() == 1 {
-          spellings.push(path.reference.segments.join("."));
-        }
+  for &root in &root_ids {
+    direct.extend(edges[root].iter().map(|&subtype| (subtype, Some(root))));
+  }
+  for (subtype, path) in external {
+    if applies_external(&path) {
+      direct.push((subtype, None));
+      if path.reference.segments.len() > 1 && !qualified {
+        spellings.push(path.reference.segments.join("."));
       }
-    }
-  } else {
-    for &root in &root_ids {
-      direct.extend(edges[root].iter().map(|&subtype| (subtype, Some(root))));
     }
   }
   direct.sort_unstable();
@@ -309,7 +324,7 @@ pub fn find_implementations(
               && reached_from
                 .get(&candidate)
                 .is_some_and(|&origin| origin != Some(subtype)))
-        }) || (root_ids.is_empty() && outside.iter().any(&applies)))
+        }) || outside.iter().any(&applies_external))
     })
     .map(|(subtype, base, cands, outside)| {
       let t = &types[subtype];
@@ -1333,7 +1348,12 @@ impl Lookup<'_, '_> {
     let types = self.types;
     let file = types[from].file;
     let lang = types[from].lang;
-    let base = self.imports.base_spelling(file, base);
+    let base = if matches!(lang, "java" | "csharp" | "cpp") {
+      crate::type_reference::without_block_comments(base)
+    } else {
+      Cow::Borrowed(base)
+    };
+    let base = self.imports.base_spelling(file, &base);
     let mut reference = TypeReference::parse(base);
     if lang == "rust" {
       if let Some(anchor) = Anchor::resolve(
@@ -1649,23 +1669,38 @@ impl Lookup<'_, '_> {
     .find(|members| !members.is_empty())
   }
 
-  fn member_types(&self, owner: usize, name: &str, arity: usize) -> Vec<usize> {
+  fn member_types(&self, start: usize, name: &str, arity: usize) -> Vec<usize> {
     let mut members = Vec::new();
     let mut seen = HashSet::new();
-    let mut pending = vec![owner];
-    while let Some(owner) = pending.pop() {
-      if !seen.insert(owner) {
+    let mut pending = vec![(start, true)];
+    let package = &self.types[start].package;
+    while let Some((owner, same_package)) = pending.pop() {
+      if !seen.insert((owner, same_package)) {
         continue;
       }
       let direct = self.index.get(name).into_iter().flatten().filter_map(|&i| {
         let t = &self.types[i];
-        (t.owner == Some(owner) && (t.lang != "csharp" || t.type_parameter_count == arity))
+        let accessible = owner == start
+          || t.lang != "java"
+          || match t.decl.visibility.as_str() {
+            "private" => false,
+            "internal" => same_package,
+            _ => true,
+          };
+        (t.owner == Some(owner)
+          && accessible
+          && (t.lang != "csharp" || t.type_parameter_count == arity))
           .then_some(t.identity)
       });
       let before = members.len();
       members.extend(direct);
       if members.len() == before {
-        pending.extend(self.member_parents(owner));
+        pending.extend(self.member_parents(owner).into_iter().map(|parent| {
+          (
+            parent,
+            same_package && self.types[parent].package == *package,
+          )
+        }));
       }
     }
     members.sort_unstable();

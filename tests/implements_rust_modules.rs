@@ -376,3 +376,33 @@ fn rust_rooted_reference_from_a_shared_file_has_no_single_crate() {
     ["OnlyA", "OnlyB", "OnlyC"]
   );
 }
+
+fn assert_rust_library_path_with_hash(manifest: &str) {
+  let d = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    ("Cargo.toml", manifest),
+    ("code/a#b.rs", "#[path = \"real.rs\"] mod api; mod child;"),
+    ("code/real.rs", "pub trait Base {}"),
+    (
+      "code/child.rs",
+      "pub struct Child; impl crate::api::Base for Child {}",
+    ),
+  ] {
+    write(d.path(), path, source);
+  }
+  assert_eq!(children(d.path(), "Base"), ["Child"]);
+}
+
+#[test]
+fn rust_library_path_preserves_hashes_in_toml_strings() {
+  assert_rust_library_path_with_hash(
+    "[package]\nname = 'probe'\nversion = '0.1.0'\n[lib]\npath = 'code/a#b.rs' # root\n",
+  );
+}
+
+#[test]
+fn rust_library_path_decodes_basic_toml_string_escapes() {
+  assert_rust_library_path_with_hash(
+    "[package]\nname = 'probe'\nversion = '0.1.0'\n[lib]\npath = \"code/a\\u0023b.rs\"\n",
+  );
+}

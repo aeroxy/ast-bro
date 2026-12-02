@@ -268,3 +268,115 @@ fn direct_query_reports_each_child_of_a_wide_root_once() {
 fn direct_query_reports_each_child_of_multiple_wide_roots_once() {
   assert_wide_direct_hierarchy(2);
 }
+
+fn declared_and_external_suffixes() -> tempfile::TempDir {
+  project(&[
+    ("p/Base.java", "package p; public class Base {}"),
+    ("one/p/Base.java", "package one.p; public class Base {}"),
+    (
+      "app/First.java",
+      "package app; class First extends p.Base {}",
+    ),
+    (
+      "app/Second.java",
+      "package app; class Second extends one.p.Base {}",
+    ),
+  ])
+}
+
+#[test]
+fn exact_declared_target_wins_over_a_longer_declared_suffix() {
+  let dir = declared_and_external_suffixes();
+  assert_matches(dir.path(), "p.Base", &["First"]);
+  assert_matches(dir.path(), "one.p.Base", &["Second"]);
+}
+
+#[test]
+fn exact_external_target_wins_over_a_longer_declared_suffix() {
+  let dir = declared_and_external_suffixes();
+  let paths = ["one", "app"];
+  let (code, body) = query(dir.path(), "p.Base", &paths, false);
+  assert_eq!(
+    (code, match_names(&body)),
+    (Some(0), vec!["First"]),
+    "{body}"
+  );
+}
+
+#[test]
+fn qualified_shorthand_is_available_when_the_exact_spelling_is_unknown() {
+  let dir = project(&[
+    ("one/p/Base.java", "package one.p; public class Base {}"),
+    (
+      "app/Second.java",
+      "package app; class Second extends one.p.Base {}",
+    ),
+  ]);
+  assert_matches(dir.path(), "p.Base", &["Second"]);
+}
+
+fn java_inherited_visibility(modifier: &str, package: &str) -> tempfile::TempDir {
+  project(&[
+    ("dep/Ancestor.java", &format!("package dep; public class Ancestor {{ {modifier} static class Base {{}} }}")),
+    ("types/Base.java", "package types; public class Base {}"),
+    (
+      "Outer.java",
+      &format!("package {package}; import types.Base; public class Outer extends dep.Ancestor {{ public static class Child extends Base {{}} }}"),
+    ),
+  ])
+}
+
+#[test]
+fn private_java_member_does_not_hide_an_import_in_a_derived_scope() {
+  let dir = java_inherited_visibility("private", "app");
+  assert_matches(dir.path(), "types.Base", &["Child"]);
+  assert_matches(dir.path(), "dep.Ancestor.Base", &[]);
+}
+
+#[test]
+fn package_private_java_member_is_not_inherited_by_another_package() {
+  let dir = java_inherited_visibility("", "app");
+  assert_matches(dir.path(), "types.Base", &["Child"]);
+  assert_matches(dir.path(), "dep.Ancestor.Base", &[]);
+}
+
+#[test]
+fn package_private_java_member_hides_an_import_within_its_package() {
+  let dir = java_inherited_visibility("", "dep");
+  assert_matches(dir.path(), "dep.Ancestor.Base", &["Child"]);
+  assert_matches(dir.path(), "types.Base", &[]);
+}
+
+#[test]
+fn protected_java_member_hides_an_import_in_a_derived_scope() {
+  let dir = java_inherited_visibility("protected", "app");
+  assert_matches(dir.path(), "dep.Ancestor.Base", &["Child"]);
+  assert_matches(dir.path(), "types.Base", &[]);
+}
+
+#[test]
+fn java_qualified_base_ignores_trivia_between_its_segments() {
+  let dir = project(&[
+    ("p/Base.java", "package p; public class Base {}"),
+    ("Child.java", "class Child extends p. /*keep*/ Base {}"),
+  ]);
+  assert_matches(dir.path(), "p.Base", &["Child"]);
+}
+
+#[test]
+fn cpp_qualified_base_ignores_trivia_between_its_segments() {
+  let dir = project(&[(
+    "types.cpp",
+    "namespace P { class Base {}; } class Child : public P:: /*keep*/ Base {};",
+  )]);
+  assert_matches(dir.path(), "P.Base", &["Child"]);
+}
+
+#[test]
+fn csharp_qualified_base_ignores_trivia_between_its_segments() {
+  let dir = project(&[(
+    "Types.cs",
+    "namespace P { public class Base {} } public class Child : P. /*keep*/ Base {}",
+  )]);
+  assert_matches(dir.path(), "P.Base", &["Child"]);
+}

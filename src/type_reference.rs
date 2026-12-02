@@ -1,5 +1,9 @@
 //! Type reference spelling shared by inheritance lookup and the call graph.
 
+use std::borrow::Cow;
+use std::iter::Peekable;
+use std::str::CharIndices;
+
 /// A qualified type name and the number of generic arguments on each segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TypeReference {
@@ -36,6 +40,53 @@ fn type_segments(mut raw: &str) -> impl Iterator<Item = (&str, usize)> {
   })
 }
 
+pub(crate) fn without_block_comments(raw: &str) -> Cow<'_, str> {
+  if !raw.contains("/*") {
+    return Cow::Borrowed(raw);
+  }
+  let mut result = String::new();
+  let mut chars = raw.char_indices().peekable();
+  let mut copied_to = 0;
+  while let Some((at, ch)) = chars.next() {
+    if starts_literal(ch, &chars) {
+      skip_literal(ch, &mut chars);
+    } else if ch == '/' && chars.peek().is_some_and(|&(_, next)| next == '*') {
+      let Some(end) = raw[at + 2..].find("*/") else {
+        break;
+      };
+      result.push_str(&raw[copied_to..at]);
+      result.push(' ');
+      copied_to = at + end + 4;
+      while chars.peek().is_some_and(|&(offset, _)| offset < copied_to) {
+        chars.next();
+      }
+    }
+  }
+  if copied_to == 0 {
+    Cow::Borrowed(raw)
+  } else {
+    result.push_str(&raw[copied_to..]);
+    Cow::Owned(result)
+  }
+}
+
+fn starts_literal(quote: char, rest: &Peekable<CharIndices<'_>>) -> bool {
+  quote == '"'
+    || (quote == '\''
+      && (rest.clone().next().is_some_and(|(_, ch)| ch == '\\')
+        || rest.clone().nth(1).is_some_and(|(_, ch)| ch == '\'')))
+}
+
+fn skip_literal(quote: char, chars: &mut Peekable<CharIndices<'_>>) {
+  while let Some((_, ch)) = chars.next() {
+    if ch == '\\' {
+      chars.next();
+    } else if ch == quote {
+      break;
+    }
+  }
+}
+
 fn next_segment(raw: &str) -> (&str, usize, &str) {
   let mut chars = raw.char_indices().peekable();
   let mut name_end = raw.len();
@@ -46,18 +97,8 @@ fn next_segment(raw: &str) -> (&str, usize, &str) {
   while let Some((at, ch)) = chars.next() {
     // A Rust lifetime leaves the following tokens visible. A quoted character
     // or string can contain delimiters that have no syntactic effect.
-    let quoted = ch == '"'
-      || (ch == '\''
-        && (chars.peek().is_some_and(|&(_, c)| c == '\\')
-          || chars.clone().nth(1).is_some_and(|(_, c)| c == '\'')));
-    if depth > 0 && quoted {
-      while let Some((_, c)) = chars.next() {
-        if c == '\\' {
-          chars.next();
-        } else if c == ch {
-          break;
-        }
-      }
+    if depth > 0 && starts_literal(ch, &chars) {
+      skip_literal(ch, &mut chars);
       continue;
     }
     match ch {
@@ -130,5 +171,24 @@ mod normalize_type_name_tests {
     ] {
       assert_eq!(super::normalize_type_name(written), bare, "{written}");
     }
+  }
+}
+
+#[cfg(test)]
+mod block_comments_tests {
+  use super::without_block_comments;
+
+  #[test]
+  fn block_comments_may_contain_type_syntax() {
+    assert_eq!(
+      without_block_comments("Outer</* > . *, */ T>. /* : */ Nested"),
+      "Outer<  T>.   Nested"
+    );
+  }
+
+  #[test]
+  fn block_comment_markers_in_type_literals_are_unchanged() {
+    let source = r#"Key<"/* marker */">"#;
+    assert_eq!(without_block_comments(source), source);
   }
 }
