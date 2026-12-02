@@ -166,7 +166,7 @@ fn patch_in_memory(
   let mut g = graph.clone();
   let new_records = cache::patch(&mut g, prev_records.to_vec(), key, delta)?;
   let disk = match cache::save_checked(key, &g, &new_records, Some(disk)) {
-    Ok(cache::Saved::Written(stamp)) | Ok(cache::Saved::KeptNewer(stamp)) => stamp,
+    Ok(cache::Saved::Written(stamp)) | Ok(cache::Saved::KeptNewer(stamp)) => Some(stamp),
     Ok(cache::Saved::Raced) => return None,
     // Not written, so the file is as it was.
     Err(_) => disk,
@@ -226,7 +226,7 @@ where
   // meanwhile, the entry keeps the stamp it had, so the next call finds the
   // file changed and loads it (#164).
   let disk = match cache::save_checked(&key, &promoted, records.as_slice(), Some(before)) {
-    Ok(cache::Saved::Written(stamp)) | Ok(cache::Saved::KeptNewer(stamp)) => stamp,
+    Ok(cache::Saved::Written(stamp)) | Ok(cache::Saved::KeptNewer(stamp)) => Some(stamp),
     Ok(cache::Saved::Raced) | Err(_) => before,
   };
   store(key, promoted.clone(), records, disk);

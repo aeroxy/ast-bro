@@ -109,9 +109,9 @@ pub fn disk_stamp(root: &Path) -> Option<DiskStamp> {
 /// What [`save_checked`] did.
 pub enum Saved {
   /// Written; the stamp of the file it wrote.
-  Written(Option<DiskStamp>),
+  Written(DiskStamp),
   /// Left alone, because a newer ast-bro wrote it; that file's stamp.
-  KeptNewer(Option<DiskStamp>),
+  KeptNewer(DiskStamp),
   /// Not written: the file no longer matched the stamp the caller last saw,
   /// so another process wrote or removed it since.
   Raced,
@@ -259,7 +259,7 @@ fn build_with_records_by(
 /// loads whatever file there is.
 fn stamp_after_save(saved: std::io::Result<Saved>, before: Option<DiskStamp>) -> Option<DiskStamp> {
   match saved {
-    Ok(Saved::Written(stamp)) | Ok(Saved::KeptNewer(stamp)) => stamp,
+    Ok(Saved::Written(stamp)) | Ok(Saved::KeptNewer(stamp)) => Some(stamp),
     Ok(Saved::Raced) | Err(_) => before,
   }
 }
@@ -399,7 +399,7 @@ pub fn save_checked(
       );
     });
     fs2::FileExt::unlock(&lock).ok();
-    return Ok(Saved::KeptNewer(Some(kept)));
+    return Ok(Saved::KeptNewer(kept));
   }
 
   let cf = CacheFile {
@@ -411,14 +411,16 @@ pub fn save_checked(
   let bytes = encode_to_vec(&cf, bincode::config::standard()).map_err(std::io::Error::other)?;
 
   let tmp = final_path.with_extension("bin.tmp");
-  {
+  // Stamped through the written file's handle, before the rename, which
+  // keeps the inode, length and times: a removal right after the rename
+  // still shows as a change.
+  let written = {
     let mut f = fs::File::create(&tmp)?;
     f.write_all(&bytes)?;
     f.sync_all()?;
-  }
+    DiskStamp::of(&f.metadata()?)
+  };
   fs::rename(&tmp, &final_path)?;
-  // Under the lock, so no other save can come between the write and this.
-  let written = disk_stamp(root);
 
   fs2::FileExt::unlock(&lock).ok();
   Ok(Saved::Written(written))
@@ -570,7 +572,13 @@ mod tests {
     assert_eq!(std::fs::read(cache_path(tmp.path())).unwrap(), theirs);
     let current = disk_stamp(tmp.path());
     let written = save_checked(tmp.path(), &graph, &records, Some(current)).expect("save");
-    assert!(matches!(written, Saved::Written(Some(_))));
+    // Stamped through the written file's handle before the rename, and the
+    // same as the file's stamp after it, or a session would reload on every
+    // call.
+    let Saved::Written(stamp) = written else {
+      panic!("not written");
+    };
+    assert_eq!(Some(stamp), disk_stamp(tmp.path()));
   }
 
   #[test]
