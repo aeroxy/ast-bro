@@ -378,8 +378,9 @@ private items and none of that file's 500 public ones, because the
 publics ran to the end of a file twice the budget. What a
 trim drops, it drops entire — a declaration leaves with its doc comment
 and its members, rather than leaving them to read as someone else's. The
-payload then ends with a note saying what is missing and the
-`ast-bro map` command that returns it.
+payload opens with a note saying what is missing and the `ast-bro map`
+command that returns it, so a host that cuts a payload down to its start
+still shows it.
 
 ### Claude Code subagent shadowing
 

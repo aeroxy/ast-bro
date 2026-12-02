@@ -189,8 +189,13 @@ fn claude_code_failure_context_fits_the_hosts_cap() {
     .unwrap_or_else(|| panic!("no additionalContext: {stdout:.300}"));
   let chars = context.encode_utf16().count();
   assert!(chars < 10_000, "{chars} characters");
-  assert!(context.contains("map trimmed to"), "{context:.300}");
   assert!(context.contains("ast-bro map "), "{context:.300}");
+  // And the note saying the map is trimmed sits inside the 2,000-character
+  // preview a host would keep of a payload it cut, not at the end.
+  let at = context
+    .find("map trimmed to")
+    .unwrap_or_else(|| panic!("no trim note: {context:.300}"));
+  assert!(context[..at].encode_utf16().count() < 2_000, "note at {at}");
 }
 
 /// A refusal's reason has no such cap, and Claude Code 2.1.331 delivered a

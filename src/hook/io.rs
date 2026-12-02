@@ -45,8 +45,8 @@ pub(super) const MAX_MAP_BYTES: usize = 64 * 1024;
 /// it saves the text to a file and hands the model the path with a preview of
 /// the first 2,000 characters, and it does not ask the model to read the file
 /// (#194). Measured on 2.1.331: a 65 KB map on `PostToolUseFailure` reached the
-/// model that way, and the trim note on its last line only after the model read
-/// the saved file on its own. A refusal's reason has no such cap, and the same
+/// model that way, and the trim note, then on its last line, only after the model
+/// read the saved file on its own. A refusal's reason has no such cap, and the same
 /// map on `PreToolUse` arrived whole, so [`MAX_MAP_BYTES`] stays the ceiling
 /// there. A string's UTF-8 bytes never number fewer than the characters the host
 /// counts, so a byte ceiling under the cap keeps the payload whole.
