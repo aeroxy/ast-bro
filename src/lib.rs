@@ -548,6 +548,11 @@ enum Commands {
     /// Token budget. Rough estimate: 1 token ≈ 4 bytes.
     #[arg(long, default_value_t = crate::defaults::BUDGET)]
     budget: usize,
+    /// Report only matches of this kind: for a function and a type that
+    /// share the target's qualified name (Kotlin `fun Job()` beside
+    /// `interface Job`), which no suffix tells apart.
+    #[arg(long, value_enum)]
+    kind: Option<crate::context::TargetKind>,
     /// Force a fresh call-graph build.
     #[arg(long)]
     rebuild: bool,
@@ -2641,6 +2646,7 @@ pub fn run() {
       file,
       symbol,
       budget,
+      kind,
       rebuild,
       json,
       compact,
@@ -2653,6 +2659,7 @@ pub fn run() {
           budget: *budget,
           json: *json,
           pretty: !(*compact),
+          kind: *kind,
         },
         *rebuild,
       );

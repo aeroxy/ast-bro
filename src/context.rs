@@ -15,8 +15,8 @@ use colored::Colorize;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::calls::cli_helpers::{resolve_target_full, ResolvedTarget, SymbolKind};
-use crate::calls::graph::{CallGraph, CallTarget, Confidence};
+use crate::calls::cli_helpers::{resolve_target_full, stands_for_type, ResolvedTarget, SymbolKind};
+use crate::calls::graph::{CallGraph, CallTarget, Confidence, Qn};
 use crate::calls::traverse;
 use crate::graph_cache;
 
@@ -42,6 +42,99 @@ pub struct ContextOptions {
   pub budget: usize,
   pub json: bool,
   pub pretty: bool,
+  /// `--kind`: report only matches of this kind.
+  pub kind: Option<TargetKind>,
+}
+
+/// Which kind of match `--kind` keeps. A function and a type can share one
+/// qualified name — Kotlin's `fun Job()` beside `interface Job`, a TS
+/// interface merged with a function, C++'s `struct stat` beside `stat()` —
+/// and no suffix tells those apart (#192). The words are the ones the JSON
+/// `candidates` use, so a caller can pass back what it was shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetKind {
+  Callable,
+  Type,
+}
+
+impl TargetKind {
+  fn as_str(self) -> &'static str {
+    match self {
+      TargetKind::Callable => "callable",
+      TargetKind::Type => "type",
+    }
+  }
+
+  fn other(self) -> TargetKind {
+    match self {
+      TargetKind::Callable => TargetKind::Type,
+      TargetKind::Type => TargetKind::Callable,
+    }
+  }
+}
+
+/// A match's kind as `--kind` and the JSON name it. A callable match that
+/// stands for a type — a constructed class reached through its `new Foo()`
+/// edges — is that type, not a second definition.
+fn kind_of(calls: &CallGraph, c: &ResolvedTarget) -> TargetKind {
+  if c.kind == SymbolKind::Type || stands_for_type(calls, &c.qn) {
+    TargetKind::Type
+  } else {
+    TargetKind::Callable
+  }
+}
+
+/// The matches `--kind` keeps, in resolution order. Under `--kind type` a
+/// type's own match goes ahead of the match standing for it, so the report
+/// walks the type (implementors, methods) rather than its constructions.
+fn select(
+  calls: &CallGraph,
+  candidates: Vec<ResolvedTarget>,
+  kind: Option<TargetKind>,
+) -> Vec<ResolvedTarget> {
+  let Some(kind) = kind else {
+    return candidates;
+  };
+  let mut kept: Vec<ResolvedTarget> = candidates
+    .into_iter()
+    .filter(|c| kind_of(calls, c) == kind)
+    .collect();
+  if kind == TargetKind::Type {
+    kept.sort_by(|a, b| {
+      a.qn
+        .as_str()
+        .cmp(b.qn.as_str())
+        .then((a.kind != SymbolKind::Type).cmp(&(b.kind != SymbolKind::Type)))
+    });
+  }
+  kept
+}
+
+/// The distinct definitions among the matches, in order, the reported one
+/// first: a type and the match standing for it are one.
+fn definitions<'a>(
+  calls: &CallGraph,
+  candidates: &'a [ResolvedTarget],
+) -> Vec<(&'a Qn, TargetKind)> {
+  let mut out: Vec<(&'a Qn, TargetKind)> = Vec::new();
+  for c in candidates {
+    let kind = kind_of(calls, c);
+    if !out.iter().any(|(qn, k)| **qn == c.qn && *k == kind) {
+      out.push((&c.qn, kind));
+    }
+  }
+  out
+}
+
+/// `--kind` left nothing: say what the name does match.
+fn kind_not_found(target: &str, kind: TargetKind) -> String {
+  format!(
+    "no {} matches '{}'; it names a {} here",
+    kind.as_str(),
+    target,
+    kind.other().as_str()
+  )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -158,14 +251,28 @@ pub fn run_context(target: &str, path: &Path, opts: &ContextOptions, rebuild: bo
   if candidates.is_empty() {
     return crate::cli_error::symbol_not_found("context", target, opts.json);
   }
+  let candidates = select(calls, candidates, opts.kind);
+  if let (true, Some(kind)) = (candidates.is_empty(), opts.kind) {
+    return crate::cli_error::CliError::new(
+      "context",
+      crate::cli_error::ErrorKind::SymbolNotFound,
+      kind_not_found(target, kind),
+    )
+    .hint(format!(
+      "Drop --kind, or pass --kind {}.",
+      kind.other().as_str()
+    ))
+    .emit(opts.json);
+  }
 
-  if let Some(note) = ambiguity_note(target, &candidates) {
+  let defs = definitions(calls, &candidates);
+  if let Some(note) = ambiguity_note(target, &defs, &|k| format!("--kind {}", k.as_str())) {
     eprintln!("{note}");
   }
   let report = build_context(&candidates[0], calls, &root, opts);
 
   if opts.json {
-    let doc = context_doc(&report, &candidates);
+    let doc = context_doc(&report, &defs);
     let json_str = if opts.pretty {
       serde_json::to_string_pretty(&doc)
     } else {
@@ -178,17 +285,38 @@ pub fn run_context(target: &str, path: &Path, opts: &ContextOptions, rebuild: bo
   0
 }
 
-/// The note for a target that matched more than one symbol, naming the one
-/// the report is about.
-fn ambiguity_note(target: &str, candidates: &[ResolvedTarget]) -> Option<String> {
-  (candidates.len() > 1).then(|| {
-    format!(
-      "# note: '{}' matched {} symbols; showing '{}'. Use a more specific suffix (e.g. 'Type.method') to pick another.",
-      target,
-      candidates.len(),
-      candidates[0].qn.as_str()
-    )
-  })
+/// The note for a target that matched more than one definition, naming the
+/// one the report is about and how to reach the others: a suffix picks a
+/// different qn, `--kind` the other half of a qn a function and a type share.
+/// `kind_flag` spells `--kind` for the surface (`kind: "type"` on MCP).
+fn ambiguity_note(
+  target: &str,
+  defs: &[(&Qn, TargetKind)],
+  kind_flag: &dyn Fn(TargetKind) -> String,
+) -> Option<String> {
+  let (&(qn, kind), others) = defs.split_first()?;
+  if others.is_empty() {
+    return None;
+  }
+  let mut note = format!(
+    "# note: '{}' matched {} symbols; showing '{}'",
+    target,
+    defs.len(),
+    qn.as_str()
+  );
+  match others.iter().find(|(q, k)| *q == qn && *k != kind) {
+    Some(&(_, twin)) => note.push_str(&format!(
+      " ({}). A {} shares that qualified name, so no suffix picks it: pass {} to see it.",
+      kind.as_str(),
+      twin.as_str(),
+      kind_flag(twin)
+    )),
+    None => note.push('.'),
+  }
+  if others.iter().any(|(q, _)| *q != qn) {
+    note.push_str(" Use a more specific suffix (e.g. 'Type.method') to pick another.");
+  }
+  Some(note)
 }
 
 /// How many of an ambiguous target's matches the JSON names. A bare `new`
@@ -197,31 +325,25 @@ fn ambiguity_note(target: &str, candidates: &[ResolvedTarget]) -> Option<String>
 const CANDIDATE_CAP: usize = 25;
 
 /// The `ast-bro.context.v1` document. When the target matched more than one
-/// symbol, `candidates` names up to `CANDIDATE_CAP` of them by qualified
-/// name and kind, the reported one first, with the true count in `candidates_total` and
-/// `candidates_truncated` set when the list was cut.
-fn context_doc(report: &ContextReport, candidates: &[ResolvedTarget]) -> serde_json::Value {
+/// definition, `candidates` names up to `CANDIDATE_CAP` of them by qualified
+/// name and kind, the reported one first, with the true count in
+/// `candidates_total` and `candidates_truncated` set when the list was cut.
+fn context_doc(report: &ContextReport, defs: &[(&Qn, TargetKind)]) -> serde_json::Value {
   let mut doc = json!({
       "schema": "ast-bro.context.v1",
       "report": report,
   });
-  if candidates.len() > 1 {
-    doc["candidates"] = candidates
+  if defs.len() > 1 {
+    // A function and a type may share a qn, so the kind is what tells those
+    // two apart — and what `--kind` takes to pick one.
+    doc["candidates"] = defs
       .iter()
       .take(CANDIDATE_CAP)
-      .map(|c| {
-        // A function and a type may share a qn (PHP `function Foo` beside
-        // `class Foo`), so the kind is what tells those two apart.
-        let kind = match c.kind {
-          SymbolKind::Callable => "callable",
-          SymbolKind::Type => "type",
-        };
-        json!({"qualified_name": c.qn.as_str(), "kind": kind})
-      })
+      .map(|(qn, kind)| json!({"qualified_name": qn.as_str(), "kind": kind.as_str()}))
       .collect::<Vec<_>>()
       .into();
-    doc["candidates_total"] = candidates.len().into();
-    doc["candidates_truncated"] = (candidates.len() > CANDIDATE_CAP).into();
+    doc["candidates_total"] = defs.len().into();
+    doc["candidates_truncated"] = (defs.len() > CANDIDATE_CAP).into();
   }
   doc
 }
@@ -805,6 +927,9 @@ pub mod mcp {
       /// `ast-bro.context.v1` JSON.
       #[serde(default)]
       json: bool,
+      /// `--kind`: report only matches of this kind.
+      #[serde(default)]
+      kind: Option<TargetKind>,
     }
 
     let a: Args = match serde_json::from_value(args) {
@@ -830,18 +955,28 @@ pub mod mcp {
         a.target,
       ));
     }
+    let candidates = select(calls, candidates, a.kind);
+    if let (true, Some(kind)) = (candidates.is_empty(), a.kind) {
+      return crate::mcp::tools::CallResult::Error(format!(
+        "# note: {}; drop kind, or pass kind: \"{}\".",
+        kind_not_found(&a.target, kind),
+        kind.other().as_str()
+      ));
+    }
     let opts = ContextOptions {
       budget: a.budget,
       json: true,
       pretty: true,
+      kind: a.kind,
     };
+    let defs = definitions(calls, &candidates);
     let report = build_context(&candidates[0], calls, &root, &opts);
     // MCP has one channel, so the note the CLI puts on stderr rides the
     // response: prepended to text, as `candidates` in JSON.
     let body = if a.json {
-      serde_json::to_string_pretty(&context_doc(&report, &candidates)).unwrap_or_default()
+      serde_json::to_string_pretty(&context_doc(&report, &defs)).unwrap_or_default()
     } else {
-      match ambiguity_note(&a.target, &candidates) {
+      match ambiguity_note(&a.target, &defs, &|k| format!("kind: \"{}\"", k.as_str())) {
         Some(note) => format!("{note}\n{}", render_text(&report)),
         None => render_text(&report),
       }

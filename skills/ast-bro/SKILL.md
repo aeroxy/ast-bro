@@ -119,7 +119,7 @@ Stop at the step that answers the question:
     sb impact run_impact --exclude-tests --depth 3
     ```
 
-14. **Token-budgeted context** — `sb context <Symbol>`: target body + direct callees (bodies→signatures) + callers + transitive at depth 2 (signatures only). Types walk: target → implementors → methods → method callers. Flags `truncated` / `target_omitted` when budget runs short. **Prefer over chains of show + callers + callees.** Default `--budget 8000`. Schema: `ast-bro.context.v1`.
+14. **Token-budgeted context** — `sb context <Symbol>`: target body + direct callees (bodies→signatures) + callers + transitive at depth 2 (signatures only). Types walk: target → implementors → methods → method callers. Flags `truncated` / `target_omitted` when budget runs short. **Prefer over chains of show + callers + callees.** Default `--budget 8000`. When a function and a type share one qualified name (Kotlin `fun Job()` beside `interface Job`), no suffix tells them apart: `--kind callable|type` picks one, and the note says which to pass. Schema: `ast-bro.context.v1`.
     ```bash
     sb context LanguageAdapter --budget 2000
     ```
