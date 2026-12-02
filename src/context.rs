@@ -197,8 +197,8 @@ fn ambiguity_note(target: &str, candidates: &[ResolvedTarget]) -> Option<String>
 const CANDIDATE_CAP: usize = 25;
 
 /// The `ast-bro.context.v1` document. When the target matched more than one
-/// symbol, `candidates` names up to `CANDIDATE_CAP` of them, the reported
-/// one first, with the true count in `candidates_total` and
+/// symbol, `candidates` names up to `CANDIDATE_CAP` of them by qualified
+/// name and kind, the reported one first, with the true count in `candidates_total` and
 /// `candidates_truncated` set when the list was cut.
 fn context_doc(report: &ContextReport, candidates: &[ResolvedTarget]) -> serde_json::Value {
   let mut doc = json!({
@@ -209,7 +209,15 @@ fn context_doc(report: &ContextReport, candidates: &[ResolvedTarget]) -> serde_j
     doc["candidates"] = candidates
       .iter()
       .take(CANDIDATE_CAP)
-      .map(|c| c.qn.as_str())
+      .map(|c| {
+        // A function and a type may share a qn (PHP `function Foo` beside
+        // `class Foo`), so the kind is what tells those two apart.
+        let kind = match c.kind {
+          SymbolKind::Callable => "callable",
+          SymbolKind::Type => "type",
+        };
+        json!({"qualified_name": c.qn.as_str(), "kind": kind})
+      })
       .collect::<Vec<_>>()
       .into();
     doc["candidates_total"] = candidates.len().into();
