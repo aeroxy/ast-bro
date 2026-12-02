@@ -468,9 +468,13 @@ pub fn read_source<P: AsRef<Path>>(path: P) -> std::io::Result<String> {
   Ok(decode_source(read_regular(path)?))
 }
 
-/// [`read_source`]'s decoding of bytes already read.
+/// [`read_source`]'s decoding of bytes already read, which `diff`, `log`
+/// and `blame` use for a file as it was at a revision. A UTF-32 mark is
+/// checked before UTF-16's, which its little-endian form starts with.
 pub fn decode_source(bytes: Vec<u8>) -> String {
   match bytes.as_slice() {
+    [0xFF, 0xFE, 0x00, 0x00, rest @ ..] => utf32(rest, u32::from_le_bytes),
+    [0x00, 0x00, 0xFE, 0xFF, rest @ ..] => utf32(rest, u32::from_be_bytes),
     [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
     [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
     _ => match String::from_utf8(bytes) {
@@ -480,9 +484,27 @@ pub fn decode_source(bytes: Vec<u8>) -> String {
   }
 }
 
+/// UTF-16 units decoded lossily, a dangling final byte included as a
+/// replacement character rather than dropped.
 fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
   let units: Vec<u16> = bytes.chunks_exact(2).map(|c| unit([c[0], c[1]])).collect();
-  String::from_utf16_lossy(&units)
+  let mut text = String::from_utf16_lossy(&units);
+  if !bytes.len().is_multiple_of(2) {
+    text.push(char::REPLACEMENT_CHARACTER);
+  }
+  text
+}
+
+/// UTF-32 units decoded lossily, the same way.
+fn utf32(bytes: &[u8], unit: fn([u8; 4]) -> u32) -> String {
+  let mut text: String = bytes
+    .chunks_exact(4)
+    .map(|c| char::from_u32(unit([c[0], c[1], c[2], c[3]])).unwrap_or(char::REPLACEMENT_CHARACTER))
+    .collect();
+  if !bytes.len().is_multiple_of(4) {
+    text.push(char::REPLACEMENT_CHARACTER);
+  }
+  text
 }
 
 /// `fs::read_to_string` through [`open_regular`]: bytes that aren't UTF-8
@@ -606,6 +628,20 @@ mod tests {
       .chain("h\u{e9}\n".encode_utf16().flat_map(u16::to_be_bytes))
       .collect();
     assert_eq!(decode_source(be), "h\u{e9}\n");
+    // A dangling byte is a replacement character, not dropped.
+    assert_eq!(decode_source(vec![0xFF, 0xFE, b'h', 0, b'x']), "h\u{FFFD}");
+    assert_eq!(decode_source(vec![0xFE, 0xFF, 0, b'h', b'x']), "h\u{FFFD}");
+    // UTF-32, whose little-endian mark starts like UTF-16's.
+    let le32: Vec<u8> = [0xFF, 0xFE, 0, 0]
+      .into_iter()
+      .chain("h\u{e9}\n".chars().flat_map(|c| (c as u32).to_le_bytes()))
+      .collect();
+    assert_eq!(decode_source(le32), "h\u{e9}\n");
+    let be32: Vec<u8> = [0, 0, 0xFE, 0xFF]
+      .into_iter()
+      .chain("h\u{e9}\n".chars().flat_map(|c| (c as u32).to_be_bytes()))
+      .collect();
+    assert_eq!(decode_source(be32), "h\u{e9}\n");
   }
 
   use super::*;
