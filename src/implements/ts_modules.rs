@@ -19,22 +19,32 @@ struct Config {
 pub(super) struct ExportedType {
   pub(super) file: PathBuf,
   pub(super) name: String,
+  pub(super) consumed: usize,
 }
 
 struct Module {
   lang: Lang,
   exports: HashMap<String, Export>,
+  stars: Vec<String>,
 }
 
 enum Export {
   Local(String),
   Forward { specifier: String, name: String },
+  Namespace(String),
+}
+
+#[derive(PartialEq, Eq)]
+enum ExportTarget {
+  Local { file: PathBuf, name: String },
+  Namespace(PathBuf),
 }
 
 impl Module {
   fn new(file: &ParseResult) -> Self {
     let lang = Lang::from_path(&file.path).unwrap_or(Lang::JavaScript);
     let mut exports = HashMap::new();
+    let mut stars = Vec::new();
     if let HierarchyImports::Script(metadata) = &file.hierarchy_imports {
       for item in &metadata.items {
         match item {
@@ -42,13 +52,12 @@ impl Module {
             exports.insert(name.clone(), Export::Local(name.clone()));
           }
           TsExportItem::Default { name, .. } => {
-            exports.extend(local_export(file, name).map(|target| ("default".to_owned(), target)));
+            exports.insert("default".to_owned(), local_export(file, name));
           }
           TsExportItem::Named { bindings, .. } => {
             for binding in bindings {
               let name = binding.alias.as_ref().unwrap_or(&binding.name);
-              exports
-                .extend(local_export(file, &binding.name).map(|target| (name.clone(), target)));
+              exports.insert(name.clone(), local_export(file, &binding.name));
             }
           }
           TsExportItem::NamedFrom { from, bindings, .. } => {
@@ -63,7 +72,10 @@ impl Module {
               );
             }
           }
-          _ => {}
+          TsExportItem::StarFrom { from, .. } => stars.push(from.clone()),
+          TsExportItem::NamespaceFrom { ns, from, .. } => {
+            exports.insert(ns.clone(), Export::Namespace(from.clone()));
+          }
         }
       }
     } else {
@@ -75,23 +87,29 @@ impl Module {
         exports.insert("default".to_owned(), Export::Local(name.clone()));
       }
     }
-    Self { lang, exports }
+    Self {
+      lang,
+      exports,
+      stars,
+    }
   }
 }
 
-fn local_export(file: &ParseResult, name: &str) -> Option<Export> {
+fn local_export(file: &ParseResult, name: &str) -> Export {
   let Some(import) = file.imports.iter().find(|binding| binding.local == name) else {
-    return Some(Export::Local(name.to_owned()));
+    return Export::Local(name.to_owned());
   };
-  let name = if import.is_default {
-    "default"
-  } else {
-    import.imported.as_deref()?
-  };
-  Some(Export::Forward {
-    specifier: import.module.clone(),
-    name: name.to_owned(),
-  })
+  let name = import
+    .is_default
+    .then_some("default")
+    .or(import.imported.as_deref());
+  match name {
+    Some(name) => Export::Forward {
+      specifier: import.module.clone(),
+      name: name.to_owned(),
+    },
+    None => Export::Namespace(import.module.clone()),
+  }
 }
 
 #[derive(Default)]
@@ -142,32 +160,65 @@ impl TsModules {
     resolve_typescript_module(spec, &context, root, None).map(|p| file_identity(&p))
   }
 
-  /// Resolve an exported name to its local declaration in the walked modules.
-  pub(super) fn exported_type(&self, selected: &Path, exported: &str) -> Option<ExportedType> {
+  /// Resolve a sequence of exported namespace members to a walked declaration.
+  pub(super) fn exported_type(&self, selected: &Path, exported: &[String]) -> Option<ExportedType> {
     let mut file = selected.to_owned();
-    let mut name = exported.to_owned();
-    let mut seen = HashSet::new();
-    loop {
-      let module = self.modules.get(&file)?;
-      match module.exports.get(&name)? {
-        Export::Local(local) => {
+    for (offset, name) in exported.iter().enumerate() {
+      match self.export_target(file, name.clone())? {
+        ExportTarget::Local { file, name } => {
           return Some(ExportedType {
             file,
-            name: local.clone(),
+            name,
+            consumed: offset + 1,
           });
         }
-        Export::Forward {
-          specifier,
-          name: next,
-        } => {
-          if !seen.insert((file.clone(), name)) {
-            return None;
-          }
-          file = self.resolve(specifier, &file, module.lang)?;
-          name = next.clone();
-        }
+        ExportTarget::Namespace(next) => file = next,
       }
     }
+    None
+  }
+
+  fn export_target(&self, file: PathBuf, name: String) -> Option<ExportTarget> {
+    let mut pending = vec![(file, name)];
+    let mut seen = HashSet::new();
+    let mut target = None;
+    while let Some((file, name)) = pending.pop() {
+      if !seen.insert((file.clone(), name.clone())) {
+        continue;
+      }
+      let module = self.modules.get(&file)?;
+      let candidate = match module.exports.get(&name) {
+        Some(Export::Local(local)) => ExportTarget::Local {
+          file,
+          name: local.clone(),
+        },
+        Some(Export::Namespace(specifier)) => {
+          ExportTarget::Namespace(self.resolve(specifier, &file, module.lang)?)
+        }
+        Some(Export::Forward { specifier, name }) => {
+          let next = self.resolve(specifier, &file, module.lang)?;
+          pending.push((next, name.clone()));
+          continue;
+        }
+        None => {
+          if name != "default" {
+            for specifier in &module.stars {
+              let next = self.resolve(specifier, &file, module.lang)?;
+              pending.push((next, name.clone()));
+            }
+          }
+          continue;
+        }
+      };
+      if target
+        .as_ref()
+        .is_some_and(|resolved| resolved != &candidate)
+      {
+        return None;
+      }
+      target = Some(candidate);
+    }
+    target
   }
 
   fn config_for(&self, dir: &Path) -> Option<Rc<Config>> {

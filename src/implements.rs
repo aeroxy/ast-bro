@@ -1700,8 +1700,12 @@ impl Lookup<'_, '_> {
           let exported = self
             .imports
             .ts_modules
-            .exported_type(file, &path.segments[*prefix_len])?;
-          selected_path.segments[*prefix_len] = exported.name;
+            .exported_type(file, &path.segments[*prefix_len..])?;
+          let remaining = *prefix_len + exported.consumed;
+          selected_path
+            .segments
+            .splice(*prefix_len..remaining, [exported.name]);
+          selected_path.arities.drain(*prefix_len..remaining - 1);
           Some(exported.file)
         })
       } else {

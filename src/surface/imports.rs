@@ -538,40 +538,32 @@ fn _consume_export<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut Vec<TsEx
   let line = node.start_pos().line() + 1;
   let stmt = _line_text(src, node.range().start, node.range().end);
 
-  // Find the "from '...'" string sibling, if any.
-  let mut from_module: Option<String> = None;
-  for c in node.children() {
-    if c.kind() == "string" {
-      let raw = c.text().into_owned();
-      from_module = Some(
-        raw
-          .trim_matches(|ch: char| ch == '\'' || ch == '"')
-          .to_string(),
-      );
-      break;
+  let from_module = node
+    .field("source")
+    .map(|from| from.text().trim_matches(['\'', '"']).to_owned());
+
+  if let Some(namespace) = node
+    .children()
+    .find(|child| child.kind() == "namespace_export")
+  {
+    if let (Some(from), Some(name)) = (
+      from_module,
+      namespace
+        .children()
+        .find(|child| matches!(child.kind().as_ref(), "identifier" | "string")),
+    ) {
+      out.push(TsExportItem::NamespaceFrom {
+        ns: name.text().trim_matches(['\'', '"']).to_owned(),
+        from,
+        line,
+        statement: stmt,
+      });
     }
+    return;
   }
 
-  // Detect `default` keyword for `export default ...`.
-  let mut is_default = false;
-  let mut star_seen = false;
-  let mut star_alias: Option<String> = None;
-  let mut after_star_as = false;
-  for c in node.children() {
-    let k = c.kind();
-    let k = k.as_ref();
-    if k == "default" {
-      is_default = true;
-    } else if k == "*" {
-      star_seen = true;
-      after_star_as = false;
-    } else if k == "as" && star_seen {
-      after_star_as = true;
-    } else if after_star_as && c.is_named() {
-      star_alias = Some(c.text().into_owned());
-      after_star_as = false;
-    }
-  }
+  let is_default = node.children().any(|child| child.kind() == "default");
+  let star_seen = node.children().any(|child| child.kind() == "*");
 
   // Collect `export_clause` if present.
   let clause = node.children().find(|c| c.kind() == "export_clause");
@@ -596,20 +588,11 @@ fn _consume_export<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut Vec<TsEx
 
   if star_seen {
     if let Some(from) = from_module {
-      if let Some(ns) = star_alias {
-        out.push(TsExportItem::NamespaceFrom {
-          ns,
-          from,
-          line,
-          statement: stmt,
-        });
-      } else {
-        out.push(TsExportItem::StarFrom {
-          from,
-          line,
-          statement: stmt,
-        });
-      }
+      out.push(TsExportItem::StarFrom {
+        from,
+        line,
+        statement: stmt,
+      });
     }
     return;
   }
