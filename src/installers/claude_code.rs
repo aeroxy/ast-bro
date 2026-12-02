@@ -5,7 +5,9 @@ use serde_json::{json, Value};
 use super::json_hook::matches_any_marker;
 use super::paths;
 use super::{common, json_object, Change, Detection, InstallOpts, Installer, Scope, Status};
-use crate::prompt::{agent_prompt, agent_skill_md, EXPLORE_FRONTMATTER};
+use crate::prompt::{
+  agent_prompt, agent_skill_md, EXPLORE_FRONTMATTER, LEGACY_EXPLORE_FRONTMATTERS,
+};
 
 pub struct ClaudeCode;
 
@@ -142,13 +144,14 @@ impl Installer for ClaudeCode {
     let mut changes = Vec::with_capacity(SHADOWED_SUBAGENTS.len());
     for name in SHADOWED_SUBAGENTS {
       let path = self.subagent_path(scope, name)?;
-      let frontmatter = match *name {
-        "Explore" => EXPLORE_FRONTMATTER,
-        _ => "",
+      let (frontmatter, legacy) = match *name {
+        "Explore" => (EXPLORE_FRONTMATTER, LEGACY_EXPLORE_FRONTMATTERS),
+        _ => ("", &[][..]),
       };
       changes.push(common::install_subagent_in(
         &path,
         frontmatter,
+        legacy,
         agent_prompt(),
         opts,
       )?);
@@ -478,6 +481,25 @@ mod tests {
         .count(),
       1
     );
+  }
+
+  #[test]
+  fn install_subagents_replaces_the_frontmatter_an_older_version_wrote() {
+    // Versions 1.0.1 to 4.9.0 wrote a frontmatter with no `tools` line that
+    // did not parse as YAML (#113, #158). A re-install brings an untouched copy up to date.
+    let dir = TempDir::new().unwrap();
+    let scope = local_scope(&dir);
+    let opts = InstallOpts::default();
+    ClaudeCode.install_subagents(&scope, &opts).unwrap();
+    let agent_path = dir.path().join(".claude/agents/Explore.md");
+    let current = std::fs::read_to_string(&agent_path).unwrap();
+    let block = current.strip_prefix(EXPLORE_FRONTMATTER).unwrap();
+    let legacy = LEGACY_EXPLORE_FRONTMATTERS[0];
+    std::fs::write(&agent_path, format!("{legacy}{block}")).unwrap();
+
+    let changes = ClaudeCode.install_subagents(&scope, &opts).unwrap();
+    assert!(matches!(changes[0], Change::Updated(_)));
+    assert_eq!(std::fs::read_to_string(&agent_path).unwrap(), current);
   }
 
   #[test]
