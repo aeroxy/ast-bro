@@ -66,3 +66,17 @@ fn a_class_self_method_joins_the_call_graph() {
     assert!(uses.contains(target), "{target}: {uses}");
   }
 }
+
+#[test]
+fn a_receiver_method_inside_the_block_is_not_the_class_s_own() {
+  // `def self.helper` inside `class << self` belongs to the singleton class,
+  // not to `A`: listing it as `A.helper` would bind `A.helper` calls to it.
+  let r = Repo::new();
+  r.write(
+    "lib/a.rb",
+    "class A\n  class << self\n    def self.meta_helper; end\n    def plain; end\n  end\nend\n",
+  );
+  let map = ok(&r, &["map", "lib/a.rb"]);
+  assert!(map.contains("def self.plain()"), "{map}");
+  assert!(!map.contains("meta_helper"), "{map}");
+}
