@@ -98,75 +98,101 @@ fn render_hit_header(hit: &SearchHit) -> String {
   out
 }
 
-/// Shared body: chunk content indented by 4 spaces. No syntax colouring —
-/// agents and humans both want the bytes verbatim.
-/// The most of a hit's chunk that text output prints, and of any one line of
-/// it. A chunk is a whole callable, and a minified bundle is one callable a
-/// megabyte long on a single line, which a hit printed whole, into an agent's
-/// context through MCP as well (#195).
+/// The most of a hit's chunk that text output prints, counted as printed
+/// (indent and newline included), and of any one line of it. A chunk is a
+/// whole callable, and a minified bundle is one callable a megabyte long on a
+/// single line, which a hit printed whole, into an agent's context through
+/// MCP as well (#195).
 const HIT_BODY_MAX_BYTES: usize = 4_000;
 const HIT_LINE_MAX_CHARS: usize = 300;
+/// The query terms an excerpt is placed by, most specific first; the rest of
+/// a long query adds work and no better place.
+const EXCERPT_TERMS: usize = 16;
+const INDENT: &str = "    ";
 
-/// A hit's chunk, indented: whole when it is small, and otherwise an excerpt,
-/// from the first line holding a term of `query` (or the first line) for as
-/// many lines as fit, each long line cut to a window around the term, with a
+/// Shared body: chunk content indented by 4 spaces, no syntax colouring. A
+/// small chunk prints whole and verbatim; a larger one prints an excerpt,
+/// from the first line holding a term of `query` (or the first line), for as
+/// many lines as fit, each long line cut to a window around the term, then a
 /// line saying what was left out and where it is.
 fn render_hit_body(hit: &SearchHit, query: Option<&str>) -> String {
   let content = &hit.chunk.content;
-  let fits = content.len() <= HIT_BODY_MAX_BYTES
+  let printed = |line: &str| INDENT.len() + line.len() + 1;
+  let fits = content.lines().map(printed).sum::<usize>() <= HIT_BODY_MAX_BYTES
     && content
       .lines()
       .all(|l| l.chars().count() <= HIT_LINE_MAX_CHARS);
-  let mut out = String::with_capacity(content.len().min(HIT_BODY_MAX_BYTES) + 128);
+  let mut out = String::with_capacity(content.len().min(HIT_BODY_MAX_BYTES) + 160);
   if fits {
     for line in content.lines() {
-      out.push_str("    ");
+      out.push_str(INDENT);
       out.push_str(line);
       out.push('\n');
     }
     return out;
   }
-  let terms: Vec<String> = query
-    .map(|q| {
-      q.split_whitespace()
-        .filter(|t| t.len() > 1)
-        .map(|t| t.to_ascii_lowercase())
-        .collect()
-    })
-    .unwrap_or_default();
+  let terms = excerpt_terms(query);
   let lines: Vec<&str> = content.lines().collect();
-  let first = lines
+  // The most specific term that occurs, at its first line.
+  let first = terms
     .iter()
-    .position(|l| {
-      let low = l.to_ascii_lowercase();
-      terms.iter().any(|t| low.contains(t.as_str()))
+    .find_map(|t| {
+      lines
+        .iter()
+        .position(|l| l.to_ascii_lowercase().contains(t.as_str()))
     })
     .unwrap_or(0);
   let mut budget = HIT_BODY_MAX_BYTES;
   let mut last = first;
   for (i, line) in lines.iter().enumerate().skip(first) {
     let clipped = clip_line(line, &terms);
-    if clipped.len() > budget && i > first {
+    let cost = printed(&clipped);
+    if cost > budget && i > first {
       break;
     }
-    budget = budget.saturating_sub(clipped.len());
-    out.push_str("    ");
+    budget = budget.saturating_sub(cost);
+    out.push_str(INDENT);
     out.push_str(&clipped);
     out.push('\n');
     last = i;
   }
-  out.push_str(&format!(
-    "    … an excerpt, lines {}-{} of the chunk's {} ({} bytes); read the range above for the rest\n",
-    hit.chunk.start_line as usize + first,
-    hit.chunk.start_line as usize + last,
-    lines.len(),
-    content.len(),
-  ));
+  if hit.chunk.kind == ChunkKind::Outline {
+    // An outline's lines are entries, not source lines, so it says how many
+    // it showed rather than which lines of the file.
+    out.push_str(&format!(
+      "{INDENT}… an excerpt, entries {}-{} of the outline's {} ({} bytes)\n",
+      first + 1,
+      last + 1,
+      lines.len(),
+      content.len(),
+    ));
+  } else {
+    out.push_str(&format!(
+      "{INDENT}… an excerpt, lines {}-{} of the chunk's {} ({} bytes); read the range above for the rest\n",
+      hit.chunk.start_line as usize + first,
+      hit.chunk.start_line as usize + last,
+      lines.len(),
+      content.len(),
+    ));
+  }
   out
 }
 
-/// `line`, cut to [`HIT_LINE_MAX_CHARS`] around the first of `terms` it holds
-/// (or from its start), with `…` where it was cut.
+/// The terms an excerpt is placed by: the query tokenized as retrieval
+/// tokenizes it (identifiers, lowercased, compounds split), longest first,
+/// so the most specific one that occurs decides.
+fn excerpt_terms(query: Option<&str>) -> Vec<String> {
+  let mut terms = query
+    .map(crate::search::tokens::tokenize)
+    .unwrap_or_default();
+  terms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+  terms.dedup();
+  terms.truncate(EXCERPT_TERMS);
+  terms
+}
+
+/// `line`, cut to [`HIT_LINE_MAX_CHARS`] around the most specific of `terms`
+/// it holds (or from its start), with `…` where it was cut.
 fn clip_line(line: &str, terms: &[String]) -> String {
   if line.chars().count() <= HIT_LINE_MAX_CHARS {
     return line.to_string();
@@ -174,11 +200,7 @@ fn clip_line(line: &str, terms: &[String]) -> String {
   // ASCII lowercasing keeps every byte where it was, so an offset found in
   // the copy is an offset in the line.
   let low = line.to_ascii_lowercase();
-  let hit = terms
-    .iter()
-    .filter_map(|t| low.find(t.as_str()))
-    .min()
-    .unwrap_or(0);
+  let hit = terms.iter().find_map(|t| low.find(t.as_str())).unwrap_or(0);
   let start = line[..hit]
     .char_indices()
     .rev()
@@ -341,7 +363,9 @@ mod tests {
       + "function needle_here(){return 1}";
     let out = render_search_text("needle_here", &[hit("public/main.js", 0.5, &bundle)]);
     assert!(out.len() < 2 * HIT_BODY_MAX_BYTES, "{} bytes", out.len());
-    assert!(out.contains("needle_here"), "{out}");
+    // In the body, not only in the heading that echoes the query.
+    let body: String = out.lines().filter(|l| l.starts_with(INDENT)).collect();
+    assert!(body.contains("needle_here"), "{out}");
     assert!(out.contains("… an excerpt"), "{out}");
     assert!(out.contains(&format!("({} bytes)", bundle.len())), "{out}");
   }
@@ -361,9 +385,41 @@ mod tests {
       .collect();
     let out = render_search_text("needle", &[hit("src/big.rs", 0.5, &body)]);
     assert!(out.len() < 2 * HIT_BODY_MAX_BYTES, "{} bytes", out.len());
-    let first_body_line = out.lines().find(|l| l.starts_with("    ")).unwrap();
+    let first_body_line = out.lines().find(|l| l.starts_with(INDENT)).unwrap();
     assert_eq!(first_body_line, "    let needle = compute();");
-    assert!(out.contains("lines 701-"), "{out}");
+    // Lines after the match follow it, and the range says so.
+    assert!(out.contains("    let x701 = 701;"), "{out}");
+    assert!(!out.contains("lines 701-701 "), "{out}");
+  }
+
+  /// Blank lines cost their indent and newline, so a chunk of them cannot
+  /// print past the cap.
+  #[test]
+  fn blank_lines_count_against_the_cap() {
+    let body = format!("fn needle() {{{}}}", "\n".repeat(100_000));
+    let out = render_search_text("needle", &[hit("src/a.rs", 0.5, &body)]);
+    assert!(out.len() < 2 * HIT_BODY_MAX_BYTES, "{} bytes", out.len());
+  }
+
+  /// The query is tokenized as retrieval does: `needle()` finds `needle`, and
+  /// a compound finds its parts.
+  #[test]
+  fn excerpt_terms_are_the_query_as_retrieval_reads_it() {
+    let terms = excerpt_terms(Some("needle() HandlerStack"));
+    for t in ["needle", "handlerstack", "handler", "stack"] {
+      assert!(terms.contains(&t.to_string()), "{t}: {terms:?}");
+    }
+    assert_eq!(terms[0], "handlerstack", "longest first: {terms:?}");
+  }
+
+  /// An outline's lines are entries, so its excerpt names no source lines.
+  #[test]
+  fn an_outline_excerpt_names_entries_not_lines() {
+    let mut h = hit("src/a.rs", 0.5, &"sig :: fn x()\n".repeat(2_000));
+    h.chunk.kind = ChunkKind::Outline;
+    let out = render_search_text("x", &[h]);
+    assert!(out.contains("entries 1-"), "{out}");
+    assert!(!out.contains("read the range above"), "{out}");
   }
 
   /// With no query (`find-related`), the excerpt starts at the chunk's start.
