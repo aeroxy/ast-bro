@@ -272,14 +272,16 @@ fn an_export_macro_before_inline_only_bodies_is_blanked() {
     "inl.hpp",
     "void helper() {}\nclass API Worker { public: void run() {} };\n\
      class API Inline { void go() { helper(); } };\n\
+     class API Pair { void set(int a, int b) { } };\n\
      class API Config {\n  int n = 1'000;\n};\n\
      class API Ctor { Ctor() : x(1) {} int x; };\n\
-     struct STAT { int v; };\nstruct Holder { struct STAT u{ make(1), 2 }; };\n\
+     struct STAT { int v; };\nstruct Holder { struct STAT u{ make(1, 2), 3 }; };\n\
      char c = 'a';\nclass API After { void z(); };\n",
   );
   for (class, member) in [
     ("Worker", "run"),
     ("Inline", "go"),
+    ("Pair", "set"),
     ("Config", "n"),
     ("Ctor", "x"),
     ("After", "z"),

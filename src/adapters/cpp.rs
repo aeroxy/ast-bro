@@ -61,8 +61,10 @@ pub(crate) fn blank_export_macros(source: &str) -> Option<String> {
 /// be told from `st{}`, and do not count.
 fn declares_members(src: &[u8], code: &[bool], open: usize) -> bool {
   let mut depth = 0usize;
-  // A parameter list since the last top-level `;` or `,`.
+  // A parameter list since the last top-level `;` or `,`, and how many of
+  // its parentheses are open: a `,` inside them separates parameters.
   let mut params = false;
+  let mut parens = 0usize;
   for (i, &b) in src.iter().enumerate().skip(open) {
     if !code[i] {
       continue;
@@ -82,8 +84,12 @@ fn declares_members(src: &[u8], code: &[bool], open: usize) -> bool {
       }
       _ if depth != 1 => {}
       b';' => return true,
-      b',' => params = false,
-      b'(' => params = true,
+      b',' if parens == 0 => params = false,
+      b'(' => {
+        params = true;
+        parens += 1;
+      }
+      b')' => parens = parens.saturating_sub(1),
       b':' if ends_with_access_label(&src[open..i]) => return true,
       _ => {}
     }
