@@ -400,6 +400,14 @@ This solves the "why doesn't my subagent use ast-bro?" problem — subagents
 now get the prompt automatically. Legacy manual `~/.claude/agents/Explore.md` files
 are wrapped in marker blocks in-place (non-breaking).
 
+A new `Explore.md` limits the agent to `tools: Read, Grep, Glob, Bash`, so it
+has no Edit or Write tool. It keeps Bash because it runs `sb` through it, and
+Bash can still change files: the agent is a search agent by its tools and its
+prompt, not read-only by guarantee. The file names no `model`, so the agent
+runs on the model Claude Code gives it. A re-install replaces the frontmatter
+an earlier version wrote, if it is still as written; a frontmatter you edited,
+or your own `tools` line, stays as it is.
+
 ### Skills for manual installation
 
 A `skills/` folder is included in the repo for users who prefer manual setup:

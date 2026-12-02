@@ -68,6 +68,7 @@ pub fn install_prompt_in(path: &Path, snippet: &str, opts: &InstallOpts) -> Resu
 pub fn install_subagent_in(
   path: &Path,
   frontmatter: &str,
+  legacy_frontmatters: &[&str],
   snippet: &str,
   opts: &InstallOpts,
 ) -> Result<Change, String> {
@@ -75,8 +76,15 @@ pub fn install_subagent_in(
   let is_new = on_disk.is_empty();
   // When the file doesn't exist yet, seed `existing` with the frontmatter so
   // marker_block::apply appends the block after it rather than at offset 0.
+  // A frontmatter an earlier version wrote, still byte for byte as written,
+  // is ours to replace; any other frontmatter is the user's.
   let existing = if is_new {
     frontmatter.to_string()
+  } else if let Some(rest) = legacy_frontmatters
+    .iter()
+    .find_map(|old| on_disk.strip_prefix(old))
+  {
+    format!("{frontmatter}{rest}")
   } else {
     on_disk.clone()
   };

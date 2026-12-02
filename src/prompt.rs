@@ -69,7 +69,15 @@ pub fn agent_skill_md() -> &'static str {
 /// YAML frontmatter written at the top of `.claude/agents/Explore.md` on a
 /// fresh install. A marker block wrapping the agent-prompt body is appended
 /// after it, so Claude Code sees valid frontmatter at file offset 0.
-pub const EXPLORE_FRONTMATTER: &str = "---\nname: Explore\ndescription: Fast read-only search agent for locating code. Use it to find files by pattern, grep for symbols or keywords, or answer \"where is X defined / which files reference Y.\" Do NOT use it for code review, design-doc auditing, cross-file consistency checks, or open-ended analysis — it reads excerpts rather than whole files and will miss content past its read window. When calling, specify search breadth: \"quick\" for a single targeted lookup, \"medium\" for moderate exploration, or \"very thorough\" to search across multiple locations and naming conventions.\n---\n";
+pub const EXPLORE_FRONTMATTER: &str = "---\nname: Explore\ntools: Read, Grep, Glob, Bash\ndescription: Fast read-only search agent for locating code. Use it to find files by pattern, grep for symbols or keywords, or answer \"where is X defined / which files reference Y.\" Do NOT use it for code review, design-doc auditing, cross-file consistency checks, or open-ended analysis — it reads excerpts rather than whole files and will miss content past its read window. When calling, specify the search breadth as \"quick\" for a single targeted lookup, \"medium\" for moderate exploration, or \"very thorough\" to search across multiple locations and naming conventions.\n---\n";
+
+/// Frontmatters earlier versions wrote at the top of `Explore.md`. A re-install
+/// replaces one of these byte for byte with `EXPLORE_FRONTMATTER`; any other
+/// frontmatter is the user's and stays as it is.
+pub const LEGACY_EXPLORE_FRONTMATTERS: &[&str] = &[
+  // 1.0.1 to 4.9.0: no `tools` line (#158), and not valid YAML (#113).
+  "---\nname: Explore\ndescription: Fast read-only search agent for locating code. Use it to find files by pattern, grep for symbols or keywords, or answer \"where is X defined / which files reference Y.\" Do NOT use it for code review, design-doc auditing, cross-file consistency checks, or open-ended analysis — it reads excerpts rather than whole files and will miss content past its read window. When calling, specify search breadth: \"quick\" for a single targeted lookup, \"medium\" for moderate exploration, or \"very thorough\" to search across multiple locations and naming conventions.\n---\n",
+];
 
 #[cfg(test)]
 mod tests {
@@ -83,6 +91,40 @@ mod tests {
       SKILL_MD.lines().next() == Some("---"),
       "SKILL.md must open with a YAML frontmatter marker"
     );
+  }
+
+  /// The YAML between the opening `---` and the next `---` line.
+  fn frontmatter_yaml(doc: &str) -> serde_yaml::Mapping {
+    let doc = doc.replace("\r\n", "\n");
+    let rest = doc.strip_prefix("---\n").expect("opens with ---");
+    let end = rest.find("\n---\n").expect("closing ---");
+    serde_yaml::from_str(&rest[..end]).unwrap_or_else(|e| panic!("frontmatter is not YAML: {e}"))
+  }
+
+  fn field<'a>(yaml: &'a serde_yaml::Mapping, key: &str) -> &'a str {
+    yaml
+      .get(key)
+      .and_then(|v| v.as_str())
+      .unwrap_or_else(|| panic!("no string `{key}` in frontmatter"))
+  }
+
+  #[test]
+  fn every_written_frontmatter_parses_as_yaml() {
+    for doc in [EXPLORE_FRONTMATTER, SKILL_MD] {
+      let yaml = frontmatter_yaml(doc);
+      assert!(!field(&yaml, "name").is_empty());
+      assert!(!field(&yaml, "description").is_empty());
+    }
+  }
+
+  #[test]
+  fn explore_frontmatter_limits_tools_to_a_read_only_set() {
+    // The description says "read-only search agent"; without a `tools`
+    // line Claude Code gives the agent every tool, Edit and Write included.
+    let yaml = frontmatter_yaml(EXPLORE_FRONTMATTER);
+    assert_eq!(field(&yaml, "name"), "Explore");
+    let tools: Vec<&str> = field(&yaml, "tools").split(',').map(str::trim).collect();
+    assert_eq!(tools, ["Read", "Grep", "Glob", "Bash"]);
   }
 
   #[test]
