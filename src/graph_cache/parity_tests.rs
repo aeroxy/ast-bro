@@ -294,6 +294,32 @@ fn a_python_builtin_call_beside_a_module_that_gains_the_name() {
 }
 
 #[test]
+fn a_homonym_appears_beside_a_single_match() {
+  // `shared()` binds the one `shared` there is; a second one in a new file
+  // leaves a cold build ambiguous, and the update has to agree (#239).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(root, "src/a.rs", "pub fn shared() -> i32 { 1 }\n");
+    write(root, "src/b.rs", "pub fn run() -> i32 { shared() }\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(r, "src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+        write(r, "src/c.rs", "pub fn shared() -> i32 { 2 }\n");
+      },
+      &|r| remove(r, "src/c.rs"),
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_import_whose_module_leaves_and_returns() {
   let setup = |root: &Path| {
     write(root, "package.json", "{\"name\": \"app\"}\n");
