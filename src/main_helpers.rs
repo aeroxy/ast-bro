@@ -224,7 +224,11 @@ mod tests {
     )
     .unwrap();
     assert!(result.declarations.is_empty(), "{:?}", result.declarations);
-    let HierarchyImports::CSharp(bindings) = result.hierarchy_imports else {
+    let HierarchyImports::CSharp {
+      directives: bindings,
+      ..
+    } = result.hierarchy_imports
+    else {
       panic!("expected C# bindings, got {:?}", result.hierarchy_imports);
     };
     assert!(bindings[0].global, "{bindings:?}");

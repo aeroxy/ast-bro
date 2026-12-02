@@ -11,6 +11,7 @@
 
 use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEMENTS};
 mod cpp_aliases;
+mod csharp_member_access;
 mod csharp_project;
 mod csharp_resolution;
 mod java_resolution;
@@ -705,7 +706,7 @@ impl<'a> ImportIndex<'a> {
       .collect();
     let mut csharp_globals: HashMap<_, Vec<_>> = HashMap::new();
     for (result, &project) in results.iter().zip(&csharp_projects) {
-      if let (HierarchyImports::CSharp(directives), CSharpProject::One(_)) =
+      if let (HierarchyImports::CSharp { directives, .. }, CSharpProject::One(_)) =
         (&result.hierarchy_imports, project)
       {
         for directive in directives.iter().filter(|directive| directive.global) {
@@ -873,7 +874,7 @@ impl<'a> ImportIndex<'a> {
             binding
           })
           .collect(),
-        HierarchyImports::CSharp(directives) => {
+        HierarchyImports::CSharp { directives, .. } => {
           let project = self.csharp_projects[file];
           let mut bindings: Vec<_> = directives
             .iter()
@@ -1576,8 +1577,9 @@ impl Lookup<'_, '_> {
           };
         (t.owner == Some(owner)
           && accessible
-          && (t.lang != "csharp" || t.type_parameter_count == arity))
-          .then_some(t.identity)
+          && (t.lang != "csharp"
+            || (t.type_parameter_count == arity && self.csharp_can_access_member(i))))
+        .then_some(t.identity)
       });
       let before = members.len();
       members.extend(direct);
@@ -1612,7 +1614,10 @@ impl Lookup<'_, '_> {
       };
       for base in &self.types[part].decl.bases {
         if let BaseRef::One(parent) = lookup.resolve(base) {
-          parents.push(self.types[parent].identity);
+          let parent = self.types[parent].identity;
+          if self.types[owner].lang != "csharp" || self.csharp_inherits_members(owner, parent) {
+            parents.push(parent);
+          }
         }
       }
     }

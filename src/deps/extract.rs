@@ -17,7 +17,10 @@ use crate::deps::resolver::build::Lang;
 use crate::surface::imports as surface_imports;
 
 pub(crate) mod cpp_aliases;
+mod csharp_member_access;
 mod java_static;
+
+pub(crate) use csharp_member_access::CSharpMemberAccess;
 
 /// One extracted import. Targets are normalised slash-joined module
 /// paths (e.g. `com/foo/Bar`, `crate/net/client`); resolver does the
@@ -73,7 +76,10 @@ pub(crate) enum HierarchyImports {
   #[default]
   Adapter,
   Script(surface_imports::TsExports),
-  CSharp(Vec<CSharpImport>),
+  CSharp {
+    directives: Vec<CSharpImport>,
+    member_access: std::collections::HashMap<usize, CSharpMemberAccess>,
+  },
   Java {
     static_member_types: std::collections::HashSet<usize>,
   },
@@ -98,7 +104,12 @@ pub(crate) fn hierarchy_imports<D: Doc>(
     SupportLang::TypeScript | SupportLang::Tsx | SupportLang::JavaScript => {
       return HierarchyImports::Script(surface_imports::ts_exports_from_tree(root, source));
     }
-    SupportLang::CSharp => return HierarchyImports::CSharp(csharp_imports_from_tree(root)),
+    SupportLang::CSharp => {
+      return HierarchyImports::CSharp {
+        directives: csharp_imports_from_tree(root),
+        member_access: csharp_member_access::member_access(root),
+      }
+    }
     SupportLang::Java => {
       return HierarchyImports::Java {
         static_member_types: java_static::static_member_types(root),

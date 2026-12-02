@@ -262,6 +262,7 @@ impl Lookup<'_, '_> {
             owners
               .iter()
               .any(|&owner| self.types[candidate].owner == Some(self.types[owner].identity))
+              && self.csharp_can_access_member(candidate)
           }));
         } else {
           let namespace = target.path.segments.join(".");
