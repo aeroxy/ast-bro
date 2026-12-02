@@ -460,10 +460,17 @@ impl Walker {
     let id = crate::file_filter::file_identity(file);
     if !self.loaded.contains_key(&id) {
       // Parsed as the file it is, whatever route reached it first: a link
-      // `a.ts` to `b.tsx` is TSX on every route, as TypeScript reads it.
-      let parse = parse_file(&id)?;
+      // `a.ts` to `b.tsx` is TSX on every route, as TypeScript reads it. A
+      // target with no source extension of its own, such as a generated
+      // file, is parsed under the route's name.
+      let named = if TsKind::from_path(&id).is_some() {
+        id.as_path()
+      } else {
+        file
+      };
+      let parse = parse_file(named)?;
       let src = std::str::from_utf8(&parse.source).ok()?.to_string();
-      let kind = TsKind::from_path(&id).unwrap_or(TsKind::TypeScript);
+      let kind = TsKind::from_path(named).unwrap_or(TsKind::TypeScript);
       let exports =
         crate::parse::unless_gave_up(file, || imports::extract_ts_exports(&src, kind))?.items;
       self.loaded.insert(
