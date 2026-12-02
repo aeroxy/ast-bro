@@ -73,6 +73,10 @@ pub struct Delta {
   pub mtime_only: Vec<MtimeOnly>,
   /// Total number of indexable files seen on disk.
   pub seen_count: usize,
+  /// Indexable files left out for being over [`MAX_INDEX_FILE_BYTES`],
+  /// home-relative and sorted, so the index can say what it does not hold
+  /// (#112).
+  pub oversized: Vec<String>,
 }
 
 impl Delta {
@@ -98,6 +102,7 @@ impl Delta {
 pub fn compute_delta(walk_root: &Path, strip_root: &Path, cached_files: &[FileRecord]) -> Delta {
   let mut builder = WalkBuilder::new(walk_root);
   add_filters(&mut builder, walk_root);
+  let mut oversized = Vec::new();
   let files = builder.build().flatten().filter_map(|entry| {
     let path = entry.path();
     if !entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -119,11 +124,20 @@ pub fn compute_delta(walk_root: &Path, strip_root: &Path, cached_files: &[FileRe
     // removed on the next open (and dropped from the index), matching the
     // build-side walk which won't chunk it either.
     if meta.len() > MAX_INDEX_FILE_BYTES {
+      oversized.push(
+        path
+          .strip_prefix(strip_root)
+          .map(normalise_path)
+          .unwrap_or_else(|_| path.display().to_string()),
+      );
       return None;
     }
     Some((entry.into_path(), Some(meta)))
   });
-  delta_from_files(files, strip_root, cached_files)
+  let mut delta = delta_from_files(files, strip_root, cached_files);
+  oversized.sort();
+  delta.oversized = oversized;
+  delta
 }
 
 /// Compare `files` against `cached_files`. The walk decides which files
@@ -356,6 +370,8 @@ mod tests {
     assert_eq!(delta.added.len(), 1, "oversized file must be skipped");
     assert_eq!(delta.seen_count, 1);
     assert!(delta.added[0].ends_with("small.rs"));
+    // Skipped, but named, so the index can say what it does not hold.
+    assert_eq!(delta.oversized, ["big.rs"]);
   }
 
   #[test]

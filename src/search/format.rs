@@ -248,6 +248,19 @@ pub fn render_index_stats_text(meta: &Meta, file_count: usize, home: &Path) -> S
       dim(format!("({} live · {} tombstoned)", live, tombs)),
     )
   };
+  let left_out = if meta.oversized.is_empty() {
+    String::new()
+  } else {
+    format!(
+      "{} {} {}\n",
+      label("Skipped:"),
+      meta.oversized.len().to_string().yellow().bold(),
+      dim(format!(
+        "file(s) over {} MB",
+        crate::search::cache::MAX_INDEX_FILE_BYTES / 1_000_000
+      )),
+    )
+  };
   format!(
     "# Index stats\n\
          {schema_l} {schema}\n\
@@ -256,6 +269,7 @@ pub fn render_index_stats_text(meta: &Meta, file_count: usize, home: &Path) -> S
          {model_l} {model_id} {dim_suffix}\n\
          {chunks_l} {chunks}\n\
          {files_l} {files}\n\
+         {left_out}\
          {built_l} {created} {unix_tag}\n",
     schema_l = label("Schema:"),
     home_l = label("Home:"),
@@ -296,6 +310,7 @@ pub fn render_index_stats_json(
       "live_chunk_count": live,
       "tombstone_count": tombs,
       "file_count": file_count,
+      "oversized": meta.oversized,
       "created_unix": meta.created_unix,
   });
   to_json(&v, pretty)
@@ -508,6 +523,7 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: vec![],
       indexed_corpus: "packages".to_string(),
+      oversized: Vec::new(),
     };
     let home = Path::new("/r");
     let v: Value = serde_json::from_str(&render_index_stats_json(&meta, 3, home, true)).unwrap();
@@ -517,6 +533,28 @@ mod tests {
     assert_eq!(v["created_unix"], 42);
     assert_eq!(v["home"], "/r");
     assert_eq!(v["indexed_corpus"], "packages");
+    assert_eq!(v["oversized"], serde_json::json!([]));
+  }
+
+  #[test]
+  fn index_stats_name_the_files_left_out_for_size() {
+    let meta = Meta {
+      schema: "ast-bro.search-index.v1".to_string(),
+      ast_bro_version: "0.0.0".to_string(),
+      model: ModelMeta::current(),
+      created_unix: 0,
+      chunk_count: 1,
+      embedding_dtype: "f32_le".to_string(),
+      tombstones: vec![],
+      indexed_corpus: String::new(),
+      oversized: vec!["big.rs".to_string(), "dist/app.js".to_string()],
+    };
+    let home = Path::new("/r");
+    let text = render_index_stats_text(&meta, 1, home);
+    assert!(text.contains("Skipped:"), "{text}");
+    assert!(text.contains("file(s) over 2 MB"), "{text}");
+    let v: Value = serde_json::from_str(&render_index_stats_json(&meta, 1, home, false)).unwrap();
+    assert_eq!(v["oversized"], serde_json::json!(["big.rs", "dist/app.js"]));
   }
 
   #[test]
@@ -533,6 +571,7 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: vec![],
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
     };
     let out = render_index_stats_text(&meta, 0, Path::new("/r"));
     assert!(out.contains("Home:"));

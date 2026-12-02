@@ -182,6 +182,11 @@ pub struct Meta {
   /// Added in schema v2; defaults to `""` when reading a v1 meta.
   #[serde(default)]
   pub indexed_corpus: String,
+  /// Indexable files left out for being over [`MAX_INDEX_FILE_BYTES`],
+  /// home-relative and sorted. A search names them, so a query for a symbol
+  /// one of them defines does not read as answered (#112).
+  #[serde(default)]
+  pub oversized: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,6 +314,13 @@ impl Index {
           let corpus_dir = corpus_walk_dir(&paths.root, &loaded.meta.indexed_corpus);
           let delta = compute_delta(&corpus_dir, &paths.root, &loaded.files);
           if !delta.requires_rebuild() && delta.mtime_only.is_empty() {
+            // A file that grows past the cap leaves the index as a removal,
+            // but one that arrives already over it changes nothing indexed.
+            if delta.oversized != loaded.meta.oversized {
+              loaded.meta.oversized = delta.oversized;
+              let _lock = acquire_lock(&paths)?;
+              write_meta(&paths.meta_json, &loaded.meta)?;
+            }
             return Ok(loaded);
           }
 
@@ -382,7 +394,7 @@ impl Index {
     // 1. Walk + chunk every indexable file under `walk_dir`. Chunk
     //    file_paths are stored relative to `home` (paths.root) so search
     //    can post-filter by query_scope without remapping.
-    let (file_paths, chunks_per_file): (Vec<PathBuf>, Vec<Vec<Chunk>>) =
+    let (file_paths, chunks_per_file, oversized) =
       walk_and_chunk(&walk_dir, &paths.root, &paths.root);
 
     // 2. Build flat chunks vec + per-file chunk_range.
@@ -419,6 +431,9 @@ impl Index {
       chunk_count,
       started.elapsed().as_secs_f64()
     );
+    if let Some(line) = oversized_list(&oversized) {
+      eprintln!("ast-bro: left out {line}");
+    }
 
     // 3. Load model + embed all chunks (parallel via rayon).
     let model_dir = ensure_model(&ModelInfo::potion_code_16m())?;
@@ -458,6 +473,7 @@ impl Index {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: corpus.to_string(),
+      oversized,
     };
     write_bincode(&paths.chunks_bin, &chunks)?;
     write_bincode(&paths.files_bin, &files)?;
@@ -635,6 +651,7 @@ impl Index {
     write_bincode(&self.paths.files_bin, &self.files)?;
     write_bincode(&self.paths.bm25_bin, &self.bm25)?;
     write_embeddings(&self.paths.embeddings_f32, &self.embeddings)?;
+    self.meta.oversized = delta.oversized.clone();
     write_meta(&self.paths.meta_json, &self.meta)?;
 
     eprintln!(
@@ -785,7 +802,16 @@ impl Index {
   pub fn is_fresh(&self) -> bool {
     let corpus_dir = corpus_walk_dir(&self.paths.root, &self.meta.indexed_corpus);
     let delta = compute_delta(&corpus_dir, &self.paths.root, &self.files);
-    !delta.requires_rebuild() && delta.mtime_only.is_empty()
+    !delta.requires_rebuild()
+      && delta.mtime_only.is_empty()
+      && delta.oversized == self.meta.oversized
+  }
+
+  /// A `# note:` naming the files this index left out for their size, for a
+  /// search to print beside its hits; `None` when it left none out.
+  pub fn oversized_note(&self) -> Option<String> {
+    oversized_list(&self.meta.oversized)
+      .map(|line| format!("# note: left out of the index: {line}"))
   }
 
   /// Phase one of two-phase search: rank *files* using only their outline
@@ -1277,13 +1303,17 @@ fn enrich_for_bm25(chunk: &Chunk) -> String {
 /// Chunk `file_path` strings are stored relative to `strip_root` so that a
 /// corpus-narrowed walk still produces stable paths relative to the index
 /// home (used by `query_scope` filtering at search time).
+/// Walk and chunk every indexable file, returning the files with their
+/// chunks, and the home-relative paths of the files left out for being over
+/// [`MAX_INDEX_FILE_BYTES`].
 fn walk_and_chunk(
   walk_root: &Path,
   strip_root: &Path,
   repo_root: &Path,
-) -> (Vec<PathBuf>, Vec<Vec<Chunk>>) {
+) -> (Vec<PathBuf>, Vec<Vec<Chunk>>, Vec<String>) {
   // Collect indexable paths first so chunking can run in parallel.
   let mut paths: Vec<PathBuf> = Vec::new();
+  let mut oversized: Vec<String> = Vec::new();
   let mut builder = WalkBuilder::new(walk_root);
   add_filters(&mut builder, repo_root);
   let walker = builder.build();
@@ -1311,11 +1341,17 @@ fn walk_and_chunk(
       Err(_) => continue,
     };
     if meta.len() > MAX_INDEX_FILE_BYTES {
+      oversized.push(
+        p.strip_prefix(strip_root)
+          .map(normalise_path)
+          .unwrap_or_else(|_| p.display().to_string()),
+      );
       continue;
     }
     paths.push(p.to_path_buf());
   }
   paths.sort(); // deterministic order
+  oversized.sort();
 
   let chunks_per_file: Vec<Vec<Chunk>> = paths
     .par_iter()
@@ -1328,7 +1364,24 @@ fn walk_and_chunk(
     })
     .collect();
 
-  (paths, chunks_per_file)
+  (paths, chunks_per_file, oversized)
+}
+
+/// `N file(s) over 2 MB (a, b, c)`, naming the first five; `None` for none.
+fn oversized_list(oversized: &[String]) -> Option<String> {
+  const SHOWN: usize = 5;
+  if oversized.is_empty() {
+    return None;
+  }
+  let mut names = oversized[..oversized.len().min(SHOWN)].join(", ");
+  if oversized.len() > SHOWN {
+    names.push_str(&format!(", +{} more", oversized.len() - SHOWN));
+  }
+  Some(format!(
+    "{} file(s) over {} MB ({names})",
+    oversized.len(),
+    MAX_INDEX_FILE_BYTES / 1_000_000
+  ))
 }
 
 fn ensure_gitignore(paths: &IndexPaths) -> io::Result<()> {
@@ -1469,6 +1522,27 @@ mod tests {
     }
     let mut f = File::create(&path).unwrap();
     f.write_all(body.as_bytes()).unwrap();
+  }
+
+  /// The build walk names the files it leaves out for their size, as the
+  /// delta walk does, and the note lists the first five (#112).
+  #[test]
+  fn files_over_the_cap_are_named_not_dropped_silently() {
+    let dir = tmp_repo();
+    write_file(dir.path(), "src/small.rs", "pub fn small() {}\n");
+    let big = "x".repeat((MAX_INDEX_FILE_BYTES as usize) + 1);
+    write_file(dir.path(), "src/big.rs", &big);
+    write_file(dir.path(), "web/app.js", &big);
+    let (paths, _, oversized) = walk_and_chunk(dir.path(), dir.path(), dir.path());
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_eq!(oversized, ["src/big.rs", "web/app.js"]);
+
+    let many: Vec<String> = (0..7).map(|i| format!("f{i}.rs")).collect();
+    assert_eq!(
+      oversized_list(&many).unwrap(),
+      "7 file(s) over 2 MB (f0.rs, f1.rs, f2.rs, f3.rs, f4.rs, +2 more)"
+    );
+    assert_eq!(oversized_list(&[]), None);
   }
 
   #[test]
@@ -1630,6 +1704,7 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
     };
 
     write_meta(&paths.meta_json, &meta).unwrap();
@@ -1670,6 +1745,7 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
     };
     write_meta(&paths.meta_json, &meta).unwrap();
 
@@ -1698,6 +1774,7 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
     };
     write_meta(&paths.meta_json, &meta).unwrap();
     let err = match Index::load_unlocked(&paths) {
@@ -1725,6 +1802,7 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
     };
     write_meta(&paths.meta_json, &meta).unwrap();
     let err = match Index::load_unlocked(&paths) {
@@ -1768,6 +1846,7 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
     };
     write_meta(&paths.meta_json, &meta).unwrap();
 
@@ -1797,6 +1876,7 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
     };
     write_meta(&paths.meta_json, &meta).unwrap();
     write_bincode(&paths.chunks_bin, &Vec::<Chunk>::new()).unwrap();
@@ -1863,6 +1943,40 @@ mod tests {
     // Re-open from cache: should detect no changes and skip rebuild.
     let reopened = Index::open(dir.path(), dir.path()).expect("re-open failed");
     assert_eq!(reopened.chunk_count(), index.chunk_count());
+  }
+
+  /// The files left out for their size stay named as the tree changes: one
+  /// removed, and one that arrives over the cap, which changes nothing the
+  /// index holds. Network-gated, like the build it rides on.
+  #[test]
+  #[ignore]
+  fn network_the_files_left_out_follow_the_tree() {
+    let dir = tmp_repo();
+    write_file(
+      dir.path(),
+      "small.rs",
+      "pub fn small_helper() -> u32 { 1 }\n",
+    );
+    let big = format!("// {}\n", "x".repeat(MAX_INDEX_FILE_BYTES as usize));
+    write_file(dir.path(), "big.rs", &big);
+    let index = Index::build(dir.path(), dir.path()).expect("build failed");
+    assert_eq!(index.meta.oversized, ["big.rs"]);
+    assert!(index.oversized_note().unwrap().contains("big.rs"));
+
+    fs::remove_file(dir.path().join("big.rs")).unwrap();
+    assert!(!index.is_fresh(), "a cached index must notice");
+    let reopened = Index::open(dir.path(), dir.path()).expect("re-open failed");
+    assert!(reopened.meta.oversized.is_empty());
+    assert_eq!(reopened.oversized_note(), None);
+
+    write_file(dir.path(), "huge.ts", &big);
+    let reopened = Index::open(dir.path(), dir.path()).expect("re-open failed");
+    assert_eq!(reopened.meta.oversized, ["huge.ts"]);
+    // And it is on disk, for the next process.
+    assert_eq!(
+      read_meta(&reopened.paths.meta_json).unwrap().oversized,
+      ["huge.ts"]
+    );
   }
 
   #[test]

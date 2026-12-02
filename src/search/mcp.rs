@@ -107,7 +107,11 @@ pub fn run_search(args: Value) -> CallResult {
   } else {
     render_search_text(&args.query, &hits)
   };
-  CallResult::Text(out)
+  // MCP has one channel, so the note the CLI prints on stderr leads the text.
+  match index.oversized_note() {
+    Some(note) => CallResult::Text(format!("{note}\n{out}")),
+    None => CallResult::Text(out),
+  }
 }
 
 pub fn run_find_related(args: Value) -> CallResult {
