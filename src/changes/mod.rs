@@ -180,17 +180,27 @@ pub fn compute(repo: &Repo, range: Range, paths: &[String]) -> Result<ChangeSet,
     .par_iter()
     .zip(texts.into_par_iter())
     .map(|(c, (b, h))| {
-      let bv = c
-        .old_path
-        .as_deref()
-        .zip(b)
-        .and_then(|(p, bytes)| Version::parse(p, bytes));
-      let hv = c
-        .new_path
-        .as_deref()
-        .zip(h)
-        .and_then(|(p, bytes)| Version::parse(p, bytes));
-      (bv, hv)
+      let (sides, gave_up) = crate::parse::gave_up_during(|| {
+        let bv = c
+          .old_path
+          .as_deref()
+          .zip(b)
+          .and_then(|(p, bytes)| Version::parse(p, bytes));
+        let hv = c
+          .new_path
+          .as_deref()
+          .zip(h)
+          .and_then(|(p, bytes)| Version::parse(p, bytes));
+        (bv, hv)
+      });
+      // A side whose parse gave up is not a side with no declarations: the
+      // file is left out of the comparison, as the note on stderr says,
+      // instead of reading as all removed or all added.
+      if gave_up {
+        (None, None)
+      } else {
+        sides
+      }
     })
     .collect();
 
