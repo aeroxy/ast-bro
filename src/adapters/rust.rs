@@ -622,18 +622,20 @@ impl Drop for MacroScopeGuard {
 /// How much of a macro's arguments are Rust expressions, if the macro is a
 /// standard one: all of them, or for `matches!` the first alone, the rest
 /// being a pattern. A macro reached through a path is standard only through
-/// `std`, `core` or `alloc`, and one the file defines itself is its own.
+/// `std`, `core` or `alloc`, and always is through those. A bare name is not
+/// when the file defines a macro of that name anywhere in it: the file's own
+/// macro may be the one in scope, and a call left unread is the safer error
+/// than one invented.
 fn _expression_arguments(cs: &CallSite) -> Option<MacroArguments> {
-  let standard_path = cs
-    .receiver
-    .as_deref()
-    .is_none_or(|path| matches!(path.trim_start_matches("::"), "std" | "core" | "alloc"));
-  let shadowed = MACRO_SCOPE.with(|s| {
-    s.borrow()
-      .as_ref()
-      .is_some_and(|s| s.local.contains(&cs.name))
-  });
-  if !standard_path || shadowed {
+  let standard = match cs.receiver.as_deref() {
+    Some(path) => matches!(path.trim_start_matches("::"), "std" | "core" | "alloc"),
+    None => !MACRO_SCOPE.with(|s| {
+      s.borrow()
+        .as_ref()
+        .is_some_and(|s| s.local.contains(&cs.name))
+    }),
+  };
+  if !standard {
     return None;
   }
   if cs.name == "matches" {
@@ -701,10 +703,13 @@ fn _walk_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSit
 /// opened on the tree's first line so a call's line in the parse is its line in
 /// the file. Parentheses read as a tuple and brackets as an array, either form
 /// of `vec!` included; braces read as a block, so they are swapped for
-/// parentheses, one byte for one. For `matches!` the tokens stop at the first
-/// comma outside any nested tree. A parse that gives up costs the arguments'
-/// calls and nothing else: it is not taken for the file's own, and once the
-/// file's argument parses have spent their shared deadline the rest are skipped.
+/// parentheses, one byte for one. For `matches!` the whole list is parsed and
+/// only the tuple's first element walked: a comma in the tokens can belong to
+/// a turbofish (`get::<A, B>(x)`), and a pattern after the scrutinee that does
+/// not read as an expression (`Some(x) if x > 0`) leaves the first element
+/// whole. A parse that gives up costs the arguments' calls and nothing else:
+/// it is not taken for the file's own, and once the file's argument parses
+/// have spent their shared deadline the rest are skipped.
 fn _calls_in_macro_arguments<'a, D: Doc>(
   node: &Node<'a, D>,
   arguments: MacroArguments,
@@ -715,22 +720,7 @@ fn _calls_in_macro_arguments<'a, D: Doc>(
   let Some(args) = node.children().find(|c| c.kind() == "token_tree") else {
     return;
   };
-  let text = args.text();
-  let text = match arguments {
-    MacroArguments::All => text.to_string(),
-    MacroArguments::First => {
-      let start = args.range().start;
-      let close = match text.as_bytes().first() {
-        Some(b'[') => ']',
-        Some(b'{') => '}',
-        _ => ')',
-      };
-      match args.children().find(|c| c.kind() == ",") {
-        Some(comma) => format!("{}{close}", &text[..comma.range().start - start]),
-        None => text.to_string(),
-      }
-    }
-  };
+  let text = args.text().to_string();
   let tokens = match text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
     Some(inner) => format!("({inner})"),
     None => text,
@@ -758,9 +748,23 @@ fn _calls_in_macro_arguments<'a, D: Doc>(
   }) else {
     return;
   };
+  let target = match arguments {
+    MacroArguments::All => Some(body),
+    MacroArguments::First => body
+      .children()
+      .find(|c| c.kind() == "let_declaration")
+      .and_then(|l| l.field("value"))
+      .and_then(|v| match v.kind().as_ref() {
+        "tuple_expression" => v.children().find(|c| c.is_named()),
+        _ => Some(v),
+      }),
+  };
+  let Some(target) = target else {
+    return;
+  };
   let first_line = args.start_pos().line() as u32;
   let mut found = Vec::new();
-  _walk_calls(&body, snippet.as_bytes(), &mut found, depth);
+  _walk_calls(&target, snippet.as_bytes(), &mut found, depth);
   for mut cs in found {
     cs.line += first_line;
     out.push(cs);
