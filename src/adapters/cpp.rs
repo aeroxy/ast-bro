@@ -221,10 +221,18 @@ fn _class_member<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<Decl
       // as at the top level, and an anonymous union or struct, whose fields
       // are the class's. An unnamed type an object is declared with is only
       // that object's type, and the field shows it.
+      // The members of an unnamed type an object is declared with are listed
+      // under that object's field, the only place they can be reached from.
+      let mut anonymous_members = Vec::new();
       if let Some(ty) = child.field("type") {
-        let named_definition = ty.field("body").is_some() && ty.field("name").is_some();
+        let has_body = ty.field("body").is_some();
+        let named_definition = has_body && ty.field("name").is_some();
         if named_definition || declarators.is_empty() {
           out.extend(_nested_type_to_decl(&ty, src));
+        } else if has_body {
+          anonymous_members = _nested_type_to_decl(&ty, src)
+            .map(|d| d.children)
+            .unwrap_or_default();
         }
       }
       for d in &declarators {
@@ -239,7 +247,12 @@ fn _class_member<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<Decl
               out.extend(_method_decl_to_decl(child, &func, &markers));
             }
           }
-          None if kind == "field_declaration" => out.extend(_field_to_decl(child, d)),
+          None if kind == "field_declaration" => {
+            out.extend(_field_to_decl(child, d).map(|mut field| {
+              field.children = anonymous_members.clone();
+              field
+            }))
+          }
           None => {}
         }
       }
