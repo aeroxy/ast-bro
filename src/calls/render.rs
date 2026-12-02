@@ -65,8 +65,60 @@ fn section_suffix(total: usize, shown: usize) -> String {
 /// row is filed under a function it does not belong to (#192).
 pub struct DefinitionRows<T> {
   pub qn: Qn,
+  /// The match stands for a type (`cli_helpers::stands_for_type`): it and
+  /// that type's own section are one definition, so a plain class is not
+  /// counted twice.
+  pub of_type: bool,
   pub total: usize,
   pub rows: Vec<T>,
+}
+
+/// The distinct definitions an answer covers, in section order, each with
+/// its kind and its rows across sections: a callable group that stands for a
+/// type joins that type's entry, a real function sharing a type's qn (PHP)
+/// gets its own.
+fn distinct_definitions<'a>(
+  callables: impl Iterator<Item = (&'a Qn, bool, usize)>,
+  types: impl Iterator<Item = (&'a Qn, usize)>,
+) -> Vec<(&'a Qn, &'static str, usize)> {
+  let mut out: Vec<(&'a Qn, &'static str, usize)> = Vec::new();
+  let all = callables
+    .map(|(qn, of_type, total)| (qn, if of_type { "type" } else { "callable" }, total))
+    .chain(types.map(|(qn, total)| (qn, "type", total)));
+  for (qn, kind, total) in all {
+    match out.iter_mut().find(|(q, k, _)| *q == qn && *k == kind) {
+      Some(entry) => entry.2 += total,
+      None => out.push((qn, kind, total)),
+    }
+  }
+  out
+}
+
+fn callers_definitions<'a>(
+  groups: &'a [DefinitionRows<CallHit>],
+  type_groups: &'a [crate::calls::cli::TypeCallersGroup],
+) -> Vec<(&'a Qn, &'static str, usize)> {
+  distinct_definitions(
+    groups.iter().map(|g| (&g.qn, g.of_type, g.total)),
+    type_groups.iter().map(|g| {
+      (
+        &g.target_qn,
+        g.implementations_total + g.constructions_total,
+      )
+    }),
+  )
+}
+
+fn callees_definitions<'a>(
+  groups: &'a [DefinitionRows<CallEdge>],
+  type_groups: &'a [crate::calls::cli::TypeCalleesGroup],
+) -> Vec<(&'a Qn, &'static str, usize)> {
+  distinct_definitions(
+    groups.iter().map(|g| (&g.qn, g.of_type, g.total)),
+    type_groups
+      .iter()
+      .map(|g| (&g.target_qn, g.ancestors_total)),
+  )
 }
 
 /// `" across N definitions"` on the header of an answer that covers more
@@ -92,14 +144,24 @@ fn definition_header(label: &str, qn: &Qn, total: usize, shown: usize) -> String
   )
 }
 
+/// How a type section names its type: by its bare name in an answer about
+/// one symbol, as it always has, and by its qn in one about several, where
+/// two types can share a name.
+fn type_name(qn: &Qn, several: bool) -> &str {
+  if several {
+    qn.as_str()
+  } else {
+    qn.name()
+  }
+}
+
 /// The `definitions` array of an answer that covers more than one matched
 /// symbol: each with its kind and true row count, in the order the text
 /// prints their sections. A function and a type can share a qn (PHP
 /// `function Foo` beside `class Foo`), so `kind` tells them apart.
-fn definitions_json<'a>(
-  defs: impl Iterator<Item = (&'a Qn, &'static str, usize)>,
-) -> serde_json::Value {
+fn definitions_json(defs: &[(&Qn, &'static str, usize)]) -> serde_json::Value {
   defs
+    .iter()
     .map(|(qn, kind, total)| json!({"qn": qn.as_str(), "kind": kind, "total": total}))
     .collect::<Vec<_>>()
     .into()
@@ -312,7 +374,7 @@ pub fn render_callers_text(
       .iter()
       .map(|g| g.implementations.len() + g.constructions.len())
       .sum::<usize>();
-  let definitions = groups.len() + type_groups.len();
+  let definitions = callers_definitions(groups, type_groups).len();
   out.push_str(&header_line_suffixed(
     "caller",
     trunc.total,
@@ -324,11 +386,18 @@ pub fn render_callers_text(
     ),
   ));
 
-  for (i, g) in groups.iter().enumerate() {
+  let mut sections = 0;
+  for g in groups {
     if definitions > 1 {
-      if i > 0 {
+      // A match standing for a type with nothing of its own to list is
+      // already shown by that type's section.
+      if g.of_type && g.total == 0 {
+        continue;
+      }
+      if sections > 0 {
         out.push('\n');
       }
+      sections += 1;
       out.push_str(&definition_header("caller", &g.qn, g.total, g.rows.len()));
     }
     for h in &g.rows {
@@ -338,6 +407,17 @@ pub fn render_callers_text(
   }
 
   for g in type_groups {
+    // A type the header counts among several definitions shows up even
+    // with nothing to list, as a function with no callers does.
+    if definitions > 1 && g.implementations_total == 0 && g.constructions_total == 0 {
+      out.push_str(&format!(
+        "\n{} {} {} has no implementations or constructions.\n",
+        "##".dimmed(),
+        g.kind.dimmed(),
+        g.target_qn.as_str().yellow(),
+      ));
+      continue;
+    }
     // Headers carry the section's true total; a `--limit`-trimmed
     // section says so instead of passing its shortened list off as
     // complete (the header renders even when trimmed to zero rows).
@@ -348,7 +428,7 @@ pub fn render_callers_text(
         "##".dimmed(),
         g.implementations_total.to_string().bold(),
         "implementation(s)",
-        format!("{} {}", g.kind, g.target_qn.name()).yellow(),
+        format!("{} {}", g.kind, type_name(&g.target_qn, definitions > 1)).yellow(),
         suffix.dimmed(),
       ));
       for i in &g.implementations {
@@ -368,7 +448,7 @@ pub fn render_callers_text(
         "##".dimmed(),
         g.constructions_total.to_string().bold(),
         "construction(s)",
-        format!("{} {}", g.kind, g.target_qn.name()).yellow(),
+        format!("{} {}", g.kind, type_name(&g.target_qn, definitions > 1)).yellow(),
         suffix.dimmed(),
       ));
       for e in &g.constructions {
@@ -417,7 +497,7 @@ pub fn render_callees_text(
   // never sees stderr must not read a capped list as complete (issue #32).
   let shown = kept.iter().map(Vec::len).sum::<usize>()
     + type_groups.iter().map(|g| g.ancestors.len()).sum::<usize>();
-  let definitions = groups.len() + type_groups.len();
+  let definitions = callees_definitions(groups, type_groups).len();
   let header_target = if definitions > 1 {
     target
   } else {
@@ -430,7 +510,7 @@ pub fn render_callees_text(
   // A type's callees are its ancestors, so an answer of types alone counts
   // ancestors; one with a function in it counts callees, its type sections
   // saying "ancestor" in their own headers.
-  let label = if groups.is_empty() && !type_groups.is_empty() {
+  let label = if !type_groups.is_empty() && groups.iter().all(|g| g.of_type) {
     "ancestor"
   } else {
     "callee"
@@ -446,11 +526,18 @@ pub fn render_callees_text(
     ),
   ));
 
-  for (i, (g, rows)) in groups.iter().zip(&kept).enumerate() {
+  let mut sections = 0;
+  for (g, rows) in groups.iter().zip(&kept) {
     if definitions > 1 {
-      if i > 0 {
+      // A match standing for a type with nothing of its own to list is
+      // already shown by that type's section.
+      if g.of_type && g.total == 0 {
+        continue;
+      }
+      if sections > 0 {
         out.push('\n');
       }
+      sections += 1;
       out.push_str(&definition_header("callee", &g.qn, g.total, rows.len()));
     }
     for e in rows {
@@ -470,7 +557,7 @@ pub fn render_callees_text(
         "\n{} {} {} has no ancestors in this project.\n",
         "##".dimmed(),
         g.kind.dimmed(),
-        g.target_qn.name().yellow(),
+        type_name(&g.target_qn, definitions > 1).yellow(),
       ));
       continue;
     }
@@ -479,7 +566,7 @@ pub fn render_callees_text(
       "\n{} {} ancestor(s) of {}{}:\n",
       "##".dimmed(),
       g.ancestors_total.to_string().bold(),
-      format!("{} {}", g.kind, g.target_qn.name()).yellow(),
+      format!("{} {}", g.kind, type_name(&g.target_qn, definitions > 1)).yellow(),
       section_suffix(g.ancestors_total, g.ancestors.len()).dimmed(),
     ));
 
@@ -517,7 +604,7 @@ pub fn render_callees_text(
         "\n{} {} external/unresolved base(s) of {}:\n",
         "##".dimmed(),
         g.unresolved_bases.len().to_string().bold(),
-        g.target_qn.name().yellow(),
+        type_name(&g.target_qn, definitions > 1).yellow(),
       ));
       for b in &g.unresolved_bases {
         out.push_str(&format!("{} {}\n", "[external]".cyan(), b.dimmed()));
@@ -706,7 +793,8 @@ pub fn render_callers_json(
   // Additive to `ast-bro.callers.v1` (#192): a target that matched one
   // symbol renders as before, and one that matched several also names each
   // row's `definition` and lists the `definitions` with their totals.
-  let several = groups.len() + type_groups.len() > 1;
+  let definitions = callers_definitions(groups, type_groups);
+  let several = definitions.len() > 1;
   let matches: Vec<JsonCaller> = groups
     .iter()
     .flat_map(|g| {
@@ -785,16 +873,7 @@ pub fn render_callers_json(
       "types": type_views,
   });
   if several {
-    doc["definitions"] =
-      definitions_json(groups.iter().map(|g| (&g.qn, "callable", g.total)).chain(
-        type_groups.iter().map(|g| {
-          (
-            &g.target_qn,
-            "type",
-            g.implementations_total + g.constructions_total,
-          )
-        }),
-      ));
+    doc["definitions"] = definitions_json(&definitions);
   }
   for (k, v) in json_unattributed_fields(unattributed) {
     doc[k] = v;
@@ -818,7 +897,8 @@ pub fn render_callees_json(
   frontier_truncated: bool,
   pretty: bool,
 ) -> String {
-  let several = groups.len() + type_groups.len() > 1;
+  let definitions = callees_definitions(groups, type_groups);
+  let several = definitions.len() > 1;
   let matches: Vec<JsonCallee> = groups
     .iter()
     .flat_map(|g| {
@@ -890,13 +970,7 @@ pub fn render_callees_json(
       "types": type_views,
   });
   if several {
-    doc["definitions"] = definitions_json(
-      groups.iter().map(|g| (&g.qn, "callable", g.total)).chain(
-        type_groups
-          .iter()
-          .map(|g| (&g.target_qn, "type", g.ancestors_total)),
-      ),
-    );
+    doc["definitions"] = definitions_json(&definitions);
   }
   if pretty {
     serde_json::to_string_pretty(&doc).unwrap_or_default()

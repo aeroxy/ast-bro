@@ -1029,8 +1029,8 @@ fn mcp_context_of_a_unique_target_has_no_note() {
   assert!(doc.get("candidates").is_none(), "{text}");
 }
 
-/// Two Rust functions named `parse`, each with a callee of its own and a
-/// loader calling it.
+/// Two Rust functions named `parse`, each calling a helper of its own that
+/// calls a leaf, and a loader calling each.
 fn two_parsers_fixture() -> tempfile::TempDir {
   let dir = tempfile::tempdir().unwrap();
   std::fs::create_dir(dir.path().join(".git")).unwrap();
@@ -1049,12 +1049,12 @@ fn two_parsers_fixture() -> tempfile::TempDir {
   .unwrap();
   std::fs::write(
     dir.path().join("src/json.rs"),
-    "pub fn parse() -> i32 { j_helper() }\nfn j_helper() -> i32 { 1 }\n",
+    "pub fn parse() -> i32 { j_helper() }\nfn j_helper() -> i32 { j_leaf() }\nfn j_leaf() -> i32 { 1 }\n",
   )
   .unwrap();
   std::fs::write(
     dir.path().join("src/toml.rs"),
-    "pub fn parse() -> i32 { t_helper() }\nfn t_helper() -> i32 { 2 }\n",
+    "pub fn parse() -> i32 { t_helper() }\nfn t_helper() -> i32 { t_leaf() }\nfn t_leaf() -> i32 { 2 }\n",
   )
   .unwrap();
   dir
@@ -1100,7 +1100,32 @@ fn mcp_callees_and_callers_answer_a_shared_name_per_definition() {
     ]),
     "{text}"
   );
-  for m in doc["matches"].as_array().unwrap() {
+  let rows = doc["matches"].as_array().unwrap();
+  assert_eq!(rows.len(), 2, "{text}");
+  for m in rows {
     assert_eq!(m["definition"], m["target"], "a depth-1 row: {text}");
+  }
+
+  // At depth 2 a callee row's `source` is the helper in between; its
+  // `definition` still names the `parse` it leads from.
+  let resp = call_tool(
+    dir.path(),
+    "callees",
+    serde_json::json!({"target": "parse", "depth": 2, "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  let rows = doc["matches"].as_array().unwrap();
+  assert_eq!(rows.len(), 4, "{text}");
+  for (helper, parse) in [
+    ("src/json.rs::j_helper", "src/json.rs::parse"),
+    ("src/toml.rs::t_helper", "src/toml.rs::parse"),
+  ] {
+    let row = rows
+      .iter()
+      .find(|m| m["source"] == helper)
+      .unwrap_or_else(|| panic!("no row from {helper}: {text}"));
+    assert_eq!(row["definition"], parse, "{text}");
   }
 }

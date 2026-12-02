@@ -37,6 +37,15 @@ pub struct ResolvedTarget {
 ///
 /// Returns *only* callable qns. For the kind-aware variant that also
 /// surfaces types, use [`resolve_target_full`].
+/// Does a callable match stand for a type? A TS `new Foo()`, a Rust
+/// tuple-struct call or an import-bound construction targets the type's qn,
+/// so `Foo` also matches on the function side; when no function of that qn
+/// is declared, that match is the type itself, not a second definition. A
+/// PHP `function Foo` beside `class Foo` declares one, and stays apart.
+pub fn stands_for_type(calls: &CallGraph, qn: &Qn) -> bool {
+  calls.types.contains_key(qn) && !calls.callable_meta.contains_key(qn)
+}
+
 pub fn resolve_target_qns(calls: &CallGraph, target: &str) -> Vec<Qn> {
   resolve_target_full(calls, target)
     .into_iter()
