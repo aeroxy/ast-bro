@@ -972,6 +972,10 @@ fn build_filtered_walker(
 
   builder.hidden(false);
   file_filter::add_filters(&mut builder, &existing[0]);
+  // Replaces the filter `add_filters` set, which knows only the first root's
+  // repository: each root's own worktrees are left out.
+  let worktrees = file_filter::LinkedWorktrees::of(&existing);
+  builder.filter_entry(move |entry| !worktrees.skips(entry));
 
   if let Some(g) = glob_str {
     if let Ok(override_builder) = ignore::overrides::OverrideBuilder::new("").add(g) {

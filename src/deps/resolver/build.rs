@@ -29,7 +29,7 @@ pub fn deps_walk(root: &Path) -> ignore::Walk {
   builder.hidden(false);
   add_filters(&mut builder, root);
   // Replaces the filter `add_filters` set, so it asks about worktrees too.
-  let worktrees = LinkedWorktrees::of(root);
+  let worktrees = LinkedWorktrees::of(&[root]);
   builder.filter_entry(move |entry| {
     let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
     let name = entry.file_name().to_string_lossy();

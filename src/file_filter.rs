@@ -88,11 +88,11 @@ pub fn add_filters(builder: &mut WalkBuilder, repo_root: &Path) {
     builder.add_custom_ignore_filename(old_name);
   }
   builder.add_custom_ignore_filename(new_name);
-  let worktrees = LinkedWorktrees::of(repo_root);
+  let worktrees = LinkedWorktrees::of(&[repo_root]);
   builder.filter_entry(move |entry| !worktrees.skips(entry));
 }
 
-/// The linked worktrees of the repository a walk starts in, which the walk does
+/// The linked worktrees of the repositories a walk starts in, which the walk does
 /// not enter (#187).
 ///
 /// A worktree (`git worktree add .claude/worktrees/wt1`) is a second checkout of
@@ -107,28 +107,40 @@ pub fn add_filters(builder: &mut WalkBuilder, repo_root: &Path) {
 /// other code, and are walked. A worktree of a submodule is skipped too, since
 /// its common git directory lies under the repository's. A walk that starts
 /// inside a worktree walks it, and a file named on the command line is read
-/// wherever it is.
+/// wherever it is. A walk over several roots leaves out the worktrees of each
+/// root's repository.
+///
+/// Git's metadata is read only from regular files, so a FIFO standing in for
+/// one cannot hold the walk (#163), and an entry that cannot be read is walked,
+/// as every entry was before.
 #[derive(Debug, Clone)]
 pub struct LinkedWorktrees {
-  /// The repository's common git directory, canonical; `None` when the walk
-  /// starts outside any repository, where no worktree is anyone's copy.
-  common_dir: Option<PathBuf>,
+  /// The common git directory of each repository a root lies in, canonical;
+  /// empty when none lies in a repository, where no worktree is anyone's copy.
+  common_dirs: Vec<PathBuf>,
 }
 
 impl LinkedWorktrees {
-  /// The worktrees of the repository `root` belongs to.
-  pub fn of(root: &Path) -> Self {
-    let common_dir = fs::canonicalize(root).ok().and_then(|root| {
-      root
-        .ancestors()
-        .find_map(|dir| match fs::symlink_metadata(dir.join(".git")) {
-          Ok(meta) if meta.is_dir() => Some(common_git_dir(&dir.join(".git"))),
-          Ok(meta) if meta.is_file() => Some(git_dir_of(dir).and_then(|g| common_git_dir(&g))),
-          _ => None,
-        })
-        .flatten()
-    });
-    LinkedWorktrees { common_dir }
+  /// The worktrees of the repositories the directories among `roots` belong
+  /// to. A file root has nothing beneath it to leave out.
+  pub fn of<P: AsRef<Path>>(roots: &[P]) -> Self {
+    let mut common_dirs = Vec::new();
+    for root in roots.iter().map(AsRef::as_ref).filter(|r| r.is_dir()) {
+      let common = fs::canonicalize(root).ok().and_then(|root| {
+        root
+          .ancestors()
+          .find_map(|dir| match fs::symlink_metadata(dir.join(".git")) {
+            Ok(meta) if meta.is_dir() => Some(common_git_dir(&dir.join(".git"))),
+            Ok(meta) if meta.is_file() => Some(git_dir_of(dir).and_then(|g| common_git_dir(&g))),
+            _ => None,
+          })
+          .flatten()
+      });
+      if let Some(common) = common.filter(|c| !common_dirs.contains(c)) {
+        common_dirs.push(common);
+      }
+    }
+    LinkedWorktrees { common_dirs }
   }
 
   /// Whether a walk should leave out `entry`: a directory below the walk's root
@@ -139,38 +151,54 @@ impl LinkedWorktrees {
       && self.contains(entry.path())
   }
 
-  /// Whether `dir` is a linked worktree of this repository. It costs one
-  /// `stat` for a directory without a `.git` file.
+  /// Whether `dir` is a linked worktree of one of these repositories. It costs
+  /// one `stat` for a directory without a `.git` file.
   pub fn contains(&self, dir: &Path) -> bool {
-    let Some(common) = &self.common_dir else {
-      return false;
-    };
-    if !fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_file()) {
+    if self.common_dirs.is_empty()
+      || !fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_file())
+    {
       return false;
     }
     let Some(git_dir) = git_dir_of(dir) else {
       return false;
     };
-    git_dir.join("commondir").is_file()
-      && common_git_dir(&git_dir).is_some_and(|c| c.starts_with(common))
+    // Only a linked worktree's git directory has a `commondir`.
+    let Some(named) = git_metadata_line(&git_dir.join("commondir")) else {
+      return false;
+    };
+    fs::canonicalize(git_dir.join(named))
+      .is_ok_and(|c| self.common_dirs.iter().any(|common| c.starts_with(common)))
   }
 }
 
 /// The git directory a `.git` file in `dir` names (`gitdir: <path>`, relative to
 /// `dir` or absolute).
 fn git_dir_of(dir: &Path) -> Option<PathBuf> {
-  let text = read_regular_to_string(dir.join(".git")).ok()?;
-  let named = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-  Some(dir.join(named))
+  let line = git_metadata_line(&dir.join(".git"))?;
+  Some(dir.join(line.strip_prefix("gitdir:")?.trim()))
 }
 
 /// The common git directory of `git_dir`, canonical: the one its `commondir`
 /// file names, for a linked worktree, or `git_dir` itself.
 fn common_git_dir(git_dir: &Path) -> Option<PathBuf> {
-  match fs::read_to_string(git_dir.join("commondir")) {
-    Ok(named) => fs::canonicalize(git_dir.join(named.trim())).ok(),
-    Err(_) => fs::canonicalize(git_dir).ok(),
+  match git_metadata_line(&git_dir.join("commondir")) {
+    Some(named) => fs::canonicalize(git_dir.join(named)).ok(),
+    None => fs::canonicalize(git_dir).ok(),
   }
+}
+
+/// The first line of a git metadata file holding a path (a `.git` file,
+/// `commondir`), trimmed. Read through [`open_regular`] and no further than any
+/// path git writes, since the directory being walked decides what stands there.
+fn git_metadata_line(path: &Path) -> Option<String> {
+  use std::io::Read;
+  let mut text = String::new();
+  open_regular(path)
+    .ok()?
+    .take(8192)
+    .read_to_string(&mut text)
+    .ok()?;
+  Some(text.lines().next()?.trim().to_string())
 }
 
 /// Per-process guard so the `.ast-outline-ignore` -> `.ast-bro-ignore`
