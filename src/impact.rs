@@ -20,8 +20,8 @@ use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Confidence, Qn};
 use crate::calls::traverse::{self, CallHit};
 use crate::deps::traverse as dep_traverse;
 use crate::deps::DepGraph;
-use crate::file_filter::is_test_file;
 use crate::graph_cache;
+use crate::test_marks::TestMarks;
 use crate::UNLIMITED;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +169,9 @@ fn compute_impact(
     }
   };
 
+  // Test code is decided per caller, not per file: a Rust test module sits
+  // in the file it tests (#186).
+  let marks = TestMarks::new(calls);
   let mut report = ImpactReport {
     target_qn: c.qn.as_str().to_string(),
     target_file: crate::project_root::relative_posix(&file_path, root)
@@ -184,14 +187,16 @@ fn compute_impact(
   let sections = report.sections.as_mut().unwrap();
 
   if matches!(opts.mode, ImpactMode::Deps | ImpactMode::All) {
-    sections.push(build_callees_section(c, calls, opts, root));
-    sections.push(build_file_deps_section(&file_path, deps, root, opts));
+    sections.push(build_callees_section(c, calls, opts, &marks));
+    sections.push(build_file_deps_section(
+      &file_path, deps, root, opts, &marks,
+    ));
   }
 
   if matches!(opts.mode, ImpactMode::Dependents | ImpactMode::All) {
-    sections.push(build_callers_section(c, calls, opts, root));
+    sections.push(build_callers_section(c, calls, opts, &marks));
     sections.push(build_file_reverse_deps_section(
-      &file_path, deps, root, opts,
+      &file_path, deps, root, opts, &marks,
     ));
   }
 
@@ -218,22 +223,13 @@ fn compute_impact(
       if !opts.include_ambiguous && matches!(e.confidence, Confidence::Ambiguous) {
         return false;
       }
-      if !opts.tests && !opts.exclude_tests {
-        return true;
-      }
-      let is_test = is_test_file(&root.join(&e.file), root);
-      if opts.exclude_tests {
-        !is_test
-      } else {
-        is_test
-      }
+      keeps(opts, || marks.is_test(&e.file, &e.source))
     })
   };
   report.frontier_truncated |= walk.frontier_truncated;
   let all_callers = walk.hits;
   for h in &all_callers {
-    let abs = root.join(&h.edge.file);
-    let is_test = is_test_file(&abs, root);
+    let is_test = marks.is_test(&h.edge.file, &h.edge.source);
     if is_test && !opts.exclude_tests {
       test_calls.push(h.clone());
     }
@@ -342,15 +338,7 @@ fn compute_impact(
       if !opts.include_ambiguous && matches!(e.confidence, Confidence::Ambiguous) {
         return false;
       }
-      if !opts.tests && !opts.exclude_tests {
-        return true;
-      }
-      let is_test = is_test_file(&root.join(&e.file), root);
-      if opts.exclude_tests {
-        !is_test
-      } else {
-        is_test
-      }
+      keeps(opts, || marks.is_test(&e.file, &e.source))
     };
 
     // Collect transitive dependents at their MINIMUM depth. Each
@@ -388,7 +376,7 @@ fn compute_impact(
     // are marked seen so they never reappear as transitive entries.
     let group = collect_type_callers(calls, &c.qn);
     for e in &group.constructions {
-      let is_test = is_test_file(&root.join(&e.file), root);
+      let is_test = marks.is_test(&e.file, &e.source);
       // Insert unconditionally (mark seen) as before; only the test_calls
       // push respects --hide-ambiguous, matching build_callers_section's
       // retain so an ambiguous construction isn't hidden there yet counted here.
@@ -419,11 +407,10 @@ fn compute_impact(
           .map(|m| m.file.clone())
           .unwrap_or_else(|| PathBuf::from(qn.file()));
         let line = meta.map(|m| m.line).unwrap_or(0);
-        let abs = root.join(&file);
         // Implementors (depth 1) are shown in the callers section and
         // never repeated as transitive entries.
         seen_transitive.insert(qn.clone());
-        if is_test_file(&abs, root) && !opts.exclude_tests {
+        if marks.is_test(&file, qn) && !opts.exclude_tests {
           test_calls.push(CallHit {
             depth: 1,
             edge: CallEdge {
@@ -489,7 +476,7 @@ fn compute_impact(
       .collect();
     resolved.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.as_str().cmp(b.0.as_str())));
     for (source, depth, file, line, conf) in &resolved {
-      let is_test = is_test_file(&root.join(file), root);
+      let is_test = marks.is_test(file, source);
       add_transitive(
         *depth,
         source,
@@ -600,17 +587,19 @@ fn compute_impact(
   report
 }
 
-/// `--tests` / `--exclude-tests` verdict for a repo-relative file path.
-fn passes_test_flags(file: &Path, root: &Path, opts: &ImpactOptions) -> bool {
+/// `--tests` / `--exclude-tests` verdict for a row, given whether it is test
+/// code; that is asked only when one of the flags is set.
+fn keeps(opts: &ImpactOptions, is_test: impl FnOnce() -> bool) -> bool {
   if !opts.tests && !opts.exclude_tests {
     return true;
   }
-  let is_test = is_test_file(&root.join(file), root);
-  if opts.exclude_tests {
-    !is_test
-  } else {
-    is_test
-  }
+  is_test() != opts.exclude_tests
+}
+
+/// `--tests` / `--exclude-tests` verdict for a file, for the sections that
+/// list files rather than declarations.
+fn passes_test_flags(file: &Path, marks: &TestMarks, opts: &ImpactOptions) -> bool {
+  keeps(opts, || marks.is_test_file(file))
 }
 
 /// `--limit` tail for a section title. `--limit` caps the *display* while
@@ -628,7 +617,7 @@ fn build_callees_section(
   c: &ResolvedTarget,
   calls: &CallGraph,
   opts: &ImpactOptions,
-  root: &Path,
+  marks: &TestMarks,
 ) -> ImpactSection {
   let mut edges: Vec<CallEdge> = Vec::new();
   if c.kind == SymbolKind::Callable {
@@ -660,7 +649,13 @@ fn build_callees_section(
         CallTarget::External(s) => (format!("[external] {s}"), e.file.clone(), e.line),
         CallTarget::Bare(s) => (format!("[unresolved] {s}"), e.file.clone(), e.line),
       };
-      if !passes_test_flags(&file, root, opts) {
+      // A callee the graph resolved is judged as a declaration, like a
+      // caller; an unresolved one only by the file it is called from.
+      let is_test = || match &e.target {
+        CallTarget::Resolved(q) => marks.is_test(&file, q),
+        _ => marks.is_test_file(&file),
+      };
+      if !keeps(opts, is_test) {
         return None;
       }
       Some(ImpactEntry {
@@ -700,7 +695,7 @@ fn build_callers_section(
   c: &ResolvedTarget,
   calls: &CallGraph,
   opts: &ImpactOptions,
-  root: &Path,
+  marks: &TestMarks,
 ) -> ImpactSection {
   // Collect type-specific dependents first. For a type, implementors and
   // construction sites are the most relevant edges, so they go ahead of the
@@ -750,24 +745,17 @@ fn build_callers_section(
     if !opts.include_ambiguous && matches!(e.confidence, Confidence::Ambiguous) {
       return false;
     }
-    if opts.tests || opts.exclude_tests {
-      let is_test = is_test_file(&root.join(&e.file), root);
-      if opts.exclude_tests {
-        return !is_test;
-      }
-      return is_test;
-    }
-    true
+    keeps(opts, || marks.is_test(&e.file, &e.source))
   }));
   if !opts.include_ambiguous {
     hits.retain(|h| !matches!(h.edge.confidence, Confidence::Ambiguous));
   }
-  hits.retain(|h| passes_test_flags(&h.edge.file, root, opts));
+  hits.retain(|h| keeps(opts, || marks.is_test(&h.edge.file, &h.edge.source)));
   // Type implementors/constructions were collected first, so when the merged
   // list exceeds the per-section limit the appended BFS callers are trimmed,
   // not the type-specific dependents. (No-op for callable targets.)
   let total = hits.len();
-  crate::calls::traverse::production_first(&mut hits, root);
+  crate::calls::traverse::production_first(&mut hits, marks);
   let truncated = hits.len() > opts.limit;
   if truncated {
     hits.truncate(opts.limit);
@@ -812,12 +800,13 @@ fn build_file_deps_section(
   deps: &DepGraph,
   root: &Path,
   opts: &ImpactOptions,
+  marks: &TestMarks,
 ) -> ImpactSection {
   let deps_file = root.join(file);
   let hits = dep_traverse::forward(deps, &deps_file, 1);
   let hits: Vec<_> = hits
     .into_iter()
-    .filter(|h| passes_test_flags(&h.file, root, opts))
+    .filter(|h| passes_test_flags(&h.file, marks, opts))
     .collect();
   let total = hits.len();
   let mut hits = hits;
@@ -856,13 +845,14 @@ fn build_file_reverse_deps_section(
   deps: &DepGraph,
   root: &Path,
   opts: &ImpactOptions,
+  marks: &TestMarks,
 ) -> ImpactSection {
   let deps_file = root.join(file);
   // Walk unbounded so the section reports the true importer count;
   // `--limit` trims the display (issue #32). Test filtering happens
   // inside the traversal so excluded importers don't distort it.
   let mut hits = dep_traverse::reverse(deps, &deps_file, 1, |e| {
-    passes_test_flags(&e.target, root, opts)
+    passes_test_flags(&e.target, marks, opts)
   });
   let total = hits.len();
   let truncated = hits.len() > opts.limit;

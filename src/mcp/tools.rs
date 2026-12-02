@@ -331,8 +331,8 @@ pub fn list() -> Value {
                       "limit":             { "type": "integer", "description": format!("Result cap per section (default {}).", crate::defaults::LIMIT), "minimum": 1 },
                       "mode":              { "type": "string",  "description": format!("Section: 'deps', 'dependents', 'tests', or '{}' (default).", crate::defaults::IMPACT_MODE), "enum": ["deps", "dependents", "tests", "all"] },
                       "hide_ambiguous":    { "type": "boolean", "description": "Drop ambiguous call-edge matches. Default: false (shown with Ambiguous tag)." },
-                      "tests":             { "type": "boolean", "description": "Show only test files." },
-                      "exclude_tests":     { "type": "boolean", "description": "Exclude test files from output." },
+                      "tests":             { "type": "boolean", "description": "Show only test code: test files, and tests in other files (`#[test]`, inside a `#[cfg(test)]` module, `@Test`)." },
+                      "exclude_tests":     { "type": "boolean", "description": "Exclude test code from output (same rule as `tests`)." },
                       "json":              { "type": "boolean", "description": "Return JSON (schema `ast-bro.impact.v1`) instead of text." }
                   },
                   "required": ["target"]

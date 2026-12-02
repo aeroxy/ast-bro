@@ -327,6 +327,13 @@ pub struct CallGraph {
   /// receiver can name (`resolve::scope_paths`).
   #[serde(default)]
   pub namespaces: HashSet<Qn>,
+  /// Callables, types and namespaces that are test code by their own marks
+  /// rather than their file's path: a `#[test]` function, an `@Test`
+  /// method, anything inside a `#[cfg(test)]` or `tests` module
+  /// (`changes::compare::marks_test`, the rule `diff` sorts by). Read
+  /// through `test_marks::TestMarks`.
+  #[serde(default)]
+  pub tests: HashSet<Qn>,
   /// Bare type-name → list of type qns. Lets `resolve_target_qns` find
   /// `LanguageAdapter` even though traits aren't in `symbol_table`.
   #[serde(default)]
@@ -350,6 +357,7 @@ impl CallGraph {
       callable_meta: HashMap::new(),
       types: HashMap::new(),
       namespaces: HashSet::new(),
+      tests: HashSet::new(),
       type_by_name: HashMap::new(),
       implementors: HashMap::new(),
       root,

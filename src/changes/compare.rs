@@ -265,7 +265,7 @@ fn level<'a>(
 
 /// A test module (`mod tests`, `#[cfg(test)]`) or a test (`#[test]`,
 /// `@Test`, `#[tokio::test]`).
-fn marks_test(d: &Declaration) -> bool {
+pub(crate) fn marks_test(d: &Declaration) -> bool {
   d.attrs.iter().any(|a| attr_marks_test(a))
     || (d.kind == DeclarationKind::Namespace && d.name == "tests")
 }

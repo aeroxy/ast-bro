@@ -225,7 +225,7 @@ ast-bro graph . --json              # same, as JSON (ast-bro.graph.v1)
 
 # Call graph: who calls X, what does X call (AST-accurate, 13 langs, not SQL or Markdown)
 ast-bro callers TakeDamage              # function/method: in-edges
-ast-bro callers --tests TakeDamage      # same, only test files
+ast-bro callers --tests TakeDamage      # same, only test callers (test files, #[test], #[cfg(test)] modules)
 ast-bro callers --hide-ambiguous TakeDamage  # drop ambiguous call edges
 ast-bro callers Player                  # type: implementors + constructions
 ast-bro callees Player.TakeDamage       # function/method: out-edges
@@ -239,7 +239,7 @@ ast-bro impact TakeDamage               # default --mode all (every section)
 ast-bro impact Player --depth 3         # deeper transitive window
 ast-bro impact TakeDamage --mode tests  # only the affected tests section
 ast-bro impact TakeDamage --tests       # apply tests filter to every section
-ast-bro impact TakeDamage --exclude-tests  # drop test files from every section
+ast-bro impact TakeDamage --exclude-tests  # drop test code from every section
 
 # Token-budgeted context pack for a symbol (target + callees + callers + transitive)
 ast-bro context TakeDamage              # default budget 8000 tokens

@@ -41,8 +41,10 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   let mut type_by_name: HashMap<String, Vec<Qn>> = HashMap::new();
   let mut implementors: HashMap<String, Vec<Qn>> = HashMap::new();
   let mut namespaces: HashSet<Qn> = HashSet::new();
+  let mut tests: HashSet<Qn> = HashSet::new();
   for fp in &passes {
     namespaces.extend(fp.namespaces.iter().cloned());
+    tests.extend(fp.tests.iter().cloned());
     for (qn, meta) in fp.defined.iter().zip(fp.callable_locations.iter()) {
       add_callable(&mut callable_meta, qn, meta);
     }
@@ -77,6 +79,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   graph.callable_meta = callable_meta;
   graph.types = types;
   graph.namespaces = namespaces;
+  graph.tests = tests;
   graph.type_by_name = type_by_name;
   graph.implementors = implementors;
   graph.rebuild_reverse();
@@ -114,6 +117,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
   let mut raw_edges = Vec::new();
   let mut types = Vec::new();
   let mut namespaces = Vec::new();
+  let mut tests = Vec::new();
   walk(
     &parse.declarations,
     &rel,
@@ -125,6 +129,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     &mut raw_edges,
     &mut types,
     &mut namespaces,
+    &mut tests,
   );
 
   Some(FilePass {
@@ -136,6 +141,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     raw_edges,
     types,
     namespaces,
+    tests,
   })
 }
 
@@ -147,6 +153,8 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
 struct Nesting {
   scopes: Vec<String>,
   renamed: bool,
+  /// Inside a test: a `#[cfg(test)]` or `tests` module, a `#[test]`.
+  test: bool,
 }
 
 /// Recursive walker collecting:
@@ -154,6 +162,7 @@ struct Nesting {
 /// - one `RawEdge` per `CallSite` attached to a callable declaration.
 /// - one `(Qn, TypeMeta)` per type declaration (class / struct / interface
 ///   / enum / record — Rust traits land here as `Interface` via the adapter).
+/// - the qn of each of those, and of each namespace, that is test code.
 #[allow(clippy::too_many_arguments)]
 fn walk(
   decls: &[Declaration],
@@ -166,8 +175,10 @@ fn walk(
   raw_edges: &mut Vec<RawEdge>,
   types: &mut Vec<(Qn, TypeMeta)>,
   namespaces: &mut Vec<Qn>,
+  tests: &mut Vec<Qn>,
 ) {
   for d in decls {
+    let test = nesting.test || crate::changes::compare::marks_test(d);
     let qualified = crate::core::qualified_path(language, &parents, d);
     let renamed = nesting.renamed || qualified.is_some();
     let next_parents = qualified.unwrap_or_else(|| {
@@ -178,6 +189,11 @@ fn walk(
       path
     });
 
+    let named =
+      (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace) && !d.name.is_empty();
+    if test && named {
+      tests.push(qn_from(rel_file, &next_parents));
+    }
     if is_callable(d) && !d.name.is_empty() {
       let qn = qn_from(rel_file, &next_parents);
       defined.push(qn.clone());
@@ -213,12 +229,17 @@ fn walk(
         rel_file,
         language,
         next_parents,
-        &Nesting { scopes, renamed },
+        &Nesting {
+          scopes,
+          renamed,
+          test,
+        },
         defined,
         callable_locations,
         raw_edges,
         types,
         namespaces,
+        tests,
       );
     }
   }

@@ -49,13 +49,15 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// incremental update resolves the import again when its target goes;
 /// v13 adds `CallEdge::object_receiver` and `CallEdge::receiver_import`,
 /// so the update drops free-function candidates of a call on an object as
-/// a cold build does.
+/// a cold build does; v14 adds `CallGraph::tests`, the declarations that
+/// are test code by their own marks, so `--tests` can judge a caller its
+/// file's path does not give away (#186).
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
 /// extraction change reaches every file with the next release. Two builds
 /// of one version share a cache; `--rebuild` covers that during review.
-pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v13";
+pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v14";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy, Default)]
 pub enum DeclarationKind {
