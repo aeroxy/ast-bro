@@ -1,6 +1,6 @@
 use super::{
-  _candidates_for, _join_dot, _lexical_member, BaseRef, Bind, FileImport, ImportScope, Lookup,
-  Spelling, TypeReference,
+  _candidates_for, _join_dot, BaseRef, Bind, FileImport, ImportScope, Lookup, Spelling,
+  TypeReference,
 };
 
 struct UsingTarget {
@@ -40,7 +40,7 @@ impl Lookup<'_, '_> {
     }
 
     let candidates = self.csharp_heads(head, arity);
-    if let Some(members) = _lexical_member(self.types, &candidates, self.from) {
+    if let Some(members) = self.inherited_lexical_member(head, arity) {
       return self.nested_type(members, spelling);
     }
     for scope in namespace_chain(namespace) {

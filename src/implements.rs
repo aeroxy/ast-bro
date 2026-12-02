@@ -1416,10 +1416,18 @@ impl Lookup<'_, '_> {
       }
       return self.resolve_csharp(&visible, spelling, base);
     }
+    if lang == "java" && qualified {
+      return self.java_qualified(&visible, spelling);
+    }
     let mut live = self.candidates(&reference);
     if !php_global && !php_relative {
       if !qualified {
-        if let Some(members) = _lexical_member(types, &live, from) {
+        let members = if lang == "java" {
+          self.inherited_lexical_member(simple, 0)
+        } else {
+          _lexical_member(types, &live, from)
+        };
+        if let Some(members) = members {
           return self.finish(members, spelling);
         }
       }
@@ -1445,11 +1453,7 @@ impl Lookup<'_, '_> {
       );
     }
     if lang == "java" {
-      return if qualified {
-        self.java_qualified(spelling)
-      } else {
-        self.java_unqualified(live, &visible, spelling)
-      };
+      return self.java_unqualified(live, &visible, spelling);
     }
     if qualified {
       live.retain(|&c| _qualifiers_agree(&types[c], segments));
@@ -1586,12 +1590,15 @@ impl Lookup<'_, '_> {
     BaseRef::External(spelling)
   }
 
-  fn java_qualified(&self, spelling: Spelling) -> BaseRef {
+  fn java_qualified(&self, visible: &[FileImport], spelling: Spelling) -> BaseRef {
     let head = &spelling.reference.segments[0];
-    let candidates = _candidates_for(self.types, self.index, self.from, head);
-    if let Some(members) = _lexical_member(self.types, &candidates, self.from) {
+    if let Some(members) = self.inherited_lexical_member(head, 0) {
       return self.nested_type(members, spelling);
     }
+    if let Some(bound) = self.bound(visible.iter(), &spelling.reference) {
+      return bound;
+    }
+    let candidates = _candidates_for(self.types, self.index, self.from, head);
     let package = &self.types[self.from].package;
     let local: Vec<_> = candidates
       .into_iter()
@@ -1628,6 +1635,18 @@ impl Lookup<'_, '_> {
       }
     }
     BaseRef::External(spelling)
+  }
+
+  fn inherited_lexical_member(&self, name: &str, arity: usize) -> Option<Vec<usize>> {
+    std::iter::successors(self.types[self.from].owner, |&owner| {
+      self.types[owner].owner
+    })
+    .map(|owner| {
+      let mut members = self.member_types(owner, name, arity);
+      members.retain(|&member| member != self.types[self.from].identity);
+      members
+    })
+    .find(|members| !members.is_empty())
   }
 
   fn member_types(&self, owner: usize, name: &str, arity: usize) -> Vec<usize> {

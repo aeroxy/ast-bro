@@ -708,3 +708,21 @@ fn csharp_partial_owner_inherits_member_from_base_written_in_another_part() {
   ]);
   assert_children(dir.path(), "Base.Nested", &["Child"]);
 }
+
+#[test]
+fn java_nested_class_sees_members_inherited_by_its_enclosing_type() {
+  let dir = project(&[(
+    "p/Main.java",
+    "package p; class Base { public static class Nested {} } class Outer extends Base { public static class Child extends Nested {} }",
+  )]);
+  assert_children(dir.path(), "p.Base.Nested", &["Child"]);
+}
+
+#[test]
+fn csharp_nested_class_sees_members_inherited_by_its_enclosing_type() {
+  let dir = project(&[(
+    "Types.cs",
+    "class Base { public class Nested {} } class Outer : Base { public class Child : Nested {} }",
+  )]);
+  assert_children(dir.path(), "Base.Nested", &["Child"]);
+}
