@@ -161,7 +161,7 @@ fn _is_handled_top_level(kind: &str) -> bool {
 
 fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
-  let bases = _class_bases(node, src);
+  let bases = _class_bases(node);
   let attrs = _decorators(node, src);
   let docs = _collect_docs(node);
 
@@ -658,34 +658,34 @@ fn _strip_leading_decorators(text: &str) -> String {
   s.to_string()
 }
 
-/// Supertypes of a class.
-///
-/// TypeScript wraps each supertype list in an `extends_clause` or
-/// `implements_clause`; JavaScript hangs the base directly off
-/// `class_heritage` with no wrapper. Descending unconditionally read a
-/// JavaScript base's own parts instead of the base — `ns.Root` came out as
-/// `ns` and `Root`, and a bare `Root` came out as nothing at all, which
-/// left `implements` with no JavaScript edges to walk.
-fn _class_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
+/// The complete spelling of each superclass and implemented interface.
+fn _class_bases<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
   let mut out = Vec::new();
-  for child in node.children().filter(|c| c.kind() == "class_heritage") {
-    for h in child.children().filter(|h| h.is_named()) {
-      let is_clause = matches!(
-        h.kind().as_ref(),
-        "extends_clause" | "implements_clause" | "extends_type_clause"
-      );
-      if !is_clause {
-        _push_base(&mut out, &h);
-        continue;
-      }
-      for inner in h.children().filter(|i| i.is_named()) {
-        // `extends Y<string>` puts the argument list beside the
-        // type, not inside it, so pushing every named child made
-        // `<string>` a base of its own.
-        if inner.kind() == "type_arguments" {
-          continue;
+  for heritage in node.children().filter(|c| c.kind() == "class_heritage") {
+    for clause in heritage.children().filter(|c| c.is_named()) {
+      match clause.kind().as_ref() {
+        "extends_clause" => {
+          for value in clause.field_children("value") {
+            let mut base = collapse_ws(&value.text());
+            if base.is_empty() {
+              continue;
+            }
+            if let Some(arguments) = value
+              .next_all()
+              .find(|next| next.kind() != "comment")
+              .filter(|next| next.kind() == "type_arguments")
+            {
+              base.push_str(&collapse_ws(&arguments.text()));
+            }
+            out.push(base);
+          }
         }
-        _push_base(&mut out, &inner);
+        "implements_clause" => {
+          for interface in clause.children().filter(|c| c.is_named()) {
+            _push_base(&mut out, &interface);
+          }
+        }
+        _ => _push_base(&mut out, &clause),
       }
     }
   }
@@ -693,6 +693,9 @@ fn _class_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
 }
 
 fn _push_base<'a, D: Doc>(out: &mut Vec<String>, node: &Node<'a, D>) {
+  if node.kind() == "comment" {
+    return;
+  }
   let t = collapse_ws(&node.text()).trim_end_matches(',').to_string();
   if !t.is_empty() {
     out.push(t);
