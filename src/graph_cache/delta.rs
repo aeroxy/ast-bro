@@ -121,6 +121,15 @@ pub fn apply_delta_to_calls(
   //    `Exact` confidence tag for edges whose target wasn't renamed.
   calls.forward.retain(|qn, _| !changed.contains(qn.file()));
 
+  // How many definitions of each name the changed files held before the
+  // update, for step 8's homonym check.
+  let before: Vec<&crate::calls::graph::Qn> = calls
+    .callable_meta
+    .keys()
+    .filter(|qn| changed.contains(qn.file()))
+    .collect();
+  let names_before = name_counts(before);
+
   // 3. Drop changed-file qns from per-callable + per-type metadata.
   calls
     .callable_meta
@@ -162,13 +171,14 @@ pub fn apply_delta_to_calls(
     .filter_map(|file| extract_file(root, file))
     .collect();
 
-  // The names the changed files define now, for step 8: a call elsewhere
-  // that pass B bound to the one function of such a name may have just
-  // gained a homonym.
-  let fresh_names: HashSet<String> = new_passes
-    .iter()
-    .flat_map(|fp| fp.defined.iter().map(|qn| qn.name().to_string()))
-    .collect();
+  // The names the changed files define more often than before, for step
+  // 8: a call elsewhere that pass B bound to the one function of such a
+  // name may have just gained a homonym. An edit that leaves a file's
+  // definitions as they were gains none.
+  let gained = gained_names(
+    &names_before,
+    name_counts(new_passes.iter().flat_map(|fp| fp.defined.iter())),
+  );
 
   // 6. Splice new qns into the live indices before resolving — so when
   //    pass A/B looks up the global symbol_table for a new edge, the
@@ -308,14 +318,15 @@ pub fn apply_delta_to_calls(
       let demote = match &e.target {
         CallTarget::Resolved(qn) => {
           !known_targets.contains(qn)
-            // A homonym of the target that a changed file now defines:
-            // pass B bound the call to the one function of its name, and a
-            // cold build sees two candidates now (#239). Step 9 resolves it
-            // again by the cold rules. Only when the name has another
-            // candidate, so an edit to a file many call stays cheap; a
-            // same-file match is pass A's, and an import was handled above.
+            // A homonym of the target that this update adds: pass B bound
+            // the call to the one function of its name, and a cold build
+            // sees two candidates now (#239). Step 9 resolves it again by
+            // the cold rules. Only a name the changed files define more
+            // often than before, and one with another candidate, so an edit
+            // to a file many call stays cheap; a same-file match is pass
+            // A's, and an import was handled above.
             || (Path::new(qn.file()) != e.file
-              && fresh_names.contains(qn.name())
+              && gained.contains(qn.name())
               && calls
                 .symbol_table
                 .get(qn.name())
@@ -560,6 +571,27 @@ pub fn apply_delta_to_calls(
   recompute_call_stats(calls);
 }
 
+/// How many of `qns` each name has.
+fn name_counts<'a>(
+  qns: impl IntoIterator<Item = &'a crate::calls::graph::Qn>,
+) -> HashMap<String, usize> {
+  let mut counts: HashMap<String, usize> = HashMap::new();
+  for qn in qns {
+    *counts.entry(qn.name().to_string()).or_default() += 1;
+  }
+  counts
+}
+
+/// The names `after` holds more of than `before`: the ones an update added
+/// a definition of, rather than every name an edited file defines.
+fn gained_names(before: &HashMap<String, usize>, after: HashMap<String, usize>) -> HashSet<String> {
+  after
+    .into_iter()
+    .filter(|(name, n)| *n > before.get(name).copied().unwrap_or(0))
+    .map(|(name, _)| name)
+    .collect()
+}
+
 /// Update the on-disk fingerprint table to reflect the new state of disk
 /// after a partial update. Entries for removed files are dropped; added
 /// and modified entries are re-stat-and-hashed; mtime-only entries keep
@@ -664,4 +696,47 @@ fn recompute_call_stats(calls: &mut CallGraph) {
     }
   }
   calls.stats = stats;
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::calls::graph::Qn;
+
+  fn counts(qns: &[&str]) -> HashMap<String, usize> {
+    let qns: Vec<Qn> = qns.iter().map(|q| Qn::new(q.to_string())).collect();
+    name_counts(qns.iter())
+  }
+
+  #[test]
+  fn only_a_name_with_a_new_definition_is_gained() {
+    let before = counts(&[
+      "src/a.rs::shared",
+      "src/a.rs::helper",
+      "src/a.rs::Foo::shared",
+    ]);
+    // A comment-only edit leaves every count as it was: nothing gained.
+    let same = counts(&[
+      "src/a.rs::shared",
+      "src/a.rs::helper",
+      "src/a.rs::Foo::shared",
+    ]);
+    assert!(gained_names(&before, same).is_empty());
+    // A second `helper` is gained; a removed one is not.
+    let more = counts(&[
+      "src/a.rs::shared",
+      "src/a.rs::helper",
+      "src/a.rs::helper2::helper",
+    ]);
+    assert_eq!(
+      gained_names(&before, more),
+      HashSet::from(["helper".to_string()])
+    );
+    // A new file's names are all gained, since it defined none before.
+    let fresh = counts(&["src/c.rs::shared"]);
+    assert_eq!(
+      gained_names(&HashMap::new(), fresh),
+      HashSet::from(["shared".to_string()])
+    );
+  }
 }
