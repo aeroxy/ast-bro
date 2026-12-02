@@ -194,3 +194,37 @@ fn kotlin_type_import_on_demand_exposes_its_nested_class() {
   ]);
   assert_children(dir.path(), "p.Outer.Base", &["Child"]);
 }
+
+#[test]
+fn nested_members_are_visible_across_parts_of_the_enclosing_type() {
+  let dir = project(&[
+    ("desktop/App.csproj", "<Project />"),
+    ("desktop/Model.cs", "namespace p { public class Base {} public partial class Outer { public class Base {} } }"),
+    ("desktop/Child.cs", "namespace p { public partial class Outer { public class Child : Base {} } public class Other { public class Unrelated : Base {} } }"),
+    ("mobile/App.csproj", "<Project />"),
+    ("mobile/Child.cs", "namespace p { public class Base {} public partial class Outer { public class OtherProject : Base {} } }"),
+  ]);
+  assert_children(dir.path(), "p.Outer.Base", &["Child"]);
+  assert_children(dir.path(), "p.Base", &["OtherProject", "Unrelated"]);
+}
+
+#[test]
+fn nested_partial_types_belong_to_their_enclosing_generic_arity() {
+  let dir = project(&[
+    ("App.csproj", "<Project />"),
+    ("Roots.cs", "namespace p { public class PlainBase {} public class GenericBase {} public partial class Outer { public partial class Inner : PlainBase {} } public partial class Outer<T> { public partial class Inner : GenericBase {} } }"),
+    ("Children.cs", "namespace p { public partial class Outer { public partial class Inner {} public class PlainChild : Inner {} } public partial class Outer<T> { public partial class Inner {} public class GenericChild : Inner {} } }"),
+  ]);
+  assert_children(dir.path(), "p.PlainBase", &["Inner", "PlainChild"]);
+  assert_children(dir.path(), "p.GenericBase", &["GenericChild", "Inner"]);
+}
+
+#[test]
+fn a_base_clause_cannot_see_members_declared_in_its_own_type_body() {
+  let dir = project(&[(
+    "Scope.cs",
+    "namespace p { public class Base {} public class Child : Base { public class Base {} } }",
+  )]);
+  assert_children(dir.path(), "p.Base", &["Child"]);
+  assert_children(dir.path(), "p.Child.Base", &[]);
+}

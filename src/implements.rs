@@ -455,7 +455,10 @@ struct TypeEntry<'a> {
   /// the same-package rule then simply does not apply, which is correct:
   /// two Python modules in one directory do not see each other's names.
   package: String,
-  nested: bool,
+  /// Index of the enclosing type, shared by every part of a C# partial type.
+  owner: Option<usize>,
+  /// Index of the declaration representing this type in the walk.
+  identity: usize,
   /// `package`, the enclosing type names, and this type's own name.
   qname: String,
 }
@@ -463,9 +466,9 @@ struct TypeEntry<'a> {
 fn _collect_types(results: &[ParseResult]) -> Vec<TypeEntry<'_>> {
   let mut out = Vec::new();
   for (file, r) in results.iter().enumerate() {
-    _collect_types_in(&r.declarations, r, file, "", "", &mut out);
+    _collect_types_in(&r.declarations, r, file, "", None, &mut out);
   }
-  if out.iter().any(|t| _partial_type_key(t).is_some()) {
+  if out.iter().any(_is_partial) {
     let mut projects = HashMap::new();
     for t in out.iter_mut().filter(|t| t.lang == "csharp") {
       if let Ok(path) = std::path::absolute(t.path) {
@@ -474,8 +477,24 @@ fn _collect_types(results: &[ParseResult]) -> Vec<TypeEntry<'_>> {
         }
       }
     }
+    _identify_partial_types(&mut out);
   }
   out
+}
+
+/// Resolve enclosing types before their members so nested declarations inherit
+/// the identity of their enclosing partial type, including its generic arity.
+fn _identify_partial_types(types: &mut [TypeEntry<'_>]) {
+  let mut partials = HashMap::new();
+  for i in 0..types.len() {
+    let owner = types[i].owner.map(|owner| types[owner].identity);
+    let t = &mut types[i];
+    t.owner = owner;
+    if _is_partial(t) && t.project != CSharpProject::Several {
+      let key = (t.project, owner, t.qname.clone(), t.type_parameter_count);
+      t.identity = *partials.entry(key).or_insert(i);
+    }
+  }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -525,7 +544,7 @@ fn _collect_types_in<'a>(
   result: &'a ParseResult,
   file: usize,
   package: &str,
-  enclosing: &str,
+  owner: Option<usize>,
   out: &mut Vec<TypeEntry<'a>>,
 ) {
   use DeclarationKind::*;
@@ -533,9 +552,11 @@ fn _collect_types_in<'a>(
     match d.kind {
       Namespace => {
         let package = _join_dot(package, &d.name);
-        _collect_types_in(&d.children, result, file, &package, "", out);
+        _collect_types_in(&d.children, result, file, &package, None, out);
       }
       Class | Struct | Interface | Record | Enum | Delegate => {
+        let prefix = owner.map_or(package, |i| out[i].qname.as_str());
+        let index = out.len();
         out.push(TypeEntry {
           file,
           lang: result.language,
@@ -547,14 +568,14 @@ fn _collect_types_in<'a>(
             .get(&d.start_byte)
             .copied()
             .unwrap_or(0),
-          nested: !enclosing.is_empty(),
+          owner,
+          identity: index,
           package: package.to_string(),
-          qname: _join_dot(&_join_dot(package, enclosing), &d.name),
+          qname: _join_dot(prefix, &d.name),
         });
-        let enclosing = _join_dot(enclosing, &d.name);
-        _collect_types_in(&d.children, result, file, package, &enclosing, out);
+        _collect_types_in(&d.children, result, file, package, Some(index), out);
       }
-      _ => _collect_types_in(&d.children, result, file, package, enclosing, out),
+      _ => _collect_types_in(&d.children, result, file, package, owner, out),
     }
   }
 }
@@ -1022,9 +1043,7 @@ fn _nearest_source_root(
     }
   }
   if matches!(types[from].project, CSharpProject::One(_))
-    && candidates
-      .iter()
-      .any(|&i| _partial_type_key(&types[i]).is_some())
+    && candidates.iter().any(|&i| _is_partial(&types[i]))
   {
     _narrow(candidates, |&i| types[i].project == types[from].project);
   }
@@ -1051,36 +1070,30 @@ fn _nearest_source_root(
 /// one C# `partial` type. Edges attach to the first of them, and
 /// [`_parts_of_one_type`] shares them with the rest.
 fn _one_type(types: &[TypeEntry<'_>], candidates: &[usize]) -> Option<usize> {
-  let first = *candidates.iter().min()?;
-  let key = _partial_type_key(&types[first])?;
+  let identity = types[*candidates.first()?].identity;
   candidates
     .iter()
-    .all(|&c| _partial_type_key(&types[c]) == Some(key))
-    .then_some(first)
+    .all(|&c| types[c].identity == identity)
+    .then_some(identity)
 }
 
-/// C# partial declarations with the same project, package, qualified name
-/// and arity are parts of one type.
-fn _partial_type_key<'a>(t: &'a TypeEntry<'_>) -> Option<(CSharpProject, &'a str, &'a str, usize)> {
-  (t.lang == "csharp"
-    && t.project != CSharpProject::Several
-    && t.decl.modifiers.iter().any(|m| m == "partial"))
-  .then_some((t.project, &t.package, &t.qname, t.type_parameter_count))
+fn _is_partial(t: &TypeEntry<'_>) -> bool {
+  t.lang == "csharp" && t.decl.modifiers.iter().any(|m| m == "partial")
 }
 
 /// The declarations that [`_one_type`] counts as one type, as groups of two
 /// or more.
 fn _parts_of_one_type(types: &[TypeEntry<'_>]) -> Vec<Vec<usize>> {
-  let mut by_name: HashMap<_, Vec<usize>> = HashMap::new();
+  let mut parts = HashMap::new();
   for (i, t) in types.iter().enumerate() {
-    if let Some(key) = _partial_type_key(t) {
-      by_name.entry(key).or_default().push(i);
+    if t.identity != i {
+      parts
+        .entry(t.identity)
+        .or_insert_with(|| vec![t.identity])
+        .push(i);
     }
   }
-  by_name
-    .into_values()
-    .filter(|parts| parts.len() > 1)
-    .collect()
+  parts.into_values().collect()
 }
 
 /// [`_resolve_base`] before declarations of one type are merged.
@@ -1145,7 +1158,7 @@ fn _resolve_base_by_rules(
       _ => {}
     }
   }
-  let in_scope = |c: &usize| qualified || !types[*c].nested;
+  let in_scope = |c: &usize| qualified || types[*c].owner.is_none();
   if live.len() == 1 && in_scope(&live[0]) {
     return BaseRef::One(live[0]);
   }
@@ -1242,7 +1255,7 @@ fn _resolve_csharp_simple_name(
     let members: Vec<usize> = candidates
       .iter()
       .copied()
-      .filter(|&c| !types[c].nested && types[c].package == namespace)
+      .filter(|&c| types[c].owner.is_none() && types[c].package == namespace)
       .collect();
     if !members.is_empty() {
       return _resolved(members);
@@ -1294,29 +1307,25 @@ fn _resolve_csharp_simple_name(
   _resolved(
     candidates
       .into_iter()
-      .filter(|&c| !types[c].nested)
+      .filter(|&c| types[c].owner.is_none())
       .collect(),
   )
 }
 
 fn _lexical_member(types: &[TypeEntry<'_>], candidates: &[usize], from: usize) -> Option<BaseRef> {
-  let owner = |c: usize| {
-    let t = &types[c];
-    let (owner, _) = t.qname.rsplit_once('.')?;
-    (t.nested && t.file == types[from].file && _encloses(owner, &types[from].qname))
-      .then_some(owner)
-  };
-  let innermost = candidates
-    .iter()
-    .filter_map(|&c| owner(c))
-    .max_by_key(|s| s.len())?;
-  Some(_resolved(
-    candidates
+  let mut owner = types[from].owner;
+  while let Some(scope) = owner {
+    let members: Vec<_> = candidates
       .iter()
       .copied()
-      .filter(|&c| owner(c) == Some(innermost))
-      .collect(),
-  ))
+      .filter(|&c| types[c].owner == Some(scope))
+      .collect();
+    if !members.is_empty() {
+      return Some(_resolved(members));
+    }
+    owner = types[scope].owner;
+  }
+  None
 }
 
 fn _resolved(candidates: Vec<usize>) -> BaseRef {
