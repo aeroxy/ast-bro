@@ -32,6 +32,14 @@ ast-bro callers --file src/Player.cs --symbol TakeDamage
 
 The first three are positional; the flag form exists for clients that prefer to avoid string-splitting on `:` / `.`.
 
+### A name several definitions share
+
+A target can match more than one symbol: two functions named `parse` in different files, or PHP's `function Foo` beside `class Foo`. Both commands then answer one section per definition (#192). `cli::run_callers` and `cli::run_callees` collect a `render::DefinitionRows` for each callable definition, the renderers print `## N caller(s) of <qn>:` above each one's rows, and the top header names the target as typed and adds `across N definitions`. Type definitions keep their implementation, construction and ancestor sections. `callees` used to merge every definition's edges under a header naming the first, which filed a callee under a function that never calls it.
+
+`--limit` stays one budget across all the sections. `traverse::share_budget` hands it out production rows first, in section order, then test rows (#191), so which rows survive a cap is the same as when the definitions shared one list.
+
+The JSON stays `ast-bro.callers.v1` / `ast-bro.callees.v1`: when more than one symbol matched, each row in `matches` gains `definition` and the payload gains `definitions`, each entry a `qn`, a `kind` (`callable` or `type`) and a `total`. A depth-2 row's `target` (callers) or `source` (callees) is the function in between, so `definition` is the one field that says which match it leads to. A target that matched one symbol carries neither field, and `callees`' top-level `target` stays the first match, as it always was. The MCP tools go through the same `traverse::callee_rows`, `share_budget` and renderers.
+
 ## Pipeline
 
 ```

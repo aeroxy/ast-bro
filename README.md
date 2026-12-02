@@ -740,6 +740,20 @@ Both commands are **kind-aware**:
 
 Symbol forms accepted by both: bare suffix (`TakeDamage`), dotted (`Player.TakeDamage`), file-scoped (`src/Player.cs:TakeDamage`), or flag form (`--file src/Player.cs --symbol TakeDamage`).
 
+**A name several definitions share** is answered one section per definition, each under its own qualified name with its own count, and the header says so:
+
+```console
+$ ast-bro callees parse
+# 2 callee(s) for 'parse' across 2 definitions:
+## 1 callee(s) of src/json.rs::parse:
+src/json.rs:1     src/json.rs::j_helper  (Exact)
+
+## 1 callee(s) of src/toml.rs::parse:
+src/toml.rs:1     src/toml.rs::t_helper  (Exact)
+```
+
+`--limit` stays one budget across the sections. In `--json`, each row of such an answer names its `definition`, and `definitions` lists each matched symbol with its `kind` and `total`. An answer for a name one symbol declares carries neither field and reads as before.
+
 **Three-pass resolver.** Bare names are disambiguated in three increasing-cost passes:
 
 1. **Same-file** — local definitions + per-file `import` / `use` / `using` bindings.
