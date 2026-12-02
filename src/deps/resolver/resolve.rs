@@ -324,8 +324,11 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
 /// a root, so such a folder is taken for one, as before.
 fn at_import_root(file: &Path, key: &str, idx: &SuffixIndex) -> bool {
   let mut module = file.with_extension("");
-  // `a/b/__init__.py` is the module `a/b`.
-  if module.file_name().is_some_and(|n| n == "__init__") && !key.ends_with("__init__") {
+  // `a/b/__init__.py` is the module `a/b`, unless the key names the
+  // `__init__` module itself.
+  if module.file_name().is_some_and(|n| n == "__init__")
+    && key.rsplit('/').next() != Some("__init__")
+  {
     module.pop();
   }
   let Some(root) = module.ancestors().nth(key.split('/').count()) else {
