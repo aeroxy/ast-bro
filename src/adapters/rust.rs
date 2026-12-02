@@ -13,6 +13,7 @@ impl LanguageAdapter for RustAdapter {
   }
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
+    let _macros = MacroScope::enter(&root, source);
     let mut decls = Vec::new();
     _walk_mod(&root, source, &mut decls);
     let mut imports = Vec::new();
@@ -571,6 +572,85 @@ const EXPRESSION_MACROS: &[&str] = &[
 /// (`format!("{}", vec![f()])`), each level one more parse.
 const MACRO_DEPTH: usize = 8;
 
+/// What reading macro arguments needs to know about the file being read.
+struct MacroScope {
+  /// The macros the file defines itself (`macro_rules! format`), whose names
+  /// shadow the standard ones, so their arguments are not read.
+  local: std::collections::HashSet<String>,
+  /// When the file's argument parses, taken together, have had their time:
+  /// one parse deadline for the file's size, however many macros it holds.
+  deadline: std::time::Instant,
+}
+
+thread_local! {
+  static MACRO_SCOPE: std::cell::RefCell<Option<MacroScope>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The scope of one file's walk, which puts back the scope before it when
+/// dropped.
+struct MacroScopeGuard(Option<MacroScope>);
+
+impl MacroScope {
+  fn enter<'a, D: Doc>(root: &Node<'a, D>, source: &[u8]) -> MacroScopeGuard {
+    let mut local = std::collections::HashSet::new();
+    // Most files define no macro, and those skip the walk.
+    if String::from_utf8_lossy(source).contains("macro_rules!") {
+      crate::adapters::base::walk_preorder(root, |node| {
+        if node.kind() == "macro_definition" {
+          if let Some(name) = node.field("name") {
+            local.insert(name.text().to_string());
+          }
+          return false;
+        }
+        true
+      });
+    }
+    let scope = MacroScope {
+      local,
+      deadline: std::time::Instant::now() + crate::parse::deadline_for(source.len()),
+    };
+    MacroScopeGuard(MACRO_SCOPE.with(|s| s.borrow_mut().replace(scope)))
+  }
+}
+
+impl Drop for MacroScopeGuard {
+  fn drop(&mut self) {
+    MACRO_SCOPE.with(|s| *s.borrow_mut() = self.0.take());
+  }
+}
+
+/// How much of a macro's arguments are Rust expressions, if the macro is a
+/// standard one: all of them, or for `matches!` the first alone, the rest
+/// being a pattern. A macro reached through a path is standard only through
+/// `std`, `core` or `alloc`, and one the file defines itself is its own.
+fn _expression_arguments(cs: &CallSite) -> Option<MacroArguments> {
+  let standard_path = cs
+    .receiver
+    .as_deref()
+    .is_none_or(|path| matches!(path.trim_start_matches("::"), "std" | "core" | "alloc"));
+  let shadowed = MACRO_SCOPE.with(|s| {
+    s.borrow()
+      .as_ref()
+      .is_some_and(|s| s.local.contains(&cs.name))
+  });
+  if !standard_path || shadowed {
+    return None;
+  }
+  if cs.name == "matches" {
+    Some(MacroArguments::First)
+  } else if EXPRESSION_MACROS.contains(&cs.name.as_str()) {
+    Some(MacroArguments::All)
+  } else {
+    None
+  }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MacroArguments {
+  All,
+  First,
+}
+
 /// [`_walk_calls_in_body`] at `depth` macros deep.
 fn _walk_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>, depth: usize) {
   crate::adapters::base::walk_preorder(node, |node| {
@@ -601,10 +681,12 @@ fn _walk_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSit
       }
     } else if kind == "macro_invocation" {
       if let Some(cs) = _call_site_from_macro(node, src) {
-        let expands = depth < MACRO_DEPTH && EXPRESSION_MACROS.contains(&cs.name.as_str());
+        let arguments = (depth < MACRO_DEPTH)
+          .then(|| _expression_arguments(&cs))
+          .flatten();
         out.push(cs);
-        if expands {
-          _calls_in_macro_arguments(node, out, depth + 1);
+        if let Some(arguments) = arguments {
+          _calls_in_macro_arguments(node, arguments, out, depth + 1);
         }
       }
     }
@@ -612,17 +694,20 @@ fn _walk_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSit
   });
 }
 
-/// The calls among the arguments of an [`EXPRESSION_MACROS`] invocation, on the
-/// lines they are written on.
+/// The calls among the arguments of a standard expression macro, on the lines
+/// they are written on.
 ///
 /// The token tree is parsed as the value of a `let` in a function of its own,
 /// opened on the tree's first line so a call's line in the parse is its line in
 /// the file. Parentheses read as a tuple and brackets as an array, either form
 /// of `vec!` included; braces read as a block, so they are swapped for
-/// parentheses, one byte for one. A parse that gives up costs the arguments'
-/// calls and nothing else: it is not taken for the file's own.
+/// parentheses, one byte for one. For `matches!` the tokens stop at the first
+/// comma outside any nested tree. A parse that gives up costs the arguments'
+/// calls and nothing else: it is not taken for the file's own, and once the
+/// file's argument parses have spent their shared deadline the rest are skipped.
 fn _calls_in_macro_arguments<'a, D: Doc>(
   node: &Node<'a, D>,
+  arguments: MacroArguments,
   out: &mut Vec<CallSite>,
   depth: usize,
 ) {
@@ -631,13 +716,40 @@ fn _calls_in_macro_arguments<'a, D: Doc>(
     return;
   };
   let text = args.text();
+  let text = match arguments {
+    MacroArguments::All => text.to_string(),
+    MacroArguments::First => {
+      let start = args.range().start;
+      let close = match text.as_bytes().first() {
+        Some(b'[') => ']',
+        Some(b'{') => '}',
+        _ => ')',
+      };
+      match args.children().find(|c| c.kind() == ",") {
+        Some(comma) => format!("{}{close}", &text[..comma.range().start - start]),
+        None => text.to_string(),
+      }
+    }
+  };
   let tokens = match text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
     Some(inner) => format!("({inner})"),
-    None => text.to_string(),
+    None => text,
   };
   let snippet = format!("fn _f() {{ let _ = {tokens}; }}");
-  let (grep, _) =
-    crate::parse::gave_up_during(|| crate::parse::ast_grep(SupportLang::Rust, &snippet));
+  let own = crate::parse::deadline_for(snippet.len());
+  let limit = MACRO_SCOPE.with(|s| {
+    s.borrow().as_ref().map_or(own, |s| {
+      s.deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .min(own)
+    })
+  });
+  if limit.is_zero() {
+    return;
+  }
+  let (grep, _) = crate::parse::gave_up_during(|| {
+    crate::parse::ast_grep_within(SupportLang::Rust, &snippet, limit)
+  });
   let Some(body) = grep.as_ref().and_then(|g| {
     g.root()
       .children()
