@@ -1261,8 +1261,18 @@ fn resolve_chunk(
 ) -> Option<u32> {
   let normalised = file_path.replace('\\', "/");
   let mut fallback: Option<u32> = None;
+  // The file's outline spans every member, so it is the source only for a
+  // line no other chunk holds: as the source it would leave every sibling
+  // out of the related hits, a member's closing line included.
+  let mut outline: Option<u32> = None;
   for (i, c) in chunks.iter().enumerate() {
     if c.file_path != normalised || live.is_some_and(|m| !m[i]) {
+      continue;
+    }
+    if c.kind == ChunkKind::Outline {
+      if outline.is_none() && c.start_line <= line && line <= c.end_line {
+        outline = Some(i as u32);
+      }
       continue;
     }
     if c.start_line <= line && line < c.end_line {
@@ -1272,7 +1282,7 @@ fn resolve_chunk(
       fallback = Some(i as u32);
     }
   }
-  fallback
+  fallback.or(outline)
 }
 
 /// Which chunks `find-related` may return for the source chunk `source_id`:
@@ -1790,6 +1800,44 @@ mod tests {
     assert_eq!(resolve_chunk(&chunks, "f.rs", 5, Some(&live)), Some(2));
     assert_eq!(resolve_chunk(&chunks, "f.rs", 10, Some(&live)), Some(2));
     assert_eq!(resolve_chunk(&chunks, "f.rs", 5, None), Some(0));
+  }
+
+  #[test]
+  fn a_member_s_closing_line_is_the_member_not_the_outline() {
+    // Two functions too long to share a chunk, and the file's outline,
+    // which spans both and ends where the second one does.
+    let body = |name: &str| {
+      let mut f = format!("pub fn {name}(values: &[u32]) -> u32 {{\n");
+      for i in 0..30 {
+        f.push_str(&format!(
+          "    let step_{i} = values.iter().map(|v| v * {i}).sum::<u32>();\n"
+        ));
+      }
+      f.push_str("    0\n}\n");
+      f
+    };
+    let src = format!("{}\n{}", body("first"), body("second"));
+    let chunks = crate::search::chunker::chunk_source(
+      &src,
+      "f.rs",
+      crate::search::chunker::ChunkerKind::AstGrep(ast_grep_language::SupportLang::Rust),
+    );
+    let last_line = src.lines().count() as u32;
+    let id = resolve_chunk(&chunks, "f.rs", last_line, None).expect("a chunk holds the line");
+    assert_ne!(chunks[id as usize].kind, ChunkKind::Outline, "{chunks:#?}");
+    // So the first function stays a candidate.
+    let mask = related_mask(&chunks, id, None, None);
+    let first = chunks
+      .iter()
+      .position(|c| c.kind != ChunkKind::Outline && c.content.contains("pub fn first"))
+      .expect("a chunk for `first`");
+    assert!(mask[first], "{chunks:#?}");
+    // A line no member holds still resolves, to the outline.
+    let outline = chunks.iter().position(|c| c.kind == ChunkKind::Outline);
+    if let Some(outline) = outline {
+      let lone = vec![chunks[outline].clone()];
+      assert_eq!(resolve_chunk(&lone, "f.rs", last_line, None), Some(0));
+    }
   }
 
   #[test]
