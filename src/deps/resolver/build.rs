@@ -16,21 +16,25 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::deps::manifest::parse_go_module;
-use crate::file_filter::{add_filters, should_skip_path, HARDCODED_IGNORE_DIRS};
+use crate::file_filter::{add_filters, should_skip_path, LinkedWorktrees, HARDCODED_IGNORE_DIRS};
 
 /// The walk every deps input comes from: hidden files included, ignore
-/// files honoured, and the hardcoded ignore directories (`.git`,
-/// `node_modules`, ...) not entered. The index build and the graph cache's
-/// freshness check both use it, so the cache tracks exactly the files the
-/// graph reads (#123). Keep only the entries `is_deps_input` accepts.
+/// files honoured, and neither the hardcoded ignore directories (`.git`,
+/// `node_modules`, ...) nor a linked worktree of the repository entered. The
+/// index build and the graph cache's freshness check both use it, so the
+/// cache tracks exactly the files the graph reads (#123). Keep only the
+/// entries `is_deps_input` accepts.
 pub fn deps_walk(root: &Path) -> ignore::Walk {
   let mut builder = WalkBuilder::new(root);
   builder.hidden(false);
   add_filters(&mut builder, root);
-  builder.filter_entry(|entry| {
+  // Replaces the filter `add_filters` set, so it asks about worktrees too.
+  let worktrees = LinkedWorktrees::of(root);
+  builder.filter_entry(move |entry| {
     let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
     let name = entry.file_name().to_string_lossy();
-    entry.depth() == 0 || !is_dir || !HARDCODED_IGNORE_DIRS.contains(&name.as_ref())
+    let denied = entry.depth() > 0 && is_dir && HARDCODED_IGNORE_DIRS.contains(&name.as_ref());
+    !denied && !worktrees.skips(entry)
   });
   builder.build()
 }
