@@ -21,15 +21,40 @@ fn a_null_conditional_call_names_its_member() {
     "class Svc { public Svc Inner; public int Compute() { return 1; } }\nclass Use {\n\
      \x20   int Run(Svc s) { return s?.Compute() ?? 0; }\n\
      \x20   int Run2(Svc s) { return s!.Compute(); }\n\
-     \x20   int Run3(Svc s) { return s?.Inner?.Compute() ?? 0; }\n}\n",
+     \x20   int Run3(Svc s) { return s?.Inner?.Compute() ?? 0; }\n\
+     \x20   int Run4() { return Get(\"a?.b\")?.Compute() ?? 0; }\n\
+     \x20   int Run5(System.Func<int>[] actions) { return actions?[0]() ?? 0; }\n\
+     \x20   Svc Get(string k) { return null; }\n}\n",
   );
   let callees = ok(r.run(&["callees", "Use.Run", "."]));
   assert!(callees.contains("Null.cs::Svc::Compute"), "{callees}");
   assert!(!callees.contains("s?.Compute"), "{callees}");
   let callers = ok(r.run(&["callers", "Compute", "."]));
-  for caller in ["Use::Run ", "Use::Run2", "Use::Run3"] {
+  for caller in ["Use::Run ", "Use::Run2", "Use::Run3", "Use::Run4"] {
     assert!(callers.contains(caller), "{caller}: {callers}");
   }
+  // A `?.` inside a string literal stays as written in the receiver, and a
+  // call through an element binding is still a call site.
+  let json: serde_json::Value =
+    serde_json::from_str(&ok(r.run(&["map", "Null.cs", "--json"]))).unwrap();
+  let calls_of = |name: &str| {
+    json["files"][0]["declarations"][1]["children"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|d| d["name"] == name)
+      .unwrap()["calls"]
+      .as_array()
+      .cloned()
+      .unwrap_or_default()
+  };
+  let run4 = calls_of("Run4");
+  assert!(
+    run4.iter().any(|c| c["receiver"] == "Get(\"a?.b\")"),
+    "{run4:?}"
+  );
+  let run5 = calls_of("Run5");
+  assert!(run5.iter().any(|c| c["name"] == "actions?[0]"), "{run5:?}");
 }
 
 /// A base written with constructor arguments, by a record or a class with a
