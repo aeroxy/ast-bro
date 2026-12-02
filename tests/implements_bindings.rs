@@ -553,3 +553,158 @@ fn java_import_comment_before_separator_keeps_the_named_type() {
 fn java_import_on_demand_allows_trivia_around_the_wildcard() {
   java_import_trivia_keeps_the_named_type("import p . /*keep*/ *;");
 }
+
+#[test]
+fn java_qualified_base_uses_the_package_written_in_source() {
+  let dir = project(&[
+    ("a/Base.java", "package a; public class Base {}"),
+    ("p/a/Base.java", "package p.a; public class Base {}"),
+    (
+      "p/a/Child.java",
+      "package p.a; public class Child extends a.Base {}",
+    ),
+  ]);
+  assert_children(dir.path(), "a.Base", &["Child"]);
+  assert_children(dir.path(), "p.a.Base", &[]);
+}
+
+#[test]
+fn java_qualified_base_ignores_the_declaring_files_stem() {
+  let dir = project(&[
+    ("app/dep.java", "package a; class Base {}"),
+    (
+      "app/Child.java",
+      "package app; public class Child extends dep.a.Base {}",
+    ),
+  ]);
+  assert_children(dir.path(), "a.Base", &[]);
+  assert_children(dir.path(), "dep.a.Base", &["Child"]);
+}
+
+#[test]
+fn cpp_global_base_bypasses_the_enclosing_namespace() {
+  let dir = project(&[(
+    "main.cpp",
+    "struct Root {}; namespace B { struct Root {}; struct Child : ::Root {}; }",
+  )]);
+  assert_children(dir.path(), "B.Root", &[]);
+  assert_children(dir.path(), "Root", &["Child"]);
+}
+
+#[test]
+fn cpp_global_qualified_base_uses_the_root_namespace() {
+  let dir = project(&[(
+    "main.cpp",
+    "namespace N { struct Root {}; } namespace B { namespace N { struct Root {}; } struct Child : ::N::Root {}; }",
+  )]);
+  assert_children(dir.path(), "B.N.Root", &[]);
+  assert_children(dir.path(), "N.Root", &["Child"]);
+}
+
+#[test]
+fn ruby_global_base_bypasses_the_enclosing_namespace() {
+  let dir = project(&[(
+    "main.rb",
+    "class Root; end\nmodule B\n  class Root; end\n  class Child < ::Root; end\nend",
+  )]);
+  assert_children(dir.path(), "B.Root", &[]);
+  assert_children(dir.path(), "Root", &["Child"]);
+}
+
+#[test]
+fn java_qualified_member_type_is_inherited_through_multiple_owners() {
+  let dir = project(&[(
+    "p/Main.java",
+    "package p; class Base { static class Nested {} } class Middle extends Base {} class Outer extends Middle {} class Child extends Outer.Nested {} class Other extends Middle.Nested {}",
+  )]);
+  assert_children(dir.path(), "p.Base.Nested", &["Child", "Other"]);
+}
+
+#[test]
+fn java_qualified_member_type_declared_in_owner_hides_inherited_member() {
+  let dir = project(&[(
+    "p/Main.java",
+    "package p; class Base { static class Nested {} } class Outer extends Base { static class Nested {} } class Child extends Outer.Nested {}",
+  )]);
+  assert_children(dir.path(), "p.Base.Nested", &[]);
+  assert_children(dir.path(), "p.Outer.Nested", &["Child"]);
+}
+
+#[test]
+fn csharp_qualified_type_can_name_an_inherited_member() {
+  let dir = project(&[(
+    "main.cs",
+    "class Base { public class Nested {} } class Middle : Base {} class Outer : Middle {} class Child : Outer.Nested {}",
+  )]);
+  assert_children(dir.path(), "Base.Nested", &["Child"]);
+}
+
+#[test]
+fn csharp_qualified_member_type_declared_in_owner_hides_inherited_member() {
+  let dir = project(&[(
+    "main.cs",
+    "class Base { public class Nested {} } class Outer : Base { public new class Nested {} } class Child : Outer.Nested {}",
+  )]);
+  assert_children(dir.path(), "Base.Nested", &[]);
+  assert_children(dir.path(), "Outer.Nested", &["Child"]);
+}
+
+#[test]
+fn java_fully_qualified_owner_exposes_its_inherited_member_type() {
+  let dir = project(&[
+    (
+      "p/Outer.java",
+      "package p; class Base { public static class Nested {} } public class Outer extends Base {}",
+    ),
+    (
+      "app/Child.java",
+      "package app; class Child extends p.Outer.Nested {}",
+    ),
+  ]);
+  assert_children(dir.path(), "p.Base.Nested", &["Child"]);
+}
+
+#[test]
+fn java_single_type_import_exposes_the_owners_inherited_member_type() {
+  let dir = project(&[
+    (
+      "p/Outer.java",
+      "package p; class Base { public static class Nested {} } public class Outer extends Base {}",
+    ),
+    (
+      "app/Child.java",
+      "package app; import p.Outer; class Child extends Outer.Nested {}",
+    ),
+  ]);
+  assert_children(dir.path(), "p.Base.Nested", &["Child"]);
+}
+
+#[test]
+fn csharp_globally_qualified_owner_exposes_its_inherited_member_type() {
+  let dir = project(&[(
+    "Types.cs",
+    "namespace P { class Base { public class Nested {} } class Outer : Base {} } namespace Q { class Child : global::P.Outer.Nested {} }",
+  )]);
+  assert_children(dir.path(), "P.Base.Nested", &["Child"]);
+}
+
+#[test]
+fn csharp_namespace_qualified_owner_exposes_its_inherited_member_type() {
+  let dir = project(&[(
+    "Types.cs",
+    "namespace P { class Base { public class Nested {} } class Outer : Base {} } namespace Q { class Child : P.Outer.Nested {} }",
+  )]);
+  assert_children(dir.path(), "P.Base.Nested", &["Child"]);
+}
+
+#[test]
+fn csharp_partial_owner_inherits_member_from_base_written_in_another_part() {
+  let dir = project(&[
+    (
+      "Types.cs",
+      "class Base { public class Nested {} } partial class Outer {} class Child : Outer.Nested {}",
+    ),
+    ("Other.cs", "partial class Outer : Base {}"),
+  ]);
+  assert_children(dir.path(), "Base.Nested", &["Child"]);
+}

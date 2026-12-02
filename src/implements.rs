@@ -128,6 +128,7 @@ pub fn find_implementations(
   let imports = ImportIndex::new(results);
   let types = _collect_types(results, &imports.rust_modules);
   let index = _name_index(&types);
+  let member_ancestors = RefCell::new(HashMap::new());
 
   // The target is a type reference like any other, so it goes through the
   // same narrowing: `implements TextCodec` names both `TextCodec`s and
@@ -157,7 +158,14 @@ pub fn find_implementations(
   let mut external = Vec::new();
   for (i, t) in types.iter().enumerate() {
     for b in &t.decl.bases {
-      match _resolve_base(&imports, &types, &index, i, b) {
+      let lookup = Lookup {
+        imports: &imports,
+        types: &types,
+        index: &index,
+        member_ancestors: &member_ancestors,
+        from: i,
+      };
+      match lookup.resolve(b) {
         BaseRef::One(target) => edges[target].push(i),
         BaseRef::Several {
           candidates,
@@ -1182,27 +1190,13 @@ impl Spelling {
   }
 }
 
+#[derive(Clone, Copy)]
 struct Lookup<'q, 'r> {
   imports: &'q ImportIndex<'r>,
   types: &'q [TypeEntry<'r>],
   index: &'q HashMap<String, Vec<usize>>,
+  member_ancestors: &'q RefCell<HashMap<usize, Option<Vec<usize>>>>,
   from: usize,
-}
-
-fn _resolve_base(
-  imports: &ImportIndex<'_>,
-  types: &[TypeEntry<'_>],
-  index: &HashMap<String, Vec<usize>>,
-  from: usize,
-  base: &str,
-) -> BaseRef {
-  Lookup {
-    imports,
-    types,
-    index,
-    from,
-  }
-  .resolve(base)
 }
 
 /// Keep the nearest copies of a qualified type declared in several source trees.
@@ -1368,6 +1362,12 @@ impl Lookup<'_, '_> {
       lang,
       module: None,
     };
+    if matches!(lang, "cpp" | "ruby") && base.trim_start().starts_with("::") {
+      let qname = reference.segments.join(".");
+      let mut live = self.candidates(&reference);
+      live.retain(|&c| types[c].qname == qname);
+      return self.finish(live, spelling);
+    }
     if lang == "csharp" {
       if let Some(path) = _csharp_global(base) {
         return self.csharp_absolute(TypeReference::parse(path), spelling);
@@ -1401,6 +1401,9 @@ impl Lookup<'_, '_> {
           ..spelling
         },
       );
+    }
+    if lang == "java" && qualified {
+      return self.java_qualified(spelling);
     }
     if qualified {
       live.retain(|&c| _qualifiers_agree(&types[c], segments));
@@ -1503,7 +1506,7 @@ impl Lookup<'_, '_> {
     };
     let candidates = self.candidates(&head);
     if let Some(members) = _lexical_member(types, &candidates, from) {
-      return self.csharp_nested(members, spelling);
+      return self.nested_type(members, spelling);
     }
     let mut level = Some(types[from].package.clone());
     while let Some(namespace) = level {
@@ -1513,7 +1516,7 @@ impl Lookup<'_, '_> {
         .filter(|&c| types[c].owner.is_none() && types[c].package == namespace)
         .collect();
       if !members.is_empty() {
-        return self.csharp_nested(members, spelling);
+        return self.nested_type(members, spelling);
       }
       if head.arities[0] == 0
         && self
@@ -1548,7 +1551,7 @@ impl Lookup<'_, '_> {
         })
         .collect();
       if !imported.is_empty() {
-        return self.csharp_nested(imported, spelling);
+        return self.nested_type(imported, spelling);
       }
       level = (!namespace.is_empty()).then(|| {
         namespace
@@ -1556,7 +1559,7 @@ impl Lookup<'_, '_> {
           .map_or(String::new(), |(outer, _)| outer.to_string())
       });
     }
-    self.csharp_nested(
+    self.nested_type(
       candidates
         .into_iter()
         .filter(|&c| types[c].owner.is_none())
@@ -1565,16 +1568,104 @@ impl Lookup<'_, '_> {
     )
   }
 
+  fn java_qualified(&self, spelling: Spelling) -> BaseRef {
+    let head = &spelling.reference.segments[0];
+    let candidates = _candidates_for(self.types, self.index, self.from, head);
+    if let Some(members) = _lexical_member(self.types, &candidates, self.from) {
+      return self.nested_type(members, spelling);
+    }
+    let package = &self.types[self.from].package;
+    let local: Vec<_> = candidates
+      .into_iter()
+      .filter(|&c| self.types[c].owner.is_none() && self.types[c].package == *package)
+      .collect();
+    if !local.is_empty() {
+      return self.nested_type(local, spelling);
+    }
+    self.absolute_type(spelling)
+  }
+
   fn csharp_absolute(&self, path: TypeReference, mut spelling: Spelling) -> BaseRef {
-    let qname = path.segments.join(".");
-    let mut live = self.candidates(&path);
-    live.retain(|&i| self.types[i].qname == qname);
     spelling.reference = path;
-    self.finish(live, spelling)
+    self.absolute_type(spelling)
+  }
+
+  fn absolute_type(&self, mut spelling: Spelling) -> BaseRef {
+    let reference = &spelling.reference;
+    for (offset, segment) in reference.segments.iter().enumerate() {
+      let qname = reference.segments[..=offset].join(".");
+      let heads: Vec<_> = _candidates_for(self.types, self.index, self.from, segment)
+        .into_iter()
+        .filter(|&c| {
+          let t = &self.types[c];
+          t.owner.is_none()
+            && t.qname == qname
+            && (t.lang != "csharp" || t.type_parameter_count == reference.arities[offset])
+        })
+        .collect();
+      if !heads.is_empty() {
+        spelling.reference.segments.drain(..offset);
+        spelling.reference.arities.drain(..offset);
+        return self.nested_type(heads, spelling);
+      }
+    }
+    BaseRef::External(spelling)
+  }
+
+  fn member_types(&self, owner: usize, name: &str, arity: usize) -> Vec<usize> {
+    let mut members = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![owner];
+    while let Some(owner) = pending.pop() {
+      if !seen.insert(owner) {
+        continue;
+      }
+      let direct = self.index.get(name).into_iter().flatten().filter_map(|&i| {
+        let t = &self.types[i];
+        (t.owner == Some(owner) && (t.lang != "csharp" || t.type_parameter_count == arity))
+          .then_some(t.identity)
+      });
+      let before = members.len();
+      members.extend(direct);
+      if members.len() == before {
+        pending.extend(self.member_parents(owner));
+      }
+    }
+    members.sort_unstable();
+    members.dedup();
+    members
+  }
+
+  fn member_parents(&self, owner: usize) -> Vec<usize> {
+    if let Some(entry) = self.member_ancestors.borrow().get(&owner) {
+      return entry.clone().unwrap_or_default();
+    }
+    self.member_ancestors.borrow_mut().insert(owner, None);
+    let name = normalize_type_name(&self.types[owner].decl.name);
+    let mut parents = Vec::new();
+    for &part in &self.index[&name] {
+      if self.types[part].identity != owner {
+        continue;
+      }
+      let lookup = Lookup {
+        from: part,
+        ..*self
+      };
+      for base in &self.types[part].decl.bases {
+        if let BaseRef::One(parent) = lookup.resolve(base) {
+          parents.push(self.types[parent].identity);
+        }
+      }
+    }
+    self
+      .member_ancestors
+      .borrow_mut()
+      .insert(owner, Some(parents.clone()));
+    parents
   }
 
   /// Follow the remaining names as members of the type selected for the head.
-  fn csharp_nested(&self, mut heads: Vec<usize>, spelling: Spelling) -> BaseRef {
+  fn nested_type(&self, mut heads: Vec<usize>, spelling: Spelling) -> BaseRef {
     let reference = &spelling.reference;
     if heads.is_empty() || reference.segments.len() == 1 {
       return self.finish(heads, spelling);
@@ -1589,19 +1680,14 @@ impl Lookup<'_, '_> {
     let mut candidates = Vec::new();
     let mut outside = Vec::new();
     for head in heads {
-      let mut parents = HashSet::from([head]);
-      for (name, arity) in reference.segments.iter().zip(&reference.arities).skip(1) {
-        parents = self
-          .index
-          .get(name)
+      let mut parents = vec![head];
+      for (name, &arity) in reference.segments.iter().zip(&reference.arities).skip(1) {
+        parents = parents
           .into_iter()
-          .flatten()
-          .filter_map(|&i| {
-            let t = &self.types[i];
-            (t.type_parameter_count == *arity && t.owner.is_some_and(|o| parents.contains(&o)))
-              .then_some(t.identity)
-          })
+          .flat_map(|owner| self.member_types(owner, name, arity))
           .collect();
+        parents.sort_unstable();
+        parents.dedup();
       }
       if parents.is_empty() {
         let mut path = TypeReference::parse(&self.types[head].qname);
@@ -1674,11 +1760,20 @@ impl Lookup<'_, '_> {
           .map(Path::to_owned)
           .or_else(|| binding.resolved.as_ref().map(|(dir, _)| dir.clone())),
       };
-      match self.finish(live, spelling) {
+      let resolved = if spelling.lang == "java" {
+        self.absolute_type(spelling)
+      } else {
+        self.finish(live, spelling)
+      };
+      match resolved {
         BaseRef::One(one) => candidates.push(one),
         BaseRef::Several {
-          candidates: more, ..
-        } => candidates.extend(more),
+          candidates: more,
+          outside,
+        } => {
+          candidates.extend(more);
+          external.extend(outside);
+        }
         BaseRef::External(path) if !external.contains(&path) => external.push(path),
         _ => {}
       }
@@ -1807,6 +1902,9 @@ fn _qualifiers_agree(t: &TypeEntry<'_>, segments: &[String]) -> bool {
       .iter()
       .zip(segments)
       .all(|(a, b)| a == b);
+  }
+  if t.lang == "java" {
+    return false;
   }
   let (extra, tail) = segments.split_at(segments.len() - have.len());
   if !tail.iter().zip(&have).all(|(a, b)| a == b) {
