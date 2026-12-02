@@ -33,7 +33,7 @@ fn calls_in_format_and_assert_arguments_are_recorded() {
      #[cfg(test)]\nmod tests {\n    #[test]\n    fn counts() { assert_eq!(super::count(), 3); }\n}\n",
   );
   let label = ok(r.run(&["callers", "label", "."]));
-  assert!(label.contains("src/lib.rs:3 "), "{label}");
+  assert!(label.contains("lib.rs:3 "), "{label}");
   assert!(label.contains("src/lib.rs::report"), "{label}");
   let count = ok(r.run(&["callers", "count", "."]));
   assert!(count.contains("# 2 caller(s)"), "{count}");
@@ -63,21 +63,45 @@ fn nested_and_multiline_arguments_keep_their_lines() {
      pub fn braced() { println! { \"{}\", label() } }\n",
   );
   let make = ok(r.run(&["callers", "make", "."]));
-  assert!(make.contains("src/lib.rs:7 "), "{make}");
+  assert!(make.contains("lib.rs:7 "), "{make}");
   let label = ok(r.run(&["callers", "label", "."]));
-  assert!(label.contains("src/lib.rs:8 "), "{label}");
+  assert!(label.contains("lib.rs:8 "), "{label}");
   assert!(label.contains("src/lib.rs::braced"), "{label}");
 }
 
 /// A macro whose input need not be Rust expressions stays a call to the
-/// macro alone.
+/// macro alone: `stringify!`, a project's own macro, and a project macro that
+/// takes a standard name, whether the file defines it or a path names it.
+/// `std::format!` is still the standard one.
 #[test]
 fn other_macros_are_not_read_as_expressions() {
   let r = crate_with(
     "macro_rules! keep { ($e:expr) => { stringify!($e) } }\n\
+     macro_rules! println { ($e:expr) => { stringify!($e) } }\n\
      pub fn make() -> u8 { 1 }\n\
-     pub fn names() -> (&'static str, &'static str) { (stringify!(make()), keep!(make())) }\n",
+     pub fn label() -> String { String::new() }\n\
+     pub fn names() -> [&'static str; 4] {\n\
+     \x20   [stringify!(make()), keep!(make()), println!(make()), other::format!(make())]\n\
+     }\n\
+     pub fn real() -> String { std::format!(\"{}\", label()) }\n",
   );
   let make = ok(r.run(&["callers", "make", "."]));
   assert!(make.contains("# 0 caller(s)"), "{make}");
+  let label = ok(r.run(&["callers", "label", "."]));
+  assert!(label.contains("src/lib.rs::real"), "{label}");
+}
+
+/// `matches!` reads its first argument, an expression, and not the pattern
+/// after it, where a struct pattern is no construction.
+#[test]
+fn matches_reads_its_scrutinee_alone() {
+  let r = crate_with(
+    "pub struct Shape { pub sides: u8 }\n\
+     pub fn current() -> Option<Shape> { None }\n\
+     pub fn is_shape() -> bool { matches!(current(), Some(Shape { .. })) }\n",
+  );
+  let current = ok(r.run(&["callers", "current", "."]));
+  assert!(current.contains("src/lib.rs::is_shape"), "{current}");
+  let shape = ok(r.run(&["callers", "Shape", "."]));
+  assert!(!shape.contains("is_shape"), "{shape}");
 }

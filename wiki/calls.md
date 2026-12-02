@@ -253,7 +253,7 @@ Every adapter that emits `Declaration`s now also emits `Declaration::calls`. Eac
 
 | Language | AST node kinds | `Construct` source | Notes |
 |---|---|---|---|
-| Rust       | `call_expression`, `macro_invocation`, `struct_expression` | struct literal | `super::` → `CallKind::Super`; the arguments of a standard expression macro (`format!`, `assert_eq!`, `vec!`, … in `EXPRESSION_MACROS`) are parsed again as an expression and walked, since the grammar leaves them a flat `token_tree` (#180), up to `MACRO_DEPTH` macros deep; any other macro stays a call to the macro alone |
+| Rust       | `call_expression`, `macro_invocation`, `struct_expression` | struct literal | `super::` → `CallKind::Super`; the arguments of a standard expression macro (`format!`, `assert_eq!`, `vec!`, … in `EXPRESSION_MACROS`, and the first argument of `matches!`) are parsed again as an expression and walked, since the grammar leaves them a flat `token_tree` (#180), up to `MACRO_DEPTH` macros deep and within one parse deadline per file; a macro is standard only bare or through `std`/`core`/`alloc`, and not when the file defines a `macro_rules!` of that name; any other macro stays a call to the macro alone |
 | Python     | `call` | class call (`Foo()`) | receiver from attribute access |
 | TypeScript | `call_expression`, `new_expression` | `new T()` | also serves JavaScript |
 | Java       | `method_invocation`, `object_creation_expression` | `new T()` | construct type stripped of generics + dotted prefix |
