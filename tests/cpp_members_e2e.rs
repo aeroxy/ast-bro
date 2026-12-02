@@ -78,20 +78,58 @@ fn top_level_unions_typedefs_and_extern_c_are_read() {
   let r = Repo::new();
   r.write(
     "api.hpp",
-    "union Value { int i; float f; };\ntypedef struct { int x; } Point;\n\
+    "union Value { int i; float f; };\ntemplate <typename T> union Slot { T t; int i; };\n\
+     typedef struct {\n  int x;\n} Point;\ntypedef struct {\n  int h;\n} *Handle;\n\
      extern \"C\" { int c_linkage(int v) { return v; } }\nextern \"C\" int solo(int v) { return v; }\n",
   );
   let map = ok(r.run(&["map", "api.hpp"]));
   for entry in [
     "union Value",
+    "union Slot",
     "struct Point",
+    // A pointer alias names the type by its identifier, not `*Handle`.
+    "struct Handle",
     "int c_linkage(int v)",
     "int solo(int v)",
   ] {
     assert!(map.contains(entry), "{entry}: {map}");
   }
+  // A typedef spans the whole declaration, over every line of it.
   let show = ok(r.run(&["show", "api.hpp", "Point"]));
-  assert!(show.contains("typedef struct { int x; } Point;"), "{show}");
+  assert!(show.contains("api.hpp:3-5 "), "{show}");
+  assert!(show.contains("} Point;"), "{show}");
+}
+
+/// What a member's signature tells apart: a `const` overload, a conversion
+/// operator's target, a ref qualifier; and the lines a member template takes.
+#[test]
+fn signatures_keep_qualifiers_and_member_templates_their_header() {
+  let r = Repo::new();
+  r.write(
+    "q.hpp",
+    "class Q {\n  const int& get() const;\n  int& get();\n  operator int*() const;\n\
+     operator const int&() &&;\n  int size() const { return 0; }\n  int (max)(int a, int b);\n\
+     template <typename T>\n  T convert(T t);\n  class Impl;\n  struct Inner { int x; } value;\n\
+     typedef struct { int y; } Pt;\n};\n",
+  );
+  let map = ok(r.run(&["map", "q.hpp"]));
+  for entry in [
+    "const int& get() const",
+    "int& get()",
+    "operator int*() const",
+    "operator const int&() &&",
+    "int size() const",
+    // Parentheses around a bare name still declare a function.
+    "int max(int a, int b)",
+    "class Impl",
+    "struct Inner",
+    "struct Inner value",
+    "struct Pt",
+  ] {
+    assert!(map.contains(entry), "{entry}: {map}");
+  }
+  let show = ok(r.run(&["show", "q.hpp", "convert"]));
+  assert!(show.contains("template <typename T>"), "{show}");
 }
 
 /// A definition's parameters and the `*` of its return type sit on its
