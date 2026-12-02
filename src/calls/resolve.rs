@@ -140,9 +140,10 @@ pub fn run_with_table(
       .collect();
 
     let lang = Lang::from_path(&fp.file);
-    // For pass B's scope rule (`drop_unbound`).
+    // For pass B's builtin rule (`drop_builtin_namesakes`); the star
+    // imports are read only for a call the rule applies to.
     let caller_file = file_rel(root, &fp.file);
-    let star_import = has_star_import(deps, &fp.file);
+    let star_import = std::cell::OnceCell::new();
     // The flag reads only the file's import bindings, which no other file
     // changes. An import name without a binding (Go's `import x "…/util"`,
     // `pkg` in Python's `import pkg.sub`) is checked against the dep graph
@@ -572,12 +573,13 @@ pub fn run_with_table(
         cands,
       );
       let cands = drop_methods(lang, raw.receiver.as_deref(), cands, callable_meta);
-      let cands = drop_unbound(
+      let cands = drop_builtin_namesakes(
         lang,
         raw.receiver.as_deref(),
         raw.import.is_some(),
-        star_import,
+        &raw.bare_name,
         &caller_file,
+        || *star_import.get_or_init(|| has_star_import(deps, &fp.file)),
         cands,
       );
       let cands = if on_object(
@@ -870,23 +872,108 @@ pub(crate) fn drop_methods(
     .collect()
 }
 
-/// Pass B's rule for a Python call without a receiver that no import binds
-/// (#166). Python looks a bare name up in the caller's own module, then its
-/// imports, then the builtins. Pass A has tried the module and the imports,
-/// so a function of another module is not the target however unique its
-/// name: what is left is a builtin (`open()`), a parameter (`cb()`) or a
-/// local. A star import (`from m import *`) brings names in without a
-/// binding, so a file that has one (`star_import`) keeps every candidate.
-/// `caller_file` is the caller's file as a qn names it.
-pub(crate) fn drop_unbound(
+/// The names Python's builtins module gives every module.
+const PYTHON_BUILTINS: &[&str] = &[
+  "__import__",
+  "abs",
+  "aiter",
+  "all",
+  "anext",
+  "any",
+  "ascii",
+  "bin",
+  "bool",
+  "breakpoint",
+  "bytearray",
+  "bytes",
+  "callable",
+  "chr",
+  "classmethod",
+  "compile",
+  "complex",
+  "delattr",
+  "dict",
+  "dir",
+  "divmod",
+  "enumerate",
+  "eval",
+  "exec",
+  "exit",
+  "filter",
+  "float",
+  "format",
+  "frozenset",
+  "getattr",
+  "globals",
+  "hasattr",
+  "hash",
+  "help",
+  "hex",
+  "id",
+  "input",
+  "int",
+  "isinstance",
+  "issubclass",
+  "iter",
+  "len",
+  "list",
+  "locals",
+  "map",
+  "max",
+  "memoryview",
+  "min",
+  "next",
+  "object",
+  "oct",
+  "open",
+  "ord",
+  "pow",
+  "print",
+  "property",
+  "quit",
+  "range",
+  "repr",
+  "reversed",
+  "round",
+  "set",
+  "setattr",
+  "slice",
+  "sorted",
+  "staticmethod",
+  "str",
+  "sum",
+  "super",
+  "tuple",
+  "type",
+  "vars",
+  "zip",
+];
+
+/// Pass B's rule for a Python call of a builtin's name (`open()`,
+/// `format()`) without a receiver (#166). Python looks a bare name up in
+/// the module, its imports and then the builtins, and pass A has tried the
+/// module's definitions and its module-level imports, so the call is the
+/// builtin, not another module's function of that name. A star import
+/// (`from m import *`) can bring the name in without a binding, so a file
+/// that has one keeps every candidate; `star_import` is asked only when the
+/// rule applies. Only builtins: an import inside a function or a `try`
+/// block records no binding, so for other names a missing binding proves
+/// nothing. `caller_file` is the caller's file as a qn names it.
+pub(crate) fn drop_builtin_namesakes(
   lang: Option<Lang>,
   recv: Option<&str>,
   imported: bool,
-  star_import: bool,
+  name: &str,
   caller_file: &str,
+  star_import: impl FnOnce() -> bool,
   cands: Vec<Qn>,
 ) -> Vec<Qn> {
-  if lang != Some(Lang::Python) || recv.is_some() || imported || star_import {
+  if lang != Some(Lang::Python)
+    || recv.is_some()
+    || imported
+    || !PYTHON_BUILTINS.contains(&name)
+    || star_import()
+  {
     return cands;
   }
   cands

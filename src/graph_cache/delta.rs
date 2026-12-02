@@ -470,14 +470,15 @@ pub fn apply_delta_to_calls(
         cands,
         &calls.callable_meta,
       );
-      // Pass B's scope rule for a Python call no import binds.
+      // Pass B's builtin rule for a Python call.
       let src_abs = root.join(&e.file);
-      let cands = crate::calls::resolve::drop_unbound(
+      let cands = crate::calls::resolve::drop_builtin_namesakes(
         lang,
         e.receiver.as_deref(),
         e.import.is_some(),
-        crate::calls::resolve::has_star_import(deps, &src_abs),
+        name,
         &file_rel(root, &src_abs),
+        || crate::calls::resolve::has_star_import(deps, &src_abs),
         cands,
       );
       // Pass B's object-receiver rule, from the flag the cold build set.
