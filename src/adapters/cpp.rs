@@ -328,16 +328,31 @@ fn _param_type<'a, D: Doc>(param: &Node<'a, D>) -> String {
       .map(|c| c.range())
       .collect::<Vec<_>>()
   };
-  match top.as_ref() {
+  // The declarator next to the name gives the parameter its own type, the
+  // one a `const` is left out of: in `int * const * p`, `p` is a plain
+  // pointer to a `const` one, and in `int * const & r` a reference, which
+  // takes no `const`.
+  let is_declarator = |n: &Node<'a, D>| n.kind().ends_with("declarator");
+  let mut own = top.clone().filter(is_declarator);
+  while let Some(inner) = own
+    .as_ref()
+    .and_then(|d| {
+      d.field("declarator")
+        .or_else(|| d.children().find(is_declarator))
+    })
+    .filter(is_declarator)
+  {
+    own = Some(inner);
+  }
+  match own.as_ref() {
     None => left_out.extend(qualifiers(param)),
-    Some(t) => match t.kind().as_ref() {
-      "identifier" => left_out.extend(qualifiers(param)),
-      "pointer_declarator" | "abstract_pointer_declarator" => left_out.extend(qualifiers(t)),
+    Some(o) => match o.kind().as_ref() {
+      "pointer_declarator" | "abstract_pointer_declarator" => left_out.extend(qualifiers(o)),
       "array_declarator" | "abstract_array_declarator" => {
-        let brackets = t
+        let brackets = o
           .field("declarator")
-          .map_or(t.range().start, |d| d.range().end);
-        left_out.push(brackets..t.range().end);
+          .map_or(o.range().start, |d| d.range().end);
+        left_out.push(brackets..o.range().end);
         suffix = "*";
       }
       _ => {}
