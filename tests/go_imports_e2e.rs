@@ -25,6 +25,9 @@ fn a_raw_string_import_path_resolves() {
   let deps = ok(r.run(&["deps", "use/u.go"]));
   assert!(deps.contains("model/m.go (import) [as m]"), "{deps}");
   assert!(!deps.contains("[external]"), "{deps}");
+  // A resolved caller, not the same call left in the unresolved section.
   let callers = ok(r.run(&["callers", "Load", "."]));
-  assert!(callers.contains("use/u.go::use::Use"), "{callers}");
+  assert!(callers.contains("# 1 caller(s)"), "{callers}");
+  assert!(callers.contains("depth=1 use/u.go::use::Use"), "{callers}");
+  assert!(!callers.contains("unresolved"), "{callers}");
 }
