@@ -35,10 +35,10 @@ pub struct Version {
 }
 
 impl Version {
-  /// Parse `bytes` as the file at `path`. `None` when no adapter reads it
-  /// (or it is not UTF-8, which no adapter reads either).
+  /// Parse `bytes` as the file at `path`, decoded as a source in the working
+  /// tree is (#188). `None` when no adapter reads it.
   pub fn parse(path: &str, bytes: Vec<u8>) -> Option<Version> {
-    let text = String::from_utf8(bytes).ok()?;
+    let text = crate::file_filter::decode_source(bytes);
     let p = Path::new(path);
     let tree = crate::main_helpers::tree_language(p, text.as_bytes())
       .and_then(|l| crate::parse::ast_grep(l, &text));
