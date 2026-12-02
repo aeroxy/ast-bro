@@ -12,8 +12,11 @@
 use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEMENTS};
 mod csharp_project;
 mod rust_modules;
+mod ts_modules;
 
+use crate::deps::resolver::Lang;
 use csharp_project::{CSharpProject, CSharpProjects};
+use ts_modules::TsModules;
 
 use crate::type_reference::{normalize_type_name, TypeReference};
 use rust_modules::{Anchor, Module};
@@ -544,6 +547,27 @@ enum ImportScope {
   },
 }
 
+#[derive(Clone)]
+enum ImportModule {
+  Relative {
+    root: PathBuf,
+    prefix_len: usize,
+  },
+  Script {
+    file: Option<PathBuf>,
+    prefix_len: usize,
+  },
+}
+
+impl ImportModule {
+  fn path(&self) -> Option<&Path> {
+    match self {
+      Self::Relative { root, .. } => Some(root),
+      Self::Script { file, .. } => file.as_deref(),
+    }
+  }
+}
+
 /// One import statement, reduced to what a supertype reference needs from
 /// it: the name it binds and the path it names.
 #[derive(Clone)]
@@ -557,7 +581,7 @@ struct FileImport {
   csharp_arities: Vec<usize>,
   csharp_global: bool,
   /// The file-relative module path and how many leading import segments it replaces.
-  resolved: Option<(PathBuf, usize)>,
+  resolved: Option<ImportModule>,
   /// Narrower scopes shadow wider ones. All bindings in a scope have the same span.
   scope_span: usize,
 }
@@ -573,25 +597,22 @@ struct ImportIndex<'a> {
   results: &'a [ParseResult],
   csharp_namespaces: HashSet<String>,
   csharp_projects: Vec<CSharpProject>,
-  ts_defaults: HashMap<PathBuf, Option<&'a str>>,
+  ts_modules: TsModules,
+  ts_defaults: HashMap<PathBuf, &'a str>,
   cache: RefCell<HashMap<usize, std::rc::Rc<Vec<FileImport>>>>,
 }
 
 impl<'a> ImportIndex<'a> {
   fn new(results: &'a [ParseResult]) -> Self {
-    let mut ts_defaults = HashMap::new();
-    for file in results.iter().filter(|file| file.language == "typescript") {
-      let module = file.path.with_extension("");
-      let directory = (module.file_name().and_then(|n| n.to_str()) == Some("index"))
-        .then(|| module.parent())
-        .flatten();
-      for path in std::iter::once(module.as_path()).chain(directory) {
-        ts_defaults
-          .entry(path.to_owned())
-          .and_modify(|name| *name = None)
-          .or_insert(file.default_export.as_deref());
-      }
-    }
+    let ts_modules = TsModules::new(results);
+    let ts_defaults = results
+      .iter()
+      .filter(|file| file.language == "typescript")
+      .filter_map(|file| {
+        let name = file.default_export.as_deref()?;
+        Some((ts_modules.identity(&file.path).into_owned(), name))
+      })
+      .collect();
     let mut projects = CSharpProjects::default();
     let mut csharp_namespaces = HashSet::new();
     let csharp_projects = results
@@ -609,18 +630,17 @@ impl<'a> ImportIndex<'a> {
       results,
       csharp_namespaces,
       csharp_projects,
+      ts_modules,
       ts_defaults,
       rust_modules: rust_modules::index(results),
       cache: RefCell::new(HashMap::new()),
     }
   }
 
-  fn ts_default_name(&self, module: &Option<(PathBuf, usize)>) -> &str {
-    module
-      .as_ref()
-      .and_then(|(path, _)| self.ts_defaults.get(path))
+  fn ts_default_name(&self, file: Option<&Path>) -> &str {
+    file
+      .and_then(|path| self.ts_defaults.get(path))
       .copied()
-      .flatten()
       .unwrap_or("default")
   }
 
@@ -692,24 +712,23 @@ impl<'a> ImportIndex<'a> {
     if let Some(hit) = self.cache.borrow().get(&file) {
       return hit.clone();
     }
-    let path = &self.results[file].path;
-    let lang = crate::deps::resolver::build::Lang::from_path(path);
-    let entries: Vec<FileImport> = if matches!(
-      lang,
-      Some(
-        crate::deps::resolver::build::Lang::TypeScript
-          | crate::deps::resolver::build::Lang::Tsx
-          | crate::deps::resolver::build::Lang::JavaScript
-      )
-    ) {
+    let result = &self.results[file];
+    let path = &result.path;
+    let lang =
+      Lang::from_path(path).or_else(|| (result.language == "python").then_some(Lang::Python));
+    let entries: Vec<FileImport> = if result.language == "typescript" {
+      let lang = lang
+        .filter(|lang| matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript))
+        .unwrap_or(Lang::JavaScript);
       self.results[file]
         .imports
         .iter()
         .map(|binding| {
           let mut segments = _module_segments(&binding.module);
-          let resolved = _relative_module(&binding.module, path);
+          let prefix_len = segments.len();
+          let selected = self.ts_modules.resolve(&binding.module, path, lang);
           let binds = if binding.is_default {
-            segments.push(self.ts_default_name(&resolved).to_owned());
+            segments.push(self.ts_default_name(selected.as_deref()).to_owned());
             Bind::Name(binding.local.clone())
           } else if let Some(item) = &binding.imported {
             segments.push(item.clone());
@@ -724,7 +743,10 @@ impl<'a> ImportIndex<'a> {
             segments,
             csharp_arities: Vec::new(),
             csharp_global: false,
-            resolved,
+            resolved: Some(ImportModule::Script {
+              file: selected,
+              prefix_len,
+            }),
             scope_span: usize::MAX,
           }
         })
@@ -930,11 +952,13 @@ fn _specifier_ends_at_the_item(lang: crate::deps::resolver::build::Lang) -> bool
 /// Where `spec` points when it is relative to the file that wrote it. The
 /// extractors normalise every language's relative form to `./x` / `../x`,
 /// so one rule covers Python, TypeScript and JavaScript alike.
-fn _relative_module(spec: &str, from: &Path) -> Option<(PathBuf, usize)> {
+fn _relative_module(spec: &str, from: &Path) -> Option<ImportModule> {
   if !spec.starts_with('.') {
     return None;
   }
-  let mut dir = from.parent()?.to_path_buf();
+  let mut dir = crate::file_filter::file_identity(from)
+    .parent()?
+    .to_path_buf();
   // Segment by segment, so a bare `..` (Python's `from .. import Base`)
   // climbs like `../` does instead of staying in the path as a literal
   // component no declaration's path ever has.
@@ -957,7 +981,10 @@ fn _relative_module(spec: &str, from: &Path) -> Option<(PathBuf, usize)> {
   {
     dir.set_extension("");
   }
-  Some((dir, _module_segments(spec).len()))
+  Some(ImportModule::Relative {
+    root: dir,
+    prefix_len: _module_segments(spec).len(),
+  })
 }
 
 /// Is `outer` the same namespace as `inner`, or an ancestor of it? The
@@ -1697,11 +1724,26 @@ impl Lookup<'_, '_> {
       if matches!(binding.binds, Bind::ModuleName(_))
         && rest.first().is_some_and(|name| name == "default")
       {
-        path.segments[binding.segments.len()] =
-          self.imports.ts_default_name(&binding.resolved).to_owned();
+        path.segments[binding.segments.len()] = self
+          .imports
+          .ts_default_name(binding.resolved.as_ref().and_then(ImportModule::path))
+          .to_owned();
       }
       let mut live = self.candidates(&path);
-      live.retain(|&c| _matches_import_path(&self.types[c], binding, &path.segments));
+      live.retain(|&c| {
+        let entry = &self.types[c];
+        if let Some(ImportModule::Script { file, prefix_len }) = &binding.resolved {
+          file.as_deref().is_some_and(|selected| {
+            self.imports.ts_modules.identity(entry.path) == selected
+              && entry
+                .qname
+                .split('.')
+                .eq(path.segments[*prefix_len..].iter().map(String::as_str))
+          })
+        } else {
+          _matches_import_path(entry, binding, &path.segments)
+        }
+      });
       let spelling = Spelling {
         reference: path,
         lang: self.types[self.from].lang,
@@ -1710,7 +1752,13 @@ impl Lookup<'_, '_> {
           .as_ref()
           .and_then(Anchor::root)
           .map(Path::to_owned)
-          .or_else(|| binding.resolved.as_ref().map(|(dir, _)| dir.clone())),
+          .or_else(|| {
+            binding
+              .resolved
+              .as_ref()
+              .and_then(ImportModule::path)
+              .map(Path::to_owned)
+          }),
       };
       let resolved = if spelling.lang == "java" {
         self.absolute_type(spelling)
@@ -1929,16 +1977,17 @@ fn _matches_import_path(t: &TypeEntry<'_>, imp: &FileImport, full: &[String]) ->
   if let Some(anchor) = &imp.rust_anchor {
     return anchor.matches(t, full);
   }
-  if let Some((dir, prefix_len)) = &imp.resolved {
+  if let Some(ImportModule::Relative { root, prefix_len }) = &imp.resolved {
     // The relative module pins a file. The rest names the exported type
     // or, for Python's `from . import submodule`, the submodule and type.
     let expected = full[*prefix_len..]
       .iter()
-      .fold(dir.clone(), |p, segment| p.join(segment));
+      .fold(root.clone(), |p, segment| p.join(segment));
+    let path = crate::file_filter::file_identity(t.path);
     let module = if _directory_module(t) {
-      t.path.parent().unwrap_or(t.path).to_owned()
+      path.parent().unwrap_or(&path).to_owned()
     } else {
-      t.path.with_extension("")
+      path.with_extension("")
     };
     return t
       .qname

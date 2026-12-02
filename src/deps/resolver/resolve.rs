@@ -53,6 +53,10 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
     return None;
   }
 
+  if matches!(ctx.lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript) {
+    return resolve_typescript_module(spec, ctx, &idx.root, Some(idx));
+  }
+
   // Language-specific normalisation: `crate::x::y` → `x/y`,
   // `self::x` → relative-to-current-dir, `super::x` → ascend one.
   if ctx.lang == Lang::Rust {
@@ -95,45 +99,6 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
   // `../pkg/util` — `extract` already accounts for the leading dots.
   if spec.starts_with("./") || spec.starts_with("../") {
     return resolve_relative_path(spec, ctx, idx);
-  }
-
-  // TS/JS relative: `./foo` / `../foo`.
-  if (matches!(ctx.lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript))
-    && (spec.starts_with('.'))
-  {
-    return resolve_relative_path(spec, ctx, idx);
-  }
-
-  // tsconfig path aliases, then `baseUrl`. Any other bare specifier
-  // names a package: it is not whichever project file's path happens to
-  // end in it (#127).
-  //
-  // Both name a path under the root, so both probe that path exactly: a
-  // file nearer the importer that ends in the same path is not it. The
-  // index answers from memory: a bare specifier is most often a
-  // package, and each miss would stat every extension and index file;
-  // `may_name_an_indexed_file` rules most misses out first.
-  // It holds what a cold build walks, which is all these imports can
-  // reach without the fallback they replaced.
-  // The index keys are normalised: `lib/../util` is `util`.
-  if matches!(ctx.lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript) {
-    use crate::deps::manifest::join_in_root;
-    // `target` is normalised and root-relative.
-    let under_root = |target: String| {
-      if !may_name_an_indexed_file(idx, &target) {
-        return None;
-      }
-      probe_path(&idx.root.join(target), ctx, |p| idx.by_file.contains_key(p))
-    };
-    for (prefix, replacement) in ctx.path_aliases {
-      if let Some(rest) = spec.strip_prefix(prefix.as_str()) {
-        if let Some(p) = join_in_root("", &format!("{replacement}{rest}")).and_then(under_root) {
-          return Some(p);
-        }
-      }
-    }
-    let base = ctx.base_url?;
-    return under_root(join_in_root(base, spec)?);
   }
 
   // Go `import "mymod/pkg/foo"` — strip the module prefix. The module may
@@ -355,8 +320,7 @@ fn resolve_relative_path(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) ->
   pick_closest(idx.lookup(&rel), ctx.from_file)
 }
 
-/// The file `target` names: the path itself, with the language's
-/// extensions, or as a directory's index (`index.ts`, `__init__.py`).
+/// The relative file `target` names, including Python package initializers.
 /// `exists` says whether a candidate is there.
 fn probe_path(
   target: &Path,
@@ -365,25 +329,6 @@ fn probe_path(
 ) -> Option<PathBuf> {
   if exists(target) {
     return Some(target.to_path_buf());
-  }
-  // Try common extensions for TS/JS.
-  if matches!(ctx.lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript) {
-    let ext_order: &[&str] = &[
-      ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".json",
-    ];
-    for e in ext_order {
-      let p = with_ext(target, e);
-      if exists(&p) {
-        return Some(p);
-      }
-    }
-    // Index file fallback.
-    for e in ext_order {
-      let p = target.join(format!("index{}", e));
-      if exists(&p) {
-        return Some(p);
-      }
-    }
   }
   if ctx.lang == Lang::Python {
     for e in [".py", ".pyi"] {
@@ -415,15 +360,90 @@ fn probe_path(
   None
 }
 
-/// Whether a `baseUrl` candidate (`rel`, root-relative) can name an
-/// indexed file at all. The suffix index keys a file by its path without
-/// the last extension, so every file `probe_path` could find has one of
-/// these keys: `rel` (`rel.ts`), `rel.d` (`rel.d.ts`), `rel/index`,
-/// `rel/index.d`, or `rel` without its own extension (`lib/x.js`). Most
-/// bare specifiers are packages, and ruling one out takes a few short
-/// lookups where the probe builds and hashes up to 21 absolute paths, for
-/// every call through the import. An Elixir file is in `by_file` but not
-/// in `by_suffix`; no TS import names one.
+/// Resolve a TypeScript or JavaScript specifier to the selected module file.
+///
+/// A relative specifier probes the filesystem. For aliases and `baseUrl`,
+/// an index limits the targets to files the dependency graph can see.
+pub(crate) fn resolve_typescript_module(
+  spec: &str,
+  ctx: &ResolveCtx<'_>,
+  root: &Path,
+  index: Option<&SuffixIndex>,
+) -> Option<PathBuf> {
+  use crate::deps::manifest::join_in_root;
+
+  let spec = spec.trim();
+  if spec.is_empty() {
+    return None;
+  }
+  if matches!(spec, "." | "..") || spec.starts_with("./") || spec.starts_with("../") {
+    let candidate = ctx.from_file.parent()?.join(spec);
+    let path = probe_typescript_path(&candidate, Path::is_file)?;
+    if path
+      .components()
+      .any(|c| c == std::path::Component::ParentDir)
+    {
+      return Some(crate::file_filter::file_identity(&path));
+    }
+    return Some(path);
+  }
+
+  let under_root = |target: String| {
+    if index.is_some_and(|idx| !may_name_an_indexed_file(idx, &target)) {
+      return None;
+    }
+    probe_typescript_path(&root.join(target), |path| {
+      index.map_or_else(|| path.is_file(), |idx| idx.by_file.contains_key(path))
+    })
+  };
+  for (prefix, replacement) in ctx.path_aliases {
+    if let Some(rest) = spec.strip_prefix(prefix.as_str()) {
+      if let Some(path) = join_in_root("", &format!("{replacement}{rest}")).and_then(under_root) {
+        return Some(path);
+      }
+    }
+  }
+  under_root(join_in_root(ctx.base_url?, spec)?)
+}
+
+fn probe_typescript_path(target: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+  if exists(target) {
+    return Some(target.to_path_buf());
+  }
+
+  // NodeNext imports can spell the runtime extension before the file has been emitted.
+  let substitutions: &[&str] = match target.extension().and_then(|ext| ext.to_str()) {
+    Some("js") => &["ts", "tsx", "d.ts"],
+    Some("jsx") => &["tsx", "d.ts"],
+    Some("mjs") => &["mts", "d.mts"],
+    Some("cjs") => &["cts", "d.cts"],
+    _ => &[],
+  };
+  for extension in substitutions {
+    let path = target.with_extension(extension);
+    if exists(&path) {
+      return Some(path);
+    }
+  }
+
+  let extensions = [
+    ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".json",
+  ];
+  extensions
+    .iter()
+    .map(|extension| with_ext(target, extension))
+    .chain(
+      extensions
+        .iter()
+        .map(|extension| target.join(format!("index{extension}"))),
+    )
+    .find(|path| exists(path))
+}
+
+/// Whether one of the configured path probes can name an indexed file.
+///
+/// The index strips the last extension. Module and directory-index keys
+/// can have a `.d` suffix, and an emitted extension can mask a source file.
 fn may_name_an_indexed_file(idx: &SuffixIndex, rel: &str) -> bool {
   let index = if rel.is_empty() {
     "index".to_string()
@@ -439,7 +459,7 @@ fn may_name_an_indexed_file(idx: &SuffixIndex, rel: &str) -> bool {
     || has(&format!("{rel}.d"))
     || has(&index)
     || has(&format!("{index}.d"))
-    || without_ext.is_some_and(has)
+    || without_ext.is_some_and(|stem| has(stem) || has(&format!("{stem}.d")))
 }
 
 fn with_ext(p: &Path, ext: &str) -> PathBuf {
