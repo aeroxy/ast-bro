@@ -175,7 +175,9 @@ pub enum LoadOutcome {
     stamp: DiskStamp,
   },
   /// No cache, schema mismatch, or unreadable file — caller must rebuild.
-  Missing,
+  /// `stamp` is the file's when there is one, so the rebuild saves over
+  /// only the file found.
+  Missing { stamp: Option<DiskStamp> },
 }
 
 /// Read the cache and compute its delta against the working tree. Splits
@@ -194,14 +196,19 @@ pub fn load_with_delta(root: &Path) -> LoadOutcome {
   };
   let (bytes, stamp) = match read() {
     Ok(read) => read,
-    Err(_) => return LoadOutcome::Missing,
+    // Not read, so stamped by a lookup: none when there is no file.
+    Err(_) => {
+      return LoadOutcome::Missing {
+        stamp: disk_stamp(root),
+      };
+    }
   };
   let cf: CacheFile = match decode_from_slice(&bytes, bincode::config::standard()) {
     Ok((cf, _)) => cf,
-    Err(_) => return LoadOutcome::Missing,
+    Err(_) => return LoadOutcome::Missing { stamp: Some(stamp) },
   };
   if cf.schema != CACHE_SCHEMA || cf.version != env!("CARGO_PKG_VERSION") {
-    return LoadOutcome::Missing;
+    return LoadOutcome::Missing { stamp: Some(stamp) };
   }
   let delta = compute_graph_delta(root, &cf.files);
   if !delta.requires_rebuild() {
@@ -221,9 +228,13 @@ pub fn load_with_delta(root: &Path) -> LoadOutcome {
 
 /// Build a fresh `UnifiedGraph` (deps half only — call graph is materialised
 /// later via `promote_calls`), persist it, and return it with the file
-/// fingerprints captured during the build.
-fn build_with_records(root: &Path) -> std::io::Result<Stamped> {
-  build_with_records_by(root, build_graph)
+/// fingerprints captured during the build. `found` is the stamp of the
+/// `graph.bin` a load found (`Some(None)`: there was none), and the save
+/// goes through only while the file still has it, so a build another
+/// process finished meanwhile is not replaced (#164); `None` saves
+/// regardless, for a forced rebuild.
+fn build_with_records(root: &Path, found: Option<Option<DiskStamp>>) -> std::io::Result<Stamped> {
+  build_with_records_by(root, found, build_graph)
 }
 
 /// A graph, the fingerprints it reflects, and the stamp of the `graph.bin`
@@ -240,23 +251,24 @@ pub type Stamped = (UnifiedGraph, Vec<FileRecord>, Option<DiskStamp>);
 /// that graph would load as fresh until another change.
 fn build_with_records_by(
   root: &Path,
+  found: Option<Option<DiskStamp>>,
   build: impl FnOnce(&Path) -> Result<crate::deps::DepGraph, crate::deps::DepError>,
 ) -> std::io::Result<Stamped> {
   let records = collect_file_records(root)?;
   let deps = build(root).map_err(std::io::Error::other)?;
   let graph = UnifiedGraph::from_deps(deps);
-  let stamp = stamp_after_save(save_checked(root, &graph, &records, None), None);
-  Ok((graph, records, stamp))
+  let saved = save_checked(root, &graph, &records, found);
+  Ok((graph, records, stamp_after_save(saved, found.flatten())))
 }
 
 /// The stamp a graph is held under after `saved`: that of the file written
-/// or kept, and otherwise `before`, the stamp it was loaded under. That one
-/// is a baseline, not proof the file holds the graph: after a lost race the
-/// file differs from it, so the next check reloads, and after a failed
-/// write the file is as it was. Never a stamp taken after a save that did
-/// not write, which could be another process's file (#164). A cold build
-/// that could not save has no baseline and holds none, so the next check
-/// loads whatever file there is.
+/// or kept, and otherwise `before`, the stamp of the file it was loaded
+/// from or, for a build, of the file its load found. That one is a
+/// baseline, not proof the file holds the graph: after a lost race the file
+/// differs from it, so the next check reloads, and after a failed write the
+/// file is as it was. Never a stamp taken after a save that did not write,
+/// which could be another process's file (#164). A forced rebuild found no
+/// file and holds none, so the next check loads whatever file there is.
 fn stamp_after_save(saved: std::io::Result<Saved>, before: Option<DiskStamp>) -> Option<DiskStamp> {
   match saved {
     Ok(Saved::Written(stamp)) | Ok(Saved::KeptNewer(stamp)) => Some(stamp),
@@ -319,7 +331,7 @@ pub fn load_or_build_with_records(
 /// or saved to, for a process that keeps the graph.
 pub fn load_or_build_stamped(root: &Path, force_rebuild: bool) -> std::io::Result<Stamped> {
   if force_rebuild {
-    return build_with_records(root);
+    return build_with_records(root, None);
   }
   match load_with_delta(root) {
     LoadOutcome::Fresh {
@@ -336,7 +348,7 @@ pub fn load_or_build_stamped(root: &Path, force_rebuild: bool) -> std::io::Resul
       // A failed patch (e.g. an extractor erroring) falls back to a full
       // rebuild, so the user's query still succeeds.
       let Some(new_records) = patch(&mut graph, prev_records, root, &delta) else {
-        return build_with_records(root);
+        return build_with_records(root, Some(Some(stamp)));
       };
       // Best-effort: a write failure leaves the in-memory state correct
       // for this session; the next launch re-detects the delta and patches.
@@ -347,7 +359,7 @@ pub fn load_or_build_stamped(root: &Path, force_rebuild: bool) -> std::io::Resul
       let saved = save_checked(root, &graph, &new_records, Some(Some(stamp)));
       Ok((graph, new_records, stamp_after_save(saved, Some(stamp))))
     }
-    LoadOutcome::Missing => build_with_records(root),
+    LoadOutcome::Missing { stamp } => build_with_records(root, Some(stamp)),
   }
 }
 
@@ -631,7 +643,10 @@ mod tests {
     cf.version = "0.0.0".to_string();
     let bytes = encode_to_vec(&cf, bincode::config::standard()).unwrap();
     fs::write(cache_path(tmp.path()), bytes).unwrap();
-    assert!(matches!(load_with_delta(tmp.path()), LoadOutcome::Missing));
+    assert!(matches!(
+      load_with_delta(tmp.path()),
+      LoadOutcome::Missing { stamp: Some(_) }
+    ));
   }
 
   /// A cache from before the version was stored does not decode, and is
@@ -654,7 +669,10 @@ mod tests {
     };
     let bytes = encode_to_vec(&old, bincode::config::standard()).unwrap();
     fs::write(cache_path(tmp.path()), bytes).unwrap();
-    assert!(matches!(load_with_delta(tmp.path()), LoadOutcome::Missing));
+    assert!(matches!(
+      load_with_delta(tmp.path()),
+      LoadOutcome::Missing { stamp: Some(_) }
+    ));
   }
 
   /// A binary from before the version field reads `schema` first and then
@@ -915,13 +933,40 @@ mod tests {
   #[test]
   fn an_edit_during_a_build_is_seen_by_the_next_load() {
     let (_tmp, root) = race_tree();
-    build_with_records_by(&root, |r| {
+    build_with_records_by(&root, None, |r| {
       let deps = build_graph(r);
       write(&r.join("a.py"), "import c\nimport b\n");
       deps
     })
     .expect("build");
     assert!(matches!(load_with_delta(&root), LoadOutcome::Stale { .. }));
+  }
+
+  /// Two processes found no cache and built: the one that finished second
+  /// replaced the first one's file, with the call graph it may already have
+  /// promoted (#164). A build saves only over the file its load found.
+  #[test]
+  fn a_build_saves_only_over_the_file_its_load_found() {
+    let (_tmp, root) = race_tree();
+    let LoadOutcome::Missing { stamp: found } = load_with_delta(&root) else {
+      panic!("a cache before any build");
+    };
+    assert_eq!(found, None);
+    let mut theirs = None;
+    let (_, _, held) = build_with_records_by(&root, Some(found), |r| {
+      let records = collect_file_records(r).unwrap();
+      save(r, &UnifiedGraph::from_deps(build_graph(r)?), &records).unwrap();
+      theirs = disk_stamp(r);
+      build_graph(r)
+    })
+    .expect("build");
+    assert!(theirs.is_some());
+    assert_eq!(
+      disk_stamp(&root),
+      theirs,
+      "the other build's file was replaced"
+    );
+    assert_ne!(held, theirs, "the session would not reload the other build");
   }
 
   fn set_mtime(p: &Path, secs: u64) {
