@@ -56,3 +56,23 @@ fn more_names_than_slots_still_show_each_once() {
   assert!(out.contains("decide (function)"), "{out}");
   assert_eq!(out.matches("new (method)").count(), 1, "{out}");
 }
+
+/// Overlapping names (`new` and `C.new`) can name the same match; each name
+/// is counted for every match it names, and keeps one on display.
+#[test]
+fn an_overlapping_name_keeps_its_match_and_its_count() {
+  let r = project();
+  let out = ok(r.run(&["show", "src", "new", "C.new", "--limit", "1"]));
+  assert!(out.contains("C.new (method)"), "{out}");
+  let json: serde_json::Value = serde_json::from_str(&ok(
+    r.run(&["show", "src", "new", "C.new", "--limit", "1", "--json"]),
+  ))
+  .unwrap();
+  let counts = &json["per_symbol"];
+  assert_eq!(
+    counts[1],
+    serde_json::json!({"symbol": "C.new", "total": 1, "shown": 1}),
+    "{counts}"
+  );
+  assert_eq!(counts[0]["total"], 3, "{counts}");
+}
