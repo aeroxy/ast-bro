@@ -363,6 +363,11 @@ fn probe_path(
   ctx: &ResolveCtx<'_>,
   exists: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
+  if matches!(ctx.lang, Lang::TypeScript | Lang::Tsx) {
+    if let Some(p) = ts_source_for_js_specifier(target, &exists) {
+      return Some(p);
+    }
+  }
   if exists(target) {
     return Some(target.to_path_buf());
   }
@@ -440,6 +445,31 @@ fn may_name_an_indexed_file(idx: &SuffixIndex, rel: &str) -> bool {
     || has(&index)
     || has(&format!("{index}.d"))
     || without_ext.is_some_and(has)
+}
+
+/// The TypeScript source a JS-extension specifier names. Under
+/// `"module": "nodenext"` / `"node16"` a TS file imports the emitted file,
+/// `./x.js` for `x.ts`, and tsc substitutes its own extensions for the JS
+/// one before it looks for the JS file itself (#134): `.js` → `.ts`, `.tsx`,
+/// `.d.ts`; `.jsx` → `.tsx`; `.mjs` → `.mts`, `.d.mts`; `.cjs` → `.cts`,
+/// `.d.cts`.
+fn ts_source_for_js_specifier(target: &Path, exists: &impl Fn(&Path) -> bool) -> Option<PathBuf> {
+  let s = target.to_string_lossy();
+  let (stem, substitutes): (&str, &[&str]) = if let Some(stem) = s.strip_suffix(".js") {
+    (stem, &[".ts", ".tsx", ".d.ts"])
+  } else if let Some(stem) = s.strip_suffix(".jsx") {
+    (stem, &[".tsx"])
+  } else if let Some(stem) = s.strip_suffix(".mjs") {
+    (stem, &[".mts", ".d.mts"])
+  } else if let Some(stem) = s.strip_suffix(".cjs") {
+    (stem, &[".cts", ".d.cts"])
+  } else {
+    return None;
+  };
+  substitutes
+    .iter()
+    .map(|e| PathBuf::from(format!("{stem}{e}")))
+    .find(|p| exists(p))
 }
 
 fn with_ext(p: &Path, ext: &str) -> PathBuf {
