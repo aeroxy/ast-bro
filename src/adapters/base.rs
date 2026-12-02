@@ -82,7 +82,9 @@ pub fn is_switched_off<'r, D: Doc>(node: &Node<'r, D>) -> bool {
     .iter()
     .find_map(|prefix| digits.strip_prefix(prefix))
     .unwrap_or(digits);
-  !digits.is_empty() && digits.chars().all(|c| c == '0' || c == '\'')
+  // A leading digit makes it a number: `'0'` is a character constant, and
+  // not zero. After it, `'` is a digit separator (`0'0`).
+  digits.starts_with('0') && digits.chars().all(|c| c == '0' || c == '\'')
 }
 
 /// The named children of `node`, with the contents of each preprocessor

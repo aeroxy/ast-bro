@@ -124,6 +124,7 @@ fn a_switched_off_branch_holds_no_declarations_or_calls() {
   r.write(
     "off.cpp",
     "#if (0)\nvoid paren_off() {}\n#endif\n#if 0L\nvoid suffix_off() {}\n#endif\n\
+     #if '0'\nvoid char_on() {}\n#endif\n\
      void helper() {}\nvoid fallback() {}\nvoid run() {\n#if 0\n  helper();\n#else\n  fallback();\n#endif\n}\n",
   );
   let map = ok(r.run(&["map", "off.cpp"]));
@@ -131,6 +132,8 @@ fn a_switched_off_branch_holds_no_declarations_or_calls() {
     !map.contains("paren_off") && !map.contains("suffix_off"),
     "{map}"
   );
+  // A character constant is not zero, however it reads.
+  assert!(map.contains("char_on()"), "{map}");
   let helper = ok(r.run(&["callers", "helper", "."]));
   assert!(helper.contains("# 0 caller(s)"), "{helper}");
   let fallback = ok(r.run(&["callers", "fallback", "."]));
