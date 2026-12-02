@@ -605,7 +605,7 @@ fn walk_for(
   match rev {
     None => {
       let (paths, missing) = crate::resolve_paths_for_mcp(command, paths)?;
-      let results = crate::walk_and_parse(&paths, glob);
+      let results = crate::walk_map_files(&paths, glob);
       let single_dir = paths.len() == 1 && paths[0].is_dir();
       Ok(Walked {
         results,
@@ -618,7 +618,7 @@ fn walk_for(
     }
     Some(rev) => {
       let (tree, resolved) = crate::resolve_paths_for_mcp_at(command, rev, paths)?;
-      let mut results = crate::walk_and_parse(&resolved.mirrored, glob);
+      let mut results = crate::walk_map_files(&resolved.mirrored, glob);
       tree.remap(&mut results);
       results.sort_by(|a, b| a.path.cmp(&b.path));
       let note = (!resolved.missing.is_empty()).then(|| {

@@ -76,12 +76,6 @@ fn top_level_function_surfaced() {
   );
 }
 
-/// A namespace is spelled two ways, and each surface takes the one it needs.
-///
-/// `map` prints the file as written, so the clause keeps PHP's `\`.
-/// `surface` and `digest` print a *qualified path*, joined with dots, and a namespace
-/// kept whole in it came out as `App\Lib.Service`, a spelling that is
-/// neither PHP nor dotted.
 #[test]
 fn a_multi_segment_namespace_is_spelled_for_the_surface_that_prints_it() {
   let dir = "tests/fixtures/implements_collision/namespace_separators/php";
@@ -93,8 +87,10 @@ fn a_multi_segment_namespace_is_spelled_for_the_surface_that_prints_it() {
 
   let digested = run(&["digest", dir]);
   assert!(
-    digested.contains("class App.Base.Root"),
-    "digest did not spell the qualified path in dots:\n{digested}"
+    digested
+      .lines()
+      .any(|line| line.trim_start().starts_with("class Root  L")),
+    "digest v1 lost the top-level class name:\n{digested}"
   );
 
   let surfaced = run(&["surface", dir]);
@@ -115,5 +111,66 @@ fn a_multi_segment_namespace_is_spelled_for_the_surface_that_prints_it() {
   assert!(
     shown.contains("class Child") && shown.contains("namespace App\\Models"),
     "the printed qualified path did not resolve back:\n{shown}"
+  );
+}
+
+#[test]
+fn statement_namespaces_and_their_types_are_siblings_in_map_v1() {
+  let path = "tests/fixtures/implements_collision/languages/php/a.php";
+  for tool in ["map", "digest"] {
+    let output = run(&[tool, path, "--json", "--max-members", "1"]);
+    let doc: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(doc["schema"], "ast-bro.map.v1");
+    let file = &doc["files"][0];
+    let decls = file["declarations"].as_array().unwrap();
+    let signatures: Vec<_> = decls
+      .iter()
+      .map(|d| d["signature"].as_str().unwrap())
+      .collect();
+    assert_eq!(
+      signatures,
+      [
+        "namespace P",
+        "interface Root",
+        "interface Other",
+        "class Leaf",
+        "class Hard"
+      ]
+    );
+    assert_eq!(decls[0]["end_line"], 3);
+    let source = std::fs::read_to_string(path).unwrap();
+    assert_eq!(decls[0]["end_byte"], source.find(';').unwrap() + 1);
+    assert_eq!(decls[0].get("children"), None);
+    assert_eq!(decls[3].get("bases"), None);
+    assert_eq!(file.get("truncated"), None);
+  }
+}
+
+#[test]
+fn braced_namespaces_keep_nested_types_and_native_digest_names_in_v1() {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("billing.php");
+  std::fs::write(
+    &path,
+    r"<?php namespace App\Billing { class Invoice extends Document {} }",
+  )
+  .unwrap();
+  let path = path.to_str().unwrap();
+  for tool in ["map", "digest"] {
+    let output = run(&[tool, path, "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let decls = doc["files"][0]["declarations"].as_array().unwrap();
+    assert_eq!(decls.len(), 1);
+    let invoice = &decls[0]["children"][0];
+    assert_eq!(invoice["signature"], "class Invoice");
+    assert_eq!(invoice.get("bases"), None);
+  }
+  let digest = run(&["digest", path, "--no-lines"]);
+  assert_eq!(
+    digest
+      .lines()
+      .find(|line| line.trim_start().starts_with("class "))
+      .map(str::trim),
+    Some(r"class App\Billing.Invoice")
   );
 }

@@ -3,7 +3,13 @@ use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult,
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
 
-pub struct PhpAdapter;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PhpAdapter {
+  /// Map v1 follows the syntactic outline and omits PHP supertype clauses.
+  MapV1,
+  /// Navigation needs the namespace and supertype of each declaration.
+  Scoped,
+}
 
 impl LanguageAdapter for PhpAdapter {
   fn language_name(&self) -> &'static str {
@@ -12,7 +18,7 @@ impl LanguageAdapter for PhpAdapter {
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
-    _walk_program(&root, source, &mut decls);
+    _walk_program(&root, source, &mut decls, *self);
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -29,21 +35,23 @@ impl LanguageAdapter for PhpAdapter {
   }
 }
 
-fn _walk_program<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
-  // `namespace X;` has no body, so everything after it belongs to it.
-  // Leaving those declarations as siblings of the namespace left them with
-  // no package at all, which is what a namespace-qualified supertype has
-  // to be compared against — `implements \Ns\Root` had nothing to match.
-  // The braced form `namespace X { … }` carries its own body and is
-  // handled by `_namespace_to_decl`.
+fn _walk_program<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  out: &mut Vec<Declaration>,
+  adapter: PhpAdapter,
+) {
+  // The grammar puts declarations following `namespace X;` at the top level,
+  // as map v1 renders them. Navigation groups them under their namespace.
   let mut open: Option<Declaration> = None;
   for child in node.children() {
     if !child.is_named() {
       continue;
     }
-    let statement_namespace =
-      child.kind() == "namespace_definition" && child.field("body").is_none();
-    let Some(decl) = _node_to_decl(&child, src, false) else {
+    let statement_namespace = adapter == PhpAdapter::Scoped
+      && child.kind() == "namespace_definition"
+      && child.field("body").is_none();
+    let Some(decl) = _node_to_decl(&child, src, adapter) else {
       continue;
     };
     if statement_namespace {
@@ -67,18 +75,18 @@ fn _walk_program<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Decla
 fn _node_to_decl<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
-  inside_class: bool,
+  adapter: PhpAdapter,
 ) -> Option<Declaration> {
   let kind = node.kind();
 
   if kind == "class_declaration" || kind == "interface_declaration" || kind == "trait_declaration" {
-    return _class_to_decl(node, src);
+    return _class_to_decl(node, src, adapter);
   } else if kind == "function_definition" {
-    return _function_to_decl(node, src, inside_class);
+    return _function_to_decl(node, src);
   } else if kind == "method_declaration" {
     return _method_to_decl(node, src);
   } else if kind == "namespace_definition" {
-    return _namespace_to_decl(node, src);
+    return _namespace_to_decl(node, src, adapter);
   } else if kind == "const_declaration" || kind == "class_const_declaration" {
     return _const_to_decl(node, src);
   } else if kind == "property_declaration" {
@@ -88,7 +96,11 @@ fn _node_to_decl<'a, D: Doc>(
   None
 }
 
-fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
+fn _class_to_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  adapter: PhpAdapter,
+) -> Option<Declaration> {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
 
   let kind = node.kind();
@@ -100,9 +112,6 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
     "class"
   };
 
-  let extends = _class_extends(node);
-  let implements = _class_implements(node);
-
   let body = node.field("body");
   let mut children = Vec::new();
 
@@ -111,7 +120,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
       if !child.is_named() {
         continue;
       }
-      if let Some(decl) = _node_to_decl(&child, src, true) {
+      if let Some(decl) = _node_to_decl(&child, src, adapter) {
         children.push(decl);
       }
     }
@@ -120,16 +129,20 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
   let mut sig = format!("{} {}", kind_str, name);
   let mut bases = Vec::new();
 
-  if !extends.is_empty() {
-    sig.push_str(" extends ");
-    sig.push_str(&extends.join(", "));
-    bases.extend(extends);
-  }
+  if adapter == PhpAdapter::Scoped {
+    let extends = _class_extends(node);
+    let implements = _class_implements(node);
+    if !extends.is_empty() {
+      sig.push_str(" extends ");
+      sig.push_str(&extends.join(", "));
+      bases.extend(extends);
+    }
 
-  if !implements.is_empty() {
-    sig.push_str(" implements ");
-    sig.push_str(&implements.join(", "));
-    bases.extend(implements);
+    if !implements.is_empty() {
+      sig.push_str(" implements ");
+      sig.push_str(&implements.join(", "));
+      bases.extend(implements);
+    }
   }
 
   let range = node.range();
@@ -156,11 +169,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
   })
 }
 
-fn _function_to_decl<'a, D: Doc>(
-  node: &Node<'a, D>,
-  src: &[u8],
-  _inside_class: bool,
-) -> Option<Declaration> {
+fn _function_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
   let params = _function_params(node, src);
 
@@ -271,7 +280,11 @@ fn _php_modifiers<'a, D: Doc>(node: &Node<'a, D>) -> (String, Vec<String>) {
   (visibility, modifiers)
 }
 
-fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
+fn _namespace_to_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  adapter: PhpAdapter,
+) -> Option<Declaration> {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
   let body = node.field("body");
   let mut children = Vec::new();
@@ -281,7 +294,7 @@ fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Decl
       if !child.is_named() {
         continue;
       }
-      if let Some(decl) = _node_to_decl(&child, src, false) {
+      if let Some(decl) = _node_to_decl(&child, src, adapter) {
         children.push(decl);
       }
     }

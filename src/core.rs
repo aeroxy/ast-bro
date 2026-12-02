@@ -1629,10 +1629,14 @@ fn _flatten_types(
         .unwrap_or_default();
       let new_prefix = if let Some(path) = qualified_path(language, &parents, d) {
         format!("{}.", path.join("."))
-      } else if prefix.is_empty() {
-        format!("{}.", dotted(&d.name))
       } else {
-        format!("{}{}.", prefix, dotted(&d.name))
+        // PHP digest v1 retains the source spelling of a braced namespace.
+        let name = if language == "php" {
+          d.name.clone()
+        } else {
+          dotted(&d.name)
+        };
+        format!("{prefix}{name}.")
       };
       out.extend(_flatten_types(&d.children, &new_prefix, language, opts));
     } else if matches!(d.kind, Class | Struct | Interface | Record | Enum) {

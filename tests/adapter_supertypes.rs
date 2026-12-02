@@ -115,15 +115,10 @@ fn every_adapter_records_its_supertypes() {
   );
 }
 
-/// Recording a base changes the *signature* too, for the three languages
-/// that build it from `bases` — so `map`, `digest`, `show` and `surface`
-/// print a clause they did not print before. That is the intended
-/// consequence of the fix and it is pinned here rather than discovered.
 #[test]
 fn a_recorded_base_reaches_the_signature() {
   let root = fixture("languages");
   for (lang, file, want) in [
-    ("php", "a.php", "class Leaf implements Root"),
     // `public` is an access specifier, not a type, so it stays out of
     // `bases` and therefore out of the signature the join builds.
     ("cpp", "a.cpp", "class Leaf : Root"),

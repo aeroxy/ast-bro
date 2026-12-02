@@ -1076,6 +1076,18 @@ pub(crate) fn dedup_walk_results<T>(results: &mut Vec<T>, path_of: impl Fn(&T) -
 }
 
 pub(crate) fn walk_and_parse(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<ParseResult> {
+  walk_with_parser(paths, glob_str, parse_file)
+}
+
+fn walk_map_files(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<ParseResult> {
+  walk_with_parser(paths, glob_str, main_helpers::parse_map_file)
+}
+
+fn walk_with_parser(
+  paths: &[PathBuf],
+  glob_str: Option<&str>,
+  parse: fn(&Path) -> Option<ParseResult>,
+) -> Vec<ParseResult> {
   let (tx, rx) = std::sync::mpsc::channel();
   let Some((builder, existing)) = build_filtered_walker(paths, glob_str) else {
     return Vec::new();
@@ -1091,7 +1103,7 @@ pub(crate) fn walk_and_parse(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<P
         if entry.file_type().is_some_and(|ft| ft.is_file())
           && !file_filter::should_skip_path(entry.path(), &root)
         {
-          if let Some(parsed) = parse_file(entry.path()) {
+          if let Some(parsed) = parse(entry.path()) {
             let _ = tx.send(parsed);
           }
         }
@@ -1719,7 +1731,7 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
   let (paths, results, single_dir) = match &a.rev {
     None => {
       let paths = require_paths(command, &a.paths, a.json);
-      let results = walk_and_parse(&paths, a.glob.as_deref());
+      let results = walk_map_files(&paths, a.glob.as_deref());
       let single_dir = paths.len() == 1 && paths[0].is_dir();
       (paths, results, single_dir)
     }
@@ -1728,7 +1740,7 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
         Ok(found) => found,
         Err(e) => e.exit(a.json),
       };
-      let mut results = walk_and_parse(&resolved.mirrored, a.glob.as_deref());
+      let mut results = walk_map_files(&resolved.mirrored, a.glob.as_deref());
       tree.remap(&mut results);
       results.sort_by(|x, y| x.path.cmp(&y.path));
       let single_dir = resolved.typed.len() == 1 && resolved.kinds[0] == crate::rev::At::Dir;

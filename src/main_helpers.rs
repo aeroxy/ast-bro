@@ -92,6 +92,15 @@ pub fn parse_file_for_hook(path: &Path) -> Option<ParseResult> {
 /// `source`) and names the result. The file need not exist, which is how
 /// `diff`, `log` and `blame` parse a file as it was at a revision.
 pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
+  parse_source_with_php(path, source, PhpAdapter::Scoped)
+}
+
+pub(crate) fn parse_map_file(path: &Path) -> Option<ParseResult> {
+  let source = crate::file_filter::read_regular_to_string(path).ok()?;
+  parse_source_with_php(path, source, PhpAdapter::MapV1)
+}
+
+fn parse_source_with_php(path: &Path, source: String, php: PhpAdapter) -> Option<ParseResult> {
   // Lowercase to match can_parse_for_hook, so uppercase extensions
   // (README.MD, schema.SQL) aren't accepted there yet rejected here.
   let ext = path
@@ -136,7 +145,7 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
     SupportLang::Scala => ScalaAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Cpp => CppAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Ruby => RubyAdapter.parse(path, source.as_bytes(), root),
-    SupportLang::Php => PhpAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::Php => php.parse(path, source.as_bytes(), root),
     SupportLang::Elixir => ElixirAdapter.parse(path, source.as_bytes(), root),
     _ => return None,
   };
