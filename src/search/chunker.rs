@@ -13,9 +13,11 @@
 //! - **Plain text** (`.toml`, PowerShell `.ps1`/`.psm1`/`.psd1`) — formats
 //!   with no tree-sitter grammar in `SupportLang`; split at blank-line
 //!   boundaries (LF or CRLF). Files without blank lines become one oversized
-//!   chunk, which the packer already tolerates. Note: sources must be UTF-8 —
-//!   UTF-16-encoded `.ps1` files fail `read_to_string` and are skipped, like
-//!   everywhere else in the codebase.
+//!   chunk, which the packer already tolerates. Sources are read with
+//!   `file_filter::read_source`, as everywhere a source is parsed: UTF-16
+//!   with a byte-order mark (PowerShell's default) is transcoded, and other
+//!   bytes that are not UTF-8 are decoded lossily rather than costing the
+//!   file (#188).
 //!
 //! Both paths feed the same greedy packer, which targets `MAX_CHARS = 1500`.
 //! Files outside both sets are not chunked — `is_indexable` is the single
@@ -130,7 +132,7 @@ pub fn chunk_file(path: &Path, file_path: &str) -> Vec<Chunk> {
   let Some(kind) = is_indexable(path) else {
     return Vec::new();
   };
-  let Ok(source) = crate::file_filter::read_regular_to_string(path) else {
+  let Ok(source) = crate::file_filter::read_source(path) else {
     return Vec::new();
   };
   chunk_source(&source, file_path, kind)

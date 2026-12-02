@@ -457,6 +457,34 @@ pub fn read_regular<P: AsRef<Path>>(path: P) -> std::io::Result<Vec<u8>> {
   Ok(bytes)
 }
 
+/// A source file's text, for reading it rather than writing it back: UTF-8
+/// as it is, UTF-16 transcoded where a byte-order mark says so, and anything
+/// else decoded lossily, so one Latin-1 `é` in a comment costs a replacement
+/// character instead of the whole file (#188). No decoding here adds or
+/// drops a newline, so every line keeps its number. Read through
+/// [`open_regular`]. Not for a file that is written back (`run --write`),
+/// which must refuse what it cannot round-trip.
+pub fn read_source<P: AsRef<Path>>(path: P) -> std::io::Result<String> {
+  Ok(decode_source(read_regular(path)?))
+}
+
+/// [`read_source`]'s decoding of bytes already read.
+pub fn decode_source(bytes: Vec<u8>) -> String {
+  match bytes.as_slice() {
+    [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+    [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+    _ => match String::from_utf8(bytes) {
+      Ok(text) => text,
+      Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    },
+  }
+}
+
+fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
+  let units: Vec<u16> = bytes.chunks_exact(2).map(|c| unit([c[0], c[1]])).collect();
+  String::from_utf16_lossy(&units)
+}
+
 /// `fs::read_to_string` through [`open_regular`]: bytes that aren't UTF-8
 /// fail the same way.
 pub fn read_regular_to_string<P: AsRef<Path>>(path: P) -> std::io::Result<String> {
@@ -562,6 +590,24 @@ pub fn detect_language_from_head(head: &[u8]) -> Option<ast_grep_language::Suppo
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn a_source_is_decoded_whatever_its_encoding() {
+    assert_eq!(decode_source(b"plain\n".to_vec()), "plain\n");
+    // A byte that is not UTF-8 costs one replacement character, and the
+    // lines around it stay where they were.
+    assert_eq!(decode_source(b"caf\xe9\nx\n".to_vec()), "caf\u{FFFD}\nx\n");
+    let le: Vec<u8> = [0xFF, 0xFE]
+      .into_iter()
+      .chain("h\u{e9}\n".encode_utf16().flat_map(u16::to_le_bytes))
+      .collect();
+    assert_eq!(decode_source(le), "h\u{e9}\n");
+    let be: Vec<u8> = [0xFE, 0xFF]
+      .into_iter()
+      .chain("h\u{e9}\n".encode_utf16().flat_map(u16::to_be_bytes))
+      .collect();
+    assert_eq!(decode_source(be), "h\u{e9}\n");
+  }
+
   use super::*;
   use std::path::PathBuf;
 

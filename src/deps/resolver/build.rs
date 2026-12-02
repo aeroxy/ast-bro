@@ -255,7 +255,7 @@ pub fn build_suffix_index(root: &Path) -> SuffixIndex {
   let defined: Vec<(PathBuf, Vec<String>)> = elixir_files
     .into_par_iter()
     .filter_map(|path| {
-      let src = crate::file_filter::read_regular_to_string(&path).ok()?;
+      let src = crate::file_filter::read_source(&path).ok()?;
       Some((path, crate::adapters::elixir::defined_modules(&src)))
     })
     .collect();
@@ -330,7 +330,7 @@ fn index_path_suffixes(
 /// suffix index build fast enough that a 10k-file repo finishes in
 /// well under a second.
 fn extract_package_and_types(path: &Path, lang: Lang) -> Option<(Option<String>, Vec<String>)> {
-  let src = crate::file_filter::read_regular_to_string(path).ok()?;
+  let src = crate::file_filter::read_source(path).ok()?;
   let mut package: Option<String> = None;
   let mut types: Vec<String> = Vec::new();
 
