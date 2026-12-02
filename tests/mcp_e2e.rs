@@ -1373,3 +1373,36 @@ fn mcp_callees_text_says_when_depth_cut_the_walk() {
     "{text}"
   );
 }
+
+#[test]
+fn a_capped_ancestor_walk_reports_its_frontier() {
+  // A type's ancestor walk never set `frontier_truncated`, so `callees A`
+  // at depth 1 read as complete with `C` still above `B`.
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::write(
+    dir.path().join("h.ts"),
+    "export class C {}\nexport class B extends C {}\nexport class A extends B {}\n",
+  )
+  .unwrap();
+  let flag = |depth: u64| {
+    let resp = call_tool(
+      dir.path(),
+      "callees",
+      serde_json::json!({"target": "A", "depth": depth, "json": true}),
+    );
+    let (_, is_error, text) = result_of(&resp);
+    assert!(!is_error, "{resp}");
+    let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+    doc["frontier_truncated"].clone()
+  };
+  assert_eq!(flag(1), true);
+  assert_eq!(flag(2), false);
+  let cli = Command::new(bin())
+    .args(["callees", "A", ".", "--json"])
+    .current_dir(dir.path())
+    .output()
+    .expect("run cli");
+  let doc: serde_json::Value = serde_json::from_slice(&cli.stdout).expect("cli json");
+  assert_eq!(doc["frontier_truncated"], true);
+}
