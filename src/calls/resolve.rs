@@ -66,6 +66,7 @@ pub fn run(
   passes: Vec<FilePass>,
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
+  marks: &crate::test_marks::TestMarks,
 ) -> Resolved {
   let symbol_table = build_symbol_table(&passes);
   let scopes = scope_paths(
@@ -82,6 +83,7 @@ pub fn run(
     &scopes,
     type_by_name,
     callable_meta,
+    marks,
   )
 }
 
@@ -92,6 +94,7 @@ pub fn run(
 /// files still resolve to qns defined elsewhere in the project.
 /// `type_by_name` and `callable_meta` are the project's, which an Elixir
 /// struct literal and an Elixir call's arity are resolved against.
+#[allow(clippy::too_many_arguments)]
 pub fn run_with_table(
   root: &Path,
   deps: &DepGraph,
@@ -100,6 +103,7 @@ pub fn run_with_table(
   scopes: &Scopes,
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
+  marks: &crate::test_marks::TestMarks,
 ) -> Resolved {
   // ---------- Suffix index for import resolution (reused from deps). ----------
   let aliases = detect_aliases(root);
@@ -534,7 +538,7 @@ pub fn run_with_table(
       } else {
         cands
       };
-      let cands = drop_test_only(root, &fp.file, cands);
+      let cands = drop_test_only(marks, &fp.file, &raw.source, cands);
       if cands.len() == 1 && !has_receiver {
         let edge = raw_to_edge(
           raw.clone(),
@@ -592,20 +596,27 @@ pub fn run_with_table(
   }
 }
 
-/// Pass B's test rule: a call outside test files does not reach a candidate
-/// a test file declares (#177). Test code is not part of the program the
-/// production code runs in, so the match is a coincidence of names, and it
-/// read as a production dependency on a test helper. A test keeps every
-/// candidate, and an import names its target through pass A instead.
-/// `delta.rs` applies it too, so an update and a cold build agree.
-pub(crate) fn drop_test_only(root: &Path, caller_file: &Path, cands: Vec<Qn>) -> Vec<Qn> {
-  let is_test = |file: &Path| crate::file_filter::is_test_file(&root.join(file), root);
-  if cands.is_empty() || is_test(caller_file) {
+/// Pass B's test rule: a production caller does not reach a candidate that
+/// is test code (#177). Test code is not part of the program the production
+/// code runs in, so the match is a coincidence of names, and it read as a
+/// production dependency on a test helper. Both sides are judged as
+/// `--tests` judges them, per declaration: a Rust test inside `src/lib.rs`
+/// is a test, and a `#[cfg(test)]` helper is test code wherever it sits. A
+/// test keeps every candidate, and an import names its target through pass
+/// A instead. `delta.rs` applies it too, so an update and a cold build
+/// agree.
+pub(crate) fn drop_test_only(
+  marks: &crate::test_marks::TestMarks,
+  caller_file: &Path,
+  caller: &Qn,
+  cands: Vec<Qn>,
+) -> Vec<Qn> {
+  if cands.is_empty() || marks.is_test(caller_file, caller) {
     return cands;
   }
   cands
     .into_iter()
-    .filter(|q| !is_test(Path::new(q.file())))
+    .filter(|q| !marks.is_test(Path::new(q.file()), q))
     .collect()
 }
 

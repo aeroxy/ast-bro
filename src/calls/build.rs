@@ -74,7 +74,10 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
     v.dedup();
   }
 
-  let resolved = resolve::run(root, deps, passes, &type_by_name, &callable_meta);
+  // Callers and candidates are judged as test code the way `--tests` judges
+  // them, from the marks gathered above (#177).
+  let marks = crate::test_marks::TestMarks::of(root, &tests, &namespaces, &external_modules);
+  let resolved = resolve::run(root, deps, passes, &type_by_name, &callable_meta, &marks);
   let mut graph = CallGraph::empty(root.to_path_buf());
   graph.symbol_table = resolved.symbol_table;
   graph.forward = resolved.forward;

@@ -74,3 +74,24 @@ fn an_update_does_not_move_a_call_to_a_test_helper() {
   assert!(after.contains("[unresolved] make_user"), "{after}");
   assert!(!after.contains("tests/helpers.php"), "{after}");
 }
+
+/// A Rust test is test code by its marks, not its path: one inside
+/// `src/lib.rs` still reaches a helper under `fixtures/`, and production
+/// code in another file does not reach a helper only a `#[cfg(test)] mod`
+/// file defines.
+#[test]
+fn rust_tests_are_judged_by_their_marks() {
+  let r = Repo::new();
+  r.write(
+    "src/lib.rs",
+    "pub mod app;\n#[cfg(test)]\nmod fixtures;\n#[cfg(test)]\nmod support;\n\
+     #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { helper(); }\n}\n",
+  );
+  r.write("src/fixtures/mod.rs", "pub fn helper() {}\n");
+  r.write("src/support.rs", "pub fn shared() -> i32 { 1 }\n");
+  r.write("src/app.rs", "pub fn run() -> i32 { shared() }\n");
+  let helper = ok(r.run(&["callers", "helper", "."]));
+  assert!(helper.contains("src/lib.rs::tests::t"), "{helper}");
+  let run = ok(r.run(&["callees", "run", "."]));
+  assert!(run.contains("[unresolved] shared"), "{run}");
+}
