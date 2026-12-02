@@ -451,3 +451,47 @@ fn csharp_file_scoped_namespace_starts_after_compilation_unit_usings() {
   assert_children(dir.path(), "A.Base", &[]);
   assert_children(dir.path(), "B.Base", &["Child"]);
 }
+
+fn assert_php_namespace_imports(source: &str) {
+  let dir = project(&[
+    (
+      "types.php",
+      r"<?php namespace A { class Base {} } namespace B { class Base {} } namespace Shared { class Pick {} }",
+    ),
+    ("children.php", source),
+  ]);
+  assert_children(dir.path(), "A.Base", &["Left"]);
+  assert_children(dir.path(), "B.Base", &["Right"]);
+  assert_children(dir.path(), "Shared.Pick", &["BeforeUse"]);
+}
+
+#[test]
+fn php_statement_imports_end_at_the_next_namespace_statement() {
+  assert_php_namespace_imports(
+    r"<?php namespace Shared; class BeforeUse extends Pick {} use A\Base as Pick; class Left extends Pick {} namespace Shared; use B\Base as Pick; class Right extends Pick {} namespace Other; class Unrelated {} use A\Base as Pick;",
+  );
+}
+
+#[test]
+fn php_braced_imports_end_at_the_closing_brace() {
+  assert_php_namespace_imports(
+    r"<?php namespace Shared { class BeforeUse extends Pick {} use A\Base as Pick; class Left extends Pick {} } namespace Shared { use B\Base as Pick; class Right extends Pick {} } namespace Other { class Unrelated {} use A\Base as Pick; }",
+  );
+}
+
+#[test]
+fn php_grouped_imports_bind_only_types_in_their_namespace_block() {
+  let dir = project(&[
+    (
+      "types.php",
+      r"<?php namespace A; class Base {} function make() {} namespace Shared; class Local {}",
+    ),
+    (
+      "children.php",
+      r"<?php namespace Shared; use A\{Base AS Pick, function make as Local}; class Imported extends Pick {} class FromNamespace extends Local {} namespace Other; use function A\make as Pick; class Pick {} class Own extends Pick {}",
+    ),
+  ]);
+  assert_children(dir.path(), "A.Base", &["Imported"]);
+  assert_children(dir.path(), "Shared.Local", &["FromNamespace"]);
+  assert_children(dir.path(), "Other.Pick", &["Own"]);
+}

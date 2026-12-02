@@ -868,6 +868,83 @@ fn extract_php(src: &str) -> Vec<RawImport> {
   out
 }
 
+/// Type imports apply from the directive to the end of its namespace block.
+pub(crate) fn scoped_php_imports(src: &str) -> Vec<(std::ops::Range<usize>, RawImport)> {
+  let Some(ast) = crate::parse::ast_grep(SupportLang::Php, src) else {
+    return Vec::new();
+  };
+  let root = ast.root();
+  let mut namespaces = root
+    .children()
+    .filter(|node| node.kind() == "namespace_definition")
+    .map(|node| node.range().start)
+    .peekable();
+  let mut out = Vec::new();
+  for node in root.children() {
+    if node.kind() == "namespace_definition" {
+      namespaces.next();
+      if let Some(body) = node.field("body") {
+        let end = body.range().end;
+        for directive in body.children() {
+          scoped_php_use(&directive, end, &mut out);
+        }
+      }
+    } else {
+      scoped_php_use(
+        &node,
+        namespaces.peek().copied().unwrap_or(src.len()),
+        &mut out,
+      );
+    }
+  }
+  out
+}
+
+fn scoped_php_use<'a, D: Doc>(
+  node: &Node<'a, D>,
+  end: usize,
+  out: &mut Vec<(std::ops::Range<usize>, RawImport)>,
+) {
+  if node.kind() != "namespace_use_declaration" || node.field("type").is_some() {
+    return;
+  }
+  let group = node.field("body");
+  let clauses = group.as_ref().unwrap_or(node);
+  let mut items = clauses
+    .children()
+    .filter(|c| c.kind() == "namespace_use_clause")
+    .peekable();
+  // In an ungrouped list, a leading `function` or `const` applies to every item.
+  if group.is_none() && items.peek().is_some_and(|c| c.field("type").is_some()) {
+    return;
+  }
+  let prefix = node.children().find(|c| c.kind() == "namespace_name");
+  let scope = node.range().end..end;
+  for clause in items.filter(|c| c.field("type").is_none()) {
+    let Some(name) = clause
+      .children()
+      .find(|c| matches!(c.kind().as_ref(), "name" | "qualified_name"))
+    else {
+      continue;
+    };
+    let path = match &prefix {
+      Some(prefix) => format!("{}\\{}", prefix.text(), name.text()),
+      None => name.text().trim_start_matches('\\').to_owned(),
+    };
+    out.push((
+      scope.clone(),
+      RawImport {
+        spec: path.replace('\\', "/"),
+        kind: ImportKind::Use,
+        line: (node.start_pos().line() + 1) as u32,
+        statement: node.text().into_owned(),
+        local_name: clause.field("alias").map(|a| a.text().into_owned()),
+        raw_path: Some(path),
+      },
+    ));
+  }
+}
+
 fn _walk_php<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
   // Imports can appear inside any nesting structure (class bodies, method
   // bodies, conditionals, expressions), so every named node is entered, on

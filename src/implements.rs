@@ -642,6 +642,7 @@ enum Bind {
 
 #[derive(Clone)]
 enum ImportScope {
+  Php(std::ops::Range<usize>),
   Line(u32),
   Rust(String),
   CSharp {
@@ -755,6 +756,7 @@ impl<'a> ImportIndex<'a> {
       .iter()
       .filter_map(|i| {
         let span = match &i.scope {
+          ImportScope::Php(bytes) => bytes.contains(&decl.start_byte).then_some(0),
           ImportScope::Rust(scope) => (scope == package).then_some(0),
           ImportScope::CSharp { bytes, .. } => {
             bytes.contains(&decl.start_byte).then_some(bytes.len())
@@ -828,6 +830,17 @@ impl<'a> ImportIndex<'a> {
           let stmt = String::from_utf8_lossy(&result.source[range.clone()]);
           let raw = crate::deps::extract::java_import(stmt.into_owned(), *line);
           FileImport::from_raw(&raw, path, lang)
+        })
+        .collect()
+    } else if self.results[file].language == "php" {
+      let result = &self.results[file];
+      let source = String::from_utf8_lossy(&result.source);
+      crate::deps::extract::scoped_php_imports(&source)
+        .into_iter()
+        .map(|(bytes, raw)| {
+          let mut binding = FileImport::from_raw(&raw, path, lang);
+          binding.scope = ImportScope::Php(bytes);
+          binding
         })
         .collect()
     } else if self.results[file].language == "csharp" {
