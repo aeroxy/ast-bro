@@ -52,7 +52,7 @@ fn collect<'a, D: Doc>(node: &Node<'a, D>, scope: &mut Vec<String>, aliases: &mu
         collect(&child, scope, aliases);
       }
     }
-    "alias_declaration" => {
+    "alias_declaration" | "namespace_alias_definition" => {
       if let Some(alias) = read_alias(node, scope) {
         aliases.push(alias);
       }
@@ -63,17 +63,27 @@ fn collect<'a, D: Doc>(node: &Node<'a, D>, scope: &mut Vec<String>, aliases: &mu
 
 fn read_alias<'a, D: Doc>(node: &Node<'a, D>, scope: &[String]) -> Option<Alias> {
   let name = node.field("name")?;
-  let descriptor = node.field("type")?;
-  if descriptor.field("declarator").is_some() {
-    return None;
-  }
-  let target = descriptor.field("type")?;
-  if !matches!(
-    target.kind().as_ref(),
-    "type_identifier" | "qualified_identifier" | "template_type"
-  ) {
-    return None;
-  }
+  let target = if node.kind() == "namespace_alias_definition" {
+    node.children().find(|child| {
+      matches!(
+        child.kind().as_ref(),
+        "namespace_identifier" | "nested_namespace_specifier"
+      ) && child.range() != name.range()
+    })?
+  } else {
+    let descriptor = node.field("type")?;
+    if descriptor.field("declarator").is_some() {
+      return None;
+    }
+    let target = descriptor.field("type")?;
+    if !matches!(
+      target.kind().as_ref(),
+      "type_identifier" | "qualified_identifier" | "template_type"
+    ) {
+      return None;
+    }
+    target
+  };
   let spelling = reference_text(&target);
   let target = TypeReference::parse(&spelling);
   (!target.segments.is_empty()).then(|| Alias {

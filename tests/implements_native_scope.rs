@@ -223,3 +223,39 @@ fn a_cpp_qualified_base_can_start_at_an_inherited_enclosing_member_type() {
   let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
   assert_eq!(json["matches"][0]["name"], "Child", "{json}");
 }
+
+#[test]
+fn a_rooted_cpp_target_selects_only_the_global_declaration() {
+  assert_hierarchies(
+    "scopes.cpp",
+    "struct Root {}; struct GlobalChild : ::Root {}; namespace B { struct Root {}; struct LocalChild : Root {}; }",
+    &[("::Root", &["GlobalChild"]), ("B::Root", &["LocalChild"])],
+  );
+}
+
+#[test]
+fn a_rooted_ruby_target_selects_only_the_global_declaration() {
+  assert_hierarchies(
+    "scopes.rb",
+    "class Root; end\nclass GlobalChild < ::Root; end\nmodule B; class Root; end; class LocalChild < Root; end; end",
+    &[("::Root", &["GlobalChild"]), ("B::Root", &["LocalChild"])],
+  );
+}
+
+#[test]
+fn a_cpp_namespace_alias_keeps_the_qualified_types_origin() {
+  assert_hierarchies(
+    "scopes.cpp",
+    "namespace ns { struct Base {}; } namespace A { namespace ns { struct Base {}; } namespace Alias = ::ns; struct Child : Alias::Base {}; }",
+    &[("A.ns.Base", &[]), ("ns.Base", &["Child"])],
+  );
+}
+
+#[test]
+fn a_cpp_namespace_alias_can_name_a_nested_namespace_through_another_alias() {
+  assert_hierarchies(
+    "scopes.cpp",
+    "namespace outer { namespace api { struct Base {}; } } namespace a = outer::api; namespace b = a; struct Child : b::Base {};",
+    &[("outer.api.Base", &["Child"])],
+  );
+}

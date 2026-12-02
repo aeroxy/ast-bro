@@ -178,6 +178,11 @@ pub fn find_implementations(
     .map(|v| _resolve_target(&types, v, &target_reference))
     .unwrap_or_default();
   let absolute_target = type_name.trim_start().starts_with('\\');
+  let native_global_target = type_name.trim_start().starts_with("::");
+  if native_global_target {
+    let qname = target_segments.join(".");
+    roots.retain(|&c| matches!(types[c].lang, "cpp" | "ruby") && types[c].qname == qname);
+  }
   if absolute_target {
     roots.retain(|&c| types[c].lang == "php" && types[c].qname == target_segments.join("."));
   }
@@ -219,6 +224,7 @@ pub fn find_implementations(
       .filter(|_| path.lang == "csharp")
       .unwrap_or(&target_reference);
     (!absolute_target || path.lang == "php")
+      && (!native_global_target || matches!(path.lang, "cpp" | "ruby"))
       && target.segments == path.reference.segments
       && target.matches_spelling(&path.reference, path.lang)
   };
@@ -232,7 +238,7 @@ pub fn find_implementations(
       .split('.')
       .eq(target.segments.iter().map(String::as_str))
   };
-  let qualified = target_segments.len() > 1;
+  let qualified = target_segments.len() > 1 || native_global_target || absolute_target;
   let external_exact = qualified
     && external
       .iter()
@@ -244,7 +250,7 @@ pub fn find_implementations(
     roots.retain(|&root| exact_declaration(root));
   }
   let applies = |path: &Spelling| {
-    if csharp_global_target.is_some() {
+    if csharp_global_target.is_some() || native_global_target {
       return exact_spelling(path);
     }
     if prefer_exact && path.reference.segments.len() > 1 {
@@ -372,6 +378,7 @@ pub fn find_implementations(
 pub fn target_exists(results: &[ParseResult], report: &ImplementsReport, target: &str) -> bool {
   report.target_found
     || (!target.trim_start().starts_with('\\')
+      && !target.trim_start().starts_with("::")
       && _type_ref_segments(target).len() < 2
       && _declares_type(results, target))
 }
