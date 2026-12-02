@@ -387,7 +387,7 @@ insertion order and demanding bit-identical scores.
 .ast-bro/
 ├── .gitignore               # auto-written: "*"
 └── index/
-    ├── meta.json            # ~2 KB — schema, model (id, dim, token window, pooling), chunk_count, tombstones
+    ├── meta.json            # ~2 KB — schema, model (id, dim, token window, pooling), chunk_count, tombstones, oversized
     ├── chunks.bin           # bincode Vec<Chunk> (~1.5 KB/chunk × N)
     ├── embeddings.f32       # N × 256 × 4 bytes, header-less, little-endian
     ├── bm25.bin             # bincode Bm25Index (vocab + idf + postings)
@@ -448,6 +448,14 @@ The format carries the fields incremental updates need:
 
 - `meta.json.tombstones: Vec<u32>` — chunk ids logically deleted (a removed or modified file's old chunks) but not yet compacted away.
 - `FileRecord.chunk_start` / `chunk_end` — per-file `[start, end)` into `chunks.bin` so a delta can drop one file's chunks without rewriting the rest.
+
+A file over `MAX_INDEX_FILE_BYTES` (2 MB) is left out of the index, and the index says so (#112). Before, a query for a symbol defined in one came back at exit 0 with unrelated hits and nothing to say part of the tree was never read.
+- The build prints `ast-bro: left out N file(s) over 2 MB (…)`, naming the first five.
+- `meta.json.oversized` records them all, home-relative and sorted.
+- `index --stats` counts them, and its `--json` lists them as `oversized`.
+- Every `search` over the index prints `# note: left out of the index: …` on stderr. On MCP the note leads the text.
+
+A refresh walks the corpus anyway, so it keeps the list current. A file that grows past the cap leaves the index as a removal. One that arrives over it changes nothing indexed, but the open still rewrites `meta.json`. `Index::is_fresh` compares the list too, so the MCP registry reloads a cached index when it changes.
 
 On `Index::open`, a non-empty delta is applied incrementally (`apply_delta`): the changed files' old chunks are tombstoned, the added/modified files are re-chunked, re-embedded, and appended, and BM25 is rebuilt over the live set — the untouched corpus is never re-embedded. A full rebuild happens only as a fallback when `apply_delta` errors, or as compaction once tombstones exceed `AST_BRO_COMPACTION_RATIO` (default 30%) of all chunk slots. The cheap detection path (mtime + size, only hashing on mismatch) keeps the per-open check affordable.
 

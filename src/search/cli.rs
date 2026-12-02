@@ -45,6 +45,9 @@ pub fn run_search(
     name_contains: parsed.names,
   };
   let hits = index.search(&parsed.text, &opts);
+  if let Some(note) = index.oversized_note() {
+    eprintln!("{note}");
+  }
   if json {
     let alpha_used = resolve_alpha(&parsed.text, alpha);
     println!("{}", render_search_json(query, alpha_used, &hits, pretty));
