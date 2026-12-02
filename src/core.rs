@@ -489,6 +489,9 @@ pub struct ParseResult {
   /// see `ObjectProperty`. Resolver input only.
   #[serde(skip)]
   pub object_properties: Vec<ObjectProperty>,
+  /// Source ranges and one-based lines of Java compilation-unit imports.
+  #[serde(skip)]
+  pub java_imports: Vec<(std::ops::Range<usize>, u32)>,
   /// Generic C# types by declaration start byte, with their number of type parameters.
   #[serde(skip)]
   pub type_parameter_counts: std::collections::HashMap<usize, usize>,

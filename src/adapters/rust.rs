@@ -28,6 +28,7 @@ impl LanguageAdapter for RustAdapter {
       imports,
       object_properties: Vec::new(),
       default_export: None,
+      java_imports: Vec::new(),
       type_parameter_counts: Default::default(),
     }
   }

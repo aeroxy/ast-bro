@@ -512,31 +512,35 @@ fn extract_java(src: &str) -> Vec<RawImport> {
     if c.kind() == "import_declaration" {
       let line = (c.start_pos().line() + 1) as u32;
       let stmt = c.text().into_owned();
-      let body = stmt
-        .trim_start_matches("import")
-        .trim_end_matches(';')
-        .trim();
-      let is_static = body.starts_with("static ");
-      let body = body.trim_start_matches("static ").trim();
-      let is_glob = body.ends_with(".*");
-      let dotted = body.trim_end_matches(".*").to_string();
-      out.push(RawImport {
-        spec: dotted.replace('.', "/"),
-        kind: if is_static {
-          ImportKind::Static
-        } else if is_glob {
-          ImportKind::Glob
-        } else {
-          ImportKind::Bare
-        },
-        line,
-        statement: stmt,
-        local_name: None,
-        raw_path: Some(dotted),
-      });
+      out.push(java_import(stmt, line));
     }
   }
   out
+}
+
+pub(crate) fn java_import(stmt: String, line: u32) -> RawImport {
+  let body = stmt
+    .trim_start_matches("import")
+    .trim_end_matches(';')
+    .trim();
+  let is_static = body.starts_with("static ");
+  let body = body.trim_start_matches("static ").trim();
+  let is_glob = body.ends_with(".*");
+  let dotted = body.trim_end_matches(".*").to_string();
+  RawImport {
+    spec: dotted.replace('.', "/"),
+    kind: if is_static {
+      ImportKind::Static
+    } else if is_glob {
+      ImportKind::Glob
+    } else {
+      ImportKind::Bare
+    },
+    line,
+    statement: stmt,
+    local_name: None,
+    raw_path: Some(dotted),
+  }
 }
 
 // ---- Kotlin ----

@@ -15,6 +15,7 @@ mod rust_modules;
 use crate::type_reference::{normalize_type_name, TypeReference};
 use rust_modules::{Anchor, Module};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -774,9 +775,17 @@ impl<'a> ImportIndex<'a> {
   ///
   /// The innermost scope that binds a name shadows enclosing scopes.
   /// Every binding of the name at that scope participates in lookup.
-  fn visible_from(&self, file: usize, line: usize, package: &str) -> Vec<FileImport> {
-    let mut out: Vec<FileImport> = self
-      .all(file)
+  fn visible_from<'imports>(
+    &self,
+    imports: &'imports [FileImport],
+    file: usize,
+    line: usize,
+    package: &str,
+  ) -> Cow<'imports, [FileImport]> {
+    if self.results[file].language == "java" {
+      return Cow::Borrowed(imports);
+    }
+    let mut out: Vec<FileImport> = imports
       .iter()
       .filter(|i| match &i.rust_scope {
         Some(scope) => scope == package,
@@ -792,7 +801,7 @@ impl<'a> ImportIndex<'a> {
       })
       .collect();
     out.sort_by_key(|i| i.scope_span);
-    out
+    Cow::Owned(out)
   }
 
   fn all(&self, file: usize) -> std::rc::Rc<Vec<FileImport>> {
@@ -835,6 +844,17 @@ impl<'a> ImportIndex<'a> {
             line: binding.line,
             scope_span: usize::MAX,
           }
+        })
+        .collect()
+    } else if self.results[file].language == "java" {
+      let result = &self.results[file];
+      result
+        .java_imports
+        .iter()
+        .map(|(range, line)| {
+          let stmt = String::from_utf8_lossy(&result.source[range.clone()]);
+          let raw = crate::deps::extract::java_import(stmt.into_owned(), *line);
+          FileImport::from_raw(&raw, path, lang)
         })
         .collect()
     } else if self.results[file].language == "rust" {
@@ -934,8 +954,7 @@ impl FileImport {
       binds,
       line: raw.line,
       resolved: _relative_module(module_spec, from),
-      // Filled in per query by `ImportIndex::visible_from`, which is
-      // the only place that knows the file the import was read from.
+      // Compilation-unit scope. `visible_from` narrows this for scoped imports.
       scope_span: usize::MAX,
       segments,
     }
@@ -1332,10 +1351,13 @@ impl Lookup<'_, '_> {
       return BaseRef::None;
     };
     let qualified = segments.len() > 1;
-    let visible =
-      self
-        .imports
-        .visible_from(file, types[from].decl.start_line, &types[from].package);
+    let file_imports = self.imports.all(file);
+    let visible = self.imports.visible_from(
+      &file_imports,
+      file,
+      types[from].decl.start_line,
+      &types[from].package,
+    );
     let php_global = lang == "php" && base.trim_start().starts_with('\\');
     let php_relative = lang == "php"
       && segments
