@@ -137,16 +137,27 @@ fn newer_version_stamp(path: &Path) -> Option<DiskStamp> {
   // allocate: the header is two short strings.
   let config = bincode::config::standard().with_limit::<256>();
   let (h, _) = decode_from_slice::<Header, _>(&head, config).ok()?;
-  // Compared by the version's core, so a prerelease (`4.9.0-rc.1`) is newer
-  // than the release before it.
-  let parts = |v: &str| -> Option<Vec<u64>> {
-    let core = v.split(['-', '+']).next().unwrap_or(v);
-    core.split('.').map(|p| p.parse().ok()).collect()
+  is_newer(&h.version, env!("CARGO_PKG_VERSION")).then_some(stamp)
+}
+
+/// Whether version `theirs` is newer than `ours`: by number, and a
+/// prerelease below the release of its number, so `4.9.0-rc.1` is newer
+/// than 4.8.0 and older than 4.9.0. Two prereleases of one number count as
+/// one version. Build metadata (`+…`) orders nothing.
+fn is_newer(theirs: &str, ours: &str) -> bool {
+  let order = |v: &str| -> Option<(Vec<u64>, bool)> {
+    let v = v.split('+').next().unwrap_or(v);
+    let (core, release) = match v.split_once('-') {
+      Some((core, _)) => (core, false),
+      None => (v, true),
+    };
+    let numbers = core
+      .split('.')
+      .map(|p| p.parse().ok())
+      .collect::<Option<_>>()?;
+    Some((numbers, release))
   };
-  match (parts(&h.version), parts(env!("CARGO_PKG_VERSION"))) {
-    (Some(theirs), Some(ours)) if theirs > ours => Some(stamp),
-    _ => None,
-  }
+  matches!((order(theirs), order(ours)), (Some(t), Some(o)) if t > o)
 }
 
 pub fn lock_path(root: &Path) -> PathBuf {
@@ -640,6 +651,17 @@ mod tests {
 
   /// A cache written by another version was extracted by other adapters:
   /// files that did not change since would keep that answer (#81).
+  #[test]
+  fn a_prerelease_is_older_than_its_release() {
+    assert!(is_newer("4.9.0-rc.1", "4.8.0"));
+    assert!(is_newer("4.9.0", "4.9.0-rc.1"));
+    assert!(!is_newer("4.9.0-rc.1", "4.9.0"));
+    assert!(!is_newer("4.9.0-rc.2", "4.9.0-rc.1"));
+    assert!(!is_newer("4.9.0+build.7", "4.9.0"));
+    assert!(!is_newer("4.8.0", "4.8.0"));
+    assert!(!is_newer("not a version", "4.8.0"));
+  }
+
   #[test]
   fn a_cache_from_another_version_is_rebuilt() {
     let tmp = cached_repo();
