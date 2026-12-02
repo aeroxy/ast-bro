@@ -32,28 +32,30 @@ impl LanguageAdapter for CppAdapter {
 /// body, preprocessor conditionals looked through.
 fn _walk_namespace<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
   for child in children_through_conditionals(node) {
-    let kind = child.kind();
-    if kind == "namespace_definition" {
-      if let Some(decl) = _namespace_to_decl(&child, src) {
-        out.push(decl);
-      }
-    } else if kind == "class_specifier" || kind == "struct_specifier" {
-      if let Some(decl) = _class_to_decl(&child, src) {
-        out.push(decl);
-      }
-    } else if kind == "function_definition" {
-      if let Some(decl) = _function_to_decl(&child, src, false) {
-        out.push(decl);
-      }
-    } else if kind == "template_declaration" {
-      if let Some(decl) = _template_to_decl(&child, src) {
-        out.push(decl);
-      }
-    } else if kind == "enum_specifier" {
-      if let Some(decl) = _enum_to_decl(&child, src) {
-        out.push(decl);
-      }
+    _namespace_item(&child, src, out);
+  }
+}
+
+/// The declarations one item of a translation unit or a namespace body makes.
+fn _namespace_item<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
+  match child.kind().as_ref() {
+    "namespace_definition" => out.extend(_namespace_to_decl(child, src)),
+    "class_specifier" | "struct_specifier" | "union_specifier" => {
+      out.extend(_class_to_decl(child, src))
     }
+    "function_definition" => out.extend(_function_to_decl(child, src, false)),
+    "template_declaration" => out.extend(_template_to_decl(child, src)),
+    "enum_specifier" => out.extend(_enum_to_decl(child, src)),
+    // `typedef struct { … } Point;` defines the type it names.
+    "type_definition" => out.extend(_typedef_to_decl(child, src)),
+    // `extern "C"` changes linkage, not scope: what it holds is declared
+    // where it stands, a braced list or a single declaration.
+    "linkage_specification" => match child.field("body") {
+      Some(body) if body.kind() == "declaration_list" => _walk_namespace(&body, src, out),
+      Some(body) => _namespace_item(&body, src, out),
+      None => {}
+    },
+    _ => {}
   }
 }
 
@@ -91,11 +93,23 @@ fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Decl
 }
 
 fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
-  let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
-  let kind_str = if node.kind() == "struct_specifier" {
-    "struct"
-  } else {
-    "class"
+  _class_to_decl_named(node, src, None)
+}
+
+/// [`_class_to_decl`] under `alias` when the type has no name of its own, as in
+/// `typedef struct { … } Point;`.
+fn _class_to_decl_named<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  alias: Option<String>,
+) -> Option<Declaration> {
+  let name = field_text(node, "name")
+    .or(alias)
+    .unwrap_or_else(|| "?".to_string());
+  let kind_str = match node.kind().as_ref() {
+    "struct_specifier" => "struct",
+    "union_specifier" => "union",
+    _ => "class",
   };
 
   let bases = _class_bases(node);
@@ -104,37 +118,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
 
   if let Some(b) = body {
     for child in children_through_conditionals(&b) {
-      let kind = child.kind();
-      if kind == "function_definition" {
-        if let Some(decl) = _function_to_decl(&child, src, true) {
-          children.push(decl);
-        }
-      } else if kind == "field_declaration" {
-        // tree-sitter-cpp uses `field_declaration` for both data
-        // members and method declarations. A function-typed declarator
-        // means it's a method.
-        let is_method = child
-          .field("declarator")
-          .is_some_and(|d| d.kind() == "function_declarator");
-        if is_method {
-          if let Some(decl) = _method_decl_to_decl(&child, src) {
-            children.push(decl);
-          }
-        } else if let Some(decl) = _field_to_decl(&child, src) {
-          children.push(decl);
-        }
-      } else if kind == "declaration" {
-        // Constructors and destructors have no return type and parse
-        // as `declaration` rather than `field_declaration`.
-        if child
-          .field("declarator")
-          .is_some_and(|d| d.kind() == "function_declarator")
-        {
-          if let Some(decl) = _ctor_decl_to_decl(&child, src) {
-            children.push(decl);
-          }
-        }
-      }
+      _class_member(&child, src, &mut children);
     }
   }
 
@@ -170,22 +154,8 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
 
 /// Build a constructor/destructor `Declaration` from a `declaration` whose
 /// declarator is a `function_declarator` (no return type).
-fn _ctor_decl_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declaration> {
-  let declarator = node.field("declarator")?;
-  let inner = declarator.field("declarator")?;
-  let raw_name = collapse_ws(&inner.text()).trim().to_string();
-
-  let mut params = Vec::new();
-  if let Some(pl) = declarator.field("parameters") {
-    for child in pl.children() {
-      if child.is_named() && child.kind() == "parameter_declaration" {
-        let text = collapse_ws(&child.text());
-        if !text.is_empty() {
-          params.push(text);
-        }
-      }
-    }
-  }
+fn _ctor_decl_to_decl<'a, D: Doc>(node: &Node<'a, D>, func: &Node<'a, D>) -> Option<Declaration> {
+  let (raw_name, params) = _function_name_and_params(func)?;
 
   let kind = if raw_name.starts_with('~') {
     DeclarationKind::Destructor
@@ -218,28 +188,171 @@ fn _ctor_decl_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Dec
   })
 }
 
-/// Build a method `Declaration` from a `field_declaration` whose declarator
-/// is a `function_declarator` (i.e. method declaration without a body).
-fn _method_decl_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declaration> {
-  let declarator = node.field("declarator")?;
-  // The function_declarator's own `declarator` field carries the method name.
-  let inner = declarator.field("declarator")?;
-  let raw_name = collapse_ws(&inner.text()).trim().to_string();
-  let return_type = node
-    .field("type")
-    .map(|t| collapse_ws(&t.text()).trim().to_string());
-
-  let mut params = Vec::new();
-  if let Some(pl) = declarator.field("parameters") {
-    for child in pl.children() {
-      if child.is_named() && child.kind() == "parameter_declaration" {
-        let text = collapse_ws(&child.text());
-        if !text.is_empty() {
-          params.push(text);
+/// The members one item of a class body declares (#184).
+///
+/// tree-sitter-cpp writes a data member and a method declared without a body
+/// alike, as a `field_declaration`; a constructor or a conversion operator
+/// has no return type and arrives as a `declaration`. A declarator that leads
+/// to a function, past the `*` or `&` of its return type, is a method, every
+/// declarator counts (`int a, b;`), and a member with no declarator at all is
+/// a nested type (`class Inner { … };`, `enum Mode { … };`). A member template
+/// is the member under its `template <…>`.
+fn _class_member<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
+  match child.kind().as_ref() {
+    "function_definition" => out.extend(_function_to_decl(child, src, true)),
+    kind @ ("field_declaration" | "declaration") => {
+      let declarators: Vec<_> = child.field_children("declarator").collect();
+      if declarators.is_empty() {
+        out.extend(
+          child
+            .field("type")
+            .and_then(|t| _nested_type_to_decl(&t, src)),
+        );
+      }
+      for d in &declarators {
+        match _function_declarator(d) {
+          Some((func, markers)) => {
+            let is_ctor = kind == "declaration"
+              && child.field("type").is_none()
+              && func.kind() == "function_declarator";
+            if is_ctor {
+              out.extend(_ctor_decl_to_decl(child, &func));
+            } else {
+              out.extend(_method_decl_to_decl(child, &func, &markers));
+            }
+          }
+          None if kind == "field_declaration" => out.extend(_field_to_decl(child, d)),
+          None => {}
         }
       }
     }
+    "template_declaration" => {
+      for inner in child.children().filter(|c| c.is_named()) {
+        match inner.kind().as_ref() {
+          "function_definition" | "field_declaration" | "declaration" => {
+            _class_member(&inner, src, out)
+          }
+          "class_specifier" | "struct_specifier" | "union_specifier" => {
+            out.extend(_class_to_decl(&inner, src))
+          }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
   }
+}
+
+/// The nested type a member with no declarator defines; `None` for a forward
+/// declaration (`class Later;`), which has no body.
+fn _nested_type_to_decl<'a, D: Doc>(ty: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
+  ty.field("body")?;
+  match ty.kind().as_ref() {
+    "class_specifier" | "struct_specifier" | "union_specifier" => _class_to_decl(ty, src),
+    "enum_specifier" => _enum_to_decl(ty, src),
+    _ => None,
+  }
+}
+
+/// `typedef struct { … } Point;`: the type it defines, named by the typedef
+/// when the type has no name of its own, and spanning the whole typedef. A
+/// typedef of an existing type (`typedef int Id;`) defines none.
+fn _typedef_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
+  let ty = node.field("type")?;
+  ty.field("body")?;
+  let alias = node
+    .field("declarator")
+    .map(|d| collapse_ws(&d.text()).trim().to_string());
+  let mut decl = match ty.kind().as_ref() {
+    "class_specifier" | "struct_specifier" | "union_specifier" => {
+      _class_to_decl_named(&ty, src, alias)?
+    }
+    "enum_specifier" => {
+      let mut decl = _enum_to_decl(&ty, src)?;
+      if ty.field("name").is_none() {
+        if let Some(alias) = alias {
+          decl.signature = format!("enum {alias}");
+          decl.name = alias;
+        }
+      }
+      decl
+    }
+    _ => return None,
+  };
+  let range = node.range();
+  decl.start_line = node.start_pos().line() + 1;
+  decl.end_line = node.end_pos().line() + 1;
+  decl.start_byte = range.start;
+  decl.end_byte = range.end;
+  decl.doc_start_byte = range.start;
+  Some(decl)
+}
+
+/// The function declarator under `decl`, past the pointer, reference and
+/// parentheses a return type wraps around it (`int* f()`, `const T& f()`), and
+/// those markers as written (`*`, `&`, `&&`), which belong to the return type.
+/// A conversion operator (`operator bool()`) is returned as its
+/// `operator_cast`. `None` for a declarator that is not a function's, which
+/// includes a pointer to one: in `int (*handler)(int)` the parentheses put the
+/// name under the `*`, so `handler` is a pointer, data and not a method.
+fn _function_declarator<'a, D: Doc>(decl: &Node<'a, D>) -> Option<(Node<'a, D>, String)> {
+  let mut node = decl.clone();
+  let mut markers = String::new();
+  loop {
+    match node.kind().as_ref() {
+      "function_declarator"
+        if node
+          .field("declarator")
+          .is_some_and(|d| d.kind() == "parenthesized_declarator") =>
+      {
+        return None
+      }
+      "function_declarator" | "operator_cast" => return Some((node, markers)),
+      "pointer_declarator" | "reference_declarator" => {
+        for token in node.children().filter(|c| !c.is_named()) {
+          markers.push_str(&token.text());
+        }
+        node = node
+          .field("declarator")
+          .or_else(|| node.children().find(|c| c.is_named()))?;
+      }
+      "parenthesized_declarator" => {
+        let inner = node.children().find(|c| c.is_named())?;
+        node = inner;
+      }
+      _ => return None,
+    }
+  }
+}
+
+/// The name a function declarator gives (`getRef`, `~Foo`, `operator==`, and
+/// `operator bool` for a conversion operator), and its parameters.
+fn _function_name_and_params<'a, D: Doc>(func: &Node<'a, D>) -> Option<(String, Vec<String>)> {
+  let name = if func.kind() == "operator_cast" {
+    format!(
+      "operator {}",
+      collapse_ws(&func.field("type")?.text()).trim()
+    )
+  } else {
+    collapse_ws(&func.field("declarator")?.text())
+      .trim()
+      .to_string()
+  };
+  Some((name, _function_params(func, &[])))
+}
+
+/// A method `Declaration` from a member declared without a body, given the
+/// function declarator found under it and the markers (`*`, `&`) that belong
+/// to its return type.
+fn _method_decl_to_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  func: &Node<'a, D>,
+  markers: &str,
+) -> Option<Declaration> {
+  let (raw_name, params) = _function_name_and_params(func)?;
+  let return_type = node
+    .field("type")
+    .map(|t| format!("{}{markers}", collapse_ws(&t.text()).trim()));
 
   let kind = if raw_name.starts_with('~') {
     DeclarationKind::Destructor
@@ -299,11 +412,20 @@ fn _function_to_decl<'a, D: Doc>(
   // the full `Greeter::greet` so the rendered output preserves scope.
   let sig_name = _function_definition_qualified_name(node).unwrap_or_else(|| name.clone());
 
+  // The parameters and the return type's `*` or `&` sit on the declarator,
+  // not on the definition.
+  let func = node
+    .field("declarator")
+    .and_then(|d| _function_declarator(&d));
+  let markers = func.as_ref().map(|(_, m)| m.as_str()).unwrap_or_default();
   let return_type = node
     .field("type")
-    .map(|t| collapse_ws(&t.text()).trim().to_string());
+    .map(|t| format!("{}{markers}", collapse_ws(&t.text()).trim()));
 
-  let params = _function_params(node, src);
+  let params = func
+    .as_ref()
+    .map(|(f, _)| _function_params(f, src))
+    .unwrap_or_default();
 
   let kind = if inside_class {
     if name.contains("operator") {
@@ -394,17 +516,20 @@ fn _enum_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declarat
   })
 }
 
-fn _field_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declaration> {
-  let decl = node.field("declarator")?;
-  let name = collapse_ws(&decl.text()).trim().to_string();
+/// A data member from one of its declaration's declarators: named by the
+/// identifier inside it (`p` in `int* p`, `arr` in `int arr[4]`), with the
+/// declarator as written in its signature.
+fn _field_to_decl<'a, D: Doc>(node: &Node<'a, D>, decl: &Node<'a, D>) -> Option<Declaration> {
+  let written = collapse_ws(&decl.text()).trim().to_string();
+  let name = _declarator_name(decl).unwrap_or_else(|| written.clone());
   let type_str = node
     .field("type")
     .map(|t| collapse_ws(&t.text()).trim().to_string());
 
   let sig = if let Some(t) = type_str {
-    format!("{} {}", t, name)
+    format!("{} {}", t, written)
   } else {
-    name.clone()
+    written
   };
 
   let range = node.range();
@@ -429,6 +554,30 @@ fn _field_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declara
     children: Vec::new(),
     calls: Vec::new(),
   })
+}
+
+/// The identifier a data member's declarator names, past the pointer,
+/// reference, array, initializer and function-pointer parentheses around it
+/// (`md` in `EVP_MD *(*md)(void)`).
+fn _declarator_name<'a, D: Doc>(decl: &Node<'a, D>) -> Option<String> {
+  let mut node = decl.clone();
+  loop {
+    match node.kind().as_ref() {
+      "field_identifier" | "identifier" => return Some(node.text().trim().to_string()),
+      "pointer_declarator"
+      | "reference_declarator"
+      | "array_declarator"
+      | "function_declarator"
+      | "parenthesized_declarator"
+      | "init_declarator"
+      | "attributed_declarator" => {
+        node = node
+          .field("declarator")
+          .or_else(|| node.children().find(|c| c.is_named()))?;
+      }
+      _ => return None,
+    }
+  }
 }
 
 /// The base types a class or struct names after its `:`, as written
@@ -460,9 +609,15 @@ fn _class_bases<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
     .collect()
 }
 
+/// The parameters of a function declarator, or of a conversion operator's,
+/// which keeps them on its abstract declarator.
 fn _function_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
   let mut params = Vec::new();
-  let param_list = node.field("parameters");
+  let param_list = if node.kind() == "operator_cast" {
+    node.field("declarator").and_then(|d| d.field("parameters"))
+  } else {
+    node.field("parameters")
+  };
   if let Some(pl) = param_list {
     for child in pl.children() {
       if child.is_named() && child.kind() == "parameter_declaration" {
@@ -502,6 +657,7 @@ fn _drill_function_declarator_name<'a, D: Doc>(node: &Node<'a, D>) -> Option<Str
     "identifier" | "field_identifier" | "operator_name" | "destructor_name" => {
       Some(collapse_ws(&node.text()).trim().to_string())
     }
+    "operator_cast" => _function_name_and_params(node).map(|(name, _)| name),
     "qualified_identifier" | "scoped_identifier" => {
       // For out-of-line method definitions: `Foo::bar` → just `bar`.
       let text = collapse_ws(&node.text());
@@ -533,6 +689,7 @@ fn _drill_function_declarator_qname<'a, D: Doc>(node: &Node<'a, D>) -> Option<St
         .or_else(|| node.children().find(|c| c.is_named()))?;
       _drill_function_declarator_qname(&inner)
     }
+    "operator_cast" => _function_name_and_params(node).map(|(name, _)| name),
     // Explicit terminals — preserve the full scope (`Foo::bar`) for
     // signature rendering. The catch-all below would also return the
     // full text today, but pinning these makes the intent explicit and
