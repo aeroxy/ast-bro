@@ -447,8 +447,18 @@ fn _visibility<'a, D: Doc>(
   "private".to_string()
 }
 
+/// The kind of the type a member is declared in: the node above the
+/// `declaration_list` holding it, past any preprocessor conditional the member
+/// sits in (#182), so a member under `#if` in an interface is still an
+/// interface's, and public by default.
 fn _parent_type_kind<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
-  let p = node.parent()?;
+  let mut p = node.parent()?;
+  while matches!(
+    p.kind().as_ref(),
+    "preproc_if" | "preproc_elif" | "preproc_else"
+  ) {
+    p = p.parent()?;
+  }
   let g = p.parent()?;
   Some(g.kind().to_string())
 }
@@ -546,7 +556,7 @@ fn _member_body<'a, D: Doc>(node: &Node<'a, D>) -> Option<Node<'a, D>> {
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  crate::adapters::base::walk_preorder(node, |node| {
+  crate::adapters::base::walk_preorder_built(node, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
     if matches!(

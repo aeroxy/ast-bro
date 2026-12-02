@@ -547,7 +547,7 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  crate::adapters::base::walk_preorder(node, |node| {
+  crate::adapters::base::walk_preorder_built(node, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
     if matches!(
