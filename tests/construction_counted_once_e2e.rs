@@ -57,3 +57,23 @@ fn a_function_sharing_the_class_s_name_keeps_its_callers() {
   assert!(out.contains("app.php::run"), "{out}");
   assert!(out.contains("app.php::build"), "{out}");
 }
+
+#[test]
+fn two_uses_on_one_line_stay_two() {
+  // `Foo.ping()` is a use of the class among its constructions and `Foo()`
+  // a call of its function side: the same line, two different calls.
+  let r = Repo::new();
+  r.write(
+    "models.py",
+    "class Foo:\n    @staticmethod\n    def ping():\n        return 1\n",
+  );
+  r.write(
+    "app.py",
+    "from models import Foo\n\n\ndef make():\n    Foo.ping(); return Foo()\n",
+  );
+  let out = ok(&r, &["callers", "Foo", "."]);
+  assert!(out.starts_with("# 2 caller(s) for 'Foo':\n"), "{out}");
+  let doc: serde_json::Value =
+    serde_json::from_str(&ok(&r, &["callers", "Foo", "--json", "."])).unwrap();
+  assert_eq!(doc["total"], 2, "{doc}");
+}

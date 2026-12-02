@@ -189,14 +189,22 @@ pub(crate) fn collect_callers(
     let Some(t) = type_groups.iter().find(|t| t.target_qn == g.qn) else {
       continue;
     };
-    let built: std::collections::HashSet<(&Qn, &std::path::Path, u32)> = t
-      .constructions
-      .iter()
-      .map(|e| (&e.source, e.file.as_path(), e.line))
-      .collect();
-    g.rows.retain(|h| {
-      h.depth != 1 || !built.contains(&(&h.edge.source, h.edge.file.as_path(), h.edge.line))
-    });
+    // The same edge, not merely the same line: `Foo.ping(); return Foo()`
+    // is a receiver use of the type among its constructions and a call of
+    // its function side, two uses on one line.
+    let key = |e: &'_ crate::calls::graph::CallEdge| {
+      (
+        e.source.clone(),
+        e.file.clone(),
+        e.line,
+        e.kind.as_str(),
+        e.receiver.clone(),
+        e.target.display(),
+      )
+    };
+    let built: std::collections::HashSet<_> = t.constructions.iter().map(key).collect();
+    g.rows
+      .retain(|h| h.depth != 1 || !built.contains(&key(&h.edge)));
     g.total = g.rows.len();
   }
 
