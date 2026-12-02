@@ -71,6 +71,7 @@ pub fn extract(path: &Path, lang: Lang) -> Vec<RawImport> {
 pub(crate) enum HierarchyImports {
   #[default]
   Adapter,
+  Script(surface_imports::TsExports),
   CSharp(Vec<CSharpImport>),
   Cpp {
     bindings: Vec<RawImport>,
@@ -90,6 +91,9 @@ pub(crate) fn hierarchy_imports<D: Doc>(
   source: &str,
 ) -> HierarchyImports {
   let (lang, bindings) = match lang {
+    SupportLang::TypeScript | SupportLang::Tsx | SupportLang::JavaScript => {
+      return HierarchyImports::Script(surface_imports::ts_exports_from_tree(root, source));
+    }
     SupportLang::CSharp => return HierarchyImports::CSharp(csharp_imports_from_tree(root)),
     SupportLang::Php => return HierarchyImports::Php(php_imports_from_tree(root, source.len())),
     SupportLang::Rust => return HierarchyImports::Rust(rust_imports_from_tree(root, source)),

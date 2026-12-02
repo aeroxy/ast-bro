@@ -167,9 +167,12 @@ fn parse_source_for(path: &Path, source: String, purpose: ParseFor) -> Option<Pa
     SupportLang::Elixir => ElixirAdapter.parse(path, source.as_bytes(), root),
     _ => return None,
   };
-  // A file that supplies C# global usings can contain no declarations.
+  // Script exports and C# global usings can come from files that declare no bases.
   if purpose == ParseFor::Hierarchy
-    && (lang == SupportLang::CSharp || has_base_reference(&result.declarations))
+    && (matches!(
+      lang,
+      SupportLang::CSharp | SupportLang::TypeScript | SupportLang::Tsx | SupportLang::JavaScript
+    ) || has_base_reference(&result.declarations))
   {
     result.hierarchy_imports = crate::deps::extract::hierarchy_imports(lang, &ast.root(), &source);
   }

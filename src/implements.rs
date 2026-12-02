@@ -677,21 +677,12 @@ struct ImportIndex<'a> {
   csharp_projects: Vec<CSharpProject>,
   csharp_globals: HashMap<CSharpProject, Vec<FileImport>>,
   ts_modules: TsModules,
-  ts_defaults: HashMap<PathBuf, &'a str>,
   cache: RefCell<HashMap<usize, std::rc::Rc<Vec<FileImport>>>>,
 }
 
 impl<'a> ImportIndex<'a> {
   fn new(results: &'a [ParseResult]) -> Self {
     let ts_modules = TsModules::new(results);
-    let ts_defaults = results
-      .iter()
-      .filter(|file| file.language == "typescript")
-      .filter_map(|file| {
-        let name = file.default_export.as_deref()?;
-        Some((ts_modules.identity(&file.path).into_owned(), name))
-      })
-      .collect();
     let mut projects = CSharpProjects::default();
     let mut csharp_namespaces = HashSet::new();
     let csharp_projects: Vec<_> = results
@@ -726,17 +717,9 @@ impl<'a> ImportIndex<'a> {
       csharp_projects,
       csharp_globals,
       ts_modules,
-      ts_defaults,
       rust_modules: rust_modules::index(results),
       cache: RefCell::new(HashMap::new()),
     }
-  }
-
-  fn ts_default_name(&self, file: Option<&Path>) -> &str {
-    file
-      .and_then(|path| self.ts_defaults.get(path))
-      .copied()
-      .unwrap_or("default")
   }
 
   fn base_spelling<'b>(&'b self, file: usize, base: &'b str) -> &'b str {
@@ -809,10 +792,8 @@ impl<'a> ImportIndex<'a> {
     }
     let result = &self.results[file];
     let path = &result.path;
-    let lang =
-      Lang::from_path(path).or_else(|| (result.language == "python").then_some(Lang::Python));
     let entries: Vec<FileImport> = if result.language == "typescript" {
-      let lang = lang
+      let lang = Lang::from_path(path)
         .filter(|lang| matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript))
         .unwrap_or(Lang::JavaScript);
       self.results[file]
@@ -823,7 +804,7 @@ impl<'a> ImportIndex<'a> {
           let prefix_len = segments.len();
           let selected = self.ts_modules.resolve(&binding.module, path, lang);
           let binds = if binding.is_default {
-            segments.push(self.ts_default_name(selected.as_deref()).to_owned());
+            segments.push("default".to_owned());
             Bind::Name(binding.local.clone())
           } else if let Some(item) = &binding.imported {
             segments.push(item.clone());
@@ -930,7 +911,7 @@ impl<'a> ImportIndex<'a> {
           .iter()
           .map(|raw| FileImport::from_raw(raw, path, Some(*lang)))
           .collect(),
-        HierarchyImports::Adapter => Vec::new(),
+        HierarchyImports::Adapter | HierarchyImports::Script(_) => Vec::new(),
       }
     };
     let parsed: std::rc::Rc<Vec<FileImport>> = std::rc::Rc::new(entries);
@@ -1813,25 +1794,31 @@ impl Lookup<'_, '_> {
         module_only = true;
         continue;
       }
-      let mut path = reference.through(binding);
-      if matches!(binding.binds, Bind::ModuleName(_))
-        && rest.first().is_some_and(|name| name == "default")
-      {
-        path.segments[binding.segments.len()] = self
-          .imports
-          .ts_default_name(binding.resolved.as_ref().and_then(ImportModule::path))
-          .to_owned();
-      }
-      let mut live = self.candidates(&path);
+      let path = reference.through(binding);
+      let mut selected_path = path.clone();
+      let script_file = if let Some(ImportModule::Script { file, prefix_len }) = &binding.resolved {
+        file.as_deref().and_then(|file| {
+          let exported = self
+            .imports
+            .ts_modules
+            .exported_type(file, &path.segments[*prefix_len])?;
+          selected_path.segments[*prefix_len] = exported.name;
+          Some(exported.file)
+        })
+      } else {
+        None
+      };
+      let mut live = self.candidates(&selected_path);
       live.retain(|&c| {
         let entry = &self.types[c];
-        if let Some(ImportModule::Script { file, prefix_len }) = &binding.resolved {
-          file.as_deref().is_some_and(|selected| {
+        if let Some(ImportModule::Script { prefix_len, .. }) = &binding.resolved {
+          script_file.as_deref().is_some_and(|selected| {
             self.imports.ts_modules.identity(entry.path) == selected
-              && entry
-                .qname
-                .split('.')
-                .eq(path.segments[*prefix_len..].iter().map(String::as_str))
+              && entry.qname.split('.').eq(
+                selected_path.segments[*prefix_len..]
+                  .iter()
+                  .map(String::as_str),
+              )
           })
         } else {
           _matches_import_path(entry, binding, &path.segments)

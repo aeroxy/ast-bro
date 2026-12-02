@@ -471,15 +471,16 @@ pub fn extract_ts_exports(src: &str, ts_kind: TsKind) -> TsExports {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return TsExports { items: Vec::new() };
   };
-  let root = ast.root();
+  ts_exports_from_tree(&ast.root(), src)
+}
+
+pub(crate) fn ts_exports_from_tree<D: Doc>(root: &Node<'_, D>, src: &str) -> TsExports {
   let mut items = Vec::new();
-  for child in root.children() {
-    if !child.is_named() {
-      continue;
-    }
-    if child.kind() == "export_statement" {
-      _consume_export(&child, src, &mut items);
-    }
+  for child in root
+    .children()
+    .filter(|child| child.kind() == "export_statement")
+  {
+    _consume_export(&child, src, &mut items);
   }
   TsExports { items }
 }
