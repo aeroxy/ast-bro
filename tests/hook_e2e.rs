@@ -157,6 +157,59 @@ fn claude_code_post_tool_use_failure_augments_with_context() {
   assert!(!stdout.contains("\"decision\""), "stdout: {}", stdout);
 }
 
+/// A Python file whose full map is about 94 KB, far over Claude Code's
+/// 10,000-character cap on added context.
+fn many_handlers(dir: &TempDir) -> std::path::PathBuf {
+  let p = dir.path().join("big.py");
+  let src: String = (0..2000)
+    .map(|i| format!("def handler_{i}(request, context):\n    return request.value + {i}\n\n"))
+    .collect();
+  std::fs::write(&p, src).unwrap();
+  p
+}
+
+/// Claude Code caps `additionalContext` at 10,000 characters and past that
+/// hands the model a file path and a 2,000-character preview, without asking
+/// it to read the file (#194). The map rode that field at up to 64 KB, so the
+/// model got a few dozen declarations and never the note saying the rest
+/// exists. The host counts UTF-16 code units, so that is what is counted here.
+#[test]
+fn claude_code_failure_context_fits_the_hosts_cap() {
+  let dir = TempDir::new().unwrap();
+  let p = many_handlers(&dir);
+  let stdin = serde_json::json!({
+      "hook_event_name": "PostToolUseFailure", "tool_name": "Read", "tool_input": {"file_path": p}
+  })
+  .to_string();
+  let (stdout, _, code) = run_hook("claude-code", &stdin, &["--min-lines", "200"]);
+  assert_eq!(code, 0);
+  let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+  let context = v["hookSpecificOutput"]["additionalContext"]
+    .as_str()
+    .unwrap_or_else(|| panic!("no additionalContext: {stdout:.300}"));
+  let chars = context.encode_utf16().count();
+  assert!(chars < 10_000, "{chars} characters");
+  assert!(context.contains("map trimmed to"), "{context:.300}");
+  assert!(context.contains("ast-bro map "), "{context:.300}");
+}
+
+/// A refusal's reason has no such cap, and Claude Code 2.1.331 delivered a
+/// 65 KB one whole, so `PreToolUse` keeps the wider budget.
+#[test]
+fn claude_code_pre_tool_use_keeps_the_wider_budget() {
+  let dir = TempDir::new().unwrap();
+  let p = many_handlers(&dir);
+  let stdin = serde_json::json!({
+      "hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": p}
+  })
+  .to_string();
+  let (stdout, _, code) = run_hook("claude-code", &stdin, &["--min-lines", "200"]);
+  assert_eq!(code, 0);
+  let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+  let reason = v["reason"].as_str().expect("a refusal carries the map");
+  assert!(reason.len() > 20_000, "{} bytes", reason.len());
+}
+
 #[test]
 fn claude_code_post_tool_use_passes_through_small_file() {
   let dir = TempDir::new().unwrap();

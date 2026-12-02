@@ -12,9 +12,10 @@
 //! `gemini.rs`).
 //!
 //! Assembling the payload is also what makes this the module that owns the byte
-//! ceiling — [`MAX_MAP_BYTES`], the notice it reserves room for, and the
-//! [`MAP_BUDGET`] that leaves for a map. `decide` sizes maps against the budget;
-//! it does not need to know what the framing costs.
+//! ceilings — [`MAX_MAP_BYTES`] and [`MAX_CONTEXT_BYTES`], the notice they reserve
+//! room for, and the [`Budget`] that leaves for a map on each channel. `decide`
+//! sizes maps against the budget; it does not need to know what the framing
+//! costs.
 
 use std::io::{self, Read, Write};
 
@@ -37,6 +38,19 @@ use super::event::{Channel, Decision, ToolCallEvent};
 /// what [`MAP_BUDGET`] is derived from: `decide` sizes a map against the budget,
 /// and the notice this module wraps it in is the difference between the two.
 pub(super) const MAX_MAP_BYTES: usize = 64 * 1024;
+
+/// Ceiling on a [`Channel::Augment`] payload, notice included.
+///
+/// Claude Code caps a hook's `additionalContext` at 10,000 characters. Past that
+/// it saves the text to a file and hands the model the path with a preview of
+/// the first 2,000 characters, and it does not ask the model to read the file
+/// (#194). Measured on 2.1.331: a 65 KB map on `PostToolUseFailure` reached the
+/// model that way, and the trim note on its last line only after the model read
+/// the saved file on its own. A refusal's reason has no such cap, and the same
+/// map on `PreToolUse` arrived whole, so [`MAX_MAP_BYTES`] stays the ceiling
+/// there. A string's UTF-8 bytes never number fewer than the characters the host
+/// counts, so a byte ceiling under the cap keeps the payload whole.
+pub(super) const MAX_CONTEXT_BYTES: usize = 9_000;
 
 /// Notice leading a [`Channel::Deny`] payload. The host renders the refusal as
 /// a failed tool call, so the first line says outright that nothing failed —
@@ -97,6 +111,32 @@ const fn widest(a: usize, b: usize, c: usize) -> usize {
 /// [`MAX_MAP_BYTES`] alone would be delivered above it.
 pub(super) const MAP_BUDGET: usize = MAX_MAP_BYTES - MAX_NOTICE_BYTES;
 
+/// What a map may occupy on [`Channel::Augment`], under [`MAX_CONTEXT_BYTES`].
+pub(super) const CONTEXT_BUDGET: usize = MAX_CONTEXT_BYTES - MAX_NOTICE_BYTES;
+
+/// What a map on one channel is sized against: the ceiling on the whole payload,
+/// which a shed note names, and the room a map gets under it once the notice is
+/// accounted for.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Budget {
+  pub ceiling: usize,
+  pub map: usize,
+}
+
+/// The [`Budget`] for `channel`.
+pub(super) fn budget(channel: Channel) -> Budget {
+  match channel {
+    Channel::Augment => Budget {
+      ceiling: MAX_CONTEXT_BYTES,
+      map: CONTEXT_BUDGET,
+    },
+    Channel::Deny | Channel::Replace => Budget {
+      ceiling: MAX_MAP_BYTES,
+      map: MAP_BUDGET,
+    },
+  }
+}
+
 #[derive(Debug, Serialize)]
 struct PassThroughResponse {
   #[serde(rename = "continue")]
@@ -153,21 +193,22 @@ pub fn emit_pass_through() -> i32 {
 }
 
 pub fn emit_substitute(channel: Channel, map: String) -> i32 {
+  let ceiling = budget(channel).ceiling;
   match channel {
     Channel::Deny => emit(&DenyResponse {
       decision: "block",
-      reason: payload(DENY_NOTICE, &map),
+      reason: payload(DENY_NOTICE, &map, ceiling),
     }),
     Channel::Replace => emit(&ReplaceResponse {
       hook_specific_output: PostToolUseOutput {
         hook_event_name: "PostToolUse",
-        updated_tool_output: payload(REPLACE_NOTICE, &map),
+        updated_tool_output: payload(REPLACE_NOTICE, &map, ceiling),
       },
     }),
     Channel::Augment => emit(&AugmentResponse {
       hook_specific_output: AdditionalContextOutput {
         hook_event_name: "PostToolUseFailure",
-        additional_context: payload(AUGMENT_NOTICE, &map),
+        additional_context: payload(AUGMENT_NOTICE, &map, ceiling),
       },
     }),
   }
@@ -178,16 +219,16 @@ pub fn emit_substitute(channel: Channel, map: String) -> i32 {
 /// highest-frequency output path, and a reader who has scrolled that far has
 /// already decided what to do with the payload.
 ///
-/// This is where the byte ceiling is finally either kept or broken, since it is
-/// the last thing that adds to a map, so the claim is checked here rather than
-/// inferred from the two sizings that lead to it.
-fn payload(notice: &str, map: &str) -> String {
+/// This is where the channel's byte ceiling is finally either kept or broken,
+/// since it is the last thing that adds to a map, so the claim is checked here
+/// rather than inferred from the two sizings that lead to it.
+fn payload(notice: &str, map: &str, ceiling: usize) -> String {
   let out = format!("{}\n\n{}\n", notice, map);
   debug_assert!(
-    out.len() <= MAX_MAP_BYTES,
+    out.len() <= ceiling,
     "delivered {} bytes against a {} byte ceiling",
     out.len(),
-    MAX_MAP_BYTES
+    ceiling
   );
   out
 }
@@ -233,17 +274,29 @@ mod tests {
   /// to be.
   #[test]
   fn a_full_budget_map_lands_exactly_on_the_ceiling() {
-    let map = "x".repeat(MAP_BUDGET);
     for channel in ALL_CHANNELS {
+      let Budget { ceiling, map } = budget(channel);
+      let map = "x".repeat(map);
       let notice = notice_of(channel);
-      let framed = payload(notice, &map).len();
-      let slack = MAX_MAP_BYTES - framed;
+      let framed = payload(notice, &map, ceiling).len();
+      let slack = ceiling - framed;
       assert_eq!(
         slack,
         MAX_NOTICE_BYTES - (notice.len() + SEPARATOR_BYTES),
         "{channel:?}: {framed} bytes delivered, and only the notice's own \
                  width may be under the ceiling"
       );
+    }
+  }
+
+  /// The failure channel stays under Claude Code's 10,000-character cap on
+  /// `additionalContext`, while the channels the host delivers whole keep the
+  /// wider ceiling (#194).
+  #[test]
+  fn only_the_failure_channel_is_held_under_the_hosts_context_cap() {
+    assert!(budget(Channel::Augment).ceiling < 10_000);
+    for channel in [Channel::Deny, Channel::Replace] {
+      assert_eq!(budget(channel).ceiling, MAX_MAP_BYTES, "{channel:?}");
     }
   }
 
@@ -290,7 +343,7 @@ mod tests {
   fn every_notice_leads_once_and_names_both_recovery_routes() {
     for channel in ALL_CHANNELS {
       let notice = notice_of(channel);
-      let p = payload(notice, "# map body\nfn f() L1-2");
+      let p = payload(notice, "# map body\nfn f() L1-2", budget(channel).ceiling);
       assert!(p.starts_with("# ast-bro "), "{channel:?}: {p}");
       assert_eq!(
         p.matches("# ast-bro ").count(),

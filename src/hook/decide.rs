@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::event::{Channel, Decision, ToolCallEvent};
-// The ceiling and the room the channel notice takes out of it both belong to the
+// The ceilings and the room the channel notice takes out of them belong to the
 // module that assembles a payload; what this one needs is the budget that leaves.
-use super::io::{MAP_BUDGET, MAX_MAP_BYTES};
+use super::io::{budget, Budget};
 use crate::core::{MapUnit, MapUnitKind};
 
 #[derive(Debug, Clone)]
@@ -37,7 +37,7 @@ pub fn decide(event: &ToolCallEvent, opts: &DecideOpts, channel: Channel) -> Dec
       _ => return Decision::PassThrough,
     }
   }
-  match render_map_for(path) {
+  match render_map_for(path, budget(channel)) {
     Some(map) => Decision::Substitute { map },
     None => Decision::PassThrough,
   }
@@ -62,7 +62,7 @@ fn line_count_at_least(path: &Path, threshold: usize) -> std::io::Result<bool> {
   Ok(false)
 }
 
-/// Detail the hook sheds, in order, to bring a map under [`MAP_BUDGET`].
+/// Detail the hook sheds, in order, to bring a map under its channel's [`Budget`].
 ///
 /// Shedding beats truncating because the reader needs every declaration: a map
 /// that stops halfway reads as a file that ends halfway, and they act on the
@@ -102,7 +102,7 @@ fn map_levels() -> [(&'static str, crate::core::MapOptions); 4] {
   ]
 }
 
-fn render_map_for(path: &Path) -> Option<String> {
+fn render_map_for(path: &Path, budget: Budget) -> Option<String> {
   let res = crate::main_helpers::parse_file_for_hook(path)?;
   let levels = map_levels();
   // Rendered lazily and kept: a level that overflows needs the leaner levels to
@@ -133,9 +133,9 @@ fn render_map_for(path: &Path) -> Option<String> {
     let note = if shed.is_empty() {
       String::new()
     } else {
-      shed_note(shed, path)
+      shed_note(shed, path, budget.ceiling)
     };
-    let whole = whole_payload(&rendered[i], &note);
+    let whole = whole_payload(&rendered[i], &note, budget.map);
     let fits = whole.is_some();
     let candidate = if let Some(payload) = whole {
       let delivered = entry_count(&rendered[i]);
@@ -151,8 +151,8 @@ fn render_map_for(path: &Path) -> Option<String> {
       // The same set at every level that reaches here, since the loop stops
       // at the first level that fits: a scan from any earlier level finds
       // that same one. Computed at the first, and reused.
-      let required =
-        required.get_or_insert_with(|| required_ids(&rendered[i + 1..], &levels[i + 1..], path));
+      let required = required
+        .get_or_insert_with(|| required_ids(&rendered[i + 1..], &levels[i + 1..], path, budget));
       cap_map(
         &rendered[i],
         &rendered[i + 1..],
@@ -160,6 +160,7 @@ fn render_map_for(path: &Path) -> Option<String> {
         shed,
         full_bytes,
         path,
+        budget.map,
       )
     };
     // Strictly greater, so the richest level wins a tie.
@@ -178,7 +179,7 @@ fn render_map_for(path: &Path) -> Option<String> {
   }
   let payload = best.map(|b| b.payload);
   debug_assert!(
-    payload.as_ref().is_none_or(|p| p.len() <= MAP_BUDGET),
+    payload.as_ref().is_none_or(|p| p.len() <= budget.map),
     "a payload left the hook over the budget"
   );
   payload
@@ -215,12 +216,12 @@ impl Candidate {
 /// unit. Assembling it costs a copy of the map, so the parts are added up first
 /// — the payload is never smaller than they are — and a level already over the
 /// ceiling by that measure is refused without the copy.
-fn whole_payload(units: &[MapUnit], note: &str) -> Option<String> {
-  if map_bytes(units) + note.len() > MAP_BUDGET {
+fn whole_payload(units: &[MapUnit], note: &str, budget: usize) -> Option<String> {
+  if map_bytes(units) + note.len() > budget {
     return None;
   }
   let out = with_note(join_units(units), note);
-  (out.len() <= MAP_BUDGET).then_some(out)
+  (out.len() <= budget).then_some(out)
 }
 
 /// The declarations a trimmed candidate must carry to be worth preferring.
@@ -233,9 +234,10 @@ fn required_ids(
   leaner: &[Vec<MapUnit>],
   levels: &[(&'static str, crate::core::MapOptions)],
   path: &Path,
+  budget: Budget,
 ) -> HashSet<usize> {
   for (units, (shed, _)) in leaner.iter().zip(levels) {
-    if whole_payload(units, &shed_note(shed, path)).is_some() {
+    if whole_payload(units, &shed_note(shed, path, budget.ceiling), budget.map).is_some() {
       return declaration_ids(units);
     }
   }
@@ -291,10 +293,11 @@ fn with_note(map: String, note: &str) -> String {
   out
 }
 
-/// The line a shed map ends with, naming what is gone and how to get it.
-fn shed_note(shed: &str, path: &Path) -> String {
+/// The line a shed map ends with, naming what is gone, the cap it was shed to
+/// fit, and how to get the rest.
+fn shed_note(shed: &str, path: &Path, ceiling: usize) -> String {
   format!(
-    "# note: {shed} dropped to fit the {MAX_MAP_BYTES} byte cap; `ast-bro map {}` for the rest\n",
+    "# note: {shed} dropped to fit the {ceiling} byte cap; `ast-bro map {}` for the rest\n",
     path.display()
   )
 }
@@ -338,7 +341,7 @@ fn survival_ranks(units: &[MapUnit], leaner: &[Vec<MapUnit>]) -> Vec<usize> {
   ranks
 }
 
-/// Drops whole units from a map until it fits [`MAP_BUDGET`], saying what went.
+/// Drops whole units from a map until it fits `budget`, saying what went.
 ///
 /// The last resort, reached only when a level of detail still leaves the map too
 /// big. A silently short map is worse than a trimmed one: the reader treats a map
@@ -374,13 +377,14 @@ fn cap_map(
   shed: &str,
   full_bytes: usize,
   path: &Path,
+  budget: usize,
 ) -> Candidate {
   // Size the marker against the widest numbers it can carry, so the budget it
   // comes out of is never too small; the real numbers are no wider, since what
   // is kept never exceeds the whole map and what is dropped never exceeds the
   // declaration count.
   // One more byte is held back for the newline the marker goes on.
-  let budget = MAP_BUDGET
+  let room = budget
     .saturating_sub(trim_note(map_bytes(units), full_bytes, entry_count(units), shed, path).len())
     .saturating_sub(1);
   let ranks = survival_ranks(units, leaner);
@@ -399,7 +403,7 @@ fn cap_map(
     let unit = &units[i];
     let orphaned = unit.parent.is_some_and(|p| dropped_parents.contains(&p));
     let cost = unit.text.len() + usize::from(kept_units > 0);
-    if !orphaned && len + cost <= budget {
+    if !orphaned && len + cost <= room {
       len += cost;
       kept_units += 1;
       keep[i] = true;
@@ -426,7 +430,7 @@ fn cap_map(
   }
   let note = trim_note(len, full_bytes, dropped, shed, path);
   let out = with_note(kept.join("\n"), &note);
-  debug_assert!(out.len() <= MAP_BUDGET, "trim overshot the budget");
+  debug_assert!(out.len() <= budget, "trim overshot the budget");
   Candidate {
     payload: out,
     required: kept_required,
@@ -460,6 +464,7 @@ fn trim_note(kept: usize, full_bytes: usize, dropped: usize, shed: &str, path: &
 
 #[cfg(test)]
 mod tests {
+  use super::super::io::{CONTEXT_BUDGET, MAP_BUDGET, MAX_MAP_BYTES};
   use super::*;
   use std::path::PathBuf;
   use tempfile::TempDir;
@@ -662,10 +667,10 @@ mod tests {
     match decide(&ev("Read", Some(p.clone()), false), &opts(), additive()) {
       Decision::Substitute { map } => {
         assert!(
-          map.len() <= MAP_BUDGET,
+          map.len() <= CONTEXT_BUDGET,
           "the budget counts the marker and the notice: {} bytes against {}",
           map.len(),
-          MAP_BUDGET
+          CONTEXT_BUDGET
         );
         assert!(
           map.contains("map trimmed to"),
@@ -708,7 +713,7 @@ mod tests {
       full.len()
     );
 
-    match decide(&ev("Read", Some(p), false), &opts(), additive()) {
+    match decide(&ev("Read", Some(p), false), &opts(), replacing()) {
       Decision::Substitute { map } => {
         assert!(map.len() <= MAP_BUDGET, "{} bytes", map.len());
         assert!(!map.contains("map trimmed to"), "must shed, not truncate");
@@ -718,6 +723,37 @@ mod tests {
         }
       }
       other => panic!("expected a shed map: {other:?}"),
+    }
+  }
+
+  /// A failed read's map fits Claude Code's cap on added context (#194).
+  ///
+  /// Past 10,000 characters the host saves `additionalContext` to a file and
+  /// hands the model the path with a 2,000-character preview: on a map, the
+  /// first few dozen declarations and no note saying the rest exists. A refusal
+  /// keeps the wider budget, because the host delivers its reason whole.
+  #[test]
+  fn a_failed_read_fits_the_hosts_context_cap() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("big.py");
+    let src: String = (0..2000)
+      .map(|i| format!("def handler_{i}(request, context):\n    return request.value + {i}\n\n"))
+      .collect();
+    std::fs::write(&p, &src).unwrap();
+    let e = ev("Read", Some(p), false);
+    match decide(&e, &opts(), additive()) {
+      Decision::Substitute { map } => {
+        assert!(map.len() <= CONTEXT_BUDGET, "{} bytes", map.len());
+        assert!(map.contains("map trimmed to"), "the cut must say so");
+        assert!(map.contains("ast-bro map "), "and name the way to the rest");
+      }
+      other => panic!("expected a trimmed map: {other:?}"),
+    }
+    match decide(&e, &opts(), replacing()) {
+      Decision::Substitute { map } => {
+        assert!(map.len() > CONTEXT_BUDGET * 2, "{} bytes", map.len());
+      }
+      other => panic!("expected a map: {other:?}"),
     }
   }
 
@@ -748,7 +784,7 @@ mod tests {
   /// hides the byte.
   #[test]
   fn a_map_is_measured_with_the_line_its_marker_takes() {
-    let note = shed_note(map_levels()[1].0, Path::new("/tmp/x.rs"));
+    let note = shed_note(map_levels()[1].0, Path::new("/tmp/x.rs"), MAX_MAP_BYTES);
     let exact = MAP_BUDGET - note.len();
 
     // Filled to just under the target, then one unit sized to land on it.
@@ -762,20 +798,21 @@ mod tests {
     assert_eq!(map_bytes(&units), exact, "the fixture missed the boundary");
 
     assert!(
-      whole_payload(&units, &note).is_none(),
+      whole_payload(&units, &note, MAP_BUDGET).is_none(),
       "a map ending in a declaration costs a byte more than its parts"
     );
 
     let shorter = decl_unit(&"x".repeat(last - 1), units.len(), None);
     units.pop();
     units.push(shorter);
-    let payload = whole_payload(&units, &note).expect("one byte under the budget must fit");
+    let payload =
+      whole_payload(&units, &note, MAP_BUDGET).expect("one byte under the budget must fit");
     assert_eq!(payload.len(), MAP_BUDGET, "the budget is there to be spent");
 
     units.push(separator());
     assert_eq!(map_bytes(&units), exact, "the separator restores the byte");
     assert!(
-      whole_payload(&units, &note).is_some(),
+      whole_payload(&units, &note, MAP_BUDGET).is_some(),
       "a map already ending in a newline pays nothing for the marker's line"
     );
   }
@@ -797,6 +834,7 @@ mod tests {
       "",
       full,
       Path::new("/tmp/x.rs"),
+      MAP_BUDGET,
     )
     .payload;
     assert!(out.len() <= MAP_BUDGET, "{} bytes", out.len());
@@ -857,6 +895,7 @@ mod tests {
         "",
         full,
         Path::new("/tmp/x.rs"),
+        MAP_BUDGET,
       )
       .payload;
       let (delivered, claimed) = delivered_and_claimed(&out);
@@ -1024,6 +1063,7 @@ mod tests {
         "",
         full,
         Path::new("/tmp/wide.java"),
+        MAP_BUDGET,
       );
       assert!(
         delivered > 0,
@@ -1275,7 +1315,12 @@ mod tests {
       write_public_surface(path, n);
       let res = crate::main_helpers::parse_file_for_hook(path).unwrap();
       let units = crate::core::render_map_units(&res, &map_levels()[2].1);
-      with_note(join_units(&units), &shed_note(map_levels()[2].0, path)).len() <= MAP_BUDGET
+      with_note(
+        join_units(&units),
+        &shed_note(map_levels()[2].0, path, MAX_MAP_BYTES),
+      )
+      .len()
+        <= MAP_BUDGET
     };
     let (mut small, mut large) = (1usize, 4000usize);
     while small + 1 < large {
@@ -1469,7 +1514,7 @@ mod tests {
   #[test]
   fn a_note_never_glues_itself_to_the_header_line() {
     let header = "# /tmp/x.rs ([medium], 3000 lines, 1 chars, 3000 methods)".to_string();
-    let note = shed_note("doc comments", Path::new("/tmp/x.rs"));
+    let note = shed_note("doc comments", Path::new("/tmp/x.rs"), MAX_MAP_BYTES);
     let out = with_note(header.clone(), &note);
     assert!(out.starts_with(&format!("{header}\n")), "{out}");
     assert!(out.ends_with(&note), "{out}");
