@@ -108,13 +108,20 @@ fn a_static_prototype_reaches_a_definition_that_respells_its_types() {
      static int pc(const char*);\nint pc(char* s) { return 0; }\n\
      static int nil(void);\nint nil() { return 0; }\n\
      static int ccst(const int);\nint ccst(int x) { return x; }\n\
-     static int one(int), two(int);\nint two(int x) { return x; }\n",
+     static int one(int), two(int);\nint two(int x) { return x; }\n\
+     static int tp(int* const);\nint tp(int* q) { return 0; }\n\
+     static int pp(int* const*);\nint pp(int** p) { return 0; }\n\
+     static int rf(int* const&);\nint rf(int*& r) { return 0; }\n",
   );
   let public = ok(&r, &["map", "w.cpp", "--no-private"]);
-  for name in ["cst", "arr", "par", "nil", "ccst", "two"] {
+  for name in ["cst", "arr", "par", "nil", "ccst", "two", "tp"] {
     assert!(!public.contains(name), "{name}: {public}");
   }
-  assert!(public.contains("int pc(char* s)"), "{public}");
+  // A `const` past the parameter's own pointer, or under a reference, is
+  // part of the type.
+  for sig in ["int pc(char* s)", "int pp(int** p)", "int rf(int*& r)"] {
+    assert!(public.contains(sig), "{sig}: {public}");
+  }
 }
 
 #[test]
