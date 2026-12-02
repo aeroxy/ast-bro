@@ -88,6 +88,27 @@ fn a_dot_import_is_searched_and_a_method_is_no_bare_call() {
 }
 
 #[test]
+fn a_dot_import_beside_an_alias_of_the_same_package_still_counts() {
+  // The dep graph keeps one edge per target file, under the first name.
+  let r = repo();
+  r.write(
+    "dot/dot.go",
+    "package dot\n\nfunc Dotted() int { return 4 }\n",
+  );
+  r.write(
+    "app/d.go",
+    "package app\n\nimport (\n\td \"example.com/shop/dot\"\n\t. \"example.com/shop/dot\"\n)\n\n\
+     func Both() int {\n\treturn d.Dotted() + Dotted()\n}\n",
+  );
+  let callees = ok(&r, &["callees", "Both", "."]);
+  assert!(
+    callees.contains("dot/dot.go::dot::Dotted  (Exact)"),
+    "{callees}"
+  );
+  assert!(!callees.contains("[unresolved]"), "{callees}");
+}
+
+#[test]
 fn an_unexported_method_is_its_own_package_s() {
   let r = repo();
   r.write(

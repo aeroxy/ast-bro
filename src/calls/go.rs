@@ -216,6 +216,11 @@ struct Scope<'a> {
   root: &'a Path,
   file: &'a Path,
   imports: &'a [DepEdge],
+  /// The directories the file dot-imports, read from its imports rather
+  /// than its edges: the dep graph keeps one edge per target file, under
+  /// the first import's name, so `u "shop/a"` before `. "shop/a"` leaves
+  /// no `.` edge (see [`aliased_dirs`]).
+  dot_dirs: Vec<PathBuf>,
   own_package: Option<&'a str>,
   in_test: bool,
 }
@@ -226,6 +231,7 @@ impl<'a> Scope<'a> {
       root,
       file,
       imports: deps.forward.get(file).map_or(&[][..], Vec::as_slice),
+      dot_dirs: aliased_dirs(deps, file, Some(".")),
       own_package: source.0.split("::").nth(1),
       in_test: file.to_string_lossy().ends_with("_test.go"),
     }
@@ -260,13 +266,11 @@ impl<'a> Scope<'a> {
   /// `exported` by a package the file dot-imports (`import . "shop/a"`).
   fn finds_bare(&self, qn: &Qn, exported: bool) -> bool {
     self.own(qn)
-      || (exported && self.importable(qn) && {
-        let dir = self.dir_of(qn);
-        self
-          .imports
-          .iter()
-          .any(|e| e.local_name.as_deref() == Some(".") && e.target.parent() == dir.as_deref())
-      })
+      || (exported
+        && self.importable(qn)
+        && self
+          .dir_of(qn)
+          .is_some_and(|dir| self.dot_dirs.contains(&dir)))
   }
 }
 
