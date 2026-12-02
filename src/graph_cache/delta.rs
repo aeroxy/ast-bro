@@ -426,6 +426,23 @@ pub fn apply_delta_to_calls(
         );
         continue;
       }
+      // A Go call without a receiver re-resolves by package, as a delta
+      // can add, move or remove a function of the package; see
+      // `calls::go`.
+      if crate::calls::go::is_bare_call(lang, e.receiver.as_deref(), e.kind) {
+        let name = e.target.name_or_raw();
+        (e.target, e.confidence, e.candidates) = crate::calls::go::resolve_bare(
+          root,
+          deps,
+          &root.join(&e.file),
+          &e.source,
+          &name,
+          &calls.symbol_table,
+          &calls.callable_meta,
+          &marks,
+        );
+        continue;
+      }
       let CallTarget::Bare(name) = &e.target else {
         continue;
       };
@@ -435,6 +452,16 @@ pub fn apply_delta_to_calls(
       let cands = crate::calls::resolve::reachable_from(
         lang,
         calls.symbol_table.get(name).map_or(&[][..], Vec::as_slice),
+      );
+      // A Go name in lower case is its own package's alone.
+      let cands = crate::calls::go::drop_unexported(
+        lang,
+        root,
+        deps,
+        &root.join(&e.file),
+        &e.source,
+        name,
+        cands,
       );
       // Pass B's object-receiver rule, from the flag the cold build set.
       let held_import =

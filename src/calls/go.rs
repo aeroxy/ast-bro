@@ -1,4 +1,5 @@
-//! Go composite literals in the call graph.
+//! Go in the call graph: composite literals and calls without a receiver,
+//! which Go looks up by package rather than by import.
 //!
 //! A literal (`T{}`, `pkg.T{}`) names a type, never a function: Go has no
 //! constructors, and a getter often shares its type's name
@@ -8,10 +9,17 @@
 //! is the type declared in the directory the file imports as `pkg` (its
 //! alias, or the package name the imported files declare). A dot import
 //! brings its package's types in bare.
+//!
+//! A bare call (`Helper()`) takes the same scope: the caller's own package,
+//! then the packages it dot-imports. The name-based passes kept the
+//! candidates the caller's imports reach, which never include the files of
+//! its own package, so `Helper()` bound to an imported package's `Helper`
+//! and a builtin `min(1, 2)` to another package's `min` (#171).
 
 use crate::calls::graph::{CallKindCompat, CallTarget, CallableMeta, Confidence, Qn};
 use crate::deps::resolver::Lang;
-use crate::deps::DepGraph;
+use crate::deps::{DepEdge, DepGraph};
+use crate::test_marks::TestMarks;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -47,49 +55,30 @@ pub(crate) fn resolve_literal(
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
 ) -> (CallTarget, Confidence, Vec<Qn>) {
-  let dir_of = |qn: &Qn| -> Option<PathBuf> {
-    let path = root.join(qn.file().replace('/', std::path::MAIN_SEPARATOR_STR));
-    path.parent().map(Path::to_path_buf)
-  };
+  let scope = Scope::new(root, deps, file, source);
   let types = type_by_name.get(name).map_or(&[][..], Vec::as_slice);
   let go = types
     .iter()
     .filter(|qn| crate::calls::resolve::qn_lang(qn) == Some(Lang::Go));
-  let imports = deps.forward.get(file).map_or(&[][..], Vec::as_slice);
-  let own_package = source.0.split("::").nth(1);
-  let in_test = file.to_string_lossy().ends_with("_test.go");
-  let importable = |qn: &Qn| {
-    !qn.file().ends_with("_test.go")
-      || (in_test && dir_of(qn).as_deref() == file.parent() && package_of(qn) != own_package)
-  };
-  let exported = name.chars().next().is_some_and(char::is_uppercase);
+  let exported = is_exported(name);
   let aliased = aliased_dirs(deps, file, receiver);
   let mut found: Vec<Qn> = match receiver {
-    // A dot import (`import . "shop/a"`) brings its package's names in bare.
     None => go
-      .filter(|qn| {
-        let dir = dir_of(qn);
-        (dir.as_deref() == file.parent() && package_of(qn) == own_package)
-          || (importable(qn)
-            && exported
-            && imports
-              .iter()
-              .any(|e| e.local_name.as_deref() == Some(".") && e.target.parent() == dir.as_deref()))
-      })
+      .filter(|qn| scope.finds_bare(qn, exported))
       .cloned()
       .collect(),
     Some(pkg) => go
       .filter(|qn| {
-        let dir = dir_of(qn);
-        importable(qn)
-          && imports.iter().any(|e| {
+        let dir = scope.dir_of(qn);
+        scope.importable(qn)
+          && scope.imports.iter().any(|e| {
             let binds = match &e.local_name {
               Some(alias) => alias == pkg,
               None => package_of(qn) == Some(pkg),
             };
             binds && e.target.parent() == dir.as_deref()
           })
-          || (importable(qn) && dir.as_ref().is_some_and(|d| aliased.contains(d)))
+          || (scope.importable(qn) && dir.as_ref().is_some_and(|d| aliased.contains(d)))
       })
       .cloned()
       .collect(),
@@ -125,6 +114,162 @@ pub(crate) fn resolve_literal(
   }
 }
 
+/// Whether an edge of `kind` with `receiver`, written in `lang`, is a Go
+/// call without a receiver, which resolves through [`resolve_bare`].
+pub(crate) fn is_bare_call(
+  lang: Option<Lang>,
+  receiver: Option<&str>,
+  kind: CallKindCompat,
+) -> bool {
+  lang == Some(Lang::Go) && receiver.is_none() && matches!(kind, CallKindCompat::Call)
+}
+
+/// The function a bare call of `name` from `source`, in the absolute path
+/// `file`, reaches: one declared in the caller's own package, or else an
+/// exported one of a package the file dot-imports. Go never looks a bare
+/// name up through another import: `Helper()` beside `import "shop/util"`
+/// is the package's own `Helper`, and `min(1, 2)` in a package that
+/// declares no `min` is the builtin. A method is never one, since Go calls
+/// a method through its receiver, and a production caller does not reach a
+/// test file's function (`resolve::drop_test_only`). One function is
+/// `Exact`. None leaves the call unresolved by name: a builtin or code
+/// outside the project. Several (one per build tag) leave it unresolved
+/// with them as candidates.
+#[allow(clippy::too_many_arguments)] // resolution context is genuinely wide
+pub(crate) fn resolve_bare(
+  root: &Path,
+  deps: &DepGraph,
+  file: &Path,
+  source: &Qn,
+  name: &str,
+  symbol_table: &HashMap<String, Vec<Qn>>,
+  callable_meta: &HashMap<Qn, CallableMeta>,
+  marks: &TestMarks,
+) -> (CallTarget, Confidence, Vec<Qn>) {
+  let scope = Scope::new(root, deps, file, source);
+  let exported = is_exported(name);
+  let found: Vec<Qn> = symbol_table
+    .get(name)
+    .map_or(&[][..], Vec::as_slice)
+    .iter()
+    .filter(|qn| {
+      crate::calls::resolve::qn_lang(qn) == Some(Lang::Go)
+        && callable_meta
+          .get(*qn)
+          .is_some_and(|meta| meta.kind == "function")
+        && scope.finds_bare(qn, exported)
+    })
+    .cloned()
+    .collect();
+  let mut found = crate::calls::resolve::drop_test_only(marks, file, source, found);
+  found.sort();
+  found.dedup();
+  match found.len() {
+    1 => (
+      CallTarget::Resolved(found.remove(0)),
+      Confidence::Exact,
+      Vec::new(),
+    ),
+    0 => (
+      CallTarget::Bare(name.to_string()),
+      Confidence::Ambiguous,
+      Vec::new(),
+    ),
+    _ => (
+      CallTarget::Bare(name.to_string()),
+      Confidence::Ambiguous,
+      found,
+    ),
+  }
+}
+
+/// Pass B's rule for a Go call through a receiver, from `source` in the
+/// absolute path `file`: a name that starts in lower case is unexported, so
+/// only its own package reaches it. `util.min()` or `v.flush()` on another
+/// package's value is no call of that package's `min` or `flush`.
+pub(crate) fn drop_unexported(
+  lang: Option<Lang>,
+  root: &Path,
+  deps: &DepGraph,
+  file: &Path,
+  source: &Qn,
+  name: &str,
+  cands: Vec<Qn>,
+) -> Vec<Qn> {
+  if lang != Some(Lang::Go) || is_exported(name) || cands.is_empty() {
+    return cands;
+  }
+  let scope = Scope::new(root, deps, file, source);
+  cands.into_iter().filter(|qn| scope.own(qn)).collect()
+}
+
+/// Whether Go exports `name`: it starts with an upper-case letter.
+fn is_exported(name: &str) -> bool {
+  name.chars().next().is_some_and(char::is_uppercase)
+}
+
+/// Where a name in one Go file, inside the function `source`, finds its
+/// declaration. A package is a directory and a package name, since one
+/// directory can hold two: `models` and its external test package
+/// `models_test`.
+struct Scope<'a> {
+  root: &'a Path,
+  file: &'a Path,
+  imports: &'a [DepEdge],
+  own_package: Option<&'a str>,
+  in_test: bool,
+}
+
+impl<'a> Scope<'a> {
+  fn new(root: &'a Path, deps: &'a DepGraph, file: &'a Path, source: &'a Qn) -> Self {
+    Self {
+      root,
+      file,
+      imports: deps.forward.get(file).map_or(&[][..], Vec::as_slice),
+      own_package: source.0.split("::").nth(1),
+      in_test: file.to_string_lossy().ends_with("_test.go"),
+    }
+  }
+
+  /// The absolute directory `qn` is declared in.
+  fn dir_of(&self, qn: &Qn) -> Option<PathBuf> {
+    let path = self
+      .root
+      .join(qn.file().replace('/', std::path::MAIN_SEPARATOR_STR));
+    path.parent().map(Path::to_path_buf)
+  }
+
+  /// Whether `qn` is declared in the file's own package.
+  fn own(&self, qn: &Qn) -> bool {
+    self.dir_of(qn).as_deref() == self.file.parent() && package_of(qn) == self.own_package
+  }
+
+  /// Whether an import of `qn`'s package sees it. A `_test.go` file's
+  /// declarations are seen only from a test file of the same directory in
+  /// another package: `go test` compiles the package's own test files
+  /// (`export_test.go`) into the package its external tests import, and no
+  /// other import sees them.
+  fn importable(&self, qn: &Qn) -> bool {
+    !qn.file().ends_with("_test.go")
+      || (self.in_test
+        && self.dir_of(qn).as_deref() == self.file.parent()
+        && package_of(qn) != self.own_package)
+  }
+
+  /// Whether a bare name finds `qn`: declared in the file's own package, or
+  /// `exported` by a package the file dot-imports (`import . "shop/a"`).
+  fn finds_bare(&self, qn: &Qn, exported: bool) -> bool {
+    self.own(qn)
+      || (exported && self.importable(qn) && {
+        let dir = self.dir_of(qn);
+        self
+          .imports
+          .iter()
+          .any(|e| e.local_name.as_deref() == Some(".") && e.target.parent() == dir.as_deref())
+      })
+  }
+}
+
 /// The directories that `receiver` names as the alias of an import whose
 /// path `file` also imports under another name (`a "shop/m"`, `b "shop/m"`):
 /// the dep graph keeps one edge per target file, with the first import's
@@ -147,7 +292,7 @@ fn aliased_dirs(deps: &DepGraph, file: &Path, receiver: Option<&str>) -> Vec<Pat
     .collect()
 }
 
-/// The package a Go type's qn declares it in (`a/a.go::a::Config` → `a`).
+/// The package a Go qn declares it in (`a/a.go::a::Config` → `a`).
 fn package_of(qn: &Qn) -> Option<&str> {
   let mut segments = qn.0.split("::");
   segments.next()?;

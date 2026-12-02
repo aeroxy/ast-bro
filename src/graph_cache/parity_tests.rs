@@ -210,6 +210,45 @@ fn a_go_package_added_after_its_importer() {
 }
 
 #[test]
+fn a_go_bare_call_whose_package_gains_and_loses_its_target() {
+  // `Helper()` names the caller's own package, whose `Helper` arrives in a
+  // sibling file, then gets a build-tag twin, then leaves. The imported
+  // package's `Helper` never counts (#171).
+  let setup = |root: &Path| {
+    write(root, "go.mod", "module example.com/m\n\ngo 1.21\n");
+    write(root, "util/u.go", "package util\n\nfunc Helper() {}\n");
+    write(
+      root,
+      "app/a.go",
+      "package app\n\nimport \"example.com/m/util\"\n\nfunc Run() { Helper(); util.Helper() }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "app/b.go",
+          "//go:build linux\n\npackage app\n\nfunc Helper() {}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "app/c.go",
+          "//go:build !linux\n\npackage app\n\nfunc Helper() {}\n",
+        )
+      },
+      &|r| {
+        remove(r, "app/b.go");
+        remove(r, "app/c.go");
+      },
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_import_whose_module_leaves_and_returns() {
   let setup = |root: &Path| {
     write(root, "package.json", "{\"name\": \"app\"}\n");
