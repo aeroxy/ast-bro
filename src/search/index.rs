@@ -371,7 +371,7 @@ impl Index {
     Self::build_locked(path_arg, cwd, corpus, true)
   }
 
-  fn build_locked(path_arg: &Path, cwd: &Path, corpus: &str, reuse: bool) -> io::Result<Self> {
+  fn build_locked(path_arg: &Path, cwd: &Path, requested: &str, reuse: bool) -> io::Result<Self> {
     let (home, _) = resolve_home(path_arg, cwd, Marker::SearchIndex);
     let paths = IndexPaths::from_repo(&home);
     fs::create_dir_all(&paths.index_dir)?;
@@ -380,15 +380,37 @@ impl Index {
     ensure_gitignore(&paths)?;
 
     let lock_file = acquire_lock(&paths)?;
+    let mut corpus = requested.to_string();
     if reuse {
-      if let Ok(built) = Self::load_unlocked(&paths) {
-        let corpus_dir = corpus_walk_dir(&paths.root, &built.meta.indexed_corpus);
-        if !compute_delta(&corpus_dir, &paths.root, &built.files).requires_rebuild() {
-          eprintln!("ast-bro: loaded the index another process just built");
-          return Ok(built);
+      if let Ok(mut built) = Self::load_unlocked(&paths) {
+        let recorded = built.meta.indexed_corpus.clone();
+        if path_starts_with(&corpus, &recorded) {
+          // Reused where `open` would reuse it: it needs no compaction and
+          // matches the tree, with only touched files to refresh.
+          let total = built.meta.chunk_count as usize;
+          let dead = built.meta.tombstones.len();
+          let compact = total > 0 && (dead as f32) / (total as f32) > compaction_ratio();
+          let delta = compute_delta(
+            &corpus_walk_dir(&paths.root, &recorded),
+            &paths.root,
+            &built.files,
+          );
+          if !compact && !delta.requires_rebuild() {
+            eprintln!("ast-bro: loaded the index another process just built");
+            drop(lock_file);
+            if !delta.mtime_only.is_empty() {
+              built.apply_delta(&delta)?;
+            }
+            return Ok(built);
+          }
+        } else {
+          // Built for another directory: widened to hold both, rather than
+          // replaced by this request alone.
+          corpus = rebuild_corpus(&recorded, &corpus);
         }
       }
     }
+    let corpus = corpus.as_str();
 
     let started = std::time::Instant::now();
     let walk_dir = corpus_walk_dir(&paths.root, corpus);
