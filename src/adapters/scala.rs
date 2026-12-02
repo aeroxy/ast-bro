@@ -800,8 +800,16 @@ fn _extends_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
       if !c.is_named() {
         continue;
       }
-      if c.kind() == "type_identifier" || c.kind() == "generic_type" || c.kind() == "compound_type"
-      {
+      // A type projection (`Outer[Int]#Inner`) is a base too, named by its
+      // inner type (#212).
+      if matches!(
+        c.kind().as_ref(),
+        "type_identifier"
+          | "generic_type"
+          | "compound_type"
+          | "projected_type"
+          | "stable_type_identifier"
+      ) {
         out.push(collapse_ws(&c.text()));
       }
     }
