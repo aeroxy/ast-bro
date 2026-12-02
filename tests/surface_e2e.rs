@@ -303,7 +303,8 @@ fn ts_star_mesh_across_folders_is_walked_once_per_file() {
 fn a_file_reached_through_a_link_is_parsed_as_the_file_it_is() {
   // `a.ts` links to `b.tsx`. The walk keys a file by its identity and
   // parsed it under whichever name reached it first, so this JSX was read
-  // as TypeScript and the export after it was lost.
+  // as TypeScript and the export after it was lost. `c.ts` links to a file
+  // with no extension, which only the link's name can parse.
   let dir = tempfile::tempdir().expect("tempdir");
   let root = dir.path();
   std::fs::create_dir(root.join(".git")).unwrap();
@@ -312,16 +313,30 @@ fn a_file_reached_through_a_link_is_parsed_as_the_file_it_is() {
     r#"{ "name": "pkg", "main": "index.ts" }"#,
   )
   .unwrap();
-  std::fs::write(root.join("index.ts"), "export * from \"./a\";\n").unwrap();
+  std::fs::write(
+    root.join("index.ts"),
+    "export * from \"./a\";\nexport * from \"./c\";\n",
+  )
+  .unwrap();
   std::fs::write(
     root.join("b.tsx"),
     "export const el = <div>hi</div>;\nexport function after(): number { return 1; }\n",
   )
   .unwrap();
+  std::fs::write(
+    root.join("generated"),
+    "export function gen(): number { return 2; }\n",
+  )
+  .unwrap();
   std::os::unix::fs::symlink("b.tsx", root.join("a.ts")).unwrap();
+  std::os::unix::fs::symlink("generated", root.join("c.ts")).unwrap();
   let s = surface_within(root.to_str().unwrap(), Duration::from_secs(30));
   assert!(
     s.contains("pkg.after"),
     "the export after the JSX is missing:\n{s}"
+  );
+  assert!(
+    s.contains("pkg.gen"),
+    "the export of the file with no extension is missing:\n{s}"
   );
 }
