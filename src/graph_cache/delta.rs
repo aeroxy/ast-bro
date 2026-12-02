@@ -427,6 +427,7 @@ pub fn apply_delta_to_calls(
       } else {
         cands
       };
+      let cands = crate::calls::resolve::drop_test_only(root, &e.file, cands);
       if cands.is_empty() {
         // What a cold build leaves: bare, with no candidates. Leaving
         // the edge as it was would keep candidates that may since

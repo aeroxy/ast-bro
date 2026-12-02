@@ -534,6 +534,7 @@ pub fn run_with_table(
       } else {
         cands
       };
+      let cands = drop_test_only(root, &fp.file, cands);
       if cands.len() == 1 && !has_receiver {
         let edge = raw_to_edge(
           raw.clone(),
@@ -589,6 +590,23 @@ pub fn run_with_table(
     forward,
     symbol_table,
   }
+}
+
+/// Pass B's test rule: a call outside test files does not reach a candidate
+/// a test file declares (#177). Test code is not part of the program the
+/// production code runs in, so the match is a coincidence of names, and it
+/// read as a production dependency on a test helper. A test keeps every
+/// candidate, and an import names its target through pass A instead.
+/// `delta.rs` applies it too, so an update and a cold build agree.
+pub(crate) fn drop_test_only(root: &Path, caller_file: &Path, cands: Vec<Qn>) -> Vec<Qn> {
+  let is_test = |file: &Path| crate::file_filter::is_test_file(&root.join(file), root);
+  if cands.is_empty() || is_test(caller_file) {
+    return cands;
+  }
+  cands
+    .into_iter()
+    .filter(|q| !is_test(Path::new(q.file())))
+    .collect()
 }
 
 /// Is this repo-relative file a Rust crate root — the module `crate::`
