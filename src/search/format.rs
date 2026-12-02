@@ -29,7 +29,7 @@ pub fn render_search_text(query: &str, hits: &[SearchHit]) -> String {
   for hit in hits {
     out.push('\n');
     out.push_str(&render_hit_header(hit));
-    out.push_str(&render_hit_body(hit));
+    out.push_str(&render_hit_body(hit, Some(query)));
   }
   out
 }
@@ -57,7 +57,7 @@ pub fn render_related_text(file_path: &str, line: u32, hits: &[SearchHit]) -> St
   for hit in hits {
     out.push('\n');
     out.push_str(&render_hit_header(hit));
-    out.push_str(&render_hit_body(hit));
+    out.push_str(&render_hit_body(hit, None));
   }
   out
 }
@@ -100,14 +100,100 @@ fn render_hit_header(hit: &SearchHit) -> String {
 
 /// Shared body: chunk content indented by 4 spaces. No syntax colouring —
 /// agents and humans both want the bytes verbatim.
-fn render_hit_body(hit: &SearchHit) -> String {
-  let mut out = String::with_capacity(hit.chunk.content.len() + 64);
-  for line in hit.chunk.content.lines() {
-    out.push_str("    ");
-    out.push_str(line);
-    out.push('\n');
+/// The most of a hit's chunk that text output prints, and of any one line of
+/// it. A chunk is a whole callable, and a minified bundle is one callable a
+/// megabyte long on a single line, which a hit printed whole, into an agent's
+/// context through MCP as well (#195).
+const HIT_BODY_MAX_BYTES: usize = 4_000;
+const HIT_LINE_MAX_CHARS: usize = 300;
+
+/// A hit's chunk, indented: whole when it is small, and otherwise an excerpt,
+/// from the first line holding a term of `query` (or the first line) for as
+/// many lines as fit, each long line cut to a window around the term, with a
+/// line saying what was left out and where it is.
+fn render_hit_body(hit: &SearchHit, query: Option<&str>) -> String {
+  let content = &hit.chunk.content;
+  let fits = content.len() <= HIT_BODY_MAX_BYTES
+    && content
+      .lines()
+      .all(|l| l.chars().count() <= HIT_LINE_MAX_CHARS);
+  let mut out = String::with_capacity(content.len().min(HIT_BODY_MAX_BYTES) + 128);
+  if fits {
+    for line in content.lines() {
+      out.push_str("    ");
+      out.push_str(line);
+      out.push('\n');
+    }
+    return out;
   }
+  let terms: Vec<String> = query
+    .map(|q| {
+      q.split_whitespace()
+        .filter(|t| t.len() > 1)
+        .map(|t| t.to_ascii_lowercase())
+        .collect()
+    })
+    .unwrap_or_default();
+  let lines: Vec<&str> = content.lines().collect();
+  let first = lines
+    .iter()
+    .position(|l| {
+      let low = l.to_ascii_lowercase();
+      terms.iter().any(|t| low.contains(t.as_str()))
+    })
+    .unwrap_or(0);
+  let mut budget = HIT_BODY_MAX_BYTES;
+  let mut last = first;
+  for (i, line) in lines.iter().enumerate().skip(first) {
+    let clipped = clip_line(line, &terms);
+    if clipped.len() > budget && i > first {
+      break;
+    }
+    budget = budget.saturating_sub(clipped.len());
+    out.push_str("    ");
+    out.push_str(&clipped);
+    out.push('\n');
+    last = i;
+  }
+  out.push_str(&format!(
+    "    … an excerpt, lines {}-{} of the chunk's {} ({} bytes); read the range above for the rest\n",
+    hit.chunk.start_line as usize + first,
+    hit.chunk.start_line as usize + last,
+    lines.len(),
+    content.len(),
+  ));
   out
+}
+
+/// `line`, cut to [`HIT_LINE_MAX_CHARS`] around the first of `terms` it holds
+/// (or from its start), with `…` where it was cut.
+fn clip_line(line: &str, terms: &[String]) -> String {
+  if line.chars().count() <= HIT_LINE_MAX_CHARS {
+    return line.to_string();
+  }
+  // ASCII lowercasing keeps every byte where it was, so an offset found in
+  // the copy is an offset in the line.
+  let low = line.to_ascii_lowercase();
+  let hit = terms
+    .iter()
+    .filter_map(|t| low.find(t.as_str()))
+    .min()
+    .unwrap_or(0);
+  let start = line[..hit]
+    .char_indices()
+    .rev()
+    .nth(HIT_LINE_MAX_CHARS / 3)
+    .map_or(0, |(i, _)| i);
+  let end = line[start..]
+    .char_indices()
+    .nth(HIT_LINE_MAX_CHARS)
+    .map_or(line.len(), |(i, _)| start + i);
+  format!(
+    "{}{}{}",
+    if start > 0 { "…" } else { "" },
+    &line[start..end],
+    if end < line.len() { "…" } else { "" }
+  )
 }
 
 pub fn render_related_json(file_path: &str, line: u32, hits: &[SearchHit], pretty: bool) -> String {
@@ -243,6 +329,52 @@ mod tests {
       },
       score,
     }
+  }
+
+  /// A minified bundle is one chunk on one line, and a hit prints a window of
+  /// it around the query's term, not the megabyte (#195).
+  #[test]
+  fn a_minified_chunk_prints_a_window_around_the_term() {
+    let bundle: String = (0..20_000)
+      .map(|i| format!("function f{i}(e){{return e}}"))
+      .collect::<String>()
+      + "function needle_here(){return 1}";
+    let out = render_search_text("needle_here", &[hit("public/main.js", 0.5, &bundle)]);
+    assert!(out.len() < 2 * HIT_BODY_MAX_BYTES, "{} bytes", out.len());
+    assert!(out.contains("needle_here"), "{out}");
+    assert!(out.contains("… an excerpt"), "{out}");
+    assert!(out.contains(&format!("({} bytes)", bundle.len())), "{out}");
+  }
+
+  /// A long chunk prints from the first line holding a term, as many lines
+  /// as the budget allows, and says which lines it showed.
+  #[test]
+  fn a_long_chunk_prints_an_excerpt_from_the_first_matching_line() {
+    let body: String = (0..2_000)
+      .map(|i| {
+        if i == 700 {
+          "let needle = compute();\n".to_string()
+        } else {
+          format!("let x{i} = {i};\n")
+        }
+      })
+      .collect();
+    let out = render_search_text("needle", &[hit("src/big.rs", 0.5, &body)]);
+    assert!(out.len() < 2 * HIT_BODY_MAX_BYTES, "{} bytes", out.len());
+    let first_body_line = out.lines().find(|l| l.starts_with("    ")).unwrap();
+    assert_eq!(first_body_line, "    let needle = compute();");
+    assert!(out.contains("lines 701-"), "{out}");
+  }
+
+  /// With no query (`find-related`), the excerpt starts at the chunk's start.
+  #[test]
+  fn an_excerpt_without_a_query_starts_at_the_top() {
+    let body = "x".repeat(10_000);
+    let out = render_related_text("src/a.rs", 1, &[hit("src/b.rs", 0.5, &body)]);
+    assert!(
+      out.contains(&format!("    {}…", "x".repeat(HIT_LINE_MAX_CHARS))),
+      "{out}"
+    );
   }
 
   #[test]
