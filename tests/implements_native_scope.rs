@@ -259,3 +259,57 @@ fn a_cpp_namespace_alias_can_name_a_nested_namespace_through_another_alias() {
     &[("outer.api.Base", &["Child"])],
   );
 }
+
+#[test]
+fn a_later_cpp_member_does_not_hide_an_inherited_qualifier() {
+  assert_hierarchies(
+    "scopes.cpp",
+    "struct Ancestor { struct X { struct Base {}; }; }; struct A : Ancestor { struct Child : X::Base {}; struct X { struct Base {}; }; };",
+    &[("Ancestor.X.Base", &["Child"]), ("A.X.Base", &[])],
+  );
+}
+
+#[test]
+fn a_cpp_qualifier_can_name_a_nested_member_inherited_by_its_owner() {
+  assert_hierarchies(
+    "scopes.cpp",
+    "struct Ancestor { struct Base {}; }; struct B : Ancestor {}; struct Child : B::Base {}; struct Rooted : ::B::Base {};",
+    &[("Ancestor.Base", &["Child", "Rooted"])],
+  );
+}
+
+#[test]
+fn a_direct_cpp_nested_member_hides_one_inherited_by_its_owner() {
+  assert_hierarchies(
+    "scopes.cpp",
+    "struct Ancestor { struct Base {}; }; struct B : Ancestor { struct Base {}; }; struct Child : B::Base {};",
+    &[("Ancestor.Base", &[]), ("B.Base", &["Child"])],
+  );
+}
+
+#[test]
+fn an_inherited_cpp_member_hides_an_alias_from_an_outer_scope() {
+  assert_hierarchies(
+    "scopes.cpp",
+    "namespace Other { struct Base {}; } namespace X = Other; struct Ancestor { struct X { struct Base {}; }; }; struct A : Ancestor { struct Child : X::Base {}; };",
+    &[("Ancestor.X.Base", &["Child"]), ("Other.Base", &[])],
+  );
+}
+
+#[test]
+fn a_bare_cpp_base_can_be_inherited_by_the_enclosing_class() {
+  assert_hierarchies(
+    "scopes.cpp",
+    "struct Root {}; struct Ancestor { struct Root {}; }; struct A : Ancestor { struct Child : Root {}; };",
+    &[("Ancestor.Root", &["Child"]), ("::Root", &[])],
+  );
+}
+
+#[test]
+fn a_cpp_alias_can_name_a_namespace_containing_an_inherited_member_owner() {
+  assert_hierarchies(
+    "scopes.cpp",
+    "namespace N { struct Ancestor { struct Base {}; }; struct B : Ancestor {}; } namespace Alias = N; struct Child : Alias::B::Base {};",
+    &[("N.Ancestor.Base", &["Child"])],
+  );
+}

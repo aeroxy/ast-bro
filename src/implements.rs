@@ -1390,33 +1390,6 @@ impl Lookup<'_, '_> {
       lang,
       module: None,
     };
-    if let HierarchyImports::Cpp { aliases, .. } = &self.imports.results[file].hierarchy_imports {
-      let scope = types[from]
-        .owner
-        .map_or(types[from].package.as_str(), |i| types[i].qname.as_str());
-      let known = |head: &[String], at| {
-        let qname = head.join(".");
-        types.iter().any(|entry| {
-          entry.lang == "cpp"
-            && (entry.file != file || entry.decl.start_byte < at)
-            && (entry.qname == qname || _encloses(&qname, &entry.qname))
-        })
-      };
-      if let Some(reference) =
-        cpp_aliases::expand(aliases, base, scope, types[from].decl.start_byte, known)
-      {
-        let qname = reference.segments.join(".");
-        let mut live = self.candidates(&reference);
-        live.retain(|&c| types[c].qname == qname);
-        return self.finish(
-          live,
-          Spelling {
-            reference,
-            ..spelling
-          },
-        );
-      }
-    }
     if let Some(resolved) = self.imports.native_scopes.resolve(self, base, &spelling) {
       return resolved;
     }
@@ -1531,6 +1504,7 @@ impl Lookup<'_, '_> {
           t.owner.is_none()
             && t.qname == qname
             && (t.lang != "csharp" || t.type_parameter_count == reference.arities[offset])
+            && (t.lang != "cpp" || native_scope::cpp_type_visible(t, &self.types[self.from]))
         })
         .collect();
       if !heads.is_empty() {
@@ -1543,15 +1517,21 @@ impl Lookup<'_, '_> {
   }
 
   fn inherited_lexical_member(&self, name: &str, arity: usize) -> Option<Vec<usize>> {
+    self
+      .inherited_lexical_binding(name, arity)
+      .map(|(_, members)| members)
+  }
+
+  fn inherited_lexical_binding(&self, name: &str, arity: usize) -> Option<(usize, Vec<usize>)> {
     std::iter::successors(self.types[self.from].owner, |&owner| {
       self.types[owner].owner
     })
     .map(|owner| {
       let mut members = self.member_types(owner, name, arity);
       members.retain(|&member| member != self.types[self.from].identity);
-      members
+      (owner, members)
     })
-    .find(|members| !members.is_empty())
+    .find(|(_, members)| !members.is_empty())
   }
 
   fn member_types(&self, start: usize, name: &str, arity: usize) -> Vec<usize> {
@@ -1577,6 +1557,7 @@ impl Lookup<'_, '_> {
           };
         (t.owner == Some(owner)
           && accessible
+          && (t.lang != "cpp" || native_scope::cpp_type_visible(t, &self.types[self.from]))
           && (t.lang != "csharp"
             || (t.type_parameter_count == arity && self.csharp_can_access_member(i))))
         .then_some(t.identity)

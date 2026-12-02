@@ -1,4 +1,4 @@
-use super::{BaseRef, Lookup, Spelling, TypeEntry};
+use super::{cpp_aliases, BaseRef, HierarchyImports, Lookup, Spelling, TypeEntry};
 use crate::core::{Declaration, DeclarationKind, ParseResult};
 use crate::type_reference::TypeReference;
 use std::collections::HashMap;
@@ -37,6 +37,38 @@ impl Index {
   ) -> Option<BaseRef> {
     let from = &lookup.types[lookup.from];
     let rooted = written.trim_start().starts_with("::");
+    if from.lang == "cpp" {
+      let head = spelling.reference.segments.first()?;
+      let owner = from
+        .owner
+        .map_or(from.package.as_str(), |i| lookup.types[i].qname.as_str());
+      let lexical = (!rooted)
+        .then(|| lookup.inherited_lexical_binding(head, 0))
+        .flatten();
+      let shadowed = lexical
+        .as_ref()
+        .map(|(owner, _)| join(&lookup.types[*owner].qname, head));
+      if let HierarchyImports::Cpp { aliases, .. } =
+        &lookup.imports.results[from.file].hierarchy_imports
+      {
+        let known = |head: &[String], at| {
+          let full = head.join(".");
+          (at == from.decl.start_byte && shadowed.as_deref() == Some(full.as_str()))
+            || head_is_visible(&self.cpp, from, &full, at)
+        };
+        if let Some(reference) =
+          cpp_aliases::expand(aliases, written, owner, from.decl.start_byte, known)
+        {
+          return Some(lookup.absolute_type(Spelling {
+            reference,
+            ..spelling.clone()
+          }));
+        }
+      }
+      if let Some((_, members)) = lexical {
+        return Some(lookup.nested_type(members, spelling.clone()));
+      }
+    }
     if !matches!(from.lang, "cpp" | "ruby")
       || (!rooted && (spelling.reference.segments.len() < 2 || !written.contains("::")))
     {
@@ -46,11 +78,6 @@ impl Index {
     let mut spelling = spelling.clone();
     if !rooted {
       let head = &spelling.reference.segments[0];
-      if from.lang == "cpp" {
-        if let Some(members) = lookup.inherited_lexical_member(head, 0) {
-          return Some(lookup.nested_type(members, spelling));
-        }
-      }
       if let Some(scope) = self.enclosing_scope(lookup, from, head) {
         let mut absolute = TypeReference::parse(scope);
         absolute.segments.extend(spelling.reference.segments);
@@ -58,14 +85,13 @@ impl Index {
         spelling.reference = absolute;
       }
     }
+    if from.lang == "cpp" {
+      return Some(lookup.absolute_type(spelling));
+    }
 
     let qname = spelling.reference.segments.join(".");
-    let local = has_unnamed_scope(from.lang, &qname);
     let mut candidates = lookup.candidates(&spelling.reference);
-    candidates.retain(|&candidate| {
-      let entry = &lookup.types[candidate];
-      entry.qname == qname && (!local || entry.file == from.file)
-    });
+    candidates.retain(|&candidate| lookup.types[candidate].qname == qname);
     Some(lookup.finish(candidates, spelling))
   }
 
@@ -149,17 +175,28 @@ impl Index {
 }
 
 fn visible(heads: &Heads, from: &TypeEntry<'_>, scope: &str, head: &str) -> bool {
-  let name = join(scope, head);
-  let local = has_unnamed_scope(from.lang, &name);
-  heads.get(&name).is_some_and(|sites| {
+  head_is_visible(heads, from, &join(scope, head), from.decl.start_byte)
+}
+
+fn head_is_visible(heads: &Heads, from: &TypeEntry<'_>, name: &str, at: usize) -> bool {
+  let local = has_unnamed_scope(from.lang, name);
+  heads.get(name).is_some_and(|sites| {
     sites.iter().any(|site| {
       if site.file == from.file {
-        site.byte < from.decl.start_byte
+        site.byte < at
       } else {
         !local
       }
     })
   })
+}
+
+pub(super) fn cpp_type_visible(candidate: &TypeEntry<'_>, from: &TypeEntry<'_>) -> bool {
+  if candidate.file == from.file {
+    candidate.decl.start_byte < from.decl.start_byte
+  } else {
+    !has_unnamed_scope("cpp", &candidate.qname)
+  }
 }
 
 fn has_unnamed_scope(language: &str, path: &str) -> bool {

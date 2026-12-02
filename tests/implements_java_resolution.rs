@@ -397,3 +397,28 @@ fn java_static_import_ignores_a_private_member_type_with_a_public_namesake() {
   assert_matches(dir.path(), "app.Base", &["Child"]);
   assert_matches(dir.path(), "dep.Constants.Base", &[]);
 }
+
+#[test]
+fn java_fully_qualified_external_path_keeps_its_package_beside_wildcards() {
+  let dir = project(&[
+    ("dep/Marker.java", "package dep; public class Marker {}"),
+    ("other/Flag.java", "package other; public class Flag {}"),
+    (
+      "app/Child.java",
+      "package app; import dep.*; import other.*; public class Child extends java.util.ArrayList<String> {}",
+    ),
+  ]);
+  assert_matches(dir.path(), "java.util.ArrayList", &["Child"]);
+}
+
+#[test]
+fn java_deprecated_platform_type_remains_visible_beside_a_wildcard() {
+  let dir = project(&[
+    ("dep/Marker.java", "package dep; public class Marker {}"),
+    (
+      "app/Child.java",
+      "package app; import dep.*; public class Child extends ThreadDeath {}",
+    ),
+  ]);
+  assert_matches(dir.path(), "java.lang.ThreadDeath", &["Child"]);
+}

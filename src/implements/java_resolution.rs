@@ -23,7 +23,12 @@ impl Lookup<'_, '_> {
     }
     if segments.len() > 1 {
       let absolute = self.absolute_type(spelling.clone());
-      if possible.is_empty() || !matches!(absolute, BaseRef::External(_)) {
+      // A walked qualifier is conclusive. In a partial walk, a package-style
+      // qualifier stays absolute while a type-style head can use an imported package.
+      if possible.is_empty()
+        || !matches!(absolute, BaseRef::External(_))
+        || head.chars().next().is_some_and(char::is_lowercase)
+      {
         return absolute;
       }
     }
@@ -354,6 +359,7 @@ fn platform_type(name: &str) -> bool {
       | "SuppressWarnings"
       | "System"
       | "Thread"
+      | "ThreadDeath"
       | "ThreadGroup"
       | "ThreadLocal"
       | "Throwable"
