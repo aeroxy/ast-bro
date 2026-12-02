@@ -114,3 +114,40 @@ fn a_long_elif_chain_is_read_whole() {
   let map = ok(r.run(&["map", "chain.cpp"]));
   assert_eq!(map.matches("void f").count(), n, "{:.300}", map);
 }
+
+/// A branch switched off in any spelling of a constant zero is not built, and
+/// neither are the calls a function body makes inside one; its `#else` side
+/// is read as usual.
+#[test]
+fn a_switched_off_branch_holds_no_declarations_or_calls() {
+  let r = Repo::new();
+  r.write(
+    "off.cpp",
+    "#if (0)\nvoid paren_off() {}\n#endif\n#if 0L\nvoid suffix_off() {}\n#endif\n\
+     void helper() {}\nvoid fallback() {}\nvoid run() {\n#if 0\n  helper();\n#else\n  fallback();\n#endif\n}\n",
+  );
+  let map = ok(r.run(&["map", "off.cpp"]));
+  assert!(
+    !map.contains("paren_off") && !map.contains("suffix_off"),
+    "{map}"
+  );
+  let helper = ok(r.run(&["callers", "helper", "."]));
+  assert!(helper.contains("# 0 caller(s)"), "{helper}");
+  let fallback = ok(r.run(&["callers", "fallback", "."]));
+  assert!(fallback.contains("off.cpp::run"), "{fallback}");
+}
+
+/// An interface member is public without saying so, under `#if` too, so a view
+/// that hides private members keeps it.
+#[test]
+fn a_csharp_interface_member_under_if_stays_public() {
+  let r = Repo::new();
+  r.write(
+    "IRepo.cs",
+    "public interface IRepo\n{\n    void Load();\n#if DEBUG\n    void Dump();\n#elif TRACE\n    void Trace();\n#else\n    void Plain();\n#endif\n}\n",
+  );
+  let digest = ok(r.run(&["digest", "IRepo.cs"]));
+  for member in ["Load()", "Dump()", "Trace()", "Plain()"] {
+    assert!(digest.contains(member), "{member}: {digest}");
+  }
+}

@@ -39,6 +39,52 @@ pub fn walk_preorder<'r, D: Doc>(root: &Node<'r, D>, mut visit: impl FnMut(&Node
   }
 }
 
+/// [`walk_preorder`] for a C-family body, leaving out what a branch switched
+/// off with `#if 0` holds ([`is_switched_off`]) while still visiting its
+/// `#else` side, so a call in code that is never built is not recorded.
+pub fn walk_preorder_built<'r, D: Doc>(
+  root: &Node<'r, D>,
+  mut visit: impl FnMut(&Node<'r, D>) -> bool,
+) {
+  let mut stack = vec![root.clone()];
+  while let Some(node) = stack.pop() {
+    if is_switched_off(&node) {
+      stack.extend(node.field("alternative"));
+    } else if visit(&node) {
+      let first = stack.len();
+      stack.extend(node.children());
+      stack[first..].reverse();
+    }
+  }
+}
+
+/// Whether `node` is an `#if` or `#elif` whose condition is a constant false:
+/// `0` in any spelling an integer literal allows (`0L`, `0x0`, `(0)`), or
+/// `false`. That is the idiom for code switched off, never built; a condition
+/// that names a macro may hold either way, and is read as live.
+pub fn is_switched_off<'r, D: Doc>(node: &Node<'r, D>) -> bool {
+  if !matches!(node.kind().as_ref(), "preproc_if" | "preproc_elif") {
+    return false;
+  }
+  let Some(condition) = node.field("condition") else {
+    return false;
+  };
+  let text = condition.text();
+  let mut t = text.trim();
+  while let Some(inner) = t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+    t = inner.trim();
+  }
+  if t == "false" {
+    return true;
+  }
+  let digits = t.trim_end_matches(['u', 'U', 'l', 'L']);
+  let digits = ["0x", "0X", "0b", "0B"]
+    .iter()
+    .find_map(|prefix| digits.strip_prefix(prefix))
+    .unwrap_or(digits);
+  !digits.is_empty() && digits.chars().all(|c| c == '0' || c == '\'')
+}
+
 /// The named children of `node`, with the contents of each preprocessor
 /// conditional (`#if`, `#ifdef`, `#elif`, `#else`) in its place (#182).
 ///
@@ -47,8 +93,8 @@ pub fn walk_preorder<'r, D: Doc>(root: &Node<'r, D>, mut visit: impl FnMut(&Node
 /// whole, every `#ifdef _WIN32` branch and a C# member under `#if DEBUG`.
 /// Every branch is read, since which one is built is not known, except one
 /// switched off with `#if 0` (`#if false` in C#), the idiom for code that is
-/// not built at all. The directive's own condition or macro name is not
-/// returned. An `#elif` chain nests each branch inside the one before, so
+/// not built at all ([`is_switched_off`]). The directive's own condition or
+/// macro name is not returned. An `#elif` chain nests each branch inside the one before, so
 /// they are unwrapped on a stack of their own rather than by recursion
 /// (#161).
 pub fn children_through_conditionals<'r, D: Doc>(node: &Node<'r, D>) -> Vec<Node<'r, D>> {
@@ -57,28 +103,21 @@ pub fn children_through_conditionals<'r, D: Doc>(node: &Node<'r, D>) -> Vec<Node
   stack.reverse();
   while let Some(n) = stack.pop() {
     let kind = n.kind();
-    let is_if = matches!(kind.as_ref(), "preproc_if" | "preproc_elif");
-    if !is_if
-      && !matches!(
-        kind.as_ref(),
-        "preproc_ifdef" | "preproc_elifdef" | "preproc_else"
-      )
-    {
+    if !matches!(
+      kind.as_ref(),
+      "preproc_if" | "preproc_elif" | "preproc_ifdef" | "preproc_elifdef" | "preproc_else"
+    ) {
       if n.is_named() {
         out.push(n);
       }
       continue;
     }
-    let condition = n.field("condition");
     let first = stack.len();
-    if is_if
-      && condition
-        .as_ref()
-        .is_some_and(|c| matches!(c.text().trim(), "0" | "false"))
-    {
+    if is_switched_off(&n) {
       stack.extend(n.field("alternative"));
     } else {
-      let own: Vec<_> = condition
+      let own: Vec<_> = n
+        .field("condition")
         .into_iter()
         .chain(n.field("name"))
         .map(|c| c.range())
