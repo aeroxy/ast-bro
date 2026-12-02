@@ -162,7 +162,7 @@ fn extract_python(src: &str) -> Vec<RawImport> {
   out
 }
 
-fn normalise_python(module: &str, dots: usize) -> String {
+pub(crate) fn normalise_python(module: &str, dots: usize) -> String {
   if dots == 0 {
     // Absolute: `a.b.c` → `a/b/c`.
     return module.replace('.', "/");

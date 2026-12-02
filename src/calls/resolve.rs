@@ -1079,12 +1079,22 @@ pub(crate) fn resolve_via_imports(
     base_url: aliases.ts_base_url.as_deref(),
     php_psr4: &aliases.php_psr4,
   };
+  // A Python relative binding keeps its leading dots (`.globals.helper`),
+  // while the resolver reads the `./` form the dep graph builds from the
+  // same import (#150): one conversion for both.
+  let module = match binding.module.strip_prefix('.') {
+    Some(_) if lang == Lang::Python => {
+      let dots = binding.module.len() - binding.module.trim_start_matches('.').len();
+      crate::deps::extract::normalise_python(&binding.module, dots)
+    }
+    _ => binding.module.clone(),
+  };
   // A binding of one declaration (`from a import real`) may name it in
   // the module's spec; see `resolve_from_import`.
   let target_file = if binding.imported.is_some() {
-    resolve_from_import(&binding.module, &ctx, idx)
+    resolve_from_import(&module, &ctx, idx)
   } else {
-    resolve_spec(&binding.module, &ctx, idx)
+    resolve_spec(&module, &ctx, idx)
   };
   let Some(target_file) = target_file else {
     return Imported::Outside;
