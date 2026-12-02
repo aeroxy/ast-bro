@@ -559,6 +559,31 @@ impl Default for DigestOptions {
 // keeps adapters dumb and fast (one tree walk only) and lets us add a
 // new marker by editing one file.
 
+/// Doc comments with their line endings made `\n`: a CRLF file kept a `\r`
+/// on every doc line, so saving with CRLF read as a changed doc comment on
+/// every documented declaration in `diff` and `review`, and the `\r` reached
+/// `--json` (#189). A line's trailing `\r` goes, a `\r\n` inside a block
+/// comment becomes `\n`, and so does a lone `\r`.
+pub fn normalize_doc_line_endings(decls: &mut [Declaration]) {
+  fn normalize(doc: &mut String) {
+    if doc.contains('\r') {
+      let mut text = doc.replace("\r\n", "\n");
+      while text.ends_with('\r') {
+        text.pop();
+      }
+      *doc = text.replace('\r', "\n");
+    }
+  }
+  let mut stack: Vec<&mut Declaration> = decls.iter_mut().collect();
+  while let Some(decl) = stack.pop() {
+    decl.docs.iter_mut().for_each(normalize);
+    if let Some(group) = &mut decl.group {
+      group.docs.iter_mut().for_each(normalize);
+    }
+    stack.extend(decl.children.iter_mut());
+  }
+}
+
 /// Walk every declaration tree and fill in `native_kind`, `modifiers`,
 /// and `deprecated` based on the language conventions. Idempotent —
 /// values an adapter already set are preserved.

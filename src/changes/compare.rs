@@ -1023,7 +1023,10 @@ fn tokens_blanking<D: Doc>(
           blanked = true;
           toks.push(Tok::Leaf(String::new()));
         } else {
-          toks.push(Tok::Leaf(n.text().into_owned()));
+          // Without carriage returns, so a token holding a line end (a
+          // docstring, a multi-line string) reads the same in a CRLF file,
+          // as `git diff --ignore-cr-at-eol` reads it (#189).
+          toks.push(Tok::Leaf(n.text().replace('\r', "")));
         }
       }
       continue;
