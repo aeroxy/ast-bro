@@ -314,6 +314,27 @@ pub fn open_regular<P: AsRef<Path>>(path: P) -> std::io::Result<fs::File> {
   Ok(file)
 }
 
+/// [`open_regular`] for a file ast-bro writes in its own cache, created when
+/// it is missing (`truncate` empties one that is there): a FIFO standing
+/// there would hold the open of a writer until a reader came (#163).
+pub fn create_regular<P: AsRef<Path>>(path: P, truncate: bool) -> std::io::Result<fs::File> {
+  let mut options = fs::OpenOptions::new();
+  options.write(true).create(true).truncate(truncate);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(libc::O_NONBLOCK);
+  }
+  let file = options.open(path.as_ref())?;
+  if !file.metadata()?.is_file() {
+    return Err(std::io::Error::new(
+      std::io::ErrorKind::InvalidInput,
+      "not a regular file",
+    ));
+  }
+  Ok(file)
+}
+
 /// `fs::read` through [`open_regular`].
 pub fn read_regular<P: AsRef<Path>>(path: P) -> std::io::Result<Vec<u8>> {
   use std::io::Read;
