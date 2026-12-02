@@ -110,5 +110,26 @@ end
     getter.starts_with("# 2 caller(s) for 'Conf.level':"),
     "{getter}"
   );
-  assert!(!getter.contains("set_it"), "{getter}");
+  for caller in ["read_it", "bump_it"] {
+    assert!(getter.contains(caller), "{caller}: {getter}");
+  }
+  for writer in ["set_it", "both_at_once"] {
+    assert!(!getter.contains(writer), "{writer}: {getter}");
+  }
+}
+
+#[test]
+fn a_write_through_new_calls_the_new_setter() {
+  // `new` is read as a construction, but `Factory.new = 3` writes through
+  // `new=`: the setter, not a construction of `Factory`.
+  let r = Repo::new();
+  r.write(
+    "lib/factory.rb",
+    "class Factory\n  def self.new=(value); end\nend\n\ndef reset_it\n  Factory.new = 3\nend\n",
+  );
+  let callees = ok(&r, &["callees", "reset_it", "."]);
+  assert!(
+    callees.contains("lib/factory.rb::Factory::new=  (Exact)"),
+    "{callees}"
+  );
 }
