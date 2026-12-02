@@ -16,6 +16,8 @@ use crate::deps::graph::ImportKind;
 use crate::deps::resolver::build::Lang;
 use crate::surface::imports as surface_imports;
 
+pub(crate) mod cpp_aliases;
+
 /// One extracted import. Targets are normalised slash-joined module
 /// paths (e.g. `com/foo/Bar`, `crate/net/client`); resolver does the
 /// final mapping to a file.
@@ -65,6 +67,55 @@ pub fn extract(path: &Path, lang: Lang) -> Vec<RawImport> {
   imports
 }
 
+#[derive(Debug, Default)]
+pub(crate) enum HierarchyImports {
+  #[default]
+  Adapter,
+  CSharp(Vec<CSharpImport>),
+  Cpp {
+    bindings: Vec<RawImport>,
+    aliases: Vec<cpp_aliases::Alias>,
+  },
+  Php(Vec<(std::ops::Range<usize>, RawImport)>),
+  Rust(Vec<(usize, RawImport)>),
+  Plain {
+    lang: Lang,
+    bindings: Vec<RawImport>,
+  },
+}
+
+pub(crate) fn hierarchy_imports<D: Doc>(
+  lang: SupportLang,
+  root: &Node<'_, D>,
+  source: &str,
+) -> HierarchyImports {
+  let (lang, bindings) = match lang {
+    SupportLang::CSharp => return HierarchyImports::CSharp(csharp_imports_from_tree(root)),
+    SupportLang::Php => return HierarchyImports::Php(php_imports_from_tree(root, source.len())),
+    SupportLang::Rust => return HierarchyImports::Rust(rust_imports_from_tree(root, source)),
+    SupportLang::Python => (Lang::Python, python_imports_from_tree(root, source)),
+    SupportLang::Scala => (Lang::Scala, scala_imports_from_tree(root)),
+    SupportLang::Kotlin => (Lang::Kotlin, kotlin_imports_from_tree(root)),
+    SupportLang::Go => (Lang::Go, go_imports_from_tree(root)),
+    SupportLang::Cpp => {
+      return HierarchyImports::Cpp {
+        bindings: cpp_imports_from_tree(root),
+        aliases: cpp_aliases::extract(root),
+      }
+    }
+    SupportLang::Ruby => (Lang::Ruby, ruby_imports_from_tree(root)),
+    SupportLang::Elixir => (
+      Lang::Elixir,
+      elixir_directives(
+        source,
+        crate::adapters::elixir::scan_modules_from_tree(root, source),
+      ),
+    ),
+    _ => return HierarchyImports::Adapter,
+  };
+  HierarchyImports::Plain { lang, bindings }
+}
+
 // ---- Rust ----
 
 fn extract_rust(src: &str) -> Vec<RawImport> {
@@ -75,7 +126,14 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
 }
 
 pub(crate) fn scoped_rust_imports(src: &str) -> Vec<(usize, RawImport)> {
-  let imports = surface_imports::extract_rust_imports(src);
+  let Some(ast) = crate::parse::ast_grep(SupportLang::Rust, src) else {
+    return Vec::new();
+  };
+  rust_imports_from_tree(&ast.root(), src)
+}
+
+fn rust_imports_from_tree<D: Doc>(root: &Node<'_, D>, src: &str) -> Vec<(usize, RawImport)> {
+  let imports = surface_imports::rust_imports_from_tree(root, src);
   let mut out = Vec::new();
   for u in imports.uses {
     let kind = match u.kind {
@@ -116,8 +174,15 @@ pub(crate) fn scoped_rust_imports(src: &str) -> Vec<(usize, RawImport)> {
 // ---- Python ----
 
 fn extract_python(src: &str) -> Vec<RawImport> {
+  let Some(ast) = crate::parse::ast_grep(SupportLang::Python, src) else {
+    return Vec::new();
+  };
+  python_imports_from_tree(&ast.root(), src)
+}
+
+fn python_imports_from_tree<D: Doc>(root: &Node<'_, D>, src: &str) -> Vec<RawImport> {
   let mut out = Vec::new();
-  let imports = surface_imports::extract_python_imports(src);
+  let imports = surface_imports::python_imports_from_tree(root, src);
   for fi in imports.from_imports {
     let prefix: String = ".".repeat(fi.relative_dots);
     let module = if fi.module.is_empty() {
@@ -170,9 +235,7 @@ fn extract_python(src: &str) -> Vec<RawImport> {
       });
     }
   }
-  // Bare `import x.y` — surface::imports doesn't extract these, so
-  // we run a small ast-grep pass directly.
-  out.extend(extract_python_bare(src));
+  _walk_python_bare(root, &mut out);
   out
 }
 
@@ -196,17 +259,6 @@ fn normalise_python(module: &str, dots: usize) -> String {
     s.pop();
   }
   s
-}
-
-fn extract_python_bare(src: &str) -> Vec<RawImport> {
-  let mut out = Vec::new();
-  let lang = SupportLang::Python;
-  let Some(ast) = crate::parse::ast_grep(lang, src) else {
-    return Vec::new();
-  };
-  let root = ast.root();
-  _walk_python_bare(&root, &mut out);
-  out
 }
 
 fn _walk_python_bare<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
@@ -418,9 +470,12 @@ fn extract_scala(src: &str) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return Vec::new();
   };
-  let root = ast.root();
+  scala_imports_from_tree(&ast.root())
+}
+
+fn scala_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<RawImport> {
   let mut out = Vec::new();
-  _walk_scala(&root, &mut out);
+  _walk_scala(root, &mut out);
   out
 }
 
@@ -563,9 +618,12 @@ fn extract_kotlin(src: &str) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return Vec::new();
   };
-  let root = ast.root();
+  kotlin_imports_from_tree(&ast.root())
+}
+
+fn kotlin_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<RawImport> {
   let mut out = Vec::new();
-  _walk_kotlin(&root, &mut out);
+  _walk_kotlin(root, &mut out);
   out
 }
 
@@ -636,6 +694,13 @@ fn _walk_kotlin<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
 
 // ---- C# ----
 
+#[derive(Debug)]
+pub(crate) struct CSharpImport {
+  pub(crate) byte: usize,
+  pub(crate) global: bool,
+  pub(crate) raw: RawImport,
+}
+
 fn extract_csharp(src: &str) -> Vec<RawImport> {
   scoped_csharp_imports(src)
     .into_iter()
@@ -644,82 +709,75 @@ fn extract_csharp(src: &str) -> Vec<RawImport> {
 }
 
 pub(crate) fn scoped_csharp_imports(src: &str) -> Vec<(usize, RawImport)> {
-  let lang = SupportLang::CSharp;
-  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+  let Some(ast) = crate::parse::ast_grep(SupportLang::CSharp, src) else {
     return Vec::new();
   };
-  let root = ast.root();
+  csharp_imports_from_tree(&ast.root())
+    .into_iter()
+    .map(|directive| (directive.byte, directive.raw))
+    .collect()
+}
+
+fn csharp_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<CSharpImport> {
   let mut out = Vec::new();
-  _walk_csharp(&root, &mut out);
+  _walk_csharp(root, &mut out);
   out
 }
 
-fn _walk_csharp<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<(usize, RawImport)>) {
-  for c in node.children() {
-    if !c.is_named() {
-      continue;
-    }
-    let kind = c.kind();
-    let kind = kind.as_ref();
-    if kind == "using_directive" {
-      let line = (c.start_pos().line() + 1) as u32;
-      let stmt = c.text().into_owned();
-      let body = stmt
-        .trim_start_matches("using")
-        .trim_end_matches(';')
-        .trim()
-        .to_string();
-      let is_static = body.starts_with("static ");
-      let rest = body.trim_start_matches("static ").trim().to_string();
-
-      // Alias form: `A = X.Y` (no `static`).
-      if !is_static {
-        if let Some((alias, target)) = rest.split_once('=') {
-          let dotted = target.trim().to_string();
-          out.push((
-            c.range().start,
-            RawImport {
-              spec: dotted.replace('.', "/"),
-              kind: ImportKind::Alias,
-              line,
-              statement: stmt,
-              local_name: Some(alias.trim().to_string()),
-              raw_path: Some(dotted),
-            },
-          ));
-          continue;
-        }
+fn _walk_csharp<D: Doc>(node: &Node<'_, D>, out: &mut Vec<CSharpImport>) {
+  for child in node.children().filter(|c| c.is_named()) {
+    match child.kind().as_ref() {
+      "using_directive" => out.extend(csharp_using(&child)),
+      "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list" => {
+        _walk_csharp(&child, out);
       }
-
-      let dotted = rest.to_string();
-      out.push((
-        c.range().start,
-        RawImport {
-          spec: dotted.replace('.', "/"),
-          kind: if is_static {
-            ImportKind::Static
-          } else {
-            ImportKind::Bare
-          },
-          line,
-          statement: stmt,
-          local_name: None,
-          raw_path: Some(dotted),
-        },
-      ));
-    } else if matches!(
-      kind,
-      "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list"
-    ) {
-      // Recurse into namespace bodies; usings can live inside. A braced
-      // namespace holds them one level further down than it looks: its
-      // own children are the name and a `declaration_list`, so stopping
-      // at the namespace node found nothing and every alias written
-      // inside a namespace body was invisible — which cost the type its
-      // edge, or handed it to whatever else carried the alias's name.
-      _walk_csharp(&c, out);
+      _ => {}
     }
   }
+}
+
+fn csharp_using<D: Doc>(node: &Node<'_, D>) -> Option<CSharpImport> {
+  let alias = node.field("name");
+  let target = node
+    .children()
+    .filter(|child| {
+      child.is_named()
+        && !matches!(child.kind().as_ref(), "comment" | "ERROR")
+        && alias
+          .as_ref()
+          .is_none_or(|alias| alias.range() != child.range())
+    })
+    .last()?;
+  let mut dotted = String::new();
+  crate::adapters::base::walk_preorder(&target, |part| {
+    if part.kind() == "comment" {
+      return false;
+    }
+    if part.children().next().is_none() {
+      dotted.push_str(&part.text());
+      return false;
+    }
+    true
+  });
+  let is_static = node.children().any(|child| child.kind() == "static");
+  Some(CSharpImport {
+    byte: node.range().start,
+    global: node.children().any(|child| child.kind() == "global"),
+    raw: RawImport {
+      spec: dotted.replace('.', "/"),
+      kind: if alias.is_some() {
+        ImportKind::Alias
+      } else if is_static {
+        ImportKind::Static
+      } else {
+        ImportKind::Bare
+      },
+      line: (node.start_pos().line() + 1) as u32,
+      statement: node.text().into_owned(),
+      local_name: alias.map(|alias| alias.text().into_owned()),
+      raw_path: Some(dotted),
+    },
+  })
 }
 
 // ---- Go ----
@@ -729,7 +787,10 @@ fn extract_go(src: &str) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return Vec::new();
   };
-  let root = ast.root();
+  go_imports_from_tree(&ast.root())
+}
+
+fn go_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<RawImport> {
   let mut out = Vec::new();
   for c in root.children() {
     if !c.is_named() {
@@ -783,9 +844,12 @@ fn extract_cpp(src: &str) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return Vec::new();
   };
-  let root = ast.root();
+  cpp_imports_from_tree(&ast.root())
+}
+
+fn cpp_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<RawImport> {
   let mut out = Vec::new();
-  _walk_cpp(&root, &mut out);
+  _walk_cpp(root, &mut out);
   out
 }
 
@@ -882,11 +946,10 @@ fn extract_php(src: &str) -> Vec<RawImport> {
 }
 
 /// Type imports apply from the directive to the end of its namespace block.
-pub(crate) fn scoped_php_imports(src: &str) -> Vec<(std::ops::Range<usize>, RawImport)> {
-  let Some(ast) = crate::parse::ast_grep(SupportLang::Php, src) else {
-    return Vec::new();
-  };
-  let root = ast.root();
+fn php_imports_from_tree<D: Doc>(
+  root: &Node<'_, D>,
+  source_end: usize,
+) -> Vec<(std::ops::Range<usize>, RawImport)> {
   let mut namespaces = root
     .children()
     .filter(|node| node.kind() == "namespace_definition")
@@ -905,7 +968,7 @@ pub(crate) fn scoped_php_imports(src: &str) -> Vec<(std::ops::Range<usize>, RawI
     } else {
       scoped_php_use(
         &node,
-        namespaces.peek().copied().unwrap_or(src.len()),
+        namespaces.peek().copied().unwrap_or(source_end),
         &mut out,
       );
     }
@@ -1130,8 +1193,12 @@ fn _php_extract_string_arg<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
 /// `alias` / `import` / `require` / `use`, then every other module the file
 /// names (`Foo.Bar.baz()` needs no directive). The spec is the module name.
 fn extract_elixir(src: &str) -> Vec<RawImport> {
+  elixir_directives(src, crate::adapters::elixir::scan_modules(src))
+}
+
+fn elixir_directives(src: &str, scan: crate::adapters::elixir::ModuleScan) -> Vec<RawImport> {
   let lines: Vec<&str> = src.lines().collect();
-  crate::adapters::elixir::scan_modules(src)
+  scan
     .directives
     .into_iter()
     .map(|d| RawImport {
@@ -1159,9 +1226,12 @@ fn extract_ruby(src: &str) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return Vec::new();
   };
-  let root = ast.root();
+  ruby_imports_from_tree(&ast.root())
+}
+
+fn ruby_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<RawImport> {
   let mut out = Vec::new();
-  _walk_ruby(&root, &mut out);
+  _walk_ruby(root, &mut out);
   out
 }
 
@@ -1261,6 +1331,50 @@ fn consume_ruby_call<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_csharp_global_using_binds_a_namespace() {
+    let source = "global /* keep */ using App. /* keep */ Billing;";
+    let ast = crate::parse::ast_grep(SupportLang::CSharp, source).unwrap();
+    let imports = csharp_imports_from_tree(&ast.root());
+    let [import] = imports.as_slice() else {
+      panic!("expected one import, got {imports:?}");
+    };
+    assert!(import.global, "{import:?}");
+    assert_eq!(import.raw.kind, ImportKind::Bare);
+    assert_eq!(import.raw.raw_path.as_deref(), Some("App.Billing"));
+    assert_eq!(import.raw.statement, source);
+  }
+
+  #[test]
+  fn a_csharp_global_using_can_bind_static_generic_members() {
+    let source = "global using static App.Container<int>.Nested;";
+    let ast = crate::parse::ast_grep(SupportLang::CSharp, source).unwrap();
+    let imports = csharp_imports_from_tree(&ast.root());
+    let [import] = imports.as_slice() else {
+      panic!("expected one import, got {imports:?}");
+    };
+    assert!(import.global, "{import:?}");
+    assert_eq!(import.raw.kind, ImportKind::Static);
+    assert_eq!(
+      import.raw.raw_path.as_deref(),
+      Some("App.Container<int>.Nested")
+    );
+  }
+
+  #[test]
+  fn a_csharp_using_alias_can_have_an_explicit_root_without_global_scope() {
+    let source = "using Local = global::App.Billing;";
+    let ast = crate::parse::ast_grep(SupportLang::CSharp, source).unwrap();
+    let imports = csharp_imports_from_tree(&ast.root());
+    let [import] = imports.as_slice() else {
+      panic!("expected one import, got {imports:?}");
+    };
+    assert!(!import.global, "{import:?}");
+    assert_eq!(import.raw.kind, ImportKind::Alias);
+    assert_eq!(import.raw.local_name.as_deref(), Some("Local"));
+    assert_eq!(import.raw.raw_path.as_deref(), Some("global::App.Billing"));
+  }
 
   #[test]
   fn strip_quotes_handles_lone_quote_without_panic() {

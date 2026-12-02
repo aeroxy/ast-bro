@@ -1079,6 +1079,10 @@ pub(crate) fn walk_and_parse(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<P
   walk_with_parser(paths, glob_str, parse_file)
 }
 
+pub(crate) fn walk_for_implements(paths: &[PathBuf]) -> Vec<ParseResult> {
+  walk_with_parser(paths, None, main_helpers::parse_hierarchy_file)
+}
+
 fn walk_map_files(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<ParseResult> {
   walk_with_parser(paths, glob_str, main_helpers::parse_map_file)
 }
@@ -2308,7 +2312,7 @@ pub fn run() {
       compact,
     } => {
       let paths = require_paths("implements", paths, *json);
-      let results = walk_and_parse(&paths, None);
+      let results = walk_for_implements(&paths);
       let transitive = !direct;
       let report = crate::implements::find_implementations(&results, target, transitive);
       let matches = &report.matches;
@@ -2326,7 +2330,9 @@ pub fn run() {
                     .exit(*json);
         }
       }
-      for note in crate::implements::implements_notes(&report, target) {
+      for note in
+        crate::implements::implements_notes(&report, target, crate::implements::NoteSurface::Cli)
+      {
         eprintln!("{}", note);
       }
       if *json {

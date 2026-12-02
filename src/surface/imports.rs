@@ -63,9 +63,12 @@ pub fn extract_rust_imports(src: &str) -> RustImports {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return RustImports::default();
   };
-  let root = ast.root();
+  rust_imports_from_tree(&ast.root(), src)
+}
+
+pub(crate) fn rust_imports_from_tree<D: Doc>(root: &Node<'_, D>, src: &str) -> RustImports {
   let mut out = RustImports::default();
-  _walk_rust(&root, src, &mut out);
+  _walk_rust(root, src, &mut out);
   out
 }
 
@@ -297,9 +300,12 @@ pub fn extract_python_imports(src: &str) -> PythonImports {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return PythonImports::default();
   };
-  let root = ast.root();
+  python_imports_from_tree(&ast.root(), src)
+}
+
+pub(crate) fn python_imports_from_tree<D: Doc>(root: &Node<'_, D>, src: &str) -> PythonImports {
   let mut out = PythonImports::default();
-  _walk_python(&root, src, &mut out);
+  _walk_python(root, src, &mut out);
   out
 }
 

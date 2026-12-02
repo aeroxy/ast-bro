@@ -1193,7 +1193,7 @@ fn run_implements(args: Value) -> CallResult {
     Err(e) => return CallResult::Error(e),
   };
   let path_note = partial_note(&missing);
-  let results = crate::walk_and_parse(&paths, None);
+  let results = crate::walk_for_implements(&paths);
   let transitive = !a.direct;
   let report = crate::implements::find_implementations(&results, &a.target, transitive);
   let matches = &report.matches;
@@ -1216,7 +1216,9 @@ fn run_implements(args: Value) -> CallResult {
   } else {
     let mut out = String::new();
     // One channel here, so the caveats ride on the body (see `callers`).
-    for note in crate::implements::implements_notes(&report, &a.target) {
+    for note in
+      crate::implements::implements_notes(&report, &a.target, crate::implements::NoteSurface::Mcp)
+    {
       out.push_str(&note);
       out.push('\n');
     }

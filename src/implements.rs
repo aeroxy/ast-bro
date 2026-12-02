@@ -3,17 +3,20 @@
 //! The hard part is not the walk but the edges: a supertype reference is
 //! written as a name, and a name can be declared in more than one package.
 //! Matching those by simple name merges the declarations, and every subtype
-//! of one is then reported as a subtype of the other. `_resolve_base` pins a
+//! of one is then reported as a subtype of the other. `the resolver pins a
 //! reference to a single declaration where the source says which one is
 //! meant, and reports the reference instead of guessing where it does not.
 //!
 //! Shared by the CLI and the MCP tool so the two cannot drift.
 
 use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEMENTS};
+mod cpp_aliases;
 mod csharp_project;
+mod csharp_resolution;
 mod rust_modules;
 mod ts_modules;
 
+use crate::deps::extract::HierarchyImports;
 use crate::deps::resolver::Lang;
 use csharp_project::{CSharpProject, CSharpProjects};
 use ts_modules::TsModules;
@@ -83,15 +86,35 @@ pub struct AmbiguousBase {
 #[derive(Clone, Serialize)]
 pub struct BaseCandidate {
   pub qname: String,
+  #[serde(skip)]
+  target: String,
   /// File holding the declaration, with `/` between components on every
   /// platform.
   pub path: String,
   pub start_line: usize,
 }
 
-fn _candidate(t: &TypeEntry<'_>) -> BaseCandidate {
+fn _candidate(types: &[TypeEntry<'_>], candidate: usize) -> BaseCandidate {
+  let t = &types[candidate];
+  let mut segments: Vec<_> = t.qname.split('.').map(str::to_owned).collect();
+  if t.lang == "csharp" {
+    let owners = std::iter::successors(Some(candidate), |&i| types[i].owner);
+    for (segment, owner) in segments.iter_mut().rev().zip(owners) {
+      let arity = types[owner].type_parameter_count;
+      if arity == 1 {
+        segment.push_str("<T>");
+      } else if arity > 1 {
+        let arguments = (1..=arity)
+          .map(|i| format!("T{i}"))
+          .collect::<Vec<_>>()
+          .join(", ");
+        segment.push_str(&format!("<{arguments}>"));
+      }
+    }
+  }
   BaseCandidate {
     qname: t.qname.clone(),
+    target: segments.join("."),
     path: crate::project_root::posix_display(t.path),
     start_line: t.decl.start_line,
   }
@@ -99,7 +122,13 @@ fn _candidate(t: &TypeEntry<'_>) -> BaseCandidate {
 
 impl std::fmt::Display for BaseCandidate {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{} ({}:{})", self.qname, self.path, self.start_line)
+    write!(
+      f,
+      "{} ({}:{})",
+      note_field(&self.target),
+      note_field(&self.path),
+      self.start_line,
+    )
   }
 }
 
@@ -285,7 +314,7 @@ pub fn find_implementations(
     .map(|(subtype, base, cands, outside)| {
       let t = &types[subtype];
       let mut candidates: Vec<BaseCandidate> =
-        cands.iter().map(|&c| _candidate(&types[c])).collect();
+        cands.iter().map(|&c| _candidate(&types, c)).collect();
       candidates.sort_by(|a, b| (&a.path, a.start_line).cmp(&(&b.path, b.start_line)));
       AmbiguousBase {
         path: crate::project_root::posix_display(t.path),
@@ -300,7 +329,7 @@ pub fn find_implementations(
   ambiguous.sort_by(|a, b| (&a.path, a.start_line).cmp(&(&b.path, b.start_line)));
 
   let target_candidates = if roots.len() > 1 && _one_type(&types, &roots).is_none() {
-    roots.iter().map(|&r| _candidate(&types[r])).collect()
+    roots.iter().map(|&r| _candidate(&types, r)).collect()
   } else {
     Vec::new()
   };
@@ -331,11 +360,34 @@ pub fn target_exists(results: &[ParseResult], report: &ImplementsReport, target:
       && _declares_type(results, target))
 }
 
-/// The qualifications an `implements` answer carries, one line each and
-/// already prefixed with `# note:`. Written once so the CLI (which sends
-/// them to stderr) and MCP (which prepends them to the body, having one
-/// channel) cannot word the same caveat two ways.
-pub fn implements_notes(report: &ImplementsReport, target: &str) -> Vec<String> {
+fn note_field(text: &str) -> Cow<'_, str> {
+  if !text.chars().any(char::is_control) {
+    return Cow::Borrowed(text);
+  }
+  let mut escaped = String::new();
+  for c in text.chars() {
+    if c.is_control() {
+      escaped.extend(c.escape_default());
+    } else {
+      escaped.push(c);
+    }
+  }
+  Cow::Owned(escaped)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum NoteSurface {
+  Cli,
+  Mcp,
+}
+
+/// Render the qualifications that apply to the requested hierarchy.
+pub(crate) fn implements_notes(
+  report: &ImplementsReport,
+  target: &str,
+  surface: NoteSurface,
+) -> Vec<String> {
+  let target = note_field(target);
   let mut out = Vec::new();
   if !report.external_spellings.is_empty() {
     out.push(format!(
@@ -344,15 +396,26 @@ pub fn implements_notes(report: &ImplementsReport, target: &str) -> Vec<String> 
              to pick one.",
       target,
       report.external_spellings.len(),
-      report.external_spellings.join(", ")
+      report
+        .external_spellings
+        .iter()
+        .map(|name| note_field(name))
+        .collect::<Vec<_>>()
+        .join(", ")
     ));
   }
   if !report.target_candidates.is_empty() {
     let distinct: HashSet<_> = report.target_candidates.iter().map(|c| &c.qname).collect();
+    let targets: HashSet<_> = report.target_candidates.iter().map(|c| &c.target).collect();
+    let paths: HashSet<_> = report.target_candidates.iter().map(|c| &c.path).collect();
     let hint = if distinct.len() == report.target_candidates.len() {
       "Qualify the target to pick one."
-    } else {
+    } else if paths.len() == 1 && targets.len() > distinct.len() {
+      "Specify type arguments to select a generic declaration."
+    } else if paths.len() > 1 {
       "Narrow the search paths to select a source root."
+    } else {
+      "The declarations share the same search path."
     };
     out.push(format!(
       "# note: '{}' is declared in {} places ({}); the answer covers all of them. {hint}",
@@ -376,10 +439,10 @@ pub fn implements_notes(report: &ImplementsReport, target: &str) -> Vec<String> 
     for a in &report.ambiguous[..shown] {
       out.push(format!(
         "#   {}:{} {} -> '{}' could be {}",
-        a.path,
+        note_field(&a.path),
         a.start_line,
-        a.name,
-        a.base,
+        note_field(&a.name),
+        note_field(&a.base),
         a.candidates
           .iter()
           .map(|c| c.to_string())
@@ -392,10 +455,12 @@ pub fn implements_notes(report: &ImplementsReport, target: &str) -> Vec<String> 
       ));
     }
     if report.ambiguous.len() > shown {
-      out.push(format!(
-        "#   … and {} more (the full list is in --json)",
-        report.ambiguous.len() - shown
-      ));
+      let remaining = report.ambiguous.len() - shown;
+      let hint = match surface {
+        NoteSurface::Cli => "(the full list is in --json)",
+        NoteSurface::Mcp => "(set json: true for the full list)",
+      };
+      out.push(format!("#   … and {remaining} more {hint}"));
     }
   }
   out
@@ -580,23 +645,22 @@ struct FileImport {
   segments: Vec<String>,
   csharp_arities: Vec<usize>,
   csharp_global: bool,
+  csharp_static: bool,
+  csharp_target_alias: bool,
   /// The file-relative module path and how many leading import segments it replaces.
   resolved: Option<ImportModule>,
   /// Narrower scopes shadow wider ones. All bindings in a scope have the same span.
   scope_span: usize,
 }
 
-/// The imports of each walked file, extracted on demand and cached for the
-/// life of one query, so a file is reparsed at most once however many
-/// references consult it.
-///
-/// TypeScript and JavaScript use the adapter's named bindings. The other
-/// languages share their extractor with the dependency graph.
+/// Bindings from the syntax trees that supplied the walked declarations.
+/// Project-wide C# directives are available before resolving any base.
 struct ImportIndex<'a> {
   rust_modules: Vec<Option<Rc<Module>>>,
   results: &'a [ParseResult],
   csharp_namespaces: HashSet<String>,
   csharp_projects: Vec<CSharpProject>,
+  csharp_globals: HashMap<CSharpProject, Vec<FileImport>>,
   ts_modules: TsModules,
   ts_defaults: HashMap<PathBuf, &'a str>,
   cache: RefCell<HashMap<usize, std::rc::Rc<Vec<FileImport>>>>,
@@ -615,7 +679,7 @@ impl<'a> ImportIndex<'a> {
       .collect();
     let mut projects = CSharpProjects::default();
     let mut csharp_namespaces = HashSet::new();
-    let csharp_projects = results
+    let csharp_projects: Vec<_> = results
       .iter()
       .map(|file| {
         if file.language == "csharp" {
@@ -626,10 +690,26 @@ impl<'a> ImportIndex<'a> {
         }
       })
       .collect();
+    let mut csharp_globals: HashMap<_, Vec<_>> = HashMap::new();
+    for (result, &project) in results.iter().zip(&csharp_projects) {
+      if let (HierarchyImports::CSharp(directives), CSharpProject::One(_)) =
+        (&result.hierarchy_imports, project)
+      {
+        for directive in directives.iter().filter(|directive| directive.global) {
+          let mut binding = FileImport::from_raw(&directive.raw, &result.path, Some(Lang::CSharp));
+          binding.scope = ImportScope::CSharp {
+            namespace: String::new(),
+            bytes: 0..usize::MAX,
+          };
+          csharp_globals.entry(project).or_default().push(binding);
+        }
+      }
+    }
     Self {
       results,
       csharp_namespaces,
       csharp_projects,
+      csharp_globals,
       ts_modules,
       ts_defaults,
       rust_modules: rust_modules::index(results),
@@ -743,6 +823,8 @@ impl<'a> ImportIndex<'a> {
             segments,
             csharp_arities: Vec::new(),
             csharp_global: false,
+            csharp_static: false,
+            csharp_target_alias: false,
             resolved: Some(ImportModule::Script {
               file: selected,
               prefix_len,
@@ -768,61 +850,73 @@ impl<'a> ImportIndex<'a> {
             segments: import.segments.clone(),
             csharp_arities: Vec::new(),
             csharp_global: false,
+            csharp_static: false,
+            csharp_target_alias: false,
             resolved: None,
             scope_span: usize::MAX,
           })
         })
         .collect()
-    } else if self.results[file].language == "php" {
-      let result = &self.results[file];
-      let source = String::from_utf8_lossy(&result.source);
-      crate::deps::extract::scoped_php_imports(&source)
-        .into_iter()
-        .map(|(bytes, raw)| {
-          let mut binding = FileImport::from_raw(&raw, path, lang);
-          binding.scope = ImportScope::Php(bytes);
-          binding
-        })
-        .collect()
-    } else if self.results[file].language == "csharp" {
-      let result = &self.results[file];
-      let source = String::from_utf8_lossy(&result.source);
-      crate::deps::extract::scoped_csharp_imports(&source)
-        .into_iter()
-        .map(|(byte, raw)| {
-          let (namespace, bytes) = _namespace_at_byte(&result.declarations, byte);
-          let mut binding = FileImport::from_raw(&raw, path, lang);
-          binding.scope = ImportScope::CSharp { namespace, bytes };
-          binding
-        })
-        .collect()
-    } else if self.results[file].language == "rust" {
-      let result = &self.results[file];
-      let source = String::from_utf8_lossy(&result.source);
-      crate::deps::extract::scoped_rust_imports(&source)
-        .into_iter()
-        .map(|(byte, raw)| {
-          let (scope, _) = _namespace_at_byte(&result.declarations, byte);
-          let mut binding = FileImport::from_raw(&raw, path, lang);
-          if raw.kind == crate::deps::graph::ImportKind::Mod {
-            binding.binds = Bind::ModuleName(binding.segments.join("."));
-            binding.segments.insert(0, "self".to_string());
-          }
-          binding.rust_anchor = Anchor::resolve(
-            self.rust_modules[file].as_deref(),
-            &scope,
-            &mut binding.segments,
-          );
-          binding.scope = ImportScope::Rust(scope);
-          binding
-        })
-        .collect()
     } else {
-      lang
-        .into_iter()
-        .flat_map(|lang| crate::deps::extract::extract(path, lang))
-        .map(|r| FileImport::from_raw(&r, path, lang))
-        .collect()
+      match &result.hierarchy_imports {
+        HierarchyImports::Php(bindings) => bindings
+          .iter()
+          .map(|(bytes, raw)| {
+            let mut binding = FileImport::from_raw(raw, path, Some(Lang::Php));
+            binding.scope = ImportScope::Php(bytes.clone());
+            binding
+          })
+          .collect(),
+        HierarchyImports::CSharp(directives) => {
+          let project = self.csharp_projects[file];
+          let mut bindings: Vec<_> = directives
+            .iter()
+            .filter(|directive| !directive.global || !matches!(project, CSharpProject::One(_)))
+            .map(|directive| {
+              let (namespace, bytes) = _namespace_at_byte(&result.declarations, directive.byte);
+              let mut binding = FileImport::from_raw(&directive.raw, path, Some(Lang::CSharp));
+              binding.scope = ImportScope::CSharp { namespace, bytes };
+              binding
+            })
+            .collect();
+          bindings.extend(
+            self
+              .csharp_globals
+              .get(&project)
+              .into_iter()
+              .flatten()
+              .cloned(),
+          );
+          bindings
+        }
+        HierarchyImports::Rust(bindings) => bindings
+          .iter()
+          .map(|(byte, raw)| {
+            let (scope, _) = _namespace_at_byte(&result.declarations, *byte);
+            let mut binding = FileImport::from_raw(raw, path, Some(Lang::Rust));
+            if raw.kind == crate::deps::graph::ImportKind::Mod {
+              binding.binds = Bind::ModuleName(binding.segments.join("."));
+              binding.segments.insert(0, "self".to_string());
+            }
+            binding.rust_anchor = Anchor::resolve(
+              self.rust_modules[file].as_deref(),
+              &scope,
+              &mut binding.segments,
+            );
+            binding.scope = ImportScope::Rust(scope);
+            binding
+          })
+          .collect(),
+        HierarchyImports::Cpp { bindings, .. } => bindings
+          .iter()
+          .map(|raw| FileImport::from_raw(raw, path, Some(Lang::Cpp)))
+          .collect(),
+        HierarchyImports::Plain { lang, bindings } => bindings
+          .iter()
+          .map(|raw| FileImport::from_raw(raw, path, Some(*lang)))
+          .collect(),
+        HierarchyImports::Adapter => Vec::new(),
+      }
     };
     let parsed: std::rc::Rc<Vec<FileImport>> = std::rc::Rc::new(entries);
     self.cache.borrow_mut().insert(file, parsed.clone());
@@ -890,6 +984,13 @@ impl FileImport {
       rust_anchor: None,
       csharp_arities,
       csharp_global,
+      csharp_static: lang == Some(Lang::CSharp)
+        && raw.kind == crate::deps::graph::ImportKind::Static,
+      csharp_target_alias: lang == Some(Lang::CSharp)
+        && !csharp_global
+        && segments
+          .first()
+          .is_some_and(|head| csharp_resolution::has_alias_qualifier(path, head)),
       binds,
       resolved: _relative_module(module_spec, from),
       // Compilation-unit scope. `visible_from` narrows this for scoped imports.
@@ -1276,6 +1377,33 @@ impl Lookup<'_, '_> {
       lang,
       module: None,
     };
+    if let HierarchyImports::Cpp { aliases, .. } = &self.imports.results[file].hierarchy_imports {
+      let scope = types[from]
+        .owner
+        .map_or(types[from].package.as_str(), |i| types[i].qname.as_str());
+      let known = |head: &[String], at| {
+        let qname = head.join(".");
+        types.iter().any(|entry| {
+          entry.lang == "cpp"
+            && (entry.file != file || entry.decl.start_byte < at)
+            && (entry.qname == qname || _encloses(&qname, &entry.qname))
+        })
+      };
+      if let Some(reference) =
+        cpp_aliases::expand(aliases, base, scope, types[from].decl.start_byte, known)
+      {
+        let qname = reference.segments.join(".");
+        let mut live = self.candidates(&reference);
+        live.retain(|&c| types[c].qname == qname);
+        return self.finish(
+          live,
+          Spelling {
+            reference,
+            ..spelling
+          },
+        );
+      }
+    }
     if matches!(lang, "cpp" | "ruby") && base.trim_start().starts_with("::") {
       let qname = reference.segments.join(".");
       let mut live = self.candidates(&reference);
@@ -1286,7 +1414,7 @@ impl Lookup<'_, '_> {
       if let Some(path) = _csharp_global(base) {
         return self.csharp_absolute(TypeReference::parse(path), spelling);
       }
-      return self.resolve_csharp(&visible, spelling);
+      return self.resolve_csharp(&visible, spelling, base);
     }
     let mut live = self.candidates(&reference);
     if !php_global && !php_relative {
@@ -1395,95 +1523,6 @@ impl Lookup<'_, '_> {
     }
 
     self.finish(live, spelling)
-  }
-
-  /// Resolve the first name of a C# base reference in its enclosing type and namespaces.
-  ///
-  /// C# walks outward one namespace at a time, starting at the namespace that
-  /// holds the reference. At each level it looks first at the types that
-  /// namespace declares, then at the `using` directives written in that
-  /// namespace's body, and moves on only when neither names the type. The
-  /// compilation unit comes last: the global namespace's types, then the
-  /// file-scope `using` directives. So a type in an enclosing namespace
-  /// outranks a file-scope alias, while an alias written inside the
-  /// namespace body outranks that type, and a type in another file of the
-  /// same namespace outranks one beside the reference in an unrelated
-  /// namespace.
-  ///
-  /// A reference that no level names falls back to whatever the walk
-  /// declares under the name, which covers a type made visible by something
-  /// the walk cannot see, such as a `global using` in another file.
-  fn resolve_csharp(&self, visible: &[FileImport], spelling: Spelling) -> BaseRef {
-    let types = self.types;
-    let from = self.from;
-    let reference = &spelling.reference;
-    let simple = &reference.segments[0];
-    let head = TypeReference {
-      segments: vec![simple.clone()],
-      arities: vec![reference.arities[0]],
-    };
-    let candidates = self.candidates(&head);
-    if let Some(members) = _lexical_member(types, &candidates, from) {
-      return self.nested_type(members, spelling);
-    }
-    let mut level = Some(types[from].package.clone());
-    while let Some(namespace) = level {
-      let members: Vec<usize> = candidates
-        .iter()
-        .copied()
-        .filter(|&c| types[c].owner.is_none() && types[c].package == namespace)
-        .collect();
-      if !members.is_empty() {
-        return self.nested_type(members, spelling);
-      }
-      if head.arities[0] == 0
-        && self
-          .imports
-          .csharp_namespaces
-          .contains(&_join_dot(&namespace, simple))
-      {
-        if reference.segments.len() == 1 {
-          return BaseRef::None;
-        }
-        let mut path = TypeReference::parse(&namespace);
-        path.segments.extend_from_slice(&reference.segments);
-        path.arities.extend_from_slice(&reference.arities);
-        return self.csharp_absolute(path, spelling);
-      }
-      let directives: Vec<&FileImport> = visible
-        .iter()
-        .filter(|i| matches!(&i.scope, ImportScope::CSharp { namespace: scope, .. } if scope == &namespace))
-        .collect();
-      if head.arities[0] == 0 {
-        if let Some(bound) = self.bound(directives.iter().copied(), reference) {
-          return bound;
-        }
-      }
-      let imported: Vec<usize> = candidates
-        .iter()
-        .copied()
-        .filter(|&c| {
-          directives
-            .iter()
-            .any(|i| i.binds == Bind::OnDemand && _import_names(&types[c], i, simple))
-        })
-        .collect();
-      if !imported.is_empty() {
-        return self.nested_type(imported, spelling);
-      }
-      level = (!namespace.is_empty()).then(|| {
-        namespace
-          .rsplit_once('.')
-          .map_or(String::new(), |(outer, _)| outer.to_string())
-      });
-    }
-    self.nested_type(
-      candidates
-        .into_iter()
-        .filter(|&c| types[c].owner.is_none())
-        .collect(),
-      spelling,
-    )
   }
 
   fn java_unqualified(

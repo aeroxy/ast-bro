@@ -16,7 +16,7 @@ use crate::adapters::ruby::RubyAdapter;
 use crate::adapters::rust::RustAdapter;
 use crate::adapters::scala::ScalaAdapter;
 use crate::adapters::typescript::TypeScriptAdapter;
-use crate::core::ParseResult;
+use crate::core::{Declaration, ParseResult};
 
 /// Cheap check: would `parse_file_for_hook` accept this path?
 /// Lets the hook skip files we can't render without reading them.
@@ -83,7 +83,7 @@ fn is_supported_adapter(lang: SupportLang) -> bool {
 }
 
 pub fn parse_file_for_hook(path: &Path) -> Option<ParseResult> {
-  parse_file_with_php(path, PhpAdapter::Scoped)
+  parse_file_for(path, ParseFor::Navigation)
 }
 
 /// Parse `source` the way the file at `path` would be parsed: `path` picks
@@ -91,19 +91,30 @@ pub fn parse_file_for_hook(path: &Path) -> Option<ParseResult> {
 /// `source`) and names the result. The file need not exist, which is how
 /// `diff`, `log` and `blame` parse a file as it was at a revision.
 pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
-  parse_source_with_php(path, source, PhpAdapter::Scoped)
+  parse_source_for(path, source, ParseFor::Navigation)
 }
 
 pub(crate) fn parse_map_file(path: &Path) -> Option<ParseResult> {
-  parse_file_with_php(path, PhpAdapter::MapV1)
+  parse_file_for(path, ParseFor::MapV1)
 }
 
-fn parse_file_with_php(path: &Path, php: PhpAdapter) -> Option<ParseResult> {
+pub(crate) fn parse_hierarchy_file(path: &Path) -> Option<ParseResult> {
+  parse_file_for(path, ParseFor::Hierarchy)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParseFor {
+  Navigation,
+  MapV1,
+  Hierarchy,
+}
+
+fn parse_file_for(path: &Path, purpose: ParseFor) -> Option<ParseResult> {
   let source = crate::file_filter::read_source(path).ok()?;
-  parse_source_with_php(path, source, php)
+  parse_source_for(path, source, purpose)
 }
 
-fn parse_source_with_php(path: &Path, source: String, php: PhpAdapter) -> Option<ParseResult> {
+fn parse_source_for(path: &Path, source: String, purpose: ParseFor) -> Option<ParseResult> {
   // Lowercase to match can_parse_for_hook, so uppercase extensions
   // (README.MD, schema.SQL) aren't accepted there yet rejected here.
   let ext = path
@@ -148,14 +159,68 @@ fn parse_source_with_php(path: &Path, source: String, php: PhpAdapter) -> Option
     SupportLang::Scala => ScalaAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Cpp => CppAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Ruby => RubyAdapter.parse(path, source.as_bytes(), root),
-    SupportLang::Php => php.parse(path, source.as_bytes(), root),
+    SupportLang::Php => match purpose {
+      ParseFor::MapV1 => PhpAdapter::MapV1,
+      _ => PhpAdapter::Scoped,
+    }
+    .parse(path, source.as_bytes(), root),
     SupportLang::Elixir => ElixirAdapter.parse(path, source.as_bytes(), root),
     _ => return None,
   };
+  // A file that supplies C# global usings can contain no declarations.
+  if purpose == ParseFor::Hierarchy
+    && (lang == SupportLang::CSharp || has_base_reference(&result.declarations))
+  {
+    result.hierarchy_imports = crate::deps::extract::hierarchy_imports(lang, &ast.root(), &source);
+  }
   // One central pass enriches every adapter's output with `native_kind`,
   // `modifiers`, and `deprecated` derived from the language's source
   // conventions. Adapters stay focused on tree traversal.
   crate::core::populate_markers(&mut result.declarations, result.language);
   crate::core::normalize_doc_line_endings(&mut result.declarations);
   Some(result)
+}
+
+fn has_base_reference(declarations: &[Declaration]) -> bool {
+  declarations
+    .iter()
+    .any(|decl| !decl.bases.is_empty() || has_base_reference(&decl.children))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::deps::extract::HierarchyImports;
+  use crate::deps::resolver::build::Lang;
+
+  #[test]
+  fn hierarchy_captures_python_imports_from_an_explicit_shebang() {
+    let source = "#!/usr/bin/env python3\nfrom dep import Base\nclass Child(Base): pass\n";
+    let result = parse_source_for(Path::new("script"), source.to_string(), ParseFor::Hierarchy)
+      .expect("shebang script should parse");
+    let HierarchyImports::Plain { lang, bindings } = result.hierarchy_imports else {
+      panic!(
+        "expected Python bindings, got {:?}",
+        result.hierarchy_imports
+      );
+    };
+    assert_eq!(lang, Lang::Python);
+    assert_eq!(bindings[0].spec, "dep/Base");
+  }
+
+  #[test]
+  fn hierarchy_captures_a_csharp_global_using_file_with_no_declarations() {
+    let result = parse_source_for(
+      Path::new("GlobalUsings.cs"),
+      "global using App.Billing;".to_string(),
+      ParseFor::Hierarchy,
+    )
+    .unwrap();
+    assert!(result.declarations.is_empty(), "{:?}", result.declarations);
+    let HierarchyImports::CSharp(bindings) = result.hierarchy_imports else {
+      panic!("expected C# bindings, got {:?}", result.hierarchy_imports);
+    };
+    assert!(bindings[0].global, "{bindings:?}");
+    assert_eq!(bindings[0].raw.spec, "App/Billing");
+  }
 }

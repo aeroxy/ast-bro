@@ -31,6 +31,7 @@ impl LanguageAdapter for TypeScriptAdapter {
       imports,
       object_properties,
       default_export: crate::surface::imports::ts_local_default(&root),
+      hierarchy_imports: Default::default(),
       java_imports: Vec::new(),
       type_parameter_counts: Default::default(),
     }

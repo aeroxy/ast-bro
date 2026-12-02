@@ -497,6 +497,9 @@ pub struct ParseResult {
   /// see `ObjectProperty`. Resolver input only.
   #[serde(skip)]
   pub object_properties: Vec<ObjectProperty>,
+  /// Binding syntax collected when preparing a hierarchy query.
+  #[serde(skip)]
+  pub(crate) hierarchy_imports: crate::deps::extract::HierarchyImports,
   /// Syntax-level targets of Java compilation-unit imports.
   #[serde(skip)]
   pub java_imports: Vec<JavaImport>,
