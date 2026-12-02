@@ -703,8 +703,9 @@ fn _walk_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSit
 /// opened on the tree's first line so a call's line in the parse is its line in
 /// the file. Parentheses read as a tuple and brackets as an array, either form
 /// of `vec!` included; braces read as a block, so they are swapped for
-/// parentheses, one byte for one. For `matches!` the whole list is parsed and
-/// only the tuple's first element walked: a comma in the tokens can belong to
+/// parentheses, one byte for one, and so are `matches!`'s brackets. For
+/// `matches!` the whole list is parsed and only the tuple's first element
+/// walked, past any comment before it: a comma in the tokens can belong to
 /// a turbofish (`get::<A, B>(x)`), and a pattern after the scrutinee that does
 /// not read as an expression (`Some(x) if x > 0`) leaves the first element
 /// whole. A parse that gives up costs the arguments' calls and nothing else:
@@ -721,9 +722,17 @@ fn _calls_in_macro_arguments<'a, D: Doc>(
     return;
   };
   let text = args.text().to_string();
-  let tokens = match text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
-    Some(inner) => format!("({inner})"),
-    None => text,
+  // Braces would read as a block. For `matches!` brackets would read as an
+  // array, whose fallback walk would take in the pattern too; only `vec!`
+  // needs its brackets, for `[x; n]`.
+  let swap = match arguments {
+    MacroArguments::All => text.starts_with('{'),
+    MacroArguments::First => text.starts_with(['{', '[']),
+  };
+  let tokens = if swap && text.len() >= 2 {
+    format!("({})", &text[1..text.len() - 1])
+  } else {
+    text
   };
   let snippet = format!("fn _f() {{ let _ = {tokens}; }}");
   let own = crate::parse::deadline_for(snippet.len());
@@ -755,7 +764,10 @@ fn _calls_in_macro_arguments<'a, D: Doc>(
       .find(|c| c.kind() == "let_declaration")
       .and_then(|l| l.field("value"))
       .and_then(|v| match v.kind().as_ref() {
-        "tuple_expression" => v.children().find(|c| c.is_named()),
+        // The first element, past any comment before it.
+        "tuple_expression" => v
+          .children()
+          .find(|c| c.is_named() && !c.kind().ends_with("comment")),
         _ => Some(v),
       }),
   };
