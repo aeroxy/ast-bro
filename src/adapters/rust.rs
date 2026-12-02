@@ -77,11 +77,18 @@ fn _walk_mod<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declarati
       }
     }
     // `_impl_to_decl` synthesises a name like `impl_Foo`; the real
-    // target is the suffix.
-    let target_name = impl_decl
+    // target is the suffix, without its generic arguments: `impl<T>
+    // Foo<T>` and `impl Shape for Foo<u8>` are impls of `struct Foo<T>`,
+    // which is declared under the name `Foo` (#98).
+    let impl_type = impl_decl
       .name
       .strip_prefix("impl_")
-      .unwrap_or(&impl_decl.name)
+      .unwrap_or(&impl_decl.name);
+    let target_name = impl_type
+      .split('<')
+      .next()
+      .unwrap_or(impl_type)
+      .trim()
       .to_string();
 
     if let Some(target) = out
