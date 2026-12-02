@@ -449,6 +449,7 @@ struct TypeEntry<'a> {
   path: &'a Path,
   decl: &'a Declaration,
   type_parameter_count: usize,
+  project: CSharpProject,
   /// Enclosing `Namespace` chain, dot-joined. Empty for languages whose
   /// module is a file rather than a declaration (Python, TypeScript) —
   /// the same-package rule then simply does not apply, which is correct:
@@ -464,7 +465,59 @@ fn _collect_types(results: &[ParseResult]) -> Vec<TypeEntry<'_>> {
   for (file, r) in results.iter().enumerate() {
     _collect_types_in(&r.declarations, r, file, "", "", &mut out);
   }
+  if out.iter().any(|t| _partial_type_key(t).is_some()) {
+    let mut projects = HashMap::new();
+    for t in out.iter_mut().filter(|t| t.lang == "csharp") {
+      if let Ok(path) = std::path::absolute(t.path) {
+        if let Some(dir) = path.parent() {
+          t.project = _csharp_project(dir, &mut projects);
+        }
+      }
+    }
+  }
   out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CSharpProject {
+  NoManifest,
+  One(usize),
+  Several,
+}
+
+/// The closest project directory owns its descendants. Several project files
+/// beside one another need MSBuild's compile items to tell their sources apart.
+fn _csharp_project(dir: &Path, cache: &mut HashMap<PathBuf, CSharpProject>) -> CSharpProject {
+  if let Some(project) = cache.get(dir) {
+    return *project;
+  }
+  let manifest_count = std::fs::read_dir(dir)
+    .map(|entries| {
+      entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+          let path = entry.path();
+          path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"))
+            && path.is_file()
+        })
+        .take(2)
+        .count()
+    })
+    .unwrap_or(0);
+  let project = match manifest_count {
+    0 => dir
+      .parent()
+      .filter(|_| !dir.join(".git").exists())
+      .map_or(CSharpProject::NoManifest, |parent| {
+        _csharp_project(parent, cache)
+      }),
+    1 => CSharpProject::One(cache.len()),
+    _ => CSharpProject::Several,
+  };
+  cache.insert(dir.to_owned(), project);
+  project
 }
 
 fn _collect_types_in<'a>(
@@ -488,6 +541,7 @@ fn _collect_types_in<'a>(
           lang: result.language,
           path: &result.path,
           decl: d,
+          project: CSharpProject::NoManifest,
           type_parameter_count: result
             .type_parameter_counts
             .get(&d.start_byte)
@@ -918,10 +972,10 @@ fn _resolve_base(
       mut candidates,
       outside,
     } if !outside => {
+      _nearest_source_root(imports, types, from, base, &mut candidates);
       if let Some(one) = _one_type(types, &candidates) {
         return BaseRef::One(one);
       }
-      _nearest_source_root(imports, types, from, base, &mut candidates);
       match candidates.as_slice() {
         [one] => BaseRef::One(*one),
         _ => BaseRef::Several {
@@ -967,6 +1021,13 @@ fn _nearest_source_root(
       return;
     }
   }
+  if matches!(types[from].project, CSharpProject::One(_))
+    && candidates
+      .iter()
+      .any(|&i| _partial_type_key(&types[i]).is_some())
+  {
+    _narrow(candidates, |&i| types[i].project == types[from].project);
+  }
   let from_dir = types[from].path.parent().unwrap_or(Path::new(""));
   let shared = |i: &usize| {
     from_dir
@@ -998,14 +1059,13 @@ fn _one_type(types: &[TypeEntry<'_>], candidates: &[usize]) -> Option<usize> {
     .then_some(first)
 }
 
-/// C# partial declarations with the same package, qualified name and arity
-/// are parts of one type.
-fn _partial_type_key<'a>(t: &'a TypeEntry<'_>) -> Option<(&'a str, &'a str, usize)> {
-  (t.lang == "csharp" && t.decl.modifiers.iter().any(|m| m == "partial")).then_some((
-    &t.package,
-    &t.qname,
-    t.type_parameter_count,
-  ))
+/// C# partial declarations with the same project, package, qualified name
+/// and arity are parts of one type.
+fn _partial_type_key<'a>(t: &'a TypeEntry<'_>) -> Option<(CSharpProject, &'a str, &'a str, usize)> {
+  (t.lang == "csharp"
+    && t.project != CSharpProject::Several
+    && t.decl.modifiers.iter().any(|m| m == "partial"))
+  .then_some((t.project, &t.package, &t.qname, t.type_parameter_count))
 }
 
 /// The declarations that [`_one_type`] counts as one type, as groups of two
