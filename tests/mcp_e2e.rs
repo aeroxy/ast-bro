@@ -1129,3 +1129,38 @@ fn mcp_callees_and_callers_answer_a_shared_name_per_definition() {
     assert_eq!(row["definition"], parse, "{text}");
   }
 }
+
+#[test]
+fn mcp_callees_names_each_class_a_shared_name_matched() {
+  // MCP renders no type sections (#242), so a class matched only through
+  // its constructions keeps its own section: the answer names every
+  // definition its header counts, even with nothing to list.
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::write(
+    dir.path().join("a.ts"),
+    "export class Foo {\n  run(): number { return 1; }\n}\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("b.ts"),
+    "export class Foo {\n  stop(): number { return 2; }\n}\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("app.ts"),
+    "import { Foo } from './a';\nimport { Foo as Bar } from './b';\n\
+     export function make(): number { new Foo(); new Bar(); return 1; }\n",
+  )
+  .unwrap();
+  let resp = call_tool(dir.path(), "callees", serde_json::json!({"target": "Foo"}));
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(text.contains("across 2 definitions"), "{text}");
+  for class in [
+    "## 0 callee(s) of a.ts::Foo:",
+    "## 0 callee(s) of b.ts::Foo:",
+  ] {
+    assert!(text.contains(class), "{class}: {text}");
+  }
+}
