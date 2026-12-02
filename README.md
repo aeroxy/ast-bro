@@ -406,7 +406,8 @@ Bash can still change files: the agent is a search agent by its tools and its
 prompt, not read-only by guarantee. The file names no `model`, so the agent
 runs on the model Claude Code gives it. A re-install replaces the frontmatter
 an earlier version wrote, if it is still as written; a frontmatter you edited,
-or your own `tools` line, stays as it is.
+or your own `tools` line, stays as it is. If that frontmatter has no `tools`
+line, `install` prints a `# note:` that says so and changes nothing.
 
 ### Skills for manual installation
 
