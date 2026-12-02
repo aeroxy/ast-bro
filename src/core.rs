@@ -1936,11 +1936,33 @@ pub(crate) fn normalize_type_name(name: &str) -> String {
   let mut flat = String::with_capacity(name.len());
   // Inside the arguments, a `>` that ends an arrow (`fn() -> u32`, `Int =>
   // Int`) closes nothing, and neither does a comparison in parentheses, which
-  // is how C++ writes one there (`Base<(N > 3)>`).
+  // is how C++ writes one there (`Base<(N > 3)>`), nor anything in a quoted
+  // literal (`Box<'('>`). A `'` opens a character literal only where one
+  // follows (`'x'`, `'\''`); otherwise it is a Rust lifetime (`Ref<'a>`),
+  // which closes nothing.
+  let chars: Vec<char> = name.trim().chars().collect();
   let mut depth = 0usize;
   let mut parens = 0usize;
   let mut prev = ' ';
-  for c in name.trim().chars() {
+  let mut i = 0usize;
+  while i < chars.len() {
+    let c = chars[i];
+    let literal = depth > 0
+      && match c {
+        '"' => true,
+        '\'' => chars.get(i + 1) == Some(&'\\') || chars.get(i + 2) == Some(&'\''),
+        _ => false,
+      };
+    if literal {
+      // Skip to the closing quote, past any escaped character.
+      i += 1;
+      while i < chars.len() && chars[i] != c {
+        i += if chars[i] == '\\' { 2 } else { 1 };
+      }
+      i += 1;
+      prev = c;
+      continue;
+    }
     match c {
       '(' if depth > 0 => parens += 1,
       ')' if depth > 0 => parens = parens.saturating_sub(1),
@@ -1951,6 +1973,7 @@ pub(crate) fn normalize_type_name(name: &str) -> String {
       _ => {}
     }
     prev = c;
+    i += 1;
   }
   let flat = flat.trim();
   let start = [
@@ -2356,6 +2379,14 @@ mod normalize_type_name_tests {
       ("Handler[Int => String]", "Handler"),
       ("Box<(N > 3)>::type", "type"),
       ("Box<(a < b)>::type", "type"),
+      // Nor does a bracket or a parenthesis in a quoted literal.
+      ("Box<'('>::type", "type"),
+      ("Box<'>'>::type", "type"),
+      ("Tag<\"a>(b\">::type", "type"),
+      ("Tag<'\\''>::type", "type"),
+      // A Rust lifetime opens no literal.
+      ("Ref<'a>::Target", "Target"),
+      ("Pair<'a, 'b, T>", "Pair"),
     ] {
       assert_eq!(super::normalize_type_name(written), bare, "{written}");
     }
