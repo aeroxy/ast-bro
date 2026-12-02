@@ -20,7 +20,7 @@ fn duplicate_qualified_names_prefer_the_closest_source_root() {
   for (target, child, other) in [
     ("p.Desktop", "DeskChild", "MobileChild"),
     ("p.Mobile", "MobileChild", "DeskChild"),
-    ("p.Root", "MobileChild", ""),
+    
   ] {
     let output = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
       .args(["implements", target, "--json"])
@@ -36,4 +36,13 @@ fn duplicate_qualified_names_prefer_the_closest_source_root() {
     assert_eq!(dropped[0]["name"], "Unpinned");
     assert_eq!(dropped[0]["candidates"].as_array().unwrap().len(), 2);
   }
+  let all = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+    .args(["implements", "p.Root"])
+    .arg(tree.path())
+    .output().unwrap();
+  assert!(all.status.success());
+  let matches = String::from_utf8(all.stdout).unwrap();
+  assert!(matches.contains("DeskChild") && matches.contains("MobileChild"), "{matches}");
+  let notes = String::from_utf8(all.stderr).unwrap();
+  assert!(notes.contains("Narrow the search paths"), "{notes}");
 }
