@@ -52,19 +52,65 @@ fn another_file_s_call_does_not_reach_a_file_local_function() {
 
 #[test]
 fn a_static_prototype_gives_the_later_definition_its_linkage() {
+  // Parameters named apart, and a default value, do not change the type.
   let r = repo();
   r.write(
     "p.cpp",
-    "static int proto(int);\nint use_p() { return proto(1); }\nint proto(int x) { return x; }\n",
+    "static int proto(int a, const char* s = nullptr);\n\
+     int use_p() { return proto(1); }\n\
+     int proto(int x, const char *t) { return x; }\n",
   );
   r.write(
     "q.cpp",
-    "int proto(int x);\nint use_q() { return proto(2); }\n",
+    "int proto(int x, const char* t);\nint use_q() { return proto(2, 0); }\n",
   );
   let callees = ok(&r, &["callees", "use_q", "."]);
   assert!(!callees.contains("p.cpp"), "{callees}");
   let callees = ok(&r, &["callees", "use_p", "."]);
   assert!(callees.contains("p.cpp::proto  (Exact)"), "{callees}");
+}
+
+#[test]
+fn a_static_prototype_reaches_a_reopened_namespace_a_qualified_definition_and_a_template() {
+  let r = repo();
+  r.write(
+    "n.cpp",
+    "namespace n { static int reo(int); }\n\
+     namespace n { int reo(int x) { return x; } }\n\
+     namespace m { static int qual(int); }\n\
+     int m::qual(int x) { return x; }\n\
+     template <typename T> static T tpl(T);\n\
+     template <typename T> T tpl(T x) { return x; }\n",
+  );
+  r.write(
+    "u.cpp",
+    "int reo(int x);\nint qual(int x);\nint tpl(int x);\n\
+     int use_u() { return reo(1) + qual(2) + tpl(3); }\n",
+  );
+  let callees = ok(&r, &["callees", "use_u", "."]);
+  assert!(!callees.contains("n.cpp"), "{callees}");
+  let public = ok(&r, &["map", "n.cpp", "--no-private"]);
+  for name in ["reo", "qual", "tpl"] {
+    assert!(!public.contains(name), "{name}: {public}");
+  }
+}
+
+#[test]
+fn a_static_prototype_leaves_other_overloads_external() {
+  let r = repo();
+  r.write(
+    "o.cpp",
+    "static int ov(int);\nint ov(int x) { return x; }\nint ov(double x) { return 1; }\n",
+  );
+  r.write(
+    "s.cpp",
+    "int ov(double x);\nint use_s() { return ov(2.0); }\n",
+  );
+  let callees = ok(&r, &["callees", "use_s", "."]);
+  assert!(callees.contains("o.cpp::ov  (Exact)"), "{callees}");
+  let public = ok(&r, &["map", "o.cpp", "--no-private"]);
+  assert!(public.contains("int ov(double x)"), "{public}");
+  assert!(!public.contains("int ov(int x)"), "{public}");
 }
 
 #[test]

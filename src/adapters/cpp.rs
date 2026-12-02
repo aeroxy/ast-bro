@@ -190,7 +190,7 @@ impl LanguageAdapter for CppAdapter {
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
-    _walk_namespace(&root, source, &mut decls);
+    _walk_namespace(&root, source, &mut Prototypes::default(), &mut decls);
     // What has internal linkage in a header is copied into every file that
     // includes it and is callable from each, so the walk's `private` on it
     // stands only in a translation unit (#172).
@@ -210,38 +210,118 @@ impl LanguageAdapter for CppAdapter {
   }
 }
 
+/// The `static` function prototypes a translation unit has declared so far,
+/// and the namespaces the walk is in. A function's linkage is its first
+/// declaration's: after `static int f(int);`, the definition
+/// `int f(int x) { … }` is internal too (#172), in a reopened namespace or
+/// as `int N::f(int x)` outside it, and an overload `int f(double)` is not.
+#[derive(Default)]
+struct Prototypes {
+  /// The namespaces the walk is in, outermost first; an unnamed one is `?`.
+  path: Vec<String>,
+  /// Each `static` prototype's key; see [`_function_key`].
+  statics: Vec<(Vec<String>, Vec<String>)>,
+}
+
 /// The declarations among the items of a translation unit or a namespace
 /// body, preprocessor conditionals looked through.
-fn _walk_namespace<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
+fn _walk_namespace<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  protos: &mut Prototypes,
+  out: &mut Vec<Declaration>,
+) {
   let children = children_through_conditionals(node);
-  // A function's linkage is its first declaration's: after
-  // `static int f(int);`, the definition `int f(int x) { … }` is internal
-  // too (#172).
-  let static_names: Vec<String> = children.iter().filter_map(_static_prototype).collect();
+  for child in &children {
+    let item = _templated(child);
+    if item.kind() == "declaration" && _is_static(&item) {
+      protos.statics.extend(_function_key(&item, &protos.path));
+    }
+  }
   for child in children {
     let start = out.len();
-    _namespace_item(&child, src, out);
-    for d in &mut out[start..] {
-      if d.kind == DeclarationKind::Function && static_names.contains(&d.name) {
+    _namespace_item(&child, src, protos, out);
+    let item = _templated(&child);
+    if item.kind() == "function_definition"
+      && _function_key(&item, &protos.path).is_some_and(|key| protos.statics.contains(&key))
+    {
+      for d in &mut out[start..] {
         d.visibility = "private".to_string();
       }
     }
   }
 }
 
-/// The name a `static` function prototype declares (`static int f(int);`).
-fn _static_prototype<'a, D: Doc>(item: &Node<'a, D>) -> Option<String> {
-  if item.kind() != "declaration" || !_is_static(item) {
-    return None;
+/// What a template declaration declares or defines, or `item` itself.
+fn _templated<'a, D: Doc>(item: &Node<'a, D>) -> Node<'a, D> {
+  if item.kind() != "template_declaration" {
+    return item.clone();
   }
+  item
+    .children()
+    .find(|c| matches!(c.kind().as_ref(), "declaration" | "function_definition"))
+    .unwrap_or_else(|| item.clone())
+}
+
+/// What tells a function declared or defined by `item`, in the namespaces
+/// `path`, from every other: its full name, as segments (`int N::f(int)`
+/// adds `N`), and its parameters' types. `None` for anything that declares
+/// no function.
+fn _function_key<'a, D: Doc>(
+  item: &Node<'a, D>,
+  path: &[String],
+) -> Option<(Vec<String>, Vec<String>)> {
   let (func, _) = _function_declarator(&item.field("declarator")?)?;
-  _function_name_and_params(&func).map(|(name, _, _)| name)
+  let name = func.field("declarator")?.text().to_string();
+  let mut segments = path.to_vec();
+  segments.extend(name.split("::").filter(|s| !s.is_empty()).map(String::from));
+  let types = func
+    .field("parameters")?
+    .children()
+    .filter_map(|p| match p.kind().as_ref() {
+      "..." => Some("...".to_string()),
+      "parameter_declaration"
+      | "optional_parameter_declaration"
+      | "variadic_parameter_declaration" => Some(_param_type(&p)),
+      _ => None,
+    })
+    .collect();
+  Some((segments, types))
+}
+
+/// A parameter's type as written, without its name, its default value or
+/// whitespace (`const char *s = nullptr` is `constchar*`): a prototype and
+/// a definition of one function seldom name a parameter alike.
+fn _param_type<'a, D: Doc>(param: &Node<'a, D>) -> String {
+  let start = param.range().start;
+  let end = param
+    .children()
+    .find(|c| c.kind() == "=")
+    .map_or(param.range().end, |eq| eq.range().start);
+  // The identifier a declarator ends at, past `*`, `&` and `[]`.
+  let mut name = param.field("declarator");
+  while let Some(d) = name.clone().filter(|d| d.kind() != "identifier") {
+    name = d
+      .field("declarator")
+      .or_else(|| d.children().find(|c| c.is_named()));
+  }
+  let name = name.map(|n| n.range());
+  param.text()[..end - start]
+    .char_indices()
+    .filter(|(i, c)| !c.is_whitespace() && name.as_ref().is_none_or(|n| !n.contains(&(start + i))))
+    .map(|(_, c)| c)
+    .collect()
 }
 
 /// The declarations one item of a translation unit or a namespace body makes.
-fn _namespace_item<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
+fn _namespace_item<'a, D: Doc>(
+  child: &Node<'a, D>,
+  src: &[u8],
+  protos: &mut Prototypes,
+  out: &mut Vec<Declaration>,
+) {
   match child.kind().as_ref() {
-    "namespace_definition" => out.extend(_namespace_to_decl(child, src)),
+    "namespace_definition" => out.extend(_namespace_to_decl(child, src, protos)),
     "class_specifier" | "struct_specifier" | "union_specifier" => {
       out.extend(_class_to_decl(child, src))
     }
@@ -264,8 +344,8 @@ fn _namespace_item<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<De
         body = inner;
       }
       match body {
-        Some(body) if body.kind() == "declaration_list" => _walk_namespace(&body, src, out),
-        Some(body) => _namespace_item(&body, src, out),
+        Some(body) if body.kind() == "declaration_list" => _walk_namespace(&body, src, protos, out),
+        Some(body) => _namespace_item(&body, src, protos, out),
         None => {}
       }
     }
@@ -273,14 +353,23 @@ fn _namespace_item<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<De
   }
 }
 
-fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
+fn _namespace_to_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  protos: &mut Prototypes,
+) -> Option<Declaration> {
   let unnamed = node.field("name").is_none();
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
   let body = node.field("body")?;
   // The same walk as the file's top level, so a namespace nested in braces
-  // inside another is read too (#76).
+  // inside another is read too (#76). `namespace a::b` is in `b` in `a`.
+  let depth = protos.path.len();
+  protos
+    .path
+    .extend(name.split("::").filter(|s| !s.is_empty()).map(String::from));
   let mut children = Vec::new();
-  _walk_namespace(&body, src, &mut children);
+  _walk_namespace(&body, src, protos, &mut children);
+  protos.path.truncate(depth);
   if unnamed {
     _mark_internal(&mut children);
   }
