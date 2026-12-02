@@ -2058,14 +2058,20 @@ fn _digest_markdown(
   depth: usize,
 ) -> Vec<String> {
   let mut out = Vec::new();
-  if depth > opts.max_heading_depth {
-    return out;
-  }
   let pad = " ".repeat(indent);
+  // Past `max_heading_depth` levels the headings stop nesting: they are
+  // flattened at the last indent, not dropped. Dropping them left text and
+  // `--json` disagreeing on which headings the file has, with no `+N more`
+  // to say so (#78).
+  let child_indent = if depth < opts.max_heading_depth {
+    indent + 2
+  } else {
+    indent
+  };
   for d in decls {
     if matches!(d.kind, DeclarationKind::Heading) {
       out.push(format!("{}{}{}", pad, d.signature, d.lines_suffix()));
-      out.extend(_digest_markdown(&d.children, opts, indent + 2, depth + 1));
+      out.extend(_digest_markdown(&d.children, opts, child_indent, depth + 1));
     } else if matches!(d.kind, DeclarationKind::CodeBlock)
       && _member_visible(d, opts.include_fields, opts.include_private)
     {
