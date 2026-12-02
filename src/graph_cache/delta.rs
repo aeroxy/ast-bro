@@ -247,6 +247,14 @@ pub fn apply_delta_to_calls(
   //    it is gone the call is to the name the file wrote (`alias`), not
   //    to another file's `real`. Its target can outlive the module, so the
   //    target alone cannot say when.
+  // Test marks as this update leaves them: a module a parent now loads under
+  // `#[cfg(test)]` makes its functions test code without any edit to them.
+  let step8_marks = crate::test_marks::TestMarks::of(
+    root,
+    &calls.tests,
+    &calls.namespaces,
+    &calls.external_modules,
+  );
   for edges in calls.forward.values_mut() {
     for e in edges.iter_mut() {
       // Step 9 re-resolves every Elixir edge from its whole target,
@@ -292,6 +300,13 @@ pub fn apply_delta_to_calls(
       let demote = match &e.target {
         CallTarget::Resolved(qn) => {
           !known_targets.contains(qn)
+            // A production call matched by name to what is now test code
+            // (#177): its module may have become test-only with no edit to
+            // either file. Step 9 resolves it by the cold rules. An import
+            // was handled above, and a same-file match is pass A's.
+            || (Path::new(qn.file()) != e.file
+              && !step8_marks.is_test(&e.file, &e.source)
+              && step8_marks.is_test(Path::new(qn.file()), qn))
             // A call whose receiver names an import binding: whether the
             // binding's module is external can change with this update
             // (`vendor.py` added or removed), and so can the candidates a
