@@ -423,3 +423,26 @@ fn a_file_named_like_a_range_is_a_path() {
   assert!(o.status.success(), "{}", stderr(&o));
   assert!(stdout(&o).contains("src/config..old.rs"), "{}", stdout(&o));
 }
+
+#[test]
+fn a_side_whose_parse_gave_up_is_left_out_not_read_as_removed() {
+  // These 16 bytes loop the TSX grammar's error recovery (#160). A head
+  // whose parse gave up read as a file with no declarations, so every
+  // declaration of the base read as removed.
+  let r = Repo::new();
+  r.write("ui.tsx", "export function kept(): number { return 1; }\n");
+  r.commit("one");
+  r.write(
+    "ui.tsx",
+    "export function kept(): number { return 1; }\n<a {{b:>c:d(e f)\n",
+  );
+  let o = r.run(&["diff"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  assert!(
+    !stdout(&o).contains("kept"),
+    "read as removed:\n{}",
+    stdout(&o)
+  );
+  assert!(stdout(&o).contains("ui.tsx"), "not listed:\n{}", stdout(&o));
+  assert!(stderr(&o).contains("given up"), "{}", stderr(&o));
+}
