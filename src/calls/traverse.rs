@@ -459,10 +459,11 @@ pub fn callees_one_hop(graph: &CallGraph, start: &Qn) -> Vec<CallEdge> {
 /// order: a cold build writes a call that needed pass C after the others,
 /// and an incremental update re-resolves it in place, so stored order put
 /// `callees` rows out of line order and let the two builds disagree (#90).
-/// The sort is stable, so calls on one line keep their stored order.
+/// The graph keeps no column, so calls on one line are ordered by the name
+/// they call, then by target: the same order whichever build stored them.
 fn out_edges(graph: &CallGraph, qn: &Qn) -> Vec<CallEdge> {
   let mut edges = graph.forward.get(qn).cloned().unwrap_or_default();
-  edges.sort_by_key(|e| e.line);
+  edges.sort_by_cached_key(|e| (e.line, e.target.name_or_raw(), e.target.display()));
   edges
 }
 
