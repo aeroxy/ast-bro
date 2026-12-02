@@ -1,4 +1,6 @@
-use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
+use super::base::{
+  children_through_conditionals, collapse_ws, count_parse_errors, field_text, LanguageAdapter,
+};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
@@ -29,10 +31,7 @@ impl LanguageAdapter for CSharpAdapter {
 fn _walk_top<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
   let mut file_scoped_ns: Option<Declaration> = None;
 
-  for child in node.children() {
-    if !child.is_named() {
-      continue;
-    }
+  for child in children_through_conditionals(node) {
     let kind = child.kind();
 
     if kind == "namespace_declaration" {
@@ -134,10 +133,7 @@ fn _ns_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
   let body_node = node.field("body");
   let scope = body_node.as_ref().unwrap_or(node);
 
-  for c in scope.children() {
-    if !c.is_named() {
-      continue;
-    }
+  for c in children_through_conditionals(scope) {
     let k = c.kind();
     if _is_type_node(k.as_ref()) {
       children.push(_type_to_decl(&c, src));
@@ -185,10 +181,7 @@ fn _type_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
 
   let mut children = Vec::new();
   if let Some(body) = node.field("body") {
-    for c in body.children() {
-      if !c.is_named() {
-        continue;
-      }
+    for c in children_through_conditionals(&body) {
       let k = c.kind();
       if _is_type_node(k.as_ref()) {
         children.push(_type_to_decl(&c, src));
