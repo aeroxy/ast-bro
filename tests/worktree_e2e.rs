@@ -31,6 +31,12 @@ fn a_linked_worktree_of_the_repository_is_not_walked() {
     "topic",
   ]);
   r.git(&["worktree", "add", "-q", "worktrees/wt2", "-b", "other"]);
+  // A worktree file that imports the main checkout's own `src/a.ts`, so a
+  // deps walk that entered the worktree would list it as a dependent.
+  r.write(
+    "worktrees/wt2/src/c.ts",
+    "export { foo } from \"../../../src/a\";\n",
+  );
 
   let callers = stdout(&r.run(&["callers", "foo", "."]));
   assert!(callers.contains("# 1 caller(s)"), "{callers}");
@@ -38,6 +44,8 @@ fn a_linked_worktree_of_the_repository_is_not_walked() {
   let show = stdout(&r.run(&["show", ".", "foo"]));
   assert_eq!(show.matches("foo (function)").count(), 1, "{show}");
   let map = stdout(&r.run(&["map", ".", "--detail", "names"]));
+  // The main checkout's `foo` once: mapped, and not again from a worktree.
+  assert_eq!(map.matches("foo()").count(), 1, "{map}");
   assert!(!map.contains("worktrees"), "{map}");
   let dependents = stdout(&r.run(&["reverse-deps", "src/a.ts"]));
   assert!(dependents.contains("src/b.ts"), "{dependents}");
@@ -71,4 +79,19 @@ fn a_clone_or_another_repositorys_worktree_is_still_walked() {
   assert!(callers.contains("# 3 caller(s)"), "{callers}");
   assert!(callers.contains("src/vendored/c.ts::baz"), "{callers}");
   assert!(callers.contains("ext/wt/lib/d.ts::qux"), "{callers}");
+}
+
+/// A walk over roots in two repositories leaves out the worktrees of each, not
+/// only those of the first root's repository.
+#[test]
+fn every_roots_repository_has_its_worktrees_left_out() {
+  let r = project();
+  let other = Repo::new();
+  other.write("lib/e.ts", "export function foo(): number { return 2; }\n");
+  other.commit("other");
+  other.git(&["worktree", "add", "-q", "wt", "-b", "x"]);
+
+  let show = stdout(&r.run(&["show", ".", other.path().to_str().unwrap(), "foo"]));
+  assert_eq!(show.matches("foo (function)").count(), 2, "{show}");
+  assert!(!show.contains("wt/lib"), "{show}");
 }

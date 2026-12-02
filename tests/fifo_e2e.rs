@@ -89,6 +89,19 @@ fn a_fifo_named_like_a_manifest_leaves_the_call_graph_alone() {
 }
 
 #[test]
+fn a_fifo_for_gits_commondir_leaves_the_walk_answering() {
+  // A walk reads git's metadata to find the repository's linked worktrees
+  // (#187), and a FIFO standing as `commondir` held that read before the walk
+  // began.
+  let dir = project();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  mkfifo(&dir.path().join(".git/commondir"));
+  let out = run(dir.path(), &["callers", "ok", "."], b"");
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+  assert!(stdout(&out).contains("ok.ts::use"), "{}", stdout(&out));
+}
+
+#[test]
 fn mcp_squeeze_of_a_fifo_answers_with_an_error() {
   let dir = project();
   mkfifo(&dir.path().join("x.log"));
