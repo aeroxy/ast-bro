@@ -284,3 +284,132 @@ fn unresolved_default_export_does_not_adopt_a_named_export() {
   ]);
   assert_children(dir.path(), "api.Root", &[]);
 }
+
+fn report(dir: &Path, target: &str) -> serde_json::Value {
+  let out = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+    .args(["implements", target, "--json"])
+    .arg(dir)
+    .output()
+    .unwrap();
+  assert!(
+    out.status.success(),
+    "{target}: {}",
+    String::from_utf8_lossy(&out.stderr)
+  );
+  serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn same_scope_aliases_of_a_qualified_head_preserve_ties_in_both_orders() {
+  for (other, outside) in [("b.mod", false), ("external.mod", true)] {
+    for reverse in [false, true] {
+      let mut bindings = ["a.mod", other];
+      if reverse {
+        bindings.reverse();
+      }
+      let source = format!(
+        "import {} as chosen\nimport {} as chosen\nclass Child(chosen.Base): pass",
+        bindings[0], bindings[1]
+      );
+      let dir = project(&[
+        ("app.py", &source),
+        ("a/mod.py", "class Base: pass"),
+        ("b/mod.py", "class Base: pass"),
+      ]);
+      let result = report(dir.path(), "a.mod.Base");
+      assert_eq!(result["matches"], serde_json::json!([]), "{result}");
+      assert_eq!(result["ambiguous"][0]["name"], "Child", "{result}");
+      assert_eq!(
+        result["ambiguous"][0]["candidates"]
+          .as_array()
+          .unwrap()
+          .len(),
+        if outside { 1 } else { 2 }
+      );
+      assert_eq!(
+        result["ambiguous"][0]["outside_walk"]
+          .as_bool()
+          .unwrap_or(false),
+        outside,
+        "{result}"
+      );
+      let other = report(dir.path(), &format!("{other}.Base"));
+      assert_eq!(other["matches"], serde_json::json!([]), "{other}");
+      assert_eq!(other["ambiguous"][0]["name"], "Child", "{other}");
+    }
+  }
+}
+
+#[test]
+fn agreeing_aliases_authorize_one_external_spelling_while_different_aliases_report_a_tie() {
+  let dir = project(&[
+    (
+      "agreed.py",
+      "import external.a as chosen\nimport external.a as chosen\nclass Agreed(chosen.Base): pass",
+    ),
+    (
+      "tied.py",
+      "import external.a as chosen\nimport external.b as chosen\nclass Tied(chosen.Base): pass",
+    ),
+  ]);
+  let report = report(dir.path(), "external.a.Base");
+  assert_eq!(report["matches"].as_array().unwrap().len(), 1, "{report}");
+  assert_eq!(report["matches"][0]["name"], "Agreed", "{report}");
+  assert_eq!(report["ambiguous"][0]["name"], "Tied", "{report}");
+  assert_eq!(report["ambiguous"][0]["outside_walk"], true, "{report}");
+}
+
+#[test]
+fn importing_a_python_module_binds_its_first_segment() {
+  let dir = project(&[
+    ("lib/Base.py", "class Base: pass"),
+    ("other.py", "class Base: pass"),
+    ("app.py", "import lib.Base\nfrom other import Base\nclass Qualified(lib.Base.Base): pass\nclass Bare(Base): pass"),
+  ]);
+  assert_children(dir.path(), "other.Base", &["Bare"]);
+  assert_children(dir.path(), "lib.Base.Base", &["Qualified"]);
+}
+
+#[test]
+fn php_absolute_and_namespace_relative_bases_bypass_imports() {
+  let dir = project(&[
+    ("global.php", "<?php class Root {}"),
+    ("a.php", "<?php namespace A; class Root {}"),
+    ("b.php", "<?php namespace B; class Root {}"),
+    (
+      "sub.php",
+      r"<?php namespace B; use A\Root; class Imported extends Root {} class GlobalChild extends \Root {} class Relative extends namespace\Root {}",
+    ),
+  ]);
+  assert_children(dir.path(), r"\Root", &["GlobalChild"]);
+  assert_children(dir.path(), "B.Root", &["Relative"]);
+  assert_children(dir.path(), "A.Root", &["Imported"]);
+  fs::remove_file(dir.path().join("global.php")).unwrap();
+  fs::remove_file(dir.path().join("b.php")).unwrap();
+  assert_children(dir.path(), r"\Root", &["GlobalChild"]);
+  assert_children(dir.path(), "B.Root", &["Relative"]);
+  assert_children(dir.path(), "A.Root", &["Imported"]);
+}
+
+#[test]
+fn php_qualified_names_expand_only_their_unanchored_head() {
+  let dir = project(&[
+    ("root.php", r"<?php namespace X; class Root {}"),
+    ("imported.php", r"<?php namespace A\X; class Root {}"),
+    ("local.php", r"<?php namespace B\X; class Root {}"),
+    (
+      "sub.php",
+      r"<?php namespace B; use A\X; class Imported extends X\Root {} class GlobalChild extends \X\Root {} class Relative extends namespace\X\Root {}",
+    ),
+  ]);
+  for declared in [true, false] {
+    if !declared {
+      for f in ["root.php", "imported.php", "local.php"] {
+        fs::remove_file(dir.path().join(f)).unwrap();
+      }
+    }
+    assert_children(dir.path(), r"\X\Root", &["GlobalChild"]);
+    assert_children(dir.path(), "B.X.Root", &["Relative"]);
+    assert_children(dir.path(), "A.X.Root", &["Imported"]);
+  }
+}

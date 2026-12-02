@@ -135,12 +135,16 @@ pub fn find_implementations(
   let mut roots: Vec<usize> = declared
     .map(|v| _resolve_target(&types, v, &target_reference))
     .unwrap_or_default();
+  let absolute_target = type_name.trim_start().starts_with('\\');
+  if absolute_target {
+    roots.retain(|&c| types[c].lang == "php" && types[c].qname == target_segments.join("."));
+  }
   roots.sort_unstable();
 
   // Resolve every supertype reference once, up front: which declaration it
   // means does not depend on which parent we happen to be expanding.
   let mut edges: Vec<Vec<usize>> = vec![Vec::new(); types.len()];
-  let mut unpinned: Vec<(usize, &str, Vec<usize>, bool)> = Vec::new();
+  let mut unpinned = Vec::new();
   let mut external = Vec::new();
   let imports = ImportIndex::new(results);
   for (i, t) in types.iter().enumerate() {
@@ -151,7 +155,8 @@ pub fn find_implementations(
           candidates,
           outside,
         } => unpinned.push((i, b.as_str(), candidates, outside)),
-        BaseRef::None => external.push((i, b)),
+        BaseRef::None => {}
+        BaseRef::External(path) => external.push((i, path)),
       }
     }
   }
@@ -185,15 +190,19 @@ pub fn find_implementations(
   // is what keeps `implements no.such.TextCodec` a rejection while
   // `implements java.lang.Runnable` still answers next to an unrelated
   // `mylib.Runnable`.
+  let applies =
+    |path: &Spelling| path.matches(&target_reference, absolute_target, declared.is_some());
+  let mut spellings = Vec::new();
   let direct: Vec<usize> = if roots.is_empty() {
-    let need_qualifier = declared.is_some();
-    let mut found: Vec<_> = external
-      .into_iter()
-      .filter_map(|(i, base)| {
-        let spelled = _spelled_reference(&imports, &types, i, base, &target_simple)?;
-        _names_external_target(&spelled, target_segments, need_qualifier).then_some(i)
-      })
-      .collect();
+    let mut found = Vec::new();
+    for (i, path) in external {
+      if applies(&path) {
+        found.push(i);
+        if path.reference.segments.len() > 1 && target_segments.len() == 1 {
+          spellings.push(path.reference.segments.join("."));
+        }
+      }
+    }
     found.dedup();
     found
   } else {
@@ -223,11 +232,7 @@ pub fn find_implementations(
     }
   };
 
-  let external_spellings = if roots.is_empty() {
-    _external_spellings(&imports, &types, &target_simple, &direct)
-  } else {
-    Vec::new()
-  };
+  let external_spellings = _external_spellings(spellings);
 
   let mut closure: Vec<(usize, Vec<String>)> = Vec::new();
   // Nothing is visited before the walk starts, roots included: a bare
@@ -313,8 +318,10 @@ pub fn find_implementations(
   };
   let mut ambiguous: Vec<AmbiguousBase> = unpinned
     .into_iter()
-    .filter(|(subtype, _, cands, _)| {
-      !in_answer.contains(subtype) && cands.iter().any(|c| could_grow.contains(c))
+    .filter(|(subtype, _, cands, outside)| {
+      !in_answer.contains(subtype)
+        && (cands.iter().any(|c| could_grow.contains(c))
+          || (roots.is_empty() && outside.iter().any(&applies)))
     })
     .map(|(subtype, base, cands, outside)| {
       let t = &types[subtype];
@@ -327,7 +334,7 @@ pub fn find_implementations(
         name: t.decl.name.clone(),
         base: base.to_string(),
         candidates,
-        outside_walk: outside,
+        outside_walk: !outside.is_empty(),
       }
     })
     .collect();
@@ -341,9 +348,9 @@ pub fn find_implementations(
 
   ImplementsReport {
     matches,
+    target_found: !roots.is_empty() || !ambiguous.is_empty(),
     ambiguous,
     target_candidates,
-    target_found: !roots.is_empty(),
     external_spellings,
   }
 }
@@ -359,7 +366,10 @@ pub fn find_implementations(
 /// and C# delegates: kinds that can be an `implements` target without ever
 /// appearing in a closure.
 pub fn target_exists(results: &[ParseResult], report: &ImplementsReport, target: &str) -> bool {
-  report.target_found || (_type_ref_segments(target).len() < 2 && _declares_type(results, target))
+  report.target_found
+    || (!target.trim_start().starts_with('\\')
+      && _type_ref_segments(target).len() < 2
+      && _declares_type(results, target))
 }
 
 /// The qualifications an `implements` answer carries, one line each and
@@ -800,10 +810,6 @@ impl<'a> ImportIndex<'a> {
 }
 
 impl FileImport {
-  fn imported_type(&self) -> Option<&[String]> {
-    matches!(&self.binds, Bind::Name(_)).then_some(self.segments.as_slice())
-  }
-
   fn from_raw(
     raw: &crate::deps::extract::RawImport,
     from: &Path,
@@ -811,14 +817,23 @@ impl FileImport {
   ) -> Self {
     use crate::deps::graph::ImportKind::{Glob, StarFrom};
     let path = raw.raw_path.as_deref().unwrap_or(&raw.spec);
-    let (segments, csharp_arities) =
+    let (mut segments, csharp_arities) =
       if matches!(lang, Some(crate::deps::resolver::build::Lang::CSharp)) {
         let reference = TypeReference::parse(path);
         (reference.segments, reference.arities)
       } else {
         (_module_segments(path), Vec::new())
       };
-    let binds = if matches!(raw.kind, Glob | StarFrom) {
+    let binds = if lang == Some(crate::deps::resolver::build::Lang::Python)
+      && raw.kind == crate::deps::graph::ImportKind::Bare
+    {
+      // `import a.b` binds a; `import a.b as c` binds c to a.b.
+      let local = raw.local_name.clone().or_else(|| {
+        segments.truncate(1);
+        segments.first().cloned()
+      });
+      local.map_or(Bind::Module, Bind::ModuleName)
+    } else if matches!(raw.kind, Glob | StarFrom) {
       Bind::OnDemand
     } else if let Some(alias) = raw.local_name.clone() {
       Bind::Name(alias)
@@ -1006,24 +1021,53 @@ fn _candidates_for(
 enum BaseRef {
   /// Exactly one declaration in the walk — an edge.
   One(usize),
-  /// Several, with nothing in the referring file to choose between them.
-  /// Not an edge: guessing would attach the subtype to a hierarchy it has
-  /// no relation to. `outside` is set when one of the meanings in
-  /// competition is a type the walk does not declare, so `candidates` can
-  /// hold a single declaration and still not be an answer.
   Several {
     candidates: Vec<usize>,
-    outside: bool,
+    outside: Vec<Spelling>,
   },
-  /// Nothing in the walk declares this name — an external supertype
-  /// (`extends Exception`), which is the common case, not a problem.
+  External(Spelling),
+  /// The written name binds a module, which cannot itself be a base type.
   None,
 }
 
-/// Resolve the supertype reference `base`, written on the type at `from`.
-///
-/// An explicit binding identifies the type even when its declaration is outside the walk.
-/// The remaining scope rules narrow declarations visible under the written name.
+/// The effective type name after lexical bindings and namespace anchors are applied.
+#[derive(Clone, PartialEq, Eq)]
+struct Spelling {
+  reference: TypeReference,
+  lang: &'static str,
+  module: Option<PathBuf>,
+}
+
+impl Spelling {
+  fn matches(&self, target: &TypeReference, absolute: bool, need_qualifier: bool) -> bool {
+    if !target.matches_spelling(&self.reference, self.lang) {
+      return false;
+    }
+    let target = &target.segments;
+    let segments = &self.reference.segments;
+    if segments.last() != target.last() || segments.is_empty() {
+      return false;
+    }
+    if absolute {
+      return self.lang == "php" && segments == target;
+    }
+    if self.lang == "php" {
+      return segments.ends_with(target);
+    }
+    if segments.len() == 1 {
+      return !need_qualifier;
+    }
+    segments.ends_with(target) || target.ends_with(segments)
+  }
+}
+
+struct Lookup<'q, 'r> {
+  imports: &'q ImportIndex<'r>,
+  types: &'q [TypeEntry<'r>],
+  index: &'q HashMap<String, Vec<usize>>,
+  from: usize,
+}
+
 fn _resolve_base(
   imports: &ImportIndex<'_>,
   types: &[TypeEntry<'_>],
@@ -1031,33 +1075,20 @@ fn _resolve_base(
   from: usize,
   base: &str,
 ) -> BaseRef {
-  match _resolve_base_by_rules(imports, types, index, from, base) {
-    BaseRef::Several {
-      mut candidates,
-      outside,
-    } if !outside => {
-      _nearest_source_root(imports, types, from, base, &mut candidates);
-      if let Some(one) = _one_type(types, &candidates) {
-        return BaseRef::One(one);
-      }
-      match candidates.as_slice() {
-        [one] => BaseRef::One(*one),
-        _ => BaseRef::Several {
-          candidates,
-          outside,
-        },
-      }
-    }
-    resolved => resolved,
+  Lookup {
+    imports,
+    types,
+    index,
+    from,
   }
+  .resolve(base)
 }
 
 /// Keep the nearest copies of a qualified type declared in several source trees.
 fn _nearest_source_root(
-  imports: &ImportIndex<'_>,
   types: &[TypeEntry<'_>],
   from: usize,
-  base: &str,
+  spelling: &[String],
   candidates: &mut Vec<usize>,
 ) {
   let Some(&first) = candidates.first() else {
@@ -1073,14 +1104,10 @@ fn _nearest_source_root(
   if _module_is_a_file(first.lang) {
     // The declaration name omits its module. Only a reference that identifies
     // the same module path for every candidate can select between source roots.
-    let simple = _normalize_type_name(&first.decl.name);
-    let Some(spelling) = _spelled_reference(imports, types, from, base, &simple) else {
-      return;
-    };
     if spelling.len() <= first.qname.split('.').count()
       || !candidates
         .iter()
-        .all(|&i| _qualifiers_agree(&types[i], &spelling))
+        .all(|&i| _qualifiers_agree(&types[i], spelling))
     {
       return;
     }
@@ -1139,227 +1166,298 @@ fn _parts_of_one_type(types: &[TypeEntry<'_>]) -> Vec<Vec<usize>> {
   parts.into_values().collect()
 }
 
-/// [`_resolve_base`] before declarations of one type are merged.
-fn _resolve_base_by_rules(
-  imports: &ImportIndex<'_>,
-  types: &[TypeEntry<'_>],
-  index: &HashMap<String, Vec<usize>>,
-  from: usize,
-  base: &str,
-) -> BaseRef {
-  let base = imports.base_spelling(types[from].file, base);
-  let lang = types[from].lang;
-  let file = types[from].file;
-  let mut segments = _type_ref_segments(base);
-  let qualified = segments.len() > 1;
-  let visible = imports.visible_from(file, types[from].decl.start_line);
-  if lang == "php" && segments.first().is_some_and(|s| s == "namespace") {
-    // PHP's `namespace\Root` means "Root in this file's namespace", the
-    // way `self::` does elsewhere. The keyword is reserved, so a leading
-    // segment spelling it is never a real qualifier.
-    segments.remove(0);
-  }
-  let expanded = if segments.len() > 1 {
-    _expand_alias_qualifier(imports, &visible, &mut segments)
-  } else {
-    None
-  };
-  let simple = segments.last().cloned().unwrap_or_default();
-  let mut live = _candidates_for(types, index, from, &simple);
-  if !qualified {
-    if let Some(member) = _lexical_member(types, &live, from) {
-      return member;
-    }
-    if lang == "csharp" {
-      return _resolve_csharp_simple_name(imports, types, index, &visible, live, from, &simple);
-    }
-    if let Some(bound) = _resolve_binding(&visible, types, index, from, &simple) {
-      return bound;
-    }
-  }
-  if live.is_empty() {
-    return BaseRef::None;
+impl Lookup<'_, '_> {
+  fn candidates(&self, path: &TypeReference) -> Vec<usize> {
+    path.segments.last().map_or_else(Vec::new, |name| {
+      let mut live = _candidates_for(self.types, self.index, self.from, name);
+      live.retain(|&c| path.matches_declaration(self.types, c, false));
+      live
+    })
   }
 
-  // 1. The reference is qualified. This runs before the single-candidate
-  //    shortcut below and has to: `implements java.lang.Runnable` written
-  //    where the walk declares one unrelated `mylib.Runnable` names the
-  //    JDK's, and handing it the only candidate would be the merge this
-  //    resolver exists to stop, with no second candidate to make it
-  //    visible.
-  //
-  // A module qualifier is matched against the declaration's file after
-  // expanding any import of its leading segment.
-  if segments.len() > 1 {
-    if let Some(binding) = expanded {
-      live.retain(|&c| _matches_import_path(&types[c], binding, &segments));
-    } else {
-      live.retain(|&c| _qualifiers_agree(&types[c], &segments));
-    }
-    if _module_is_a_file(lang) {
-      return _resolved(live);
-    }
-    match live.len() {
-      0 => return BaseRef::None,
-      1 => return BaseRef::One(live[0]),
-      _ => {}
-    }
-  }
-  let in_scope = |c: &usize| qualified || types[*c].owner.is_none();
-  if live.len() == 1 && in_scope(&live[0]) {
-    return BaseRef::One(live[0]);
-  }
-
-  // 2. Declared in the same file — and, where a namespace rather than the
-  //    file is the scope, in the same namespace. A C#, C++ or PHP file may
-  //    hold several namespaces, and a type in one of them is not in scope
-  //    in another just because the two share a file: preferring it sent
-  //    `namespace B { class Child : Base }` to the `A.Base` beside it
-  //    rather than to the `B.Base` in another file.
-  let package = &types[from].package;
-  let file_is_not_a_scope = _namespace_is_the_scope(lang);
-  _narrow(&mut live, |c| {
-    in_scope(c) && types[*c].file == file && (!file_is_not_a_scope || &types[*c].package == package)
-  });
-
-  // 3. Named by an explicit single-type import. This outranks the
-  //    referring file's own package, and has to: `org.postgresql.jdbc.codec`
-  //    declares `TextCodec` and its members still import
-  //    `org.postgresql.api.codec.TextCodec`, which is the one they mean
-  //    (JLS 6.4.1 — a single-type import shadows a type of the same name
-  //    from the compilation unit's package).
-  if !qualified {
-    _narrow(&mut live, |c| {
-      _imported(&types[*c], &visible, &simple, false)
-    });
-  }
-
-  // 4. Declared in the same package — Java's own rule, and Kotlin's. C#
-  //    and C++ go on outward through the enclosing namespaces, innermost
-  //    first and the global namespace last, so in `namespace A.B` an
-  //    `A.Base` outranks an unrelated `C.Base`. A file with no package
-  //    clause has none, and an empty package must not merge every such
-  //    file into one scope.
-  if !package.is_empty() {
-    let depth = |c: &usize| {
-      if !in_scope(c) {
-        return None;
+  /// Convert a spelling and its surviving declarations to an edge, an external name, or a tie.
+  fn finish(&self, mut live: Vec<usize>, spelling: Spelling) -> BaseRef {
+    if live.len() > 1 {
+      _nearest_source_root(
+        self.types,
+        self.from,
+        &spelling.reference.segments,
+        &mut live,
+      );
+      if let Some(one) = _one_type(self.types, &live) {
+        return BaseRef::One(one);
       }
-      let p = &types[*c].package;
-      let enclosing = _namespaces_nest(lang) && (p.is_empty() || _encloses(p, package));
-      (p == package || enclosing).then(|| p.split('.').filter(|s| !s.is_empty()).count())
+    }
+    match live.as_slice() {
+      [] => BaseRef::External(spelling),
+      [one] => BaseRef::One(*one),
+      _ => BaseRef::Several {
+        candidates: live,
+        outside: Vec::new(),
+      },
+    }
+  }
+
+  fn resolve(&self, base: &str) -> BaseRef {
+    let from = self.from;
+    let types = self.types;
+    let file = types[from].file;
+    let lang = types[from].lang;
+    let base = self.imports.base_spelling(file, base);
+    let reference = TypeReference::parse(base);
+    let segments = &reference.segments;
+    let Some(simple) = segments.last() else {
+      return BaseRef::None;
     };
-    if let Some(innermost) = live.iter().filter_map(depth).max() {
-      _narrow(&mut live, |c| depth(c) == Some(innermost));
-    }
-  }
-
-  // 5. Named by an on-demand import (`import a.b.*`), which ranks below
-  //    the file's own package for the same reason it does in the language.
-  if !qualified {
-    let on_demand: Vec<_> = live
-      .iter()
-      .copied()
-      .filter(|&c| _imported(&types[c], &visible, &simple, true))
-      .collect();
-    if !on_demand.is_empty() {
-      return _resolved(on_demand);
-    }
-    live.retain(in_scope);
-  }
-
-  _resolved(live)
-}
-
-/// Resolve an unqualified C# type name the way the compiler does.
-///
-/// C# walks outward one namespace at a time, starting at the namespace that
-/// holds the reference. At each level it looks first at the types that
-/// namespace declares, then at the `using` directives written in that
-/// namespace's body, and moves on only when neither names the type. The
-/// compilation unit comes last: the global namespace's types, then the
-/// file-scope `using` directives. So a type in an enclosing namespace
-/// outranks a file-scope alias, while an alias written inside the
-/// namespace body outranks that type, and a type in another file of the
-/// same namespace outranks one beside the reference in an unrelated
-/// namespace.
-///
-/// A reference that no level names falls back to whatever the walk
-/// declares under the name, which covers a type made visible by something
-/// the walk cannot see, such as a `global using` in another file.
-fn _resolve_csharp_simple_name(
-  imports: &ImportIndex<'_>,
-  types: &[TypeEntry<'_>],
-  index: &HashMap<String, Vec<usize>>,
-  visible: &[FileImport],
-  candidates: Vec<usize>,
-  from: usize,
-  simple: &str,
-) -> BaseRef {
-  let file = types[from].file;
-  let mut level = Some(types[from].package.clone());
-  while let Some(namespace) = level {
-    let members: Vec<usize> = candidates
-      .iter()
-      .copied()
-      .filter(|&c| types[c].owner.is_none() && types[c].package == namespace)
-      .collect();
-    if !members.is_empty() {
-      return _resolved(members);
-    }
-    let directives: Vec<&FileImport> = visible
-      .iter()
-      .filter(|i| imports.namespace_at(file, i.line as usize) == namespace)
-      .collect();
-    // An alias names one type, possibly under another name, and claims
-    // the name whether or not the walk holds that type.
-    let aliases: Vec<&&FileImport> = directives
-      .iter()
-      .filter(|i| matches!(&i.binds, Bind::Name(n) if n == simple))
-      .collect();
-    if !aliases.is_empty() {
-      let mut live: Vec<usize> = Vec::new();
-      for alias in &aliases {
-        let Some(real) = alias.segments.last() else {
-          continue;
-        };
-        live.extend(
-          _candidates_for(types, index, from, real)
-            .into_iter()
-            .filter(|&c| _import_names(&types[c], alias, real)),
-        );
+    let qualified = segments.len() > 1;
+    let visible = self.imports.visible_from(file, types[from].decl.start_line);
+    let php_global = lang == "php" && base.trim_start().starts_with('\\');
+    let php_relative = lang == "php"
+      && segments
+        .first()
+        .is_some_and(|s| s.eq_ignore_ascii_case("namespace"));
+    let spelling = Spelling {
+      reference: reference.clone(),
+      lang,
+      module: None,
+    };
+    let mut live = self.candidates(&reference);
+    if !php_global && !php_relative {
+      if !qualified {
+        if let Some(members) = _lexical_member(types, &live, from) {
+          return self.finish(members, spelling);
+        }
+        if lang == "csharp" {
+          return self.resolve_csharp(&visible, live, spelling);
+        }
       }
-      live.sort_unstable();
-      live.dedup();
-      return _resolved(live);
+      if let Some(bound) = self.bound(visible.iter(), &reference) {
+        return bound;
+      }
     }
-    let imported: Vec<usize> = candidates
-      .iter()
-      .copied()
-      .filter(|&c| {
-        directives
-          .iter()
-          .any(|i| i.binds == Bind::OnDemand && _import_names(&types[c], i, simple))
-      })
-      .collect();
-    if !imported.is_empty() {
-      return _resolved(imported);
+
+    if lang == "php" {
+      let mut path = Vec::new();
+      if !php_global {
+        path.extend(_type_ref_segments(&types[from].package));
+      }
+      path.extend_from_slice(&segments[usize::from(php_relative)..]);
+      let qname = path.join(".");
+      live.retain(|&c| types[c].qname == qname);
+      return self.finish(
+        live,
+        Spelling {
+          reference: TypeReference::parse(&qname),
+          ..spelling
+        },
+      );
     }
-    level = (!namespace.is_empty()).then(|| {
-      namespace
-        .rsplit_once('.')
-        .map_or(String::new(), |(outer, _)| outer.to_string())
+    if qualified {
+      live.retain(|&c| _qualifiers_agree(&types[c], segments));
+      if _module_is_a_file(lang) || live.len() <= 1 {
+        return self.finish(live, spelling);
+      }
+    }
+    let in_scope = |c: &usize| qualified || types[*c].owner.is_none();
+    if live.len() == 1 && in_scope(&live[0]) {
+      return self.finish(live, spelling);
+    }
+
+    // 2. Declared in the same file — and, where a namespace rather than the
+    //    file is the scope, in the same namespace. A C#, C++ or PHP file may
+    //    hold several namespaces, and a type in one of them is not in scope
+    //    in another just because the two share a file: preferring it sent
+    //    `namespace B { class Child : Base }` to the `A.Base` beside it
+    //    rather than to the `B.Base` in another file.
+    let package = &types[from].package;
+    let file_is_not_a_scope = _namespace_is_the_scope(lang);
+    _narrow(&mut live, |c| {
+      in_scope(c)
+        && types[*c].file == file
+        && (!file_is_not_a_scope || &types[*c].package == package)
     });
+
+    // 3. Named by an explicit single-type import. This outranks the
+    //    referring file's own package, and has to: `org.postgresql.jdbc.codec`
+    //    declares `TextCodec` and its members still import
+    //    `org.postgresql.api.codec.TextCodec`, which is the one they mean
+    //    (JLS 6.4.1 — a single-type import shadows a type of the same name
+    //    from the compilation unit's package).
+    if !qualified {
+      _narrow(&mut live, |c| {
+        _imported(&types[*c], &visible, simple, false)
+      });
+    }
+
+    // 4. Declared in the same package — Java's own rule, and Kotlin's. C#
+    //    and C++ go on outward through the enclosing namespaces, innermost
+    //    first and the global namespace last, so in `namespace A.B` an
+    //    `A.Base` outranks an unrelated `C.Base`. A file with no package
+    //    clause has none, and an empty package must not merge every such
+    //    file into one scope.
+    if !package.is_empty() {
+      let depth = |c: &usize| {
+        if !in_scope(c) {
+          return None;
+        }
+        let p = &types[*c].package;
+        let enclosing = _namespaces_nest(lang) && (p.is_empty() || _encloses(p, package));
+        (p == package || enclosing).then(|| p.split('.').filter(|s| !s.is_empty()).count())
+      };
+      if let Some(innermost) = live.iter().filter_map(depth).max() {
+        _narrow(&mut live, |c| depth(c) == Some(innermost));
+      }
+    }
+
+    // 5. Named by an on-demand import (`import a.b.*`), which ranks below
+    //    the file's own package for the same reason it does in the language.
+    if !qualified {
+      let on_demand: Vec<_> = live
+        .iter()
+        .copied()
+        .filter(|&c| _imported(&types[c], &visible, simple, true))
+        .collect();
+      if !on_demand.is_empty() {
+        return self.finish(on_demand, spelling);
+      }
+      live.retain(in_scope);
+    }
+
+    self.finish(live, spelling)
   }
-  _resolved(
-    candidates
-      .into_iter()
-      .filter(|&c| types[c].owner.is_none())
-      .collect(),
-  )
+
+  /// Resolve an unqualified C# type name the way the compiler does.
+  ///
+  /// C# walks outward one namespace at a time, starting at the namespace that
+  /// holds the reference. At each level it looks first at the types that
+  /// namespace declares, then at the `using` directives written in that
+  /// namespace's body, and moves on only when neither names the type. The
+  /// compilation unit comes last: the global namespace's types, then the
+  /// file-scope `using` directives. So a type in an enclosing namespace
+  /// outranks a file-scope alias, while an alias written inside the
+  /// namespace body outranks that type, and a type in another file of the
+  /// same namespace outranks one beside the reference in an unrelated
+  /// namespace.
+  ///
+  /// A reference that no level names falls back to whatever the walk
+  /// declares under the name, which covers a type made visible by something
+  /// the walk cannot see, such as a `global using` in another file.
+  fn resolve_csharp(
+    &self,
+    visible: &[FileImport],
+    candidates: Vec<usize>,
+    spelling: Spelling,
+  ) -> BaseRef {
+    let types = self.types;
+    let from = self.from;
+    let simple = &spelling.reference.segments[0];
+    let file = types[from].file;
+    let mut level = Some(types[from].package.clone());
+    while let Some(namespace) = level {
+      let members: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|&c| types[c].owner.is_none() && types[c].package == namespace)
+        .collect();
+      if !members.is_empty() {
+        return self.finish(members, spelling);
+      }
+      let directives: Vec<&FileImport> = visible
+        .iter()
+        .filter(|i| self.imports.namespace_at(file, i.line as usize) == namespace)
+        .collect();
+      if let Some(bound) = self.bound(directives.iter().copied(), &spelling.reference) {
+        return bound;
+      }
+      let imported: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|&c| {
+          directives
+            .iter()
+            .any(|i| i.binds == Bind::OnDemand && _import_names(&types[c], i, simple))
+        })
+        .collect();
+      if !imported.is_empty() {
+        return self.finish(imported, spelling);
+      }
+      level = (!namespace.is_empty()).then(|| {
+        namespace
+          .rsplit_once('.')
+          .map_or(String::new(), |(outer, _)| outer.to_string())
+      });
+    }
+    self.finish(
+      candidates
+        .into_iter()
+        .filter(|&c| types[c].owner.is_none())
+        .collect(),
+      spelling,
+    )
+  }
+
+  /// Expand the innermost bindings of the head, keeping every meaning at that scope.
+  fn bound<'a>(
+    &self,
+    visible: impl Iterator<Item = &'a FileImport>,
+    reference: &TypeReference,
+  ) -> Option<BaseRef> {
+    let head = reference.segments.first()?;
+    let mut bindings = visible
+      .filter(|i| matches!(&i.binds, Bind::Name(n) | Bind::ModuleName(n) if n == head))
+      .peekable();
+    let scope = bindings.peek()?.scope_span;
+    let mut candidates = Vec::new();
+    let mut external = Vec::new();
+    let mut module_only = false;
+    for binding in bindings.take_while(|i| i.scope_span == scope) {
+      let rest = &reference.segments[1..];
+      if rest.is_empty() && matches!(binding.binds, Bind::ModuleName(_)) {
+        module_only = true;
+        continue;
+      }
+      let mut path = reference.through(binding);
+      if matches!(binding.binds, Bind::ModuleName(_))
+        && rest.first().is_some_and(|name| name == "default")
+      {
+        path.segments[binding.segments.len()] =
+          self.imports.ts_default_name(&binding.resolved).to_owned();
+      }
+      let mut live = self.candidates(&path);
+      live.retain(|&c| _matches_import_path(&self.types[c], binding, &path.segments));
+      let spelling = Spelling {
+        reference: path,
+        lang: self.types[self.from].lang,
+        module: binding.resolved.as_ref().map(|(dir, _)| dir.clone()),
+      };
+      match self.finish(live, spelling) {
+        BaseRef::One(one) => candidates.push(one),
+        BaseRef::Several {
+          candidates: more, ..
+        } => candidates.extend(more),
+        BaseRef::External(path) if !external.contains(&path) => external.push(path),
+        _ => {}
+      }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    Some(match (candidates.as_slice(), external.len(), module_only) {
+      ([one], 0, false) => BaseRef::One(*one),
+      ([], 1, false) => BaseRef::External(external.pop().unwrap()),
+      ([], 0, _) => BaseRef::None,
+      _ => BaseRef::Several {
+        candidates,
+        outside: external,
+      },
+    })
+  }
 }
 
-fn _lexical_member(types: &[TypeEntry<'_>], candidates: &[usize], from: usize) -> Option<BaseRef> {
+fn _lexical_member(
+  types: &[TypeEntry<'_>],
+  candidates: &[usize],
+  from: usize,
+) -> Option<Vec<usize>> {
   let mut owner = types[from].owner;
   while let Some(scope) = owner {
     let members: Vec<_> = candidates
@@ -1368,110 +1466,11 @@ fn _lexical_member(types: &[TypeEntry<'_>], candidates: &[usize], from: usize) -
       .filter(|&c| types[c].owner == Some(scope))
       .collect();
     if !members.is_empty() {
-      return Some(_resolved(members));
+      return Some(members);
     }
     owner = types[scope].owner;
   }
   None
-}
-
-fn _resolved(candidates: Vec<usize>) -> BaseRef {
-  match candidates.as_slice() {
-    [] => BaseRef::None,
-    [one] => BaseRef::One(*one),
-    _ => BaseRef::Several {
-      candidates,
-      outside: false,
-    },
-  }
-}
-
-fn _bindings<'a>(visible: &'a [FileImport], name: &str) -> Vec<&'a FileImport> {
-  let mut named = visible
-    .iter()
-    .filter(|i| matches!(&i.binds, Bind::Name(n) | Bind::ModuleName(n) if n == name))
-    .peekable();
-  let Some(span) = named.peek().map(|i| i.scope_span) else {
-    return Vec::new();
-  };
-  named.take_while(|i| i.scope_span == span).collect()
-}
-
-/// Resolve the innermost explicit imports of a bare reference, including imports from outside the walk.
-fn _resolve_binding(
-  visible: &[FileImport],
-  types: &[TypeEntry<'_>],
-  index: &HashMap<String, Vec<usize>>,
-  from: usize,
-  simple: &str,
-) -> Option<BaseRef> {
-  let at_scope = _bindings(visible, simple);
-  if at_scope.is_empty() {
-    return None;
-  }
-  let competing = at_scope.len() > 1;
-  let mut live: Vec<usize> = Vec::new();
-  // How many of the competing bindings found anything, which is what tells
-  // agreement from ignorance when they leave one candidate between them.
-  let mut considered = 0;
-  let mut contributed = 0;
-  for imp in at_scope {
-    considered += 1;
-    let Some(real) = imp.imported_type().and_then(|path| path.last()) else {
-      continue;
-    };
-    let before = live.len();
-    for c in _candidates_for(types, index, from, real) {
-      if _import_names(&types[c], imp, real) {
-        live.push(c);
-      }
-    }
-    if live.len() > before {
-      contributed += 1;
-    }
-  }
-  live.sort_unstable();
-  live.dedup();
-  // Competing bindings that all land on one declaration agree, and that is
-  // an answer. Landing on one because the others name something outside the
-  // walk is not: which of them is in force is exactly what is unknown, so
-  // the edge is dropped rather than handed to the survivor.
-  let agreed = !competing || contributed == considered;
-  match live.len() {
-    0 => Some(BaseRef::None),
-    1 if agreed => Some(BaseRef::One(live[0])),
-    _ => Some(BaseRef::Several {
-      candidates: live,
-      outside: !agreed,
-    }),
-  }
-}
-
-/// Replace a leading qualifier segment that some import of the file binds
-/// with the path that import spells out.
-///
-/// Two shapes need it, and they are the same operation. A module alias:
-/// `using Api = Example.Other;` makes `Api.Base` mean
-/// `Example.Other.Base`. And an ordinary import of an enclosing type:
-/// `import org.example.TestClass` makes `TestClass.Nested.Sub` mean
-/// `org.example.TestClass.Nested.Sub` — the partial spelling reads as a
-/// trailing run of any same-shaped nesting until the head is expanded, so
-/// two such types in different packages were reported as ambiguous when
-/// the import had pinned one of them all along.
-fn _expand_alias_qualifier<'a>(
-  imports: &ImportIndex<'_>,
-  visible: &'a [FileImport],
-  segments: &mut Vec<String>,
-) -> Option<&'a FileImport> {
-  let head = &segments[0];
-  let import = visible
-    .iter()
-    .find(|i| matches!(&i.binds, Bind::Name(name) | Bind::ModuleName(name) if name == head))?;
-  if matches!(import.binds, Bind::ModuleName(_)) && segments[1] == "default" {
-    segments[1] = imports.ts_default_name(&import.resolved).to_owned();
-  }
-  segments.splice(..1, import.segments.clone());
-  Some(import)
 }
 
 fn _imported(t: &TypeEntry<'_>, imports: &[FileImport], simple: &str, on_demand: bool) -> bool {
@@ -1514,90 +1513,8 @@ fn _resolve_target(
     .collect()
 }
 
-/// Does the supertype reference `base` name a target the walk cannot see?
-///
-/// The simple names have to match, and two qualified spellings have to
-/// agree: `implements java.lang.Runnable` is not answered by a class
-/// extending `mylib.Runnable`. A bare reference matches a qualified target
-/// and the other way round, since neither side contradicts the other.
-fn _names_external_target(
-  segments: &[String],
-  target_segments: &[String],
-  need_qualifier: bool,
-) -> bool {
-  if segments.len() < 2 {
-    return !need_qualifier;
-  }
-  target_segments.len() < 2
-    || _qualifier_matches(&segments.join("."), target_segments)
-    || _qualifier_matches(&target_segments.join("."), segments)
-}
-
-/// The path an inheritance clause spells for `simple`, once the imports of
-/// the file it was written in have had their say.
-///
-/// `None` means the clause is about some other type entirely.
-///
-/// A named import supplies the path for a bare reference; an import of a
-/// qualified reference's leading segment supplies the path for that segment.
-fn _spelled_reference(
-  imports: &ImportIndex<'_>,
-  types: &[TypeEntry<'_>],
-  from: usize,
-  base: &str,
-  simple: &str,
-) -> Option<Vec<String>> {
-  let mut segments = _type_ref_segments(imports.base_spelling(types[from].file, base));
-  let visible = imports.visible_from(types[from].file, types[from].decl.start_line);
-  if segments.len() > 1 {
-    _expand_alias_qualifier(imports, &visible, &mut segments);
-  } else {
-    let name = segments.first()?;
-    let bindings = _bindings(&visible, name);
-    if let Some(first) = bindings.first() {
-      let path = first.imported_type()?;
-      if bindings.iter().any(|b| b.imported_type() != Some(path)) {
-        return None;
-      }
-      segments = path.to_vec();
-    }
-  }
-  (segments.last()?.as_str() == simple).then_some(segments)
-}
-
 /// The distinct qualified spellings a bare external target answered for.
-///
-/// `implements Runnable` over a tree where one class writes
-/// `java.lang.Runnable` and another writes `otherlib.Runnable` covers two
-/// unrelated types, and no declaration in the walk can say they are one.
-/// Merging them silently is the defect this resolver exists to stop, so the
-/// answer says which spellings it merged. A single spelling, or none beyond
-/// the bare name, is not a qualification and reports nothing.
-fn _external_spellings(
-  imports: &ImportIndex<'_>,
-  types: &[TypeEntry<'_>],
-  simple: &str,
-  direct: &[usize],
-) -> Vec<String> {
-  let mut out: Vec<String> = Vec::new();
-  for &d in direct {
-    for b in &types[d].decl.bases {
-      // A clause may reach the target under a name the file renamed,
-      // in which case the import holds the spelling and the clause
-      // itself says only `Alias`. Those are claims too: `a.External
-      // as A` and `b.External as B` name two different types.
-      let spelled = _spelled_reference(imports, types, d, b, simple);
-      let Some(segments) = spelled else { continue };
-      // Only a qualified spelling makes a claim. A bare `Runnable`
-      // sitting next to `java.lang.Runnable` is ordinary mixed style
-      // in one Java file, not two types — counting it would fire this
-      // note on most repositories and advise a split that drops half
-      // the answer.
-      if segments.len() > 1 {
-        out.push(segments.join("."));
-      }
-    }
-  }
+fn _external_spellings(mut out: Vec<String>) -> Vec<String> {
   out.sort();
   out.dedup();
   // Two qualified spellings that agree are one claim spelled at different
@@ -1767,7 +1684,7 @@ fn _matches_import_path(t: &TypeEntry<'_>, imp: &FileImport, full: &[String]) ->
       .fold(module, |p, segment| p.join(segment))
       == expected;
   }
-  if matches!(t.lang, "java" | "kotlin") {
+  if matches!(t.lang, "java" | "kotlin" | "php") {
     return t.qname == full.join(".");
   }
   _qualifiers_agree(t, full)
@@ -1801,7 +1718,7 @@ fn _module_segments(spec: &str) -> Vec<String> {
 }
 
 /// A qualified type name and the number of generic arguments on each segment.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TypeReference {
   segments: Vec<String>,
   arities: Vec<usize>,
