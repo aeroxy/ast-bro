@@ -128,6 +128,9 @@ pub fn apply_delta_to_calls(
   calls.types.retain(|qn, _| !changed.contains(qn.file()));
   calls.namespaces.retain(|qn| !changed.contains(qn.file()));
   calls.tests.retain(|qn| !changed.contains(qn.file()));
+  calls
+    .external_modules
+    .retain(|qn| !changed.contains(qn.file()));
 
   // 4. Drop changed-file entries from the inverted indices and prune
   //    empty buckets so subsequent callers don't see ghost keys.
@@ -165,6 +168,9 @@ pub fn apply_delta_to_calls(
   for fp in &new_passes {
     calls.namespaces.extend(fp.namespaces.iter().cloned());
     calls.tests.extend(fp.tests.iter().cloned());
+    calls
+      .external_modules
+      .extend(fp.external_modules.iter().cloned());
     for (qn, meta) in fp.defined.iter().zip(fp.callable_locations.iter()) {
       add_callable(&mut calls.callable_meta, qn, meta);
       calls

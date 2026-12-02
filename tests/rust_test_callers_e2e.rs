@@ -218,6 +218,41 @@ fn test_impls_test_modules_and_lib_named_modules() {
   assert!(map.contains("#[cfg(test)]"), "{map}");
 }
 
+/// Two definitions under `#[cfg(test)]` and `#[cfg(not(test))]` share one
+/// name in the graph, which stays production; and an inline `mod checks {}`
+/// loads no file, so it does not make `src/checks.rs` production.
+#[test]
+fn a_production_twin_and_an_inline_module_do_not_count() {
+  let r = Repo::new();
+  r.write(
+    "src/lib.rs",
+    "pub mod engine;\n#[cfg(test)]\nmod checks;\n\n\
+     #[cfg(not(test))]\npub fn now() -> i32 { engine::compute(1) }\n\
+     #[cfg(test)]\npub fn now() -> i32 { engine::compute(2) }\n\n\
+     pub struct Worker;\n#[cfg(not(test))]\nimpl Worker {\n    pub fn run(&self) -> i32 { engine::compute(3) }\n}\n\
+     #[cfg(test)]\nimpl Worker {\n    pub fn run(&self) -> i32 { engine::compute(4) }\n}\n",
+  );
+  r.write(
+    "src/main.rs",
+    "mod checks {\n    pub fn local() {}\n}\nfn main() {}\n",
+  );
+  r.write("src/engine.rs", "pub fn compute(x: i32) -> i32 { x + 1 }\n");
+  r.write(
+    "src/checks.rs",
+    "use crate::engine;\npub fn helper() -> i32 { engine::compute(5) }\n",
+  );
+  let production = ok(r.run(&["callers", "compute", ".", "--exclude-tests"]));
+  for caller in ["src/lib.rs::now", "src/lib.rs::Worker::run"] {
+    assert!(production.contains(caller), "{caller}: {production}");
+  }
+  assert!(
+    !production.contains("src/checks.rs::helper"),
+    "{production}"
+  );
+  let tests = ok(r.run(&["callers", "compute", ".", "--tests"]));
+  assert!(tests.contains("src/checks.rs::helper"), "{tests}");
+}
+
 /// An edit that adds `#[cfg(test)]`, or takes it away, reaches a cached
 /// graph through the incremental update, as it does a fresh build.
 #[test]

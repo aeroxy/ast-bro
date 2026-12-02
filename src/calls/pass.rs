@@ -39,6 +39,9 @@ pub struct FilePass {
   /// The callables, types and namespaces among these that are test code by
   /// their own marks; see `CallGraph::tests`.
   pub tests: Vec<Qn>,
+  /// The Rust `mod x;` declarations among the namespaces; see
+  /// `CallGraph::external_modules`.
+  pub external_modules: Vec<Qn>,
 }
 
 #[derive(Debug, Clone)]

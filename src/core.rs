@@ -50,8 +50,8 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// v13 adds `CallEdge::object_receiver` and `CallEdge::receiver_import`,
 /// so the update drops free-function candidates of a call on an object as
 /// a cold build does; v14 adds `CallGraph::tests`, the declarations that
-/// are test code by their own marks, so `--tests` can judge a caller its
-/// file's path does not give away (#186).
+/// are test code by their own marks, and `CallGraph::external_modules`, so
+/// `--tests` can judge a caller its file's path does not give away (#186).
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
