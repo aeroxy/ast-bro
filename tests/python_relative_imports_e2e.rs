@@ -108,3 +108,29 @@ fn a_package_s_own_name_beats_a_submodule_of_that_name() {
     );
   }
 }
+
+#[test]
+fn a_name_from_a_submodule_is_the_submodule_s() {
+  // `from .tools import helper` names the module `tools`, so its `helper`
+  // is the one in `pkg/tools.py`, whatever the package itself defines.
+  let r = Repo::new();
+  r.write("pkg/__init__.py", "def helper():\n    return 1\n");
+  r.write("pkg/tools.py", "def helper():\n    return 2\n");
+  r.write(
+    "pkg/use.py",
+    "from .tools import helper\n\n\ndef go():\n    return helper()\n",
+  );
+  r.write(
+    "app.py",
+    "from pkg.tools import helper\n\n\ndef top():\n    return helper()\n",
+  );
+  for target in ["pkg/use.py::go", "app.py::top"] {
+    let out = r.run(&["callees", target, "."]);
+    assert!(out.status.success(), "{target}: stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+      text.contains("pkg/tools.py::helper  (Exact)"),
+      "{target}: {text}"
+    );
+  }
+}

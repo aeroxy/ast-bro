@@ -1383,11 +1383,15 @@ pub(crate) fn resolve_via_imports(
 /// spec `X.name` (or `./name`, `../name` for a relative one): `X`, or the
 /// importer's own package (`./`) for `from . import name`.
 fn python_import_parent(module: &str, name: &str) -> Option<String> {
-  let parent = module.strip_suffix(name)?;
-  let parent = if parent.ends_with('/') {
-    parent
+  let with_separator = module.strip_suffix(name)?;
+  let parent = with_separator.strip_suffix(['/', '.'])?;
+  // `./` and `../` name a package by its dots alone and keep the separator;
+  // `./tools/` is the module `./tools`, which a trailing slash would read
+  // as a directory.
+  let parent = if parent.chars().all(|c| c == '.' || c == '/') {
+    with_separator
   } else {
-    parent.strip_suffix('.')?
+    parent
   };
   (!parent.is_empty()).then(|| parent.to_string())
 }
