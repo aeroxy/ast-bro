@@ -100,14 +100,10 @@ fn calls_answer(root: &Path, rebuild: bool, via: UpdatePath) -> Value {
     shared::forget(root);
     ensure_with_calls(root, true).unwrap()
   } else {
-    match via {
-      UpdatePath::Disk => shared::forget(root),
-      // A failed in-memory patch falls back to loading `graph.bin` and
-      // patching that. With no file to load, the fallback is a build.
-      UpdatePath::Session => {
-        let _ = std::fs::remove_file(cache::cache_path(root));
-      }
+    if let UpdatePath::Disk = via {
+      shared::forget(root);
     }
+    let patches = shared::IN_MEMORY_PATCHES.with(std::cell::Cell::get);
     // A build has no calls half, which the query would then promote by a
     // fresh build: the comparison would test nothing.
     let graph = get_or_init(root).unwrap();
@@ -115,6 +111,17 @@ fn calls_answer(root: &Path, rebuild: bool, via: UpdatePath) -> Value {
       graph.calls.is_some(),
       "the cache lost its call graph, so the update was not exercised"
     );
+    // A failed in-memory patch falls back to loading `graph.bin` and
+    // patching that, which the Disk path tests already. Removing the file
+    // cannot rule that out: a removed file tells the session to reload
+    // (#164).
+    if let UpdatePath::Session = via {
+      assert_eq!(
+        shared::IN_MEMORY_PATCHES.with(std::cell::Cell::get),
+        patches + 1,
+        "the session reloaded `graph.bin` instead of patching its graph"
+      );
+    }
     graph
   };
   let mut v = serde_json::to_value(graph.calls.as_ref().unwrap()).unwrap();
