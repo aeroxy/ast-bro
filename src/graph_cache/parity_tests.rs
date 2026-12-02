@@ -320,6 +320,32 @@ fn a_homonym_appears_beside_a_single_match() {
 }
 
 #[test]
+fn a_homonym_arrives_as_another_language_s_leaves() {
+  // A Python `shared` goes and a Rust one arrives in the same update: the
+  // count of `shared`s is unchanged, and the Rust caller still gains a
+  // candidate (#239).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(root, "src/a.rs", "pub fn shared() -> i32 { 1 }\n");
+    write(root, "src/b.rs", "pub fn run() -> i32 { shared() }\n");
+    write(root, "tool.py", "def shared():\n    return 3\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| {
+      remove(r, "tool.py");
+      write(r, "src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+      write(r, "src/c.rs", "pub fn shared() -> i32 { 2 }\n");
+    }],
+  );
+}
+
+#[test]
 fn a_typescript_import_whose_module_leaves_and_returns() {
   let setup = |root: &Path| {
     write(root, "package.json", "{\"name\": \"app\"}\n");

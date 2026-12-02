@@ -121,14 +121,14 @@ pub fn apply_delta_to_calls(
   //    `Exact` confidence tag for edges whose target wasn't renamed.
   calls.forward.retain(|qn, _| !changed.contains(qn.file()));
 
-  // How many definitions of each name the changed files held before the
-  // update, for step 8's homonym check.
-  let before: Vec<&crate::calls::graph::Qn> = calls
-    .callable_meta
-    .keys()
-    .filter(|qn| changed.contains(qn.file()))
-    .collect();
-  let names_before = name_counts(before);
+  // The definitions of each name the changed files held before the update,
+  // for step 8's homonym check.
+  let names_before = names_of(
+    calls
+      .callable_meta
+      .keys()
+      .filter(|qn| changed.contains(qn.file())),
+  );
 
   // 3. Drop changed-file qns from per-callable + per-type metadata.
   calls
@@ -171,13 +171,13 @@ pub fn apply_delta_to_calls(
     .filter_map(|file| extract_file(root, file))
     .collect();
 
-  // The names the changed files define more often than before, for step
-  // 8: a call elsewhere that pass B bound to the one function of such a
-  // name may have just gained a homonym. An edit that leaves a file's
-  // definitions as they were gains none.
+  // The names the changed files define a new function of, for step 8: a
+  // call elsewhere that pass B bound to the one function of such a name may
+  // have just gained a homonym. An edit that leaves a file's definitions as
+  // they were gains none.
   let gained = gained_names(
     &names_before,
-    name_counts(new_passes.iter().flat_map(|fp| fp.defined.iter())),
+    names_of(new_passes.iter().flat_map(|fp| fp.defined.iter())),
   );
 
   // 6. Splice new qns into the live indices before resolving — so when
@@ -571,23 +571,35 @@ pub fn apply_delta_to_calls(
   recompute_call_stats(calls);
 }
 
-/// How many of `qns` each name has.
-fn name_counts<'a>(
+/// The definitions in `qns` by name.
+fn names_of<'a>(
   qns: impl IntoIterator<Item = &'a crate::calls::graph::Qn>,
-) -> HashMap<String, usize> {
-  let mut counts: HashMap<String, usize> = HashMap::new();
+) -> HashMap<String, HashSet<crate::calls::graph::Qn>> {
+  let mut out: HashMap<String, HashSet<crate::calls::graph::Qn>> = HashMap::new();
   for qn in qns {
-    *counts.entry(qn.name().to_string()).or_default() += 1;
+    out
+      .entry(qn.name().to_string())
+      .or_default()
+      .insert(qn.clone());
   }
-  counts
+  out
 }
 
-/// The names `after` holds more of than `before`: the ones an update added
-/// a definition of, rather than every name an edited file defines.
-fn gained_names(before: &HashMap<String, usize>, after: HashMap<String, usize>) -> HashSet<String> {
+/// The names `after` holds a definition of that `before` did not: the ones
+/// an update added a function of, rather than every name an edited file
+/// defines. Definitions, not counts: removing one `shared` while adding
+/// another in the same update leaves the count as it was, and the new one
+/// is still a new candidate.
+fn gained_names(
+  before: &HashMap<String, HashSet<crate::calls::graph::Qn>>,
+  after: HashMap<String, HashSet<crate::calls::graph::Qn>>,
+) -> HashSet<String> {
   after
     .into_iter()
-    .filter(|(name, n)| *n > before.get(name).copied().unwrap_or(0))
+    .filter(|(name, qns)| {
+      let old = before.get(name);
+      qns.iter().any(|qn| old.is_none_or(|old| !old.contains(qn)))
+    })
     .map(|(name, _)| name)
     .collect()
 }
@@ -703,27 +715,27 @@ mod tests {
   use super::*;
   use crate::calls::graph::Qn;
 
-  fn counts(qns: &[&str]) -> HashMap<String, usize> {
+  fn names(qns: &[&str]) -> HashMap<String, HashSet<Qn>> {
     let qns: Vec<Qn> = qns.iter().map(|q| Qn::new(q.to_string())).collect();
-    name_counts(qns.iter())
+    names_of(qns.iter())
   }
 
   #[test]
   fn only_a_name_with_a_new_definition_is_gained() {
-    let before = counts(&[
+    let before = names(&[
       "src/a.rs::shared",
       "src/a.rs::helper",
       "src/a.rs::Foo::shared",
     ]);
-    // A comment-only edit leaves every count as it was: nothing gained.
-    let same = counts(&[
+    // A comment-only edit leaves every definition as it was: nothing gained.
+    let same = names(&[
       "src/a.rs::shared",
       "src/a.rs::helper",
       "src/a.rs::Foo::shared",
     ]);
     assert!(gained_names(&before, same).is_empty());
-    // A second `helper` is gained; a removed one is not.
-    let more = counts(&[
+    // A second `helper` is gained; a removed `shared` is not.
+    let more = names(&[
       "src/a.rs::shared",
       "src/a.rs::helper",
       "src/a.rs::helper2::helper",
@@ -732,8 +744,19 @@ mod tests {
       gained_names(&before, more),
       HashSet::from(["helper".to_string()])
     );
+    // One `shared` goes and another arrives: the count is unchanged, and the
+    // new one is still a new candidate.
+    let swapped = names(&[
+      "src/c.rs::shared",
+      "src/a.rs::helper",
+      "src/a.rs::Foo::shared",
+    ]);
+    assert_eq!(
+      gained_names(&before, swapped),
+      HashSet::from(["shared".to_string()])
+    );
     // A new file's names are all gained, since it defined none before.
-    let fresh = counts(&["src/c.rs::shared"]);
+    let fresh = names(&["src/c.rs::shared"]);
     assert_eq!(
       gained_names(&HashMap::new(), fresh),
       HashSet::from(["shared".to_string()])
