@@ -2,16 +2,43 @@ use clap::{Parser, Subcommand};
 use ignore::WalkBuilder;
 use std::path::{Path, PathBuf};
 
-// Notes, hints and progress lines go to stderr, and std's `eprintln!` panics
-// when that write fails. A stderr whose reader has gone (`2>&1 | head -1`)
-// then killed the process with exit 101, outside the 0/1/2/3 contract, and
-// `search` lost the index build it interrupted (#114). This shadows std's
-// macro for the whole crate, defined before any module so every module sees
-// it: a note nobody can read is dropped, and the work goes on.
+// std's print macros panic when the write fails, so a pipe whose reader has
+// gone (`| head -1`, `2>&1 | head -1`) killed the process with exit 101,
+// outside the 0/1/2/3 contract, and `search` lost the index build it
+// interrupted (#114). These shadow std's macros for the whole crate, defined
+// before any module so every module sees them.
+//
+// A note on stderr nobody can read is dropped, whatever the error. On stdout
+// only a broken pipe is: the reader stopped reading, and the run still
+// finishes and cleans up (a `--rev` mirror, a cache write) rather than exiting
+// mid-way. Any other stdout error, such as a full disk under `> file`, still
+// panics as std does, so a truncated answer cannot pass for a whole one.
 macro_rules! eprintln {
   ($($arg:tt)*) => {{
     use std::io::Write as _;
     let _ = writeln!(std::io::stderr(), $($arg)*);
+  }};
+}
+
+macro_rules! println {
+  ($($arg:tt)*) => {{
+    use std::io::Write as _;
+    if let Err(e) = writeln!(std::io::stdout(), $($arg)*) {
+      if e.kind() != std::io::ErrorKind::BrokenPipe {
+        panic!("failed printing to stdout: {e}");
+      }
+    }
+  }};
+}
+
+macro_rules! print {
+  ($($arg:tt)*) => {{
+    use std::io::Write as _;
+    if let Err(e) = write!(std::io::stdout(), $($arg)*) {
+      if e.kind() != std::io::ErrorKind::BrokenPipe {
+        panic!("failed printing to stdout: {e}");
+      }
+    }
   }};
 }
 
