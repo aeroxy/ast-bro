@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -148,6 +148,12 @@ impl Installer for ClaudeCode {
         "Explore" => (EXPLORE_FRONTMATTER, LEGACY_EXPLORE_FRONTMATTERS),
         _ => ("", &[][..]),
       };
+      if *name == "Explore" {
+        let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+        if let Some(note) = explore_tools_note(&path, &on_disk) {
+          eprintln!("{note}");
+        }
+      }
       changes.push(common::install_subagent_in(
         &path,
         frontmatter,
@@ -232,6 +238,31 @@ impl Installer for ClaudeCode {
     }
     s
   }
+}
+
+/// A note for an `Explore.md` whose frontmatter is the user's and has no
+/// `tools` line: Claude Code then gives the agent every tool. The install
+/// does not touch that frontmatter, so the note leaves the choice to the user.
+/// A frontmatter the install writes or replaces gets no note, and neither
+/// does a file with no frontmatter, which defines no agent.
+fn explore_tools_note(path: &Path, on_disk: &str) -> Option<String> {
+  let ours =
+    std::iter::once(EXPLORE_FRONTMATTER).chain(LEGACY_EXPLORE_FRONTMATTERS.iter().copied());
+  if ours.into_iter().any(|f| on_disk.starts_with(f)) {
+    return None;
+  }
+  let rest = on_disk
+    .strip_prefix("---\n")
+    .or_else(|| on_disk.strip_prefix("---\r\n"))?;
+  let mut fields = rest.lines().take_while(|l| l.trim_end() != "---");
+  if fields.any(|l| l.starts_with("tools:")) {
+    return None;
+  }
+  Some(format!(
+    "# note: {}: the frontmatter has no `tools` line, so the Explore agent gets every tool; \
+     add `tools: Read, Grep, Glob, Bash` to limit it",
+    path.display()
+  ))
 }
 
 #[cfg(test)]
@@ -500,6 +531,39 @@ mod tests {
     let changes = ClaudeCode.install_subagents(&scope, &opts).unwrap();
     assert!(matches!(changes[0], Change::Updated(_)));
     assert_eq!(std::fs::read_to_string(&agent_path).unwrap(), current);
+  }
+
+  #[test]
+  fn explore_tools_note_names_a_user_frontmatter_without_tools() {
+    let path = std::path::Path::new(".claude/agents/Explore.md");
+    let legacy = LEGACY_EXPLORE_FRONTMATTERS[0];
+    for user in [
+      "---\nname: Explore\n---\nKeep me.\n".to_string(),
+      "---\r\nname: Explore\r\ndescription: mine\r\n---\r\nKeep me.\r\n".into(),
+      // An old frontmatter turned to CRLF is not replaced: a re-install of a
+      // CRLF file fails on its marker block today (#257), so name it instead.
+      format!("{legacy}body\n").replace('\n', "\r\n"),
+    ] {
+      let note = explore_tools_note(path, &user).expect("a note");
+      assert!(note.contains("Explore.md"), "{note}");
+      assert!(note.contains("tools: Read, Grep, Glob, Bash"), "{note}");
+    }
+  }
+
+  #[test]
+  fn explore_tools_note_stays_quiet_when_tools_are_set_or_the_frontmatter_is_ours() {
+    let path = std::path::Path::new(".claude/agents/Explore.md");
+    let legacy = LEGACY_EXPLORE_FRONTMATTERS[0];
+    for quiet in [
+      String::new(),
+      "---\nname: Explore\ntools: Read, Grep\n---\nUser prompt body.\n".into(),
+      format!("{EXPLORE_FRONTMATTER}body\n"),
+      format!("{legacy}body\n"),
+      // No frontmatter: Claude Code reads no agent from it, so no tools either.
+      agent_prompt().to_string(),
+    ] {
+      assert_eq!(explore_tools_note(path, &quiet), None, "{quiet:.60}");
+    }
   }
 
   #[test]
