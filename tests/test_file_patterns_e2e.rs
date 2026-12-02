@@ -16,6 +16,11 @@ fn ok(out: Output) -> String {
 fn cpp_unittest_layouts_are_tests() {
   let r = Repo::new();
   r.write("cpp/scale.cpp", "int scale(int x) { return x * 2; }\n");
+  // A production caller, which `--exclude-tests` keeps and `--tests` drops.
+  r.write(
+    "cpp/app.cpp",
+    "int scale(int x);\nint run() { return scale(4); }\n",
+  );
   r.write(
     "cpp/scale_test.cc",
     "int scale(int x);\nvoid ScaleGoogleTest() { scale(1); }\n",
@@ -30,6 +35,8 @@ fn cpp_unittest_layouts_are_tests() {
   );
   let tests = ok(r.run(&["callers", "scale", "--tests"]));
   assert!(tests.contains("# 3 caller(s)"), "{tests}");
+  assert!(!tests.contains("cpp/app.cpp"), "{tests}");
   let production = ok(r.run(&["callers", "scale", "--exclude-tests"]));
-  assert!(production.contains("# 0 caller(s)"), "{production}");
+  assert!(production.contains("# 1 caller(s)"), "{production}");
+  assert!(production.contains("cpp/app.cpp::run"), "{production}");
 }

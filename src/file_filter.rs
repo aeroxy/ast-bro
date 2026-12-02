@@ -333,7 +333,9 @@ const TEST_FILE_SUFFIXES: &[&str] = &[
 /// (`APIntTest.cpp`, LLVM's naming) marks a test file. Kept to these: in
 /// Java or Kotlin a production class may well be called `SpeedTest`, and a
 /// file read as a test hides its callers from `--exclude-tests`.
-const C_FAMILY_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx"];
+const C_FAMILY_EXTENSIONS: &[&str] = &[
+  "c", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "h++",
+];
 
 /// Suffixes that end a compound test-directory name, lowercased.
 ///
@@ -745,6 +747,7 @@ mod tests {
     ));
     assert!(is_test_file(&root.join("lib/APIntTest.cpp"), &root));
     assert!(is_test_file(&root.join("lib/ScaleTests.cc"), &root));
+    assert!(is_test_file(&root.join("lib/ScaleTest.h++"), &root));
     assert!(!is_test_file(&root.join("lib/Contest.cpp"), &root));
     assert!(!is_test_file(&root.join("lib/Test.cpp"), &root));
     assert!(!is_test_file(&root.join("src/SpeedTest.java"), &root));
