@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
+use super::base::{collapse_ws, count_parse_errors, field_text, walk_back, LanguageAdapter};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, ObjectProperty, ParseResult,
   ReceiverScope,
@@ -700,15 +700,14 @@ fn _decorators<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
   let mut out = Vec::new();
   let mut preceding = Vec::new();
 
-  let mut sib = node.prev();
-  while let Some(s) = sib {
-    if s.kind() == "decorator" {
+  walk_back(
+    node,
+    |k| k == "decorator",
+    |s| {
       preceding.push(collapse_ws(&s.text()));
-      sib = s.prev();
-    } else {
-      break;
-    }
-  }
+      true
+    },
+  );
   preceding.reverse();
 
   for c in node.children() {
@@ -762,31 +761,29 @@ fn _visibility_for_name(name: &str) -> String {
 
 fn _collect_docs<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
   let mut docs = Vec::new();
-  let mut sib = node.prev();
-  while let Some(s) = sib {
-    if s.kind() == "comment" {
+  walk_back(
+    node,
+    |k| k == "comment",
+    |s| {
       docs.push(s.text().into_owned());
-      sib = s.prev();
-    } else {
-      break;
-    }
-  }
+      true
+    },
+  );
   docs.reverse();
   docs
 }
 
 fn _leading_doc_start_byte<'a, D: Doc>(node: &Node<'a, D>) -> Option<usize> {
   let mut first = None;
-  let mut sib = node.prev();
-  while let Some(s) = sib {
-    if s.kind() == "comment" {
-      first = Some(s.clone());
-      sib = s.prev();
-    } else {
-      break;
-    }
-  }
-  first.map(|f| f.range().start)
+  walk_back(
+    node,
+    |k| k == "comment",
+    |s| {
+      first = Some(s.range().start);
+      true
+    },
+  );
+  first
 }
 
 // ---------------------------------------------------------------------------

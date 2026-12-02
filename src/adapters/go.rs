@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
+use super::base::{collapse_ws, count_parse_errors, field_text, walk_back, LanguageAdapter};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationGroup, DeclarationKind, ParseResult, ReceiverScope,
 };
@@ -749,15 +749,18 @@ fn _leading_comments<'a, D: Doc>(node: &Node<'a, D>) -> Vec<Node<'a, D>> {
   let node_line = node.start_pos().line();
   let mut run = Vec::new();
   let mut next_start_line = node_line;
-  let mut sib = node.prev();
-  while let Some(s) = sib.clone() {
-    if s.kind() != "comment" || s.end_pos().line() + 1 < next_start_line {
-      break;
-    }
-    next_start_line = s.start_pos().line();
-    sib = s.prev();
-    run.push(s);
-  }
+  let sib = walk_back(
+    node,
+    |k| k == "comment",
+    |s| {
+      if s.end_pos().line() + 1 < next_start_line {
+        return false;
+      }
+      next_start_line = s.start_pos().line();
+      run.push(s.clone());
+      true
+    },
+  );
   run.reverse();
 
   if run.last().is_some_and(|c| c.end_pos().line() == node_line) {

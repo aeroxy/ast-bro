@@ -131,6 +131,74 @@ pub fn children_through_conditionals<'r, D: Doc>(node: &Node<'r, D>) -> Vec<Node
   out
 }
 
+/// How many siblings [`walk_back`] steps back over with `prev` before it reads
+/// the rest of the run forward.
+const STEP_BACK_LIMIT: usize = 64;
+
+/// Hand `step` the siblings before `node`, nearest first, for as long as
+/// `kind_ok` accepts each one's kind and `step` returns `true`: the walk that
+/// collects a doc comment or a run of attributes above a declaration. Returns
+/// the sibling the walk stopped at, `None` when it ran out of siblings.
+///
+/// tree-sitter's `prev_sibling` scans the parent's children from the first
+/// on every call. That is cheap where a long list is a balanced tree, as a
+/// list of declarations is, but comments are extras, and a run of them is one
+/// flat list: stepping back through n comments cost n², 0.75 s for 6,600
+/// lines of `//` above one function (#196). So past `STEP_BACK_LIMIT` steps,
+/// the rest of the run comes from one forward pass over the parent's
+/// children.
+pub fn walk_back<'r, D: Doc>(
+  node: &Node<'r, D>,
+  kind_ok: impl Fn(&str) -> bool,
+  mut step: impl FnMut(&Node<'r, D>) -> bool,
+) -> Option<Node<'r, D>> {
+  let mut sib = node.prev();
+  for _ in 0..STEP_BACK_LIMIT {
+    let s = sib?;
+    if !kind_ok(s.kind().as_ref()) || !step(&s) {
+      return Some(s);
+    }
+    sib = s.prev();
+  }
+  let s = sib?;
+  let (before, run) = run_through(&s, &kind_ok);
+  for r in run.into_iter().rev() {
+    if !step(&r) {
+      return Some(r);
+    }
+  }
+  before
+}
+
+/// `node` and the siblings right before it whose kind `kind_ok` accepts, in
+/// source order, read in one forward pass over the parent's children, with
+/// the sibling before them; the run is empty when `kind_ok` rejects `node`
+/// itself, and `node` is then the sibling before it.
+fn run_through<'r, D: Doc>(
+  node: &Node<'r, D>,
+  kind_ok: &impl Fn(&str) -> bool,
+) -> (Option<Node<'r, D>>, Vec<Node<'r, D>>) {
+  let mut before = None;
+  let mut run = Vec::new();
+  let Some(parent) = node.parent() else {
+    return (before, run);
+  };
+  let id = node.node_id();
+  for child in parent.children() {
+    let last = child.node_id() == id;
+    if kind_ok(child.kind().as_ref()) {
+      run.push(child);
+    } else {
+      run.clear();
+      before = Some(child);
+    }
+    if last {
+      return (before, run);
+    }
+  }
+  (None, Vec::new())
+}
+
 pub fn field_text<'a, D: Doc>(node: &Node<'a, D>, field_name: &str) -> Option<String> {
   node.field(field_name).map(|n| n.text().into_owned())
 }

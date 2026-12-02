@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
+use super::base::{collapse_ws, count_parse_errors, field_text, walk_back, LanguageAdapter};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, ParseResult, ReceiverScope,
 };
@@ -1326,19 +1326,11 @@ fn _extract_attrs_and_docs<'a, D: Doc>(
   attrs: &mut Vec<String>,
   docs: &mut Vec<String>,
 ) {
-  let mut current = node.prev();
   let mut nodes = Vec::new();
-  while let Some(prev) = current {
-    if prev.kind() == "line_comment"
-      || prev.kind() == "block_comment"
-      || prev.kind() == "attribute_item"
-    {
-      nodes.push(prev.clone());
-      current = prev.prev();
-    } else {
-      break;
-    }
-  }
+  walk_back(node, _is_comment_or_attribute, |prev| {
+    nodes.push(prev.clone());
+    true
+  });
   nodes.reverse();
   for n in nodes {
     if n.kind() == "attribute_item" {
@@ -1354,19 +1346,16 @@ fn _extract_attrs_and_docs<'a, D: Doc>(
 
 fn _doc_start<'a, D: Doc>(node: &Node<'a, D>) -> usize {
   let mut start = node.range().start;
-  let mut current = node.prev();
-  while let Some(prev) = current {
-    if prev.kind() == "line_comment"
-      || prev.kind() == "block_comment"
-      || prev.kind() == "attribute_item"
-    {
-      start = prev.range().start;
-      current = prev.prev();
-    } else {
-      break;
-    }
-  }
+  walk_back(node, _is_comment_or_attribute, |prev| {
+    start = prev.range().start;
+    true
+  });
   start
+}
+
+/// What may stand between a Rust item and its doc comment, or be one.
+fn _is_comment_or_attribute(kind: &str) -> bool {
+  matches!(kind, "line_comment" | "block_comment" | "attribute_item")
 }
 
 /// The explicit modifier text (`pub`, `pub(crate)`, …) or `""` when the
