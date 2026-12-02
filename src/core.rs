@@ -340,40 +340,49 @@ const RECEIVER_HEAD_BYTES: usize = 160;
 const RECEIVER_TAIL_BYTES: usize = 64;
 
 /// `receiver` cut to about [`MAX_RECEIVER_BYTES`]: past it, its first and
-/// last bytes around an ellipsis. A path (`Foo::Bar`, `MyApp.Repo`,
-/// `\A\B`) is kept whole, since scope lookups compare it whole and it
-/// cannot grow with a chain; and each cut moves out to the edge of the name
-/// it falls in, so the first name and the last segment stay whole.
+/// last bytes around an ellipsis. Each cut moves out to the edge of the
+/// name it falls in, so the first name and the last segment stay whole,
+/// unless the name is long enough to carry the cut past the cap. A path
+/// (`Foo::Bar`, `MyApp.Repo`) is cut like any receiver: a chain written
+/// without parentheses (`a.b.c` in Ruby) is a path that grows with the
+/// chain, and a scope path anyone writes is far shorter than the cap.
 pub fn bounded_receiver(receiver: Option<String>) -> Option<String> {
   let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-  let is_path = |c: char| is_name(c) || matches!(c, '.' | ':' | '\\' | '@');
   receiver.map(|r| {
-    if r.len() <= MAX_RECEIVER_BYTES || r.chars().all(is_path) {
+    if r.len() <= MAX_RECEIVER_BYTES {
       return r;
     }
     let mut head = RECEIVER_HEAD_BYTES;
     while !r.is_char_boundary(head) {
       head += 1;
     }
-    head += r[head..]
+    let rest_of_name: usize = r[head..]
       .chars()
       .take_while(|&c| is_name(c))
       .map(char::len_utf8)
-      .sum::<usize>();
+      .sum();
+    if head + rest_of_name <= MAX_RECEIVER_BYTES - RECEIVER_TAIL_BYTES {
+      head += rest_of_name;
+    }
     let mut tail = r.len() - RECEIVER_TAIL_BYTES;
     while !r.is_char_boundary(tail) {
       tail -= 1;
     }
-    tail -= r[..tail]
+    let start_of_name: usize = r[..tail]
       .chars()
       .rev()
       .take_while(|&c| is_name(c))
       .map(char::len_utf8)
-      .sum::<usize>();
-    // And the separator before that name, so splitting the cut receiver at
-    // its last separator still gives its last segment.
-    if r[..tail].ends_with(['.', ':', '\\']) {
-      tail -= 1;
+      .sum();
+    if r.len() - (tail - start_of_name) <= MAX_RECEIVER_BYTES - RECEIVER_HEAD_BYTES {
+      tail -= start_of_name;
+      // And the separator before that name, so splitting the cut receiver
+      // at its last separator still gives its last segment.
+      if r[..tail].ends_with("::") {
+        tail -= 2;
+      } else if r[..tail].ends_with(['.', ':', '\\']) {
+        tail -= 1;
+      }
     }
     if tail <= head {
       return r;
@@ -2266,9 +2275,25 @@ mod bounded_receiver_tests {
   }
 
   #[test]
-  fn a_path_is_kept_whole() {
+  fn a_long_path_is_cut_like_any_receiver() {
+    // Every call in a Ruby chain written without parentheses has a path
+    // for its receiver, as long as the chain before it (#165).
     let r = "Segment::".repeat(40) + "Last";
-    assert_eq!(bounded_receiver(Some(r.clone())), Some(r));
+    let b = bounded_receiver(Some(r)).unwrap();
+    assert!(b.len() < 300, "{} bytes", b.len());
+    assert!(b.starts_with("Segment::Segment") && b.contains('…'), "{b}");
+    assert!(b.ends_with("::Segment::Last"), "{b}");
+  }
+
+  #[test]
+  fn a_name_too_long_for_the_cap_is_cut_inside() {
+    let r = "x".repeat(5000) + ".step()" + &"y".repeat(5000);
+    let b = bounded_receiver(Some(r)).unwrap();
+    assert!(b.len() < 300, "{} bytes", b.len());
+    assert!(
+      b.starts_with('x') && b.ends_with('y') && b.contains('…'),
+      "{b}"
+    );
   }
 
   #[test]
