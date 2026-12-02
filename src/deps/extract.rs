@@ -553,38 +553,38 @@ fn _walk_kotlin<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
         _walk_kotlin(&c, out);
         continue;
       }
-            // Read the children rather than slicing the node's text: the
-            // grammar swallows a comment that follows the statement into
-            // the `import_header`, so `import a.b.C` written above a KDoc
-            // block used to yield the path `a.b.C\n\n/** … */` and resolve
-            // to nothing.
+      // Read the children rather than slicing the node's text: the
+      // grammar swallows a comment that follows the statement into
+      // the `import_header`, so `import a.b.C` written above a KDoc
+      // block used to yield the path `a.b.C\n\n/** … */` and resolve
+      // to nothing.
       let line = (c.start_pos().line() + 1) as u32;
-            let mut dotted = String::new();
-            let mut alias = None;
-            let mut is_glob = false;
-            for part in c.children() {
-                match part.kind().as_ref() {
-                    "identifier" => dotted = collapse_ws(&part.text()),
-                    "wildcard_import" => is_glob = true,
-                    "import_alias" => {
-                        alias = part
-                            .children()
-                            .find(|a| a.kind() == "type_identifier")
-                            .map(|a| collapse_ws(&a.text()))
-                    }
-                    _ => {}
-                }
-            }
-            if dotted.is_empty() {
-                continue;
-            }
-            let statement = if is_glob {
-                format!("import {}.*", dotted)
-            } else {
-                match &alias {
-                    Some(a) => format!("import {} as {}", dotted, a),
-                    None => format!("import {}", dotted),
-                }
+      let mut dotted = String::new();
+      let mut alias = None;
+      let mut is_glob = false;
+      for part in c.children() {
+        match part.kind().as_ref() {
+          "identifier" => dotted = collapse_ws(&part.text()),
+          "wildcard_import" => is_glob = true,
+          "import_alias" => {
+            alias = part
+              .children()
+              .find(|a| a.kind() == "type_identifier")
+              .map(|a| collapse_ws(&a.text()))
+          }
+          _ => {}
+        }
+      }
+      if dotted.is_empty() {
+        continue;
+      }
+      let statement = if is_glob {
+        format!("import {}.*", dotted)
+      } else {
+        match &alias {
+          Some(a) => format!("import {} as {}", dotted, a),
+          None => format!("import {}", dotted),
+        }
       };
       out.push(RawImport {
         spec: dotted.replace('.', "/"),
@@ -596,7 +596,7 @@ fn _walk_kotlin<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
           ImportKind::Bare
         },
         line,
-                statement,
+        statement,
         local_name: alias,
         raw_path: Some(dotted),
       });
@@ -666,14 +666,14 @@ fn _walk_csharp<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
       });
     } else if matches!(
       kind,
-            "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list"
-        ) {
-            // Recurse into namespace bodies; usings can live inside. A braced
-            // namespace holds them one level further down than it looks: its
-            // own children are the name and a `declaration_list`, so stopping
-            // at the namespace node found nothing and every alias written
-            // inside a namespace body was invisible — which cost the type its
-            // edge, or handed it to whatever else carried the alias's name.
+      "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list"
+    ) {
+      // Recurse into namespace bodies; usings can live inside. A braced
+      // namespace holds them one level further down than it looks: its
+      // own children are the name and a `declaration_list`, so stopping
+      // at the namespace node found nothing and every alias written
+      // inside a namespace body was invisible — which cost the type its
+      // edge, or handed it to whatever else carried the alias's name.
       _walk_csharp(&c, out);
     }
   }

@@ -1202,11 +1202,11 @@ fn _render_decl(
   };
 
   if decl.kind == Namespace {
-        unit.push(format!(
-            "{}namespace {}",
-            prefix,
-            decl.name.magenta().bold()
-        ));
+    unit.push(format!(
+      "{}namespace {}",
+      prefix,
+      decl.name.magenta().bold()
+    ));
   } else {
     unit.push(format!(
       "{}{}{}{}",
@@ -1734,22 +1734,22 @@ pub struct SymbolMatch {
 /// the qualified paths built from it be spelled in dots only, and what lets
 /// `show` take back the source's own spelling as well as the dotted one.
 pub fn qualified_segments(name: &str) -> impl Iterator<Item = &str> {
-    name.split("::").flat_map(|s| s.split(['.', '\\']))
+  name.split("::").flat_map(|s| s.split(['.', '\\']))
 }
 
 /// `name` spelled as a dotted qualified path. See [`qualified_segments`].
 pub fn dotted(name: &str) -> String {
-    qualified_segments(name).collect::<Vec<_>>().join(".")
+  qualified_segments(name).collect::<Vec<_>>().join(".")
 }
 
 pub fn find_symbols(result: &ParseResult, symbol: &str) -> Vec<SymbolMatch> {
-    // A heading is prose, where `std::fs` is one phrase to look for rather
-    // than two segments of a path.
-    let parts: Vec<&str> = if result.language == "markdown" {
-        symbol.split('.').collect()
-    } else {
-        qualified_segments(symbol).collect()
-    };
+  // A heading is prose, where `std::fs` is one phrase to look for rather
+  // than two segments of a path.
+  let parts: Vec<&str> = if result.language == "markdown" {
+    symbol.split('.').collect()
+  } else {
+    qualified_segments(symbol).collect()
+  };
   let mut matches = Vec::new();
   _search_walk(
     &result.declarations,

@@ -100,7 +100,7 @@ pub fn looks_like_glob(p: &Path) -> bool {
 /// name `map` prints for a PHP namespace.
 pub fn looks_like_path(arg: &Path) -> bool {
   let s = arg.to_string_lossy();
-    if s.contains(std::path::is_separator) {
+  if s.contains(std::path::is_separator) {
     return true;
   }
   // `can_parse_for_hook` on a non-existent path answers the extension

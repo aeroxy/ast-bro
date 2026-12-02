@@ -2294,13 +2294,13 @@ pub fn run() {
       let paths = require_paths("implements", paths, *json);
       let results = walk_and_parse(&paths, None);
       let transitive = !direct;
-            let report = crate::implements::find_implementations(&results, target, transitive);
-            let matches = &report.matches;
+      let report = crate::implements::find_implementations(&results, target, transitive);
+      let matches = &report.matches;
       if matches.is_empty() {
         // Distinguish "this type has no implementations" (a real,
         // interesting answer: exit 0) from "no such type anywhere"
         // (the query could not run as asked: exit 2) — issue #36.
-                if !crate::implements::target_exists(&results, &report, target) {
+        if !crate::implements::target_exists(&results, &report, target) {
           crate::cli_error::CliError::new(
                         "implements",
                         crate::cli_error::ErrorKind::SymbolNotFound,
@@ -2310,13 +2310,13 @@ pub fn run() {
                     .exit(*json);
         }
       }
-            for note in crate::implements::implements_notes(&report, target) {
-                eprintln!("{}", note);
-            }
+      for note in crate::implements::implements_notes(&report, target) {
+        eprintln!("{}", note);
+      }
       if *json {
         println!(
           "{}",
-                    crate::implements::render_json_implements(target, &report, transitive, !(*compact),)
+          crate::implements::render_json_implements(target, &report, transitive, !(*compact),)
         );
       } else {
         println!(

@@ -1834,10 +1834,10 @@ fn a_paths_import_finds_each_file_form_the_probe_tries() {
 /// Kotlin file whose last import is followed by a comment lost that edge.
 #[test]
 fn kotlin_import_survives_a_following_comment() {
-    let s = run_ok(&[
-        "deps",
-        "tests/fixtures/deps/kotlin_comment_after_import/app/Main.kt",
-        "--rebuild",
-    ]);
-    assert!(s.contains("Widget.kt"), "expected the import edge:\n{s}");
+  let s = run_ok(&[
+    "deps",
+    "tests/fixtures/deps/kotlin_comment_after_import/app/Main.kt",
+    "--rebuild",
+  ]);
+  assert!(s.contains("Widget.kt"), "expected the import edge:\n{s}");
 }
