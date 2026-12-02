@@ -1,5 +1,7 @@
 use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
-use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
+use crate::core::{
+  CallKind, CallSite, Declaration, DeclarationKind, JavaImport, ParseResult, ReceiverScope,
+};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
 
@@ -34,7 +36,7 @@ fn _walk_top<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
   out: &mut Vec<Declaration>,
-  imports: &mut Vec<(std::ops::Range<usize>, u32)>,
+  imports: &mut Vec<JavaImport>,
 ) {
   let mut package_ns: Option<Declaration> = None;
   for child in node.children() {
@@ -48,7 +50,7 @@ fn _walk_top<'a, D: Doc>(
       out.push(ns);
       package_ns = Some(out.last().unwrap().clone());
     } else if kind == "import_declaration" {
-      imports.push((child.range(), (child.start_pos().line() + 1) as u32));
+      imports.extend(crate::deps::extract::java_import(&child));
     } else if _is_type_node(kind.as_ref()) {
       let type_decl = _type_to_decl(&child, src, None);
       if let Some(ns) = &mut package_ns {

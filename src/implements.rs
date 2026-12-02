@@ -822,14 +822,25 @@ impl<'a> ImportIndex<'a> {
         })
         .collect()
     } else if self.results[file].language == "java" {
-      let result = &self.results[file];
-      result
+      self.results[file]
         .java_imports
         .iter()
-        .map(|(range, line)| {
-          let stmt = String::from_utf8_lossy(&result.source[range.clone()]);
-          let raw = crate::deps::extract::java_import(stmt.into_owned(), *line);
-          FileImport::from_raw(&raw, path, lang)
+        .filter_map(|import| {
+          let binds = if import.on_demand {
+            Bind::OnDemand
+          } else {
+            Bind::Name(import.segments.last()?.clone())
+          };
+          Some(FileImport {
+            rust_anchor: None,
+            scope: ImportScope::Line(0),
+            binds,
+            segments: import.segments.clone(),
+            csharp_arities: Vec::new(),
+            csharp_global: false,
+            resolved: None,
+            scope_span: usize::MAX,
+          })
         })
         .collect()
     } else if self.results[file].language == "php" {

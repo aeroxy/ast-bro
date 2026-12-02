@@ -495,3 +495,61 @@ fn php_grouped_imports_bind_only_types_in_their_namespace_block() {
   assert_children(dir.path(), "Shared.Local", &["FromNamespace"]);
   assert_children(dir.path(), "Other.Pick", &["Own"]);
 }
+
+#[test]
+fn java_static_import_on_demand_reaches_imported_member_type() {
+  let dir = project(&[
+    (
+      "p/Outer.java",
+      "package p; public class Outer { public static class Base {} }",
+    ),
+    (
+      "app/Child.java",
+      "package app; import static p.Outer.*; class Child extends Base {}",
+    ),
+  ]);
+  assert_children(dir.path(), "p.Outer.Base", &["Child"]);
+}
+
+#[test]
+fn java_static_single_type_import_reaches_imported_member_type() {
+  let dir = project(&[
+    (
+      "p/Outer.java",
+      "package p; public class Outer { public static class Base {} }",
+    ),
+    (
+      "app/Child.java",
+      "package app; import static p.Outer.Base; class Child extends Base {}",
+    ),
+  ]);
+  assert_children(dir.path(), "p.Outer.Base", &["Child"]);
+}
+
+fn java_import_trivia_keeps_the_named_type(import: &str) {
+  let dir = project(&[
+    ("p/Base.java", "package p; public class Base {}"),
+    ("other/Base.java", "package other; public class Base {}"),
+    (
+      "app/Child.java",
+      &format!("package app; {import} class Child extends Base {{}}"),
+    ),
+  ]);
+  assert_children(dir.path(), "p.Base", &["Child"]);
+  assert_children(dir.path(), "other.Base", &[]);
+}
+
+#[test]
+fn java_import_comment_after_separator_keeps_the_named_type() {
+  java_import_trivia_keeps_the_named_type("import p. /*keep*/ Base;");
+}
+
+#[test]
+fn java_import_comment_before_separator_keeps_the_named_type() {
+  java_import_trivia_keeps_the_named_type("import p /*keep*/ . Base;");
+}
+
+#[test]
+fn java_import_on_demand_allows_trivia_around_the_wildcard() {
+  java_import_trivia_keeps_the_named_type("import p . /*keep*/ *;");
+}

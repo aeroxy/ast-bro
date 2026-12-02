@@ -499,47 +499,60 @@ fn _walk_scala<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
 // ---- Java ----
 
 fn extract_java(src: &str) -> Vec<RawImport> {
-  let lang = SupportLang::Java;
-  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+  let Some(ast) = crate::parse::ast_grep(SupportLang::Java, src) else {
     return Vec::new();
   };
-  let root = ast.root();
-  let mut out = Vec::new();
-  for c in root.children() {
-    if !c.is_named() {
-      continue;
-    }
-    if c.kind() == "import_declaration" {
-      let line = (c.start_pos().line() + 1) as u32;
-      let stmt = c.text().into_owned();
-      out.push(java_import(stmt, line));
-    }
-  }
-  out
+  ast
+    .root()
+    .children()
+    .filter(|node| node.kind() == "import_declaration")
+    .filter_map(|node| {
+      let import = java_import(&node)?;
+      Some(RawImport {
+        spec: import.segments.join("/"),
+        kind: if import.is_static {
+          ImportKind::Static
+        } else if import.on_demand {
+          ImportKind::Glob
+        } else {
+          ImportKind::Bare
+        },
+        line: (node.start_pos().line() + 1) as u32,
+        statement: node.text().into_owned(),
+        local_name: None,
+        raw_path: Some(import.segments.join(".")),
+      })
+    })
+    .collect()
 }
 
-pub(crate) fn java_import(stmt: String, line: u32) -> RawImport {
-  let body = stmt
-    .trim_start_matches("import")
-    .trim_end_matches(';')
-    .trim();
-  let is_static = body.starts_with("static ");
-  let body = body.trim_start_matches("static ").trim();
-  let is_glob = body.ends_with(".*");
-  let dotted = body.trim_end_matches(".*").to_string();
-  RawImport {
-    spec: dotted.replace('.', "/"),
-    kind: if is_static {
-      ImportKind::Static
-    } else if is_glob {
-      ImportKind::Glob
-    } else {
-      ImportKind::Bare
-    },
-    line,
-    statement: stmt,
-    local_name: None,
-    raw_path: Some(dotted),
+pub(crate) fn java_import<D: Doc>(node: &Node<'_, D>) -> Option<crate::core::JavaImport> {
+  let mut import = crate::core::JavaImport {
+    segments: Vec::new(),
+    is_static: false,
+    on_demand: false,
+  };
+  for child in node.children() {
+    match child.kind().as_ref() {
+      "static" => import.is_static = true,
+      "asterisk" | "*" => import.on_demand = true,
+      "identifier" | "scoped_identifier" => java_import_segments(&child, &mut import.segments),
+      _ => {}
+    }
+  }
+  (!import.segments.is_empty()).then_some(import)
+}
+
+fn java_import_segments<D: Doc>(node: &Node<'_, D>, out: &mut Vec<String>) {
+  if node.kind() == "identifier" {
+    out.push(node.text().into_owned());
+  } else {
+    for child in node
+      .children()
+      .filter(|child| matches!(child.kind().as_ref(), "identifier" | "scoped_identifier"))
+    {
+      java_import_segments(&child, out);
+    }
   }
 }
 

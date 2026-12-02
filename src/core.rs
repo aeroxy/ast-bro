@@ -454,6 +454,14 @@ pub struct ImportBinding {
   pub line: u32,
 }
 
+/// A Java compilation-unit import and the form in which it binds its target.
+#[derive(Debug, Clone)]
+pub struct JavaImport {
+  pub(crate) segments: Vec<String>,
+  pub(crate) is_static: bool,
+  pub(crate) on_demand: bool,
+}
+
 impl Declaration {
   pub fn lines_suffix(&self) -> String {
     if self.start_line == 0 {
@@ -489,9 +497,9 @@ pub struct ParseResult {
   /// see `ObjectProperty`. Resolver input only.
   #[serde(skip)]
   pub object_properties: Vec<ObjectProperty>,
-  /// Source ranges and one-based lines of Java compilation-unit imports.
+  /// Syntax-level targets of Java compilation-unit imports.
   #[serde(skip)]
-  pub java_imports: Vec<(std::ops::Range<usize>, u32)>,
+  pub java_imports: Vec<JavaImport>,
   /// Generic C# types by declaration start byte, with their number of type parameters.
   #[serde(skip)]
   pub type_parameter_counts: std::collections::HashMap<usize, usize>,
