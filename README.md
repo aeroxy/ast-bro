@@ -357,8 +357,12 @@ the map needs when the result carries no file contents. Nothing is
 blocked on that path: the host already failed the call, so the map
 arrives beside the error rather than in place of anything.
 
-Whatever the channel, the map is capped at 64 KB. A map that would run
-over can shed detail — doc comments and attributes first, then fields and
+The map is capped at 64 KB, notice included, except beside a failed
+read: Claude Code caps a hook's `additionalContext` at 10,000 characters
+and past that hands the model a file path and a 2,000-character preview
+instead, so the `PostToolUseFailure` payload is held to 9,000 bytes. A
+refusal's reason has no such cap; Claude Code 2.1.331 delivered a 65 KB
+one whole. A map that would run over can shed detail — doc comments and attributes first, then fields and
 private items, with a per-type member cap as a last backstop that rarely
 comes up — or keep the detail and drop whole entries instead. Which one
 you get is decided by how many declarations each delivers, not by which
@@ -366,7 +370,7 @@ fits first: a mostly-private file would fit the moment private items
 went, and hand you the public few, so it is trimmed at a richer level
 instead.
 
-A trim spends the 64 KB in the order that ladder ranks: whatever survives
+A trim spends the budget in the order that ladder ranks: whatever survives
 furthest down it goes in first, so a file's public surface is what the
 budget buys before anything else — all of it, unless the public surface
 alone is over the cap. Filling in file order instead handed back 1733
