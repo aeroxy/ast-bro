@@ -463,6 +463,13 @@ pub fn apply_delta_to_calls(
         name,
         cands,
       );
+      // Pass B's method rule for a call without a receiver.
+      let cands = crate::calls::resolve::drop_methods(
+        lang,
+        e.receiver.as_deref(),
+        cands,
+        &calls.callable_meta,
+      );
       // Pass B's object-receiver rule, from the flag the cold build set.
       let held_import =
         crate::calls::resolve::through_held_import(e.import.as_ref(), e.receiver_import.as_ref());

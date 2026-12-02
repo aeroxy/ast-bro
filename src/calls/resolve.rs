@@ -114,11 +114,6 @@ pub fn run_with_table(
   let mut ambiguous_buffer: Vec<(RawEdge, PathBuf, Vec<Qn>)> = Vec::new();
 
   for fp in passes {
-    let local_qn_by_name: HashMap<String, Qn> = fp
-      .defined
-      .iter()
-      .map(|q| (q.name().to_string(), q.clone()))
-      .collect();
     // Pass A's lookups, built once per file rather than searched per call:
     // a scan of the file's definitions for every call made a large file's
     // graph quadratic (#197).
@@ -297,17 +292,32 @@ pub fn run_with_table(
       // the object is called (`cls.get()` in TypeScript).
       if held.is_none() && defined_by_name.contains_key(raw.bare_name.as_str()) {
         let local_target = if self_like && !scope_shifting {
+          // A call without a receiver reaches no method where the language
+          // calls a method only through one; see `bare_call_reaches_methods`.
+          let no_method = raw.receiver.is_none() && !bare_call_reaches_methods(lang);
+          let reachable =
+            |q: &Qn| !no_method || callable_meta.get(q).is_none_or(|m| m.kind != "method");
           // Prefer the sibling under the caller's own scope:
           // `self.shared()` inside `Greeter::caller` is
           // `Greeter::shared`, not a same-file homonym from
-          // another class.
+          // another class. Otherwise the file's last definition of the
+          // name.
           raw
             .source
             .0
             .rfind("::")
             .map(|i| format!("{}::{}", &raw.source.0[..i], raw.bare_name))
             .and_then(local)
-            .or_else(|| local_qn_by_name.get(&raw.bare_name).cloned())
+            .filter(|q| reachable(q))
+            .or_else(|| {
+              defined_by_name
+                .get(raw.bare_name.as_str())
+                .into_iter()
+                .flatten()
+                .rev()
+                .find(|q| reachable(q))
+                .map(|q| (*q).clone())
+            })
         } else {
           raw.receiver.as_deref().and_then(|recv| {
             // Receivers can arrive namespace-qualified
@@ -555,6 +565,7 @@ pub fn run_with_table(
         &raw.bare_name,
         cands,
       );
+      let cands = drop_methods(lang, raw.receiver.as_deref(), cands, callable_meta);
       let cands = if on_object(
         raw.object_receiver,
         raw.receiver_import.as_ref(),
@@ -799,6 +810,39 @@ fn receiver_head(recv: &str) -> &str {
     .filter(|r| r.chars().all(|c| is_name(c) || c == '.'))
     .unwrap_or(recv);
   recv.split(|c: char| !is_name(c)).next().unwrap_or("")
+}
+
+/// Whether a call without a receiver can reach a method in `lang`. In
+/// Python, TypeScript, JavaScript and Rust it cannot, since a method is
+/// called through `self`, `this` or `Self::`: a bare `serialize()` inside
+/// the method `Record.serialize` is the module's function `serialize`,
+/// never the method itself (#167, #109). Go resolves its bare calls by
+/// package instead (`calls::go`). Java, C#, Kotlin, Scala, C++ and Ruby
+/// reach the enclosing type's methods with a bare call, and the PHP adapter
+/// writes `self::`, `static::` and `parent::` as no receiver (#168), so
+/// they keep every candidate.
+pub(crate) fn bare_call_reaches_methods(lang: Option<Lang>) -> bool {
+  !matches!(
+    lang,
+    Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust)
+  )
+}
+
+/// `cands` without the methods a call with no receiver (`recv`) cannot reach
+/// in `lang`; see [`bare_call_reaches_methods`].
+pub(crate) fn drop_methods(
+  lang: Option<Lang>,
+  recv: Option<&str>,
+  cands: Vec<Qn>,
+  callable_meta: &HashMap<Qn, CallableMeta>,
+) -> Vec<Qn> {
+  if recv.is_some() || bare_call_reaches_methods(lang) {
+    return cands;
+  }
+  cands
+    .into_iter()
+    .filter(|qn| callable_meta.get(qn).is_none_or(|m| m.kind != "method"))
+    .collect()
 }
 
 /// `cands` without the free functions a call on the object `recv` cannot

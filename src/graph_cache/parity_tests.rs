@@ -249,6 +249,27 @@ fn a_go_bare_call_whose_package_gains_and_loses_its_target() {
 }
 
 #[test]
+fn a_python_bare_call_whose_only_function_arrives_and_leaves() {
+  // A method of the name stays throughout; a bare call never reaches it,
+  // so the call binds only while the function exists (#167, #109).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "store.py",
+      "class Store:\n    def add(self, x):\n        return x\n",
+    );
+    write(root, "calc.py", "def total(a, b):\n    return add(a, b)\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "ops.py", "def add(a, b):\n    return a + b\n"),
+      &|r| remove(r, "ops.py"),
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_import_whose_module_leaves_and_returns() {
   let setup = |root: &Path| {
     write(root, "package.json", "{\"name\": \"app\"}\n");
