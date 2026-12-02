@@ -28,6 +28,14 @@ pub struct FileMatches {
   pub matches: Vec<SymbolMatch>,
 }
 
+/// How many matches one requested symbol found and how many were shown.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SymbolCount {
+  pub symbol: String,
+  pub total: usize,
+  pub shown: usize,
+}
+
 /// The result of a `show` query, rendered by [`render_text`] / [`render_json`].
 pub struct Outcome {
   /// Files that produced at least one match, in path order. Trimmed by the
@@ -49,6 +57,9 @@ pub struct Outcome {
   pub truncated: bool,
   /// Requested symbols that matched in no file at all.
   pub unmatched: Vec<String>,
+  /// Each requested symbol's matches, found and shown, so a cut is visible
+  /// by name and not only in sum (#193).
+  pub per_symbol: Vec<SymbolCount>,
   /// The requested symbols, as typed.
   pub symbols: Vec<String>,
   /// True when the caller named something other than one explicit file
@@ -230,11 +241,15 @@ pub fn resolve(
   let mut files: Vec<FileMatches> = Vec::new();
   let mut total = 0usize;
 
+  // Which requested symbol each match was found for, parallel to `files`:
+  // the first one that named it, when overlapping suffixes name it twice.
+  let mut owners: Vec<Vec<usize>> = Vec::new();
   for res in results {
     // Dedupe per file: overlapping suffixes (`greet` and `A.greet`) can
     // name the same declaration twice.
     let mut seen = std::collections::HashSet::new();
     let mut matches: Vec<SymbolMatch> = Vec::new();
+    let mut owner: Vec<usize> = Vec::new();
     for (i, sym) in symbols.iter().enumerate() {
       let found = crate::core::find_symbols(&res, sym);
       if !found.is_empty() {
@@ -244,6 +259,7 @@ pub fn resolve(
         let key = (m.start_line, m.end_line, m.qualified_name.clone());
         if seen.insert(key) {
           matches.push(m);
+          owner.push(i);
         }
       }
     }
@@ -253,6 +269,7 @@ pub fn resolve(
         result: res,
         matches,
       });
+      owners.push(owner);
     }
   }
 
@@ -267,14 +284,54 @@ pub fn resolve(
   // `total` and `files_matched` are exact even when the render stops early.
   let files_matched = files.len();
   let cap = if multi { limit } else { usize::MAX };
+  let mut keep: Vec<Vec<bool>> = owners.iter().map(|o| vec![false; o.len()]).collect();
   let mut budget = cap;
-  let mut shown = 0usize;
-  for f in &mut files {
-    if f.matches.len() > budget {
-      f.matches.truncate(budget);
+  // `--limit 0` asks for the coverage header alone, and gets it.
+  if multi && cap > 0 {
+    // Each symbol that matched keeps its first match in path order, so a
+    // name the caller asked for is never cut out by another name's many
+    // matches (#193); with more names than slots, each still shows once,
+    // since each was asked for by name.
+    let mut reserved = vec![false; symbols.len()];
+    for (file, owner) in owners.iter().enumerate() {
+      for (at, &symbol) in owner.iter().enumerate() {
+        if !reserved[symbol] {
+          reserved[symbol] = true;
+          keep[file][at] = true;
+          budget = budget.saturating_sub(1);
+        }
+      }
     }
+  }
+  // What the budget has left goes in path order, as it always did.
+  for kept in &mut keep {
+    for slot in kept.iter_mut().filter(|k| !**k) {
+      if budget == 0 {
+        break;
+      }
+      *slot = true;
+      budget -= 1;
+    }
+  }
+  let mut per_symbol: Vec<SymbolCount> = symbols
+    .iter()
+    .map(|s| SymbolCount {
+      symbol: s.clone(),
+      total: 0,
+      shown: 0,
+    })
+    .collect();
+  for (owner, kept) in owners.iter().zip(&keep) {
+    for (&symbol, &k) in owner.iter().zip(kept) {
+      per_symbol[symbol].total += 1;
+      per_symbol[symbol].shown += usize::from(k);
+    }
+  }
+  let mut shown = 0usize;
+  for (f, kept) in files.iter_mut().zip(&keep) {
+    let mut flags = kept.iter();
+    f.matches.retain(|_| *flags.next().unwrap_or(&false));
     shown += f.matches.len();
-    budget -= f.matches.len();
   }
   files.retain(|f| !f.matches.is_empty());
 
@@ -286,6 +343,7 @@ pub fn resolve(
     shown,
     truncated: shown < total,
     unmatched,
+    per_symbol,
     symbols: symbols.to_vec(),
     multi,
   }
@@ -302,9 +360,17 @@ pub fn coverage_header(o: &Outcome) -> String {
     o.files_scanned,
   );
   if o.truncated {
+    // Name the symbols the cap cut, so a cut is visible by name.
+    let cut: Vec<String> = o
+      .per_symbol
+      .iter()
+      .filter(|c| c.shown < c.total)
+      .map(|c| format!("{}: {} of {}", c.symbol, c.shown, c.total))
+      .collect();
     s.push_str(&format!(
-      " (showing {}; raise --limit to see the rest)",
-      o.shown
+      " (showing {}; {}; raise --limit to see the rest)",
+      o.shown,
+      cut.join(", ")
     ));
   }
   s
@@ -367,6 +433,7 @@ pub fn render_json(o: &Outcome, pretty: bool) -> String {
       "shown": o.shown,
       "truncated": o.truncated,
       "unmatched": o.unmatched,
+      "per_symbol": o.per_symbol,
       "files": files,
   });
   if pretty {
