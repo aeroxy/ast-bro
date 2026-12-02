@@ -187,6 +187,23 @@ pub struct Meta {
   /// one of them defines does not read as answered (#112).
   #[serde(default)]
   pub oversized: Vec<String>,
+  /// The checksum each binary file ends in, as the write that produced this
+  /// meta sealed it. `meta.json` is written last, so a write that stopped
+  /// partway leaves the previous sums beside some newer files, and the load
+  /// rejects that mix, which the counts alone let through (#119). `None` in
+  /// a meta written before the field, which is rebuilt once.
+  #[serde(default)]
+  pub sums: Option<IndexSums>,
+}
+
+/// The checksums [`seal`](crate::search::cache::seal) gave the four binary
+/// files of one write, recorded in its `meta.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexSums {
+  pub chunks: u64,
+  pub files: u64,
+  pub bm25: u64,
+  pub embeddings: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -531,15 +548,12 @@ impl Index {
       tombstones: Vec::new(),
       indexed_corpus: corpus.to_string(),
       oversized,
+      sums: None,
     };
-    write_bincode(&paths.chunks_bin, &chunks)?;
-    write_bincode(&paths.files_bin, &files)?;
-    write_bincode(&paths.bm25_bin, &bm25)?;
-    write_embeddings(&paths.embeddings_f32, &embeddings)?;
+    let mut meta = meta;
+    meta.sums = Some(write_binaries(&paths, &chunks, &files, &bm25, &embeddings)?);
     // meta.json last, as `apply_delta` does, so a write that stops partway
-    // leaves the previous meta. Loading rejects that mix only when the
-    // encoder settings or the chunk count changed: the five files are not
-    // replaced together, and a mix that keeps both still loads (#119).
+    // leaves the previous meta, whose sums the newer files do not match.
     write_meta(&paths.meta_json, &meta)?;
 
     eprintln!(
@@ -704,15 +718,17 @@ impl Index {
       .collect();
     self.bm25 = Bm25Index::build(bm25_docs);
 
-    // --- 5. Persist atomically (best-effort: each file via write_atomic;
-    //         meta.json is renamed last so partial-write recovery on
-    //         next open will see either the old or new consistent state
-    //         once we add directory-rename atomicity). ---
+    // --- 5. Persist: each file through write_atomic, then meta.json, which
+    //         records the files' sums, so a write that stops partway leaves
+    //         a meta the next load rejects (#119). ---
     ensure_gitignore(&self.paths)?;
-    write_bincode(&self.paths.chunks_bin, &self.chunks)?;
-    write_bincode(&self.paths.files_bin, &self.files)?;
-    write_bincode(&self.paths.bm25_bin, &self.bm25)?;
-    write_embeddings(&self.paths.embeddings_f32, &self.embeddings)?;
+    self.meta.sums = Some(write_binaries(
+      &self.paths,
+      &self.chunks,
+      &self.files,
+      &self.bm25,
+      &self.embeddings,
+    )?);
     self.meta.oversized = delta.oversized.clone();
     write_meta(&self.paths.meta_json, &self.meta)?;
 
@@ -784,7 +800,7 @@ impl Index {
       ));
     }
 
-    let chunks: Vec<Chunk> = read_bincode(&paths.chunks_bin)?;
+    let (chunks, chunks_sum): (Vec<Chunk>, u64) = read_bincode(&paths.chunks_bin)?;
     // meta.json is written last, so a write that stopped partway leaves the
     // previous meta beside some newer files. The checks above catch that
     // when the encoder settings changed, and this one when the chunk count
@@ -799,9 +815,9 @@ impl Index {
         ),
       ));
     }
-    let files: Vec<FileRecord> = read_bincode(&paths.files_bin)?;
-    let bm25: Bm25Index = read_bincode(&paths.bm25_bin)?;
-    let embeddings = read_embeddings(&paths.embeddings_f32)?;
+    let (files, files_sum): (Vec<FileRecord>, u64) = read_bincode(&paths.files_bin)?;
+    let (bm25, bm25_sum): (Bm25Index, u64) = read_bincode(&paths.bm25_bin)?;
+    let (embeddings, embeddings_sum) = read_embeddings(&paths.embeddings_f32)?;
 
     if embeddings.len() != chunks.len() * DIM {
       return Err(io::Error::new(
@@ -811,6 +827,22 @@ impl Index {
           embeddings.len(),
           chunks.len()
         ),
+      ));
+    }
+
+    // The files have to be the ones this meta's write produced: the counts
+    // above let through a mix that keeps them, new chunks beside the old
+    // vectors (#119). Checked before the model loads.
+    let found = IndexSums {
+      chunks: chunks_sum,
+      files: files_sum,
+      bm25: bm25_sum,
+      embeddings: embeddings_sum,
+    };
+    if meta.sums != Some(found) {
+      return Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the index files are not the ones meta.json records; a write was interrupted",
       ));
     }
 
@@ -1502,18 +1534,51 @@ fn read_meta(path: &Path) -> io::Result<Meta> {
   serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn write_bincode<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-  let bytes =
-    bincode::serde::encode_to_vec(value, bincode::config::standard()).map_err(io::Error::other)?;
-  write_atomic(path, &crate::search::cache::seal(bytes))
+/// Write the four binary files of an index, and return their sums for its
+/// `meta.json`.
+fn write_binaries(
+  paths: &IndexPaths,
+  chunks: &[Chunk],
+  files: &[FileRecord],
+  bm25: &Bm25Index,
+  embeddings: &[f32],
+) -> io::Result<IndexSums> {
+  Ok(IndexSums {
+    chunks: write_bincode(&paths.chunks_bin, &chunks)?,
+    files: write_bincode(&paths.files_bin, &files)?,
+    bm25: write_bincode(&paths.bm25_bin, bm25)?,
+    embeddings: write_embeddings(&paths.embeddings_f32, embeddings)?,
+  })
 }
 
-fn read_bincode<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+/// Write `value` sealed, and return the sum the seal ends in.
+fn write_bincode<T: Serialize>(path: &Path, value: &T) -> io::Result<u64> {
+  let bytes =
+    bincode::serde::encode_to_vec(value, bincode::config::standard()).map_err(io::Error::other)?;
+  write_sealed(path, bytes)
+}
+
+/// Read a value [`write_bincode`] wrote, with the sum its seal ends in.
+fn read_bincode<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<(T, u64)> {
   let bytes = fs::read(path)?;
   let (value, _): (T, _) =
     bincode::serde::decode_from_slice(unsealed(path, &bytes)?, bincode::config::standard())
       .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-  Ok(value)
+  Ok((value, seal_sum(&bytes)))
+}
+
+/// Write `bytes` sealed, and return the sum the seal ends in.
+fn write_sealed(path: &Path, bytes: Vec<u8>) -> io::Result<u64> {
+  let sealed = crate::search::cache::seal(bytes);
+  write_atomic(path, &sealed)?;
+  Ok(seal_sum(&sealed))
+}
+
+/// The sum a sealed file ends in.
+fn seal_sum(sealed: &[u8]) -> u64 {
+  sealed
+    .last_chunk::<8>()
+    .map_or(0, |sum| u64::from_le_bytes(*sum))
 }
 
 /// The bytes a write sealed, or the error that sends the open to a rebuild:
@@ -1527,19 +1592,21 @@ fn unsealed<'b>(path: &Path, bytes: &'b [u8]) -> io::Result<&'b [u8]> {
   })
 }
 
-fn write_embeddings(path: &Path, values: &[f32]) -> io::Result<()> {
+/// Write the vectors sealed, and return the sum the seal ends in.
+fn write_embeddings(path: &Path, values: &[f32]) -> io::Result<u64> {
   // Header-less, contiguous little-endian f32. Length is known from
   // chunk_count × DIM in meta.json.
   let mut bytes = Vec::with_capacity(values.len() * 4 + 8);
   for v in values {
     bytes.extend_from_slice(&v.to_le_bytes());
   }
-  write_atomic(path, &crate::search::cache::seal(bytes))
+  write_sealed(path, bytes)
 }
 
-fn read_embeddings(path: &Path) -> io::Result<Vec<f32>> {
-  let bytes = fs::read(path)?;
-  let bytes = unsealed(path, &bytes)?;
+/// Read the vectors [`write_embeddings`] wrote, with the sum its seal ends in.
+fn read_embeddings(path: &Path) -> io::Result<(Vec<f32>, u64)> {
+  let sealed = fs::read(path)?;
+  let bytes = unsealed(path, &sealed)?;
   if bytes.len() % 4 != 0 {
     return Err(io::Error::new(
       io::ErrorKind::InvalidData,
@@ -1552,7 +1619,7 @@ fn read_embeddings(path: &Path) -> io::Result<Vec<f32>> {
     let arr: [u8; 4] = bytes[i * 4..i * 4 + 4].try_into().unwrap();
     out.push(f32::from_le_bytes(arr));
   }
-  Ok(out)
+  Ok((out, seal_sum(&sealed)))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1807,6 +1874,7 @@ mod tests {
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
       oversized: Vec::new(),
+      sums: None,
     };
 
     write_meta(&paths.meta_json, &meta).unwrap();
@@ -1816,15 +1884,77 @@ mod tests {
     write_embeddings(&paths.embeddings_f32, &embeddings).unwrap();
 
     let meta2: Meta = read_meta(&paths.meta_json).unwrap();
-    let chunks2: Vec<Chunk> = read_bincode(&paths.chunks_bin).unwrap();
-    let files2: Vec<FileRecord> = read_bincode(&paths.files_bin).unwrap();
-    let _bm25_2: Bm25Index = read_bincode(&paths.bm25_bin).unwrap();
-    let emb2 = read_embeddings(&paths.embeddings_f32).unwrap();
+    let (chunks2, _): (Vec<Chunk>, u64) = read_bincode(&paths.chunks_bin).unwrap();
+    let (files2, _): (Vec<FileRecord>, u64) = read_bincode(&paths.files_bin).unwrap();
+    let (_bm25_2, _): (Bm25Index, u64) = read_bincode(&paths.bm25_bin).unwrap();
+    let (emb2, _) = read_embeddings(&paths.embeddings_f32).unwrap();
 
     assert_eq!(meta2.chunk_count, 1);
     assert_eq!(chunks2, chunks);
     assert_eq!(files2, files);
     assert_eq!(emb2, embeddings);
+  }
+
+  /// A write that stopped partway leaves the previous meta.json beside some
+  /// newer files. With the counts unchanged only the sums meta.json records
+  /// tell that mix from an index, and the load rejects it before the model
+  /// loads, which sends the open to a rebuild (#119).
+  #[test]
+  fn a_write_that_stopped_partway_does_not_load() {
+    let dir = tmp_repo();
+    let paths = IndexPaths::from_repo(dir.path());
+    fs::create_dir_all(&paths.index_dir).unwrap();
+    let chunk = |content: &str| Chunk {
+      content: content.to_string(),
+      file_path: "a.rs".to_string(),
+      start_line: 1,
+      end_line: 1,
+      start_byte: 0,
+      end_byte: 3,
+      language: "rust".to_string(),
+      breadcrumb: String::new(),
+      kind: ChunkKind::Source,
+    };
+    let files = vec![FileRecord {
+      path: "a.rs".to_string(),
+      mtime_ns: 0,
+      size: 3,
+      content_hash: 0,
+      chunk_start: 0,
+      chunk_end: 1,
+    }];
+    let bm25 = Bm25Index::build(vec![vec!["old".to_string()]]);
+    let sums = write_binaries(&paths, &[chunk("old")], &files, &bm25, &[0.0; DIM]).unwrap();
+    let mut meta = Meta {
+      schema: SCHEMA.to_string(),
+      ast_bro_version: env!("CARGO_PKG_VERSION").to_string(),
+      model: ModelMeta::current(),
+      created_unix: 0,
+      chunk_count: 1,
+      embedding_dtype: "f32_le".to_string(),
+      tombstones: Vec::new(),
+      indexed_corpus: String::new(),
+      oversized: Vec::new(),
+      sums: Some(sums),
+    };
+    write_meta(&paths.meta_json, &meta).unwrap();
+    let rejected = |paths: &IndexPaths| match Index::load_unlocked(paths) {
+      Ok(_) => panic!("a mix loaded as an index"),
+      Err(e) => e.to_string(),
+    };
+
+    // The next write renames the chunks into place and stops: same count,
+    // new text, beside the old vectors and the old meta.
+    write_bincode(&paths.chunks_bin, &vec![chunk("new")]).unwrap();
+    let err = rejected(&paths);
+    assert!(err.contains("a write was interrupted"), "{err}");
+
+    // A meta from before the sums were recorded is rebuilt once.
+    write_binaries(&paths, &[chunk("old")], &files, &bm25, &[0.0; DIM]).unwrap();
+    meta.sums = None;
+    write_meta(&paths.meta_json, &meta).unwrap();
+    let err = rejected(&paths);
+    assert!(err.contains("a write was interrupted"), "{err}");
   }
 
   /// An index file damaged where it still decodes fails to load, which
@@ -1842,7 +1972,7 @@ mod tests {
       chunk_end: 1,
     }];
     write_bincode(&path, &files).unwrap();
-    assert_eq!(read_bincode::<Vec<FileRecord>>(&path).unwrap(), files);
+    assert_eq!(read_bincode::<Vec<FileRecord>>(&path).unwrap().0, files);
     let mut bytes = fs::read(&path).unwrap();
     let at = bytes.windows(4).position(|w| w == b"a.rs").unwrap();
     bytes[at] = b'b';
@@ -1851,7 +1981,7 @@ mod tests {
 
     let emb = dir.path().join("embeddings.f32");
     write_embeddings(&emb, &[1.0, 2.0]).unwrap();
-    assert_eq!(read_embeddings(&emb).unwrap(), [1.0, 2.0]);
+    assert_eq!(read_embeddings(&emb).unwrap().0, [1.0, 2.0]);
     let mut bytes = fs::read(&emb).unwrap();
     bytes[0] ^= 1;
     fs::write(&emb, &bytes).unwrap();
@@ -1879,6 +2009,7 @@ mod tests {
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
       oversized: Vec::new(),
+      sums: None,
     };
     write_meta(&paths.meta_json, &meta).unwrap();
 
@@ -1908,6 +2039,7 @@ mod tests {
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
       oversized: Vec::new(),
+      sums: None,
     };
     write_meta(&paths.meta_json, &meta).unwrap();
     let err = match Index::load_unlocked(&paths) {
@@ -1936,6 +2068,7 @@ mod tests {
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
       oversized: Vec::new(),
+      sums: None,
     };
     write_meta(&paths.meta_json, &meta).unwrap();
     let err = match Index::load_unlocked(&paths) {
@@ -1980,6 +2113,7 @@ mod tests {
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
       oversized: Vec::new(),
+      sums: None,
     };
     write_meta(&paths.meta_json, &meta).unwrap();
 
@@ -2010,6 +2144,7 @@ mod tests {
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
       oversized: Vec::new(),
+      sums: None,
     };
     write_meta(&paths.meta_json, &meta).unwrap();
     write_bincode(&paths.chunks_bin, &Vec::<Chunk>::new()).unwrap();
