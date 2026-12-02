@@ -1,25 +1,39 @@
-use std::{fs, path::Path, process::Command};
+use std::{
+  fs,
+  path::Path,
+  process::{Command, Output},
+};
 
 fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
   let dir = tempfile::tempdir().unwrap();
   for (name, source) in files {
-    fs::write(dir.path().join(name), source).unwrap();
+    let path = dir.path().join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, source).unwrap();
   }
   dir
 }
 
-fn matches(dir: &Path, target: &str) -> (Vec<String>, usize) {
-  let output = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+fn implements(dir: &Path, target: &str, paths: &[&str]) -> Output {
+  Command::new(env!("CARGO_BIN_EXE_ast-bro"))
     .args(["implements", target, "--json"])
-    .arg(dir)
+    .args(paths)
+    .current_dir(dir)
     .output()
-    .unwrap();
+    .unwrap()
+}
+
+fn report(dir: &Path, target: &str, paths: &[&str]) -> serde_json::Value {
+  let output = implements(dir, target, paths);
   assert!(
     output.status.success(),
     "{target}: {}",
     String::from_utf8_lossy(&output.stderr)
   );
-  let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+  serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn matched_names(report: &serde_json::Value) -> Vec<String> {
   let mut names: Vec<_> = report["matches"]
     .as_array()
     .unwrap()
@@ -27,12 +41,16 @@ fn matches(dir: &Path, target: &str) -> (Vec<String>, usize) {
     .map(|entry| entry["name"].as_str().unwrap().to_owned())
     .collect();
   names.sort_unstable();
-  (names, report["ambiguous"].as_array().map_or(0, Vec::len))
+  names
 }
 
 fn assert_matches(dir: &Path, target: &str, expected: &[&str]) {
+  let report = report(dir, target, &["."]);
   assert_eq!(
-    matches(dir, target),
+    (
+      matched_names(&report),
+      report["ambiguous"].as_array().map_or(0, Vec::len)
+    ),
     (expected.iter().map(|name| (*name).to_owned()).collect(), 0),
     "{target}"
   );
@@ -205,4 +223,68 @@ fn a_directive_alias_qualifier_bypasses_a_type_that_shadows_the_alias() {
   ]);
   assert_matches(d.path(), "A.N.Base", &["QualifiedChild"]);
   assert_matches(d.path(), "A.Inner.Outer.Base", &["DottedChild"]);
+}
+
+#[test]
+fn a_global_query_matches_a_missing_member_of_a_known_partial_type() {
+  let d = project(&[
+    (
+      "scanned/Types.cs",
+      "namespace Known; public partial class Outer {} public class Child : Outer.External {}",
+    ),
+    (
+      "excluded/Part.cs",
+      "namespace Known; public partial class Outer { public class External {} }",
+    ),
+  ]);
+  let found = report(d.path(), "global::Known.Outer.External", &["scanned"]);
+  assert_eq!(matched_names(&found), ["Child"]);
+
+  let wrong = implements(d.path(), "global::Other.Outer.External", &["scanned"]);
+  assert_eq!(
+    wrong.status.code(),
+    Some(2),
+    "{}",
+    String::from_utf8_lossy(&wrong.stdout)
+  );
+}
+
+#[test]
+fn a_nested_lookup_reports_the_visible_member_and_the_outside_walk_alternative() {
+  let d = project(&[
+    (
+      "first/Types.cs",
+      "namespace P { class Outer { public class Nested {} } }",
+    ),
+    ("second/Types.cs", "namespace P { class Outer {} }"),
+    (
+      "shared/Sub.cs",
+      "namespace P { class Child : Outer.Nested {} }",
+    ),
+  ]);
+  let found = report(d.path(), "P.Outer.Nested", &["first", "second", "shared"]);
+  assert_eq!(
+    (&found["matches"], &found["ambiguous"]),
+    (
+      &serde_json::json!([]),
+      &serde_json::json!([{
+        "path": "shared/Sub.cs",
+        "start_line": 1,
+        "name": "Child",
+        "base": "Outer.Nested",
+        "candidates": [{
+          "qname": "P.Outer.Nested", "path": "first/Types.cs", "start_line": 1,
+        }],
+        "outside_walk": true,
+      }])
+    )
+  );
+  let conclusive = report(d.path(), "P.Outer.Nested", &["first", "shared"]);
+  assert_eq!(
+    (
+      matched_names(&conclusive),
+      conclusive["ambiguous"].as_array().map_or(0, Vec::len)
+    ),
+    (vec!["Child".to_owned()], 0)
+  );
 }
