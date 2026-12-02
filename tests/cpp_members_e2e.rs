@@ -170,3 +170,43 @@ fn nested_unnamed_types_are_not_copied_per_object() {
   let map = ok(r.run(&["map", "deep.hpp"]));
   assert_eq!(map.matches("int leaf").count(), 1, "{:.400}", map);
 }
+
+/// An export or visibility macro between `class` and the name made the class
+/// parse as a function (#184). The macro is blanked for the parse only, so
+/// the class has its members, bases and calls, and `show` prints it as
+/// written; a string that reads the same is left alone.
+#[test]
+fn an_export_macro_leaves_the_class_whole() {
+  let r = Repo::new();
+  r.write(
+    "api.hpp",
+    "#pragma once\n#include \"export.h\"\nvoid helper() {}\n\
+     class MYLIB_API Env {\n public:\n  virtual void Schedule();\n  void run() { helper(); }\n};\n\
+     class MYLIB_API UMyComponent : public UActorComponent {\n public:\n  void Tick(float dt);\n};\n\
+     struct LEVELDB_EXPORT Options final {\n  int size;\n};\n\
+     template <typename T>\nclass Q_CORE_EXPORT Q_DECL_DEPRECATED Box {\n  T value;\n};\n\
+     const char* quote() { return \"class FOO Bar {\"; }\n",
+  );
+  let env = members(&r, "api.hpp", "Env");
+  for member in ["Schedule", "run"] {
+    assert!(env.iter().any(|(_, n)| n == member), "{member}: {env:?}");
+  }
+  assert!(members(&r, "api.hpp", "Options")
+    .iter()
+    .any(|(_, n)| n == "size"));
+  assert!(members(&r, "api.hpp", "Box")
+    .iter()
+    .any(|(_, n)| n == "value"));
+
+  let show = ok(r.run(&["show", "api.hpp", "UMyComponent"]));
+  assert!(
+    show.contains("class MYLIB_API UMyComponent : public UActorComponent {"),
+    "{show}"
+  );
+  let implementors = ok(r.run(&["implements", "UActorComponent", "."]));
+  assert!(implementors.contains("UMyComponent"), "{implementors}");
+  let callers = ok(r.run(&["callers", "helper", "."]));
+  assert!(callers.contains("api.hpp::Env::run"), "{callers}");
+  let quote = ok(r.run(&["show", "api.hpp", "quote"]));
+  assert!(quote.contains("\"class FOO Bar {\""), "{quote}");
+}

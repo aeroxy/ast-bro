@@ -118,7 +118,12 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
   }
 
   let lang = tree_language(path, source.as_bytes())?;
-  let Some(ast) = crate::parse::ast_grep(lang, &source) else {
+  // C++ is parsed with its export macros blanked (#184); the adapter reads
+  // the file's own bytes, which keep every offset.
+  let blanked = matches!(lang, SupportLang::Cpp)
+    .then(|| crate::adapters::cpp::blank_export_macros(&source))
+    .flatten();
+  let Some(ast) = crate::parse::ast_grep(lang, blanked.as_deref().unwrap_or(&source)) else {
     crate::parse::note_gave_up(path);
     return None;
   };
