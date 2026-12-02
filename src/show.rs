@@ -241,15 +241,16 @@ pub fn resolve(
   let mut files: Vec<FileMatches> = Vec::new();
   let mut total = 0usize;
 
-  // Which requested symbol each match was found for, parallel to `files`:
-  // the first one that named it, when overlapping suffixes name it twice.
-  let mut owners: Vec<Vec<usize>> = Vec::new();
+  // Which requested symbols name each match, parallel to `files`: every one
+  // of them, since overlapping suffixes (`new` and `C.new`) can name the same
+  // declaration, and each was asked for.
+  let mut owners: Vec<Vec<Vec<usize>>> = Vec::new();
   for res in results {
     // Dedupe per file: overlapping suffixes (`greet` and `A.greet`) can
     // name the same declaration twice.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen: std::collections::HashMap<_, usize> = std::collections::HashMap::new();
     let mut matches: Vec<SymbolMatch> = Vec::new();
-    let mut owner: Vec<usize> = Vec::new();
+    let mut owner: Vec<Vec<usize>> = Vec::new();
     for (i, sym) in symbols.iter().enumerate() {
       let found = crate::core::find_symbols(&res, sym);
       if !found.is_empty() {
@@ -257,9 +258,13 @@ pub fn resolve(
       }
       for m in found {
         let key = (m.start_line, m.end_line, m.qualified_name.clone());
-        if seen.insert(key) {
-          matches.push(m);
-          owner.push(i);
+        match seen.get(&key) {
+          Some(&at) => owner[at].push(i),
+          None => {
+            seen.insert(key, matches.len());
+            matches.push(m);
+            owner.push(vec![i]);
+          }
         }
       }
     }
@@ -291,12 +296,15 @@ pub fn resolve(
     // Each symbol that matched keeps its first match in path order, so a
     // name the caller asked for is never cut out by another name's many
     // matches (#193); with more names than slots, each still shows once,
-    // since each was asked for by name.
-    let mut reserved = vec![false; symbols.len()];
+    // since each was asked for by name. A match named by several symbols
+    // stands for all of them.
+    let mut shown_for = vec![false; symbols.len()];
     for (file, owner) in owners.iter().enumerate() {
-      for (at, &symbol) in owner.iter().enumerate() {
-        if !reserved[symbol] {
-          reserved[symbol] = true;
+      for (at, names) in owner.iter().enumerate() {
+        if names.iter().any(|&symbol| !shown_for[symbol]) {
+          for &symbol in names {
+            shown_for[symbol] = true;
+          }
           keep[file][at] = true;
           budget = budget.saturating_sub(1);
         }
@@ -322,9 +330,11 @@ pub fn resolve(
     })
     .collect();
   for (owner, kept) in owners.iter().zip(&keep) {
-    for (&symbol, &k) in owner.iter().zip(kept) {
-      per_symbol[symbol].total += 1;
-      per_symbol[symbol].shown += usize::from(k);
+    for (names, &k) in owner.iter().zip(kept) {
+      for &symbol in names {
+        per_symbol[symbol].total += 1;
+        per_symbol[symbol].shown += usize::from(k);
+      }
     }
   }
   let mut shown = 0usize;
