@@ -24,6 +24,16 @@ pub struct TraversalInfo {
   pub frontier_truncated: bool,
 }
 
+/// Puts the callers outside test files ahead of those in them, each group in
+/// the order it came in. A display cut by `--limit` then keeps the production
+/// callers rather than whichever files sort first: with `__tests__/` before
+/// `src/`, a capped answer showed tests alone and read as if nothing else
+/// called the symbol (#191). Totals are taken before the cut, so they are
+/// unaffected.
+pub fn production_first(hits: &mut [CallHit], root: &std::path::Path) {
+  hits.sort_by_cached_key(|h| crate::file_filter::is_test_file(&root.join(&h.edge.file), root));
+}
+
 /// Forward — what does `start` call (transitively, deduped by target qn).
 pub fn callees(graph: &CallGraph, start: &Qn, max_depth: usize) -> Vec<CallHit> {
   callees_info(graph, start, max_depth, true).hits

@@ -108,11 +108,19 @@ pub fn run_callers(
     .map(|g| g.implementations.len() + g.constructions.len())
     .sum();
   let total = hits.len() + group_total;
+  traverse::production_first(&mut hits, &calls.root);
   if hits.len() > limit {
     hits.truncate(limit);
   }
   // Type groups share the --limit display budget; their true totals stay
-  // on the group (implementations_total / constructions_total).
+  // on the group (implementations_total / constructions_total). Production
+  // first there too (#191).
+  let is_test =
+    |file: &std::path::Path| crate::file_filter::is_test_file(&calls.root.join(file), &calls.root);
+  for g in &mut type_groups {
+    g.implementations.sort_by_cached_key(|h| is_test(&h.file));
+    g.constructions.sort_by_cached_key(|e| is_test(&e.file));
+  }
   let mut remaining = limit.saturating_sub(hits.len());
   for g in &mut type_groups {
     if g.implementations.len() > remaining {
