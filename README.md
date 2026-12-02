@@ -285,6 +285,20 @@ ast-bro implements IDamageable src/ --json
 ast-bro search "json rendering" --json
 ```
 
+See [Reading an `implements` result](#reading-an-implements-result) for ambiguous or partial hierarchies.
+
+### Reading an `implements` result
+
+`implements` omits a subtype edge when its base could refer to more than one declaration and the source does not select one. A zero-match result with an ambiguity note can therefore represent an incomplete hierarchy. The CLI writes the note to stderr, and MCP includes it in the text response.
+
+Use `--json` on the CLI or set `json: true` in MCP to inspect the full result.
+
+- `ambiguous` lists the omitted base references, their candidate declarations, and whether a candidate could be outside the searched paths.
+- `target_candidates` lists declarations matched by the target name when the result covers more than one type.
+- `external_spellings` lists the distinct qualified names covered by a bare target outside the searched paths.
+
+Qualify the target with its namespace, module, or C# type arguments to select a declaration. When copies share a qualified name, narrow the search paths to the intended source tree. Read `ambiguous` after refining a query to see which source references still have several possible bases.
+
 ---
 
 ## Using with LLM coding agents
@@ -547,7 +561,7 @@ changes, so downstream tooling can guard on it:
 | -------- | ---------- |
 | `ast-bro.map.v1` | `map --json`, `digest --json` |
 | `ast-bro.show.v2` | `show --json` |
-| `ast-bro.implements.v1` | `implements --json` |
+| [`ast-bro.implements.v1`](#reading-an-implements-result) | `implements --json` |
 | `ast-bro.surface.v1` | `surface --json` |
 | `ast-bro.deps.v1` | `deps --json` |
 | `ast-bro.reverse-deps.v1` | `reverse-deps --json` |
@@ -616,7 +630,7 @@ tools that map 1:1 to the CLI commands:
 | `review` | `ast-bro review [range] [-- paths]` | text, or `ast-bro.review.v1` with `json: true` |
 | `log` | `ast-bro log <symbol> [path]` | text, or `ast-bro.log.v1` with `json: true` |
 | `blame` | `ast-bro blame <file>` | text, or `ast-bro.blame.v1` with `json: true` |
-| `implements` | `ast-bro implements <type> <paths>` | text, or `ast-bro.implements.v1` with `json: true` |
+| `implements` | `ast-bro implements <type> <paths>` | text, or [`ast-bro.implements.v1`](#reading-an-implements-result) with `json: true` |
 | `callers` | `ast-bro callers <symbol>` | text, or `ast-bro.callers.v1` with `json: true` |
 | `callees` | `ast-bro callees <symbol>` | text, or `ast-bro.callees.v1` with `json: true` |
 | `trace` | `ast-bro trace <from> <to>` | text, or `ast-bro.trace.v1` with `json: true` |

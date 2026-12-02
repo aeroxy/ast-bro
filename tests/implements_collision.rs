@@ -42,12 +42,12 @@ fn run(args: &[&str]) -> (Option<i32>, String, String) {
 /// One `implements` call over the MCP transport, returning the raw
 /// response line. MCP has a single channel, so a qualification the CLI
 /// sends to stderr has to ride on the body here.
-fn mcp_implements(target: &str, path: &str) -> String {
+fn mcp_implements(target: &str, path: &str, json: bool) -> String {
   let req = serde_json::json!({
       "jsonrpc": "2.0",
       "id": 1,
       "method": "tools/call",
-      "params": {"name": "implements", "arguments": {"target": target, "paths": [path]}},
+      "params": {"name": "implements", "arguments": {"target": target, "paths": [path], "json": json}},
   });
   let out = Command::new(bin())
     .arg("mcp")
@@ -71,7 +71,7 @@ fn mcp_implements(target: &str, path: &str) -> String {
 /// The rendered text of that response. The transport puts the whole body on
 /// one JSON line, so counting lines on the raw response counts one.
 fn mcp_text(target: &str, path: &str) -> String {
-  let raw = mcp_implements(target, path);
+  let raw = mcp_implements(target, path, false);
   let doc: serde_json::Value = serde_json::from_str(raw.trim()).expect("valid json-rpc");
   doc["result"]["content"][0]["text"]
     .as_str()
@@ -79,22 +79,42 @@ fn mcp_text(target: &str, path: &str) -> String {
     .to_string()
 }
 
-/// Every language declares `TextCodec` twice and hangs `PrimitiveText` off
-/// the copy that has nothing to do with `BinaryCodec`.
+fn assert_unrelated_subtree_stays_out_of_the_closure(lang: &str) {
+  let (code, stdout, stderr) = run(&["implements", "BinaryCodec", &fixture(lang)]);
+  assert_eq!(code, Some(0), "{lang}: {stderr}");
+  assert!(
+    stdout.contains("AbstractCodec") && stdout.contains("TextCodec"),
+    "{lang}: the real closure went missing:\n{stdout}"
+  );
+  assert!(
+    !stdout.contains("PrimitiveText"),
+    "{lang}: a subtype of the other TextCodec joined the closure:\n{stdout}"
+  );
+}
+
 #[test]
-fn an_unrelated_subtree_stays_out_of_the_closure() {
-  for lang in ["java", "csharp", "kotlin", "python", "typescript"] {
-    let (code, stdout, _) = run(&["implements", "BinaryCodec", &fixture(lang)]);
-    assert_eq!(code, Some(0), "{lang}");
-    assert!(
-      stdout.contains("AbstractCodec") && stdout.contains("TextCodec"),
-      "{lang}: the real closure went missing:\n{stdout}"
-    );
-    assert!(
-      !stdout.contains("PrimitiveText"),
-      "{lang}: a subtype of the other TextCodec joined the closure:\n{stdout}"
-    );
-  }
+fn java_unrelated_subtree_stays_out_of_the_closure() {
+  assert_unrelated_subtree_stays_out_of_the_closure("java");
+}
+
+#[test]
+fn csharp_unrelated_subtree_stays_out_of_the_closure() {
+  assert_unrelated_subtree_stays_out_of_the_closure("csharp");
+}
+
+#[test]
+fn kotlin_unrelated_subtree_stays_out_of_the_closure() {
+  assert_unrelated_subtree_stays_out_of_the_closure("kotlin");
+}
+
+#[test]
+fn python_unrelated_subtree_stays_out_of_the_closure() {
+  assert_unrelated_subtree_stays_out_of_the_closure("python");
+}
+
+#[test]
+fn typescript_unrelated_subtree_stays_out_of_the_closure() {
+  assert_unrelated_subtree_stays_out_of_the_closure("typescript");
 }
 
 /// C# `using Example.Api;` names a namespace, and Python's `from .base
@@ -251,7 +271,7 @@ fn an_ambiguous_target_is_answered_for_and_reported() {
 /// stderr. Same wording either way.
 #[test]
 fn mcp_puts_the_same_notes_in_the_body() {
-  let body = mcp_implements("BinaryCodec", &fixture("java"));
+  let body = mcp_implements("BinaryCodec", &fixture("java"), false);
   assert!(
     body.contains("Orphan") && body.contains("left out of the answer"),
     "the note is missing from the MCP body:\n{body}"
@@ -260,6 +280,44 @@ fn mcp_puts_the_same_notes_in_the_body() {
     !body.contains("PrimitiveText"),
     "MCP took the unpinnable edge:\n{body}"
   );
+}
+
+fn mcp_json(target: &str, path: &str) -> serde_json::Value {
+  let raw = mcp_implements(target, path, true);
+  let reply: serde_json::Value = serde_json::from_str(raw.trim()).expect("valid json-rpc");
+  assert_ne!(reply["result"]["isError"], true, "{reply}");
+  let body = reply["result"]["content"][0]["text"]
+    .as_str()
+    .expect("text content");
+  serde_json::from_str(body).unwrap_or_else(|error| panic!("{error}: {body}"))
+}
+
+#[test]
+fn mcp_json_reports_the_exact_omitted_base_candidates() {
+  let doc = mcp_json("BinaryCodec", &fixture("java"));
+  assert_eq!(doc["schema"], "ast-bro.implements.v1", "{doc}");
+  let ambiguous = doc["ambiguous"].as_array().expect("ambiguous array");
+  assert_eq!(ambiguous.len(), 1, "{doc}");
+  assert_eq!(ambiguous[0]["name"], "Orphan", "{doc}");
+  let mut candidates: Vec<_> = ambiguous[0]["candidates"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|candidate| candidate["qname"].as_str().unwrap())
+    .collect();
+  candidates.sort_unstable();
+  assert_eq!(
+    candidates,
+    ["org.example.api.TextCodec", "org.example.jdbc.TextCodec"],
+    "{doc}"
+  );
+}
+
+#[test]
+fn mcp_json_accepts_a_qualified_declaration_with_no_subtypes() {
+  let doc = mcp_json("org.example.api.PrimitiveText", &fixture("java"));
+  assert_eq!(doc["schema"], "ast-bro.implements.v1", "{doc}");
+  assert_eq!(doc["matches"], serde_json::json!([]), "{doc}");
 }
 
 /// The supertype the caller asks about is very often not in the walk at
@@ -341,75 +399,103 @@ fn every_declared_kind_can_be_a_target() {
 /// every other. Three cases, because a threshold has three: below it, on
 /// it, and above it — the middle one is where a cap that fires on
 /// "strictly more" quietly does not.
-#[test]
-fn the_dropped_edge_note_is_capped() {
+fn assert_dropped_edge_note_cap(orphans: usize) {
   const SHOWN: usize = 10;
-  for orphans in [SHOWN - 1, SHOWN, SHOWN + 1] {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let dir = tmp.path();
-    std::fs::create_dir_all(dir.join("api")).expect("mkdir");
-    std::fs::create_dir_all(dir.join("jdbc")).expect("mkdir");
-    std::fs::create_dir_all(dir.join("other")).expect("mkdir");
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let dir = tmp.path();
+  std::fs::create_dir_all(dir.join("api")).expect("mkdir");
+  std::fs::create_dir_all(dir.join("jdbc")).expect("mkdir");
+  std::fs::create_dir_all(dir.join("other")).expect("mkdir");
+  std::fs::write(
+    dir.join("api/Widget.java"),
+    "package api;\npublic interface Widget {}\n",
+  )
+  .expect("write");
+  std::fs::write(
+    dir.join("jdbc/Widget.java"),
+    "package jdbc;\npublic interface Widget {}\n",
+  )
+  .expect("write");
+  for i in 0..orphans {
     std::fs::write(
-      dir.join("api/Widget.java"),
-      "package api;\npublic interface Widget {}\n",
+      dir.join(format!("other/Orphan{i}.java")),
+      format!("package other;\npublic interface Orphan{i} extends Widget {{}}\n"),
     )
     .expect("write");
-    std::fs::write(
-      dir.join("jdbc/Widget.java"),
-      "package jdbc;\npublic interface Widget {}\n",
-    )
-    .expect("write");
-    for i in 0..orphans {
-      std::fs::write(
-        dir.join(format!("other/Orphan{i}.java")),
-        format!("package other;\npublic interface Orphan{i} extends Widget {{}}\n"),
-      )
-      .expect("write");
-    }
-    let (code, _, stderr) = run(&["implements", "api.Widget", dir.to_str().expect("utf8")]);
-    assert_eq!(code, Some(0));
-
-    // The header always reports the true total, capped or not.
-    assert!(
-      stderr.contains(&format!("# note: {orphans} supertype reference(s)")),
-      "orphans={orphans}: wrong total:\n{stderr}"
-    );
-    let listed = stderr.lines().filter(|l| l.contains("Orphan")).count();
-    assert_eq!(
-      listed,
-      orphans.min(SHOWN),
-      "orphans={orphans}: wrong number of detail lines:\n{stderr}"
-    );
-    assert_eq!(
-      stderr.contains("more (the full list is in --json)"),
-      orphans > SHOWN,
-      "orphans={orphans}: the overflow line disagrees with the cap:\n{stderr}"
-    );
-
-    // JSON is uncapped — the note points at it, so it has to be.
-    let (_, stdout, _) = run(&[
-      "implements",
-      "api.Widget",
-      dir.to_str().expect("utf8"),
-      "--json",
-      "--compact",
-    ]);
-    let doc: serde_json::Value = serde_json::from_str(&stdout).expect("valid json");
-    assert_eq!(
-      doc["ambiguous"].as_array().expect("ambiguous").len(),
-      orphans,
-      "orphans={orphans}: json dropped edges:\n{stdout}"
-    );
-
-    // MCP has one channel, so the same cap has to hold on the body.
-    let body = mcp_text("api.Widget", dir.to_str().expect("utf8"));
-    assert_eq!(
-      body.lines().filter(|l| l.contains("Orphan")).count(),
-      orphans.min(SHOWN),
-      "orphans={orphans}: the MCP body is not capped:\n{body}"
-    );
   }
+  let (code, _, stderr) = run(&["implements", "api.Widget", dir.to_str().expect("utf8")]);
+  assert_eq!(code, Some(0));
+
+  // The header always reports the true total, capped or not.
+  assert!(
+    stderr.contains(&format!("# note: {orphans} supertype reference(s)")),
+    "orphans={orphans}: wrong total:\n{stderr}"
+  );
+  let listed = stderr.lines().filter(|l| l.contains("Orphan")).count();
+  assert_eq!(
+    listed,
+    orphans.min(SHOWN),
+    "orphans={orphans}: wrong number of detail lines:\n{stderr}"
+  );
+  assert_eq!(
+    stderr.contains("more (the full list is in --json)"),
+    orphans > SHOWN,
+    "orphans={orphans}: the overflow line disagrees with the cap:\n{stderr}"
+  );
+
+  // JSON is uncapped — the note points at it, so it has to be.
+  let (_, stdout, _) = run(&[
+    "implements",
+    "api.Widget",
+    dir.to_str().expect("utf8"),
+    "--json",
+    "--compact",
+  ]);
+  let doc: serde_json::Value = serde_json::from_str(&stdout).expect("valid json");
+  assert_eq!(
+    doc["ambiguous"].as_array().expect("ambiguous").len(),
+    orphans,
+    "orphans={orphans}: json dropped edges:\n{stdout}"
+  );
+
+  // MCP has one channel, so the same cap has to hold on the body.
+  let body = mcp_text("api.Widget", dir.to_str().expect("utf8"));
+  assert_eq!(
+    body.lines().filter(|l| l.contains("Orphan")).count(),
+    orphans.min(SHOWN),
+    "orphans={orphans}: the MCP body is not capped:\n{body}"
+  );
+  assert_eq!(
+    body.contains("set json: true for the full list"),
+    orphans > SHOWN,
+    "{body}"
+  );
+  let doc = mcp_json("api.Widget", dir.to_str().expect("utf8"));
+  assert_eq!(
+    doc["ambiguous"].as_array().expect("ambiguous").len(),
+    orphans,
+    "{doc}"
+  );
+}
+
+#[test]
+fn dropped_edge_notes_show_every_entry_below_the_cap() {
+  assert_dropped_edge_note_cap(9);
+}
+
+#[test]
+fn dropped_edge_notes_show_every_entry_at_the_cap() {
+  assert_dropped_edge_note_cap(10);
+}
+
+#[test]
+fn dropped_edge_notes_point_to_json_one_entry_over_the_cap() {
+  assert_dropped_edge_note_cap(11);
+}
+
+#[test]
+fn dropped_edge_notes_point_to_json_two_entries_over_the_cap() {
+  assert_dropped_edge_note_cap(12);
 }
 
 /// A qualifier is checked whenever one is written, however many candidates
@@ -495,36 +581,76 @@ fn a_bare_external_target_reports_the_spellings_it_merged() {
 
 #[test]
 fn an_assignment_does_not_change_the_imported_java_base() {
-  let tmp = tempfile::tempdir().expect("tempdir");
-  let dir = tmp.path();
+  let repo = tempfile::tempdir().unwrap();
+  let dir = repo.path();
   std::fs::write(
     dir.join("Api.java"),
-    "package api;\npublic interface Base {}\n",
+    "package api; public interface Base {}",
   )
-  .expect("write");
-  // No import renames anything here; the `=` is ordinary code.
+  .unwrap();
+  std::fs::write(
+    dir.join("Local.java"),
+    "package app; public interface Base {}",
+  )
+  .unwrap();
   std::fs::write(
     dir.join("Child.java"),
-    "package app;\n\nimport api.Base;\n\npublic class Child implements Base {\n  \
-         private int n = 1;\n}\n",
+    "package app; import api.Base; public class Child implements Base { private int n = 1; }",
   )
-  .expect("write");
-  let (code, stdout, _) = run(&["implements", "Base", dir.to_str().expect("utf8")]);
-  assert_eq!(code, Some(0));
-  assert!(stdout.contains("Child"), "{stdout}");
+  .unwrap();
+  assert_qualified_child(dir, "api.Base", "app.Base");
+}
+
+fn assert_qualified_child(dir: &Path, selected: &str, competing: &str) {
+  let path = dir.to_str().unwrap();
+  let (selected_code, selected_output, selected_stderr) = run(&["implements", selected, path]);
+  let (competing_code, competing_output, competing_stderr) = run(&["implements", competing, path]);
+  assert_eq!(
+    (selected_code, selected_output.contains("class Child"), competing_code, competing_output.contains("class Child")),
+    (Some(0), true, Some(0), false),
+    "{selected}: {selected_output} {selected_stderr}\n{competing}: {competing_output} {competing_stderr}"
+  );
 }
 
 #[test]
-fn a_module_alias_identifies_the_qualified_reference() {
-  for lang in ["typescript", "python", "csharp"] {
-    let dir = format!("{}/{lang}", fixture("alias_qualifier"));
-    let (code, stdout, _) = run(&["implements", "Base", &dir]);
-    assert_eq!(code, Some(0), "{lang}");
-    assert!(
-      stdout.contains("Child"),
-      "{lang}: a module-alias qualifier deleted the edge:\n{stdout}"
-    );
-  }
+fn typescript_module_alias_selects_its_own_export() {
+  let repo = tempfile::tempdir().unwrap();
+  let dir = repo.path();
+  std::fs::write(dir.join("base.ts"), "export interface Base {}").unwrap();
+  std::fs::write(dir.join("api.ts"), "export interface Base {}").unwrap();
+  std::fs::write(
+    dir.join("child.ts"),
+    "import * as api from './base'; export class Child implements api.Base {}",
+  )
+  .unwrap();
+  assert_qualified_child(dir, "base.Base", "api.Base");
+}
+
+#[test]
+fn python_module_alias_selects_its_own_export() {
+  let repo = tempfile::tempdir().unwrap();
+  let dir = repo.path();
+  std::fs::write(dir.join("base.py"), "class Base: pass").unwrap();
+  std::fs::write(dir.join("api.py"), "class Base: pass").unwrap();
+  std::fs::write(
+    dir.join("child.py"),
+    "import base as api\nclass Child(api.Base): pass",
+  )
+  .unwrap();
+  assert_qualified_child(dir, "base.Base", "api.Base");
+}
+
+#[test]
+fn csharp_namespace_alias_selects_its_own_declaration() {
+  let repo = tempfile::tempdir().unwrap();
+  let dir = repo.path();
+  std::fs::write(dir.join("Bases.cs"), "namespace Example.Other { public interface Base {} } namespace Competing.Other { public interface Base {} }").unwrap();
+  std::fs::write(
+    dir.join("Child.cs"),
+    "using Api = Example.Other; namespace X { public class Child : Api.Base {} }",
+  )
+  .unwrap();
+  assert_qualified_child(dir, "Example.Other.Base", "Competing.Other.Base");
 }
 
 /// A qualifier that fits several declarations narrows rather than decides,
