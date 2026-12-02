@@ -170,10 +170,13 @@ pub struct Declaration {
   pub deprecated: bool,
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub children: Vec<Declaration>,
-  /// Raw call-sites that appear *directly* inside this declaration's body.
-  /// Does not include nested-declaration bodies — those have their own
-  /// `calls` lists. Adapters populate during their tree walk; left empty
-  /// when the adapter doesn't yet implement call-site extraction.
+  /// Raw call-sites that appear inside this declaration's body. Does not
+  /// include nested-declaration bodies — those have their own `calls` lists.
+  /// A callable that is no declaration of its own, such as an anonymous
+  /// closure or lambda, or a C# local function, is part of the body it is
+  /// written in, so its calls are listed here (#179). Adapters populate
+  /// during their tree walk; left empty when the adapter doesn't yet
+  /// implement call-site extraction.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub calls: Vec<CallSite>,
 }
