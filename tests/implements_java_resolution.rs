@@ -349,7 +349,10 @@ fn java_qualified_base_can_reach_an_on_demand_import_outside_the_walk() {
     ),
   ]);
   let child = dir.path().join("app/Child.java");
-  assert_matches(&child, "dep.Outer.Nested", &["Child"]);
+  let doc = query(&child, "dep.Outer.Nested");
+  assert_eq!(doc["matches"], serde_json::json!([]), "{doc}");
+  assert_eq!(doc["ambiguous"][0]["outside_walk"], true, "{doc}");
+  assert_matches(dir.path(), "dep.Outer.Nested", &["Child"]);
 }
 
 #[test]
@@ -421,4 +424,44 @@ fn java_deprecated_platform_type_remains_visible_beside_a_wildcard() {
     ),
   ]);
   assert_matches(dir.path(), "java.lang.ThreadDeath", &["Child"]);
+}
+
+#[test]
+fn java_keeps_an_omitted_qualifier_uncertain_even_with_capital_letters() {
+  let dir = project(&[
+    (
+      "Build/api/Base.java",
+      "package Build.api; public class Base {}",
+    ),
+    ("dep/Marker.java", "package dep; public class Marker {}"),
+    ("other/Flag.java", "package other; public class Flag {}"),
+    (
+      "app/Child.java",
+      "package app; import dep.*; import other.*; public class Child extends Build.api.Base {}",
+    ),
+  ]);
+  let child = dir.path().join("app/Child.java");
+  let doc = query(&child, "Build.api.Base");
+  assert_eq!(doc["matches"], serde_json::json!([]), "{doc}");
+  assert_eq!(doc["ambiguous"][0]["outside_walk"], true, "{doc}");
+  assert_matches(dir.path(), "Build.api.Base", &["Child"]);
+}
+
+#[test]
+fn java_keeps_an_omitted_on_demand_head_uncertain_even_when_it_is_lowercase() {
+  let dir = project(&[
+    (
+      "dep/outer.java",
+      "package dep; public class outer { public static class Nested {} }",
+    ),
+    (
+      "app/Child.java",
+      "package app; import dep.*; public class Child extends outer.Nested {}",
+    ),
+  ]);
+  let child = dir.path().join("app/Child.java");
+  let doc = query(&child, "dep.outer.Nested");
+  assert_eq!(doc["matches"], serde_json::json!([]), "{doc}");
+  assert_eq!(doc["ambiguous"][0]["outside_walk"], true, "{doc}");
+  assert_matches(dir.path(), "dep.outer.Nested", &["Child"]);
 }

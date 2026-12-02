@@ -1,5 +1,6 @@
 use crate::deps::extract::cpp_aliases::Alias;
 use crate::type_reference::TypeReference;
+use std::collections::HashSet;
 
 enum Selection<'a> {
   Alias(&'a Alias, usize),
@@ -12,7 +13,7 @@ pub(super) fn expand(
   written: &str,
   scope: &str,
   at: usize,
-  known: impl Fn(&[String], usize) -> bool,
+  binding: impl Fn(&[String], usize) -> Option<Vec<String>>,
 ) -> Option<TypeReference> {
   if aliases.is_empty() {
     return None;
@@ -23,13 +24,20 @@ pub(super) fn expand(
   let mut rooted = written.trim_start().starts_with("::");
   let mut at = at;
   let mut tails = Vec::new();
+  let mut seen = HashSet::new();
+  let mut expanded = false;
 
   loop {
-    match select(aliases, &reference, scope, rooted, at, &known) {
+    match select(aliases, &reference, scope, rooted, at, &binding) {
       Selection::Alias(alias, consumed) => {
+        if !seen.insert((alias.declared_at, at, reference.segments.clone())) {
+          return None;
+        }
+        expanded = true;
         tails.push((
           reference.segments.split_off(consumed),
           reference.arities.split_off(consumed),
+          at,
         ));
         reference = alias.target.clone();
         scope = &alias.scope;
@@ -37,14 +45,16 @@ pub(super) fn expand(
         at = alias.declared_at;
       }
       Selection::Target(mut target) => {
-        if tails.is_empty() {
-          return None;
-        }
-        for (segments, arities) in tails.into_iter().rev() {
+        if let Some((segments, arities, use_at)) = tails.pop() {
           target.segments.extend(segments);
           target.arities.extend(arities);
+          reference = target;
+          scope = &[];
+          rooted = true;
+          at = use_at;
+        } else {
+          return expanded.then_some(target);
         }
-        return Some(target);
       }
     }
   }
@@ -56,33 +66,45 @@ fn select<'a>(
   scope: &[String],
   rooted: bool,
   at: usize,
-  known: &impl Fn(&[String], usize) -> bool,
+  binding: &impl Fn(&[String], usize) -> Option<Vec<String>>,
 ) -> Selection<'a> {
+  let Some((head, tail)) = written.segments.split_first() else {
+    return Selection::Target(written.clone());
+  };
   let depth = if rooted { 0 } else { scope.len() };
   for depth in (0..=depth).rev() {
-    let path: Vec<_> = scope[..depth]
+    let head_path: Vec<_> = scope[..depth]
       .iter()
-      .chain(&written.segments)
+      .chain(std::iter::once(head))
       .cloned()
       .collect();
-    for offset in depth..path.len() {
-      if let Some(alias) = aliases
-        .iter()
-        .filter(|a| a.scope == path[..offset] && a.name == path[offset] && a.declared_at < at)
-        .max_by_key(|a| a.declared_at)
-      {
-        return Selection::Alias(alias, offset - depth + 1);
-      }
+    if let Some(alias) = find_alias(aliases, &head_path, at) {
+      return Selection::Alias(alias, 1);
     }
-    if path.get(..=depth).is_some_and(|head| known(head, at)) {
-      let arities = std::iter::repeat_n(0, depth)
+    if let Some(mut canonical) = binding(&head_path, at) {
+      let head_width = canonical.len();
+      for (position, segment) in tail.iter().enumerate() {
+        canonical.push(segment.clone());
+        if let Some(alias) = find_alias(aliases, &canonical, at) {
+          return Selection::Alias(alias, position + 2);
+        }
+      }
+      let arities = std::iter::repeat_n(0, head_width - 1)
         .chain(written.arities.iter().copied())
         .collect();
       return Selection::Target(TypeReference {
-        segments: path,
+        segments: canonical,
         arities,
       });
     }
   }
   Selection::Target(written.clone())
+}
+
+fn find_alias<'a>(aliases: &'a [Alias], path: &[String], at: usize) -> Option<&'a Alias> {
+  let (name, scope) = path.split_last()?;
+  aliases
+    .iter()
+    .filter(|alias| alias.scope == scope && alias.name == *name && alias.declared_at < at)
+    .max_by_key(|alias| alias.declared_at)
 }

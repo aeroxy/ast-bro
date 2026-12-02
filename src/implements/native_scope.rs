@@ -45,19 +45,12 @@ impl Index {
       let lexical = (!rooted)
         .then(|| lookup.inherited_lexical_binding(head, 0))
         .flatten();
-      let shadowed = lexical
-        .as_ref()
-        .map(|(owner, _)| join(&lookup.types[*owner].qname, head));
       if let HierarchyImports::Cpp { aliases, .. } =
         &lookup.imports.results[from.file].hierarchy_imports
       {
-        let known = |head: &[String], at| {
-          let full = head.join(".");
-          (at == from.decl.start_byte && shadowed.as_deref() == Some(full.as_str()))
-            || head_is_visible(&self.cpp, from, &full, at)
-        };
+        let binding = |head: &[String], at| self.cpp_head(lookup, from, head, at);
         if let Some(reference) =
-          cpp_aliases::expand(aliases, written, owner, from.decl.start_byte, known)
+          cpp_aliases::expand(aliases, written, owner, from.decl.start_byte, binding)
         {
           return Some(lookup.absolute_type(Spelling {
             reference,
@@ -93,6 +86,31 @@ impl Index {
     let mut candidates = lookup.candidates(&spelling.reference);
     candidates.retain(|&candidate| lookup.types[candidate].qname == qname);
     Some(lookup.finish(candidates, spelling))
+  }
+
+  fn cpp_head(
+    &self,
+    lookup: &Lookup<'_, '_>,
+    from: &TypeEntry<'_>,
+    path: &[String],
+    at: usize,
+  ) -> Option<Vec<String>> {
+    let full = path.join(".");
+    if head_is_visible(&self.cpp, from, &full, at) {
+      return Some(path.to_vec());
+    }
+    let (name, scope) = path.split_last()?;
+    let owner_name = scope.last()?;
+    let owner_path = scope.join(".");
+    let owner = lookup.index.get(owner_name)?.iter().copied().find(|&i| {
+      let ty = &lookup.types[i];
+      ty.lang == "cpp" && ty.file == from.file && ty.qname == owner_path && ty.decl.start_byte < at
+    })?;
+    let members = lookup.member_types_at(owner, name, 0, at);
+    if let [member] = members.as_slice() {
+      return Some(TypeReference::parse(&lookup.types[*member].qname).segments);
+    }
+    None
   }
 
   fn enclosing_scope<'a>(
@@ -192,8 +210,16 @@ fn head_is_visible(heads: &Heads, from: &TypeEntry<'_>, name: &str, at: usize) -
 }
 
 pub(super) fn cpp_type_visible(candidate: &TypeEntry<'_>, from: &TypeEntry<'_>) -> bool {
+  cpp_type_visible_at(candidate, from, from.decl.start_byte)
+}
+
+pub(super) fn cpp_type_visible_at(
+  candidate: &TypeEntry<'_>,
+  from: &TypeEntry<'_>,
+  at: usize,
+) -> bool {
   if candidate.file == from.file {
-    candidate.decl.start_byte < from.decl.start_byte
+    candidate.decl.start_byte < at
   } else {
     !has_unnamed_scope("cpp", &candidate.qname)
   }

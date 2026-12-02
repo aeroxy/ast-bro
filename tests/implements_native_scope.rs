@@ -313,3 +313,21 @@ fn a_cpp_alias_can_name_a_namespace_containing_an_inherited_member_owner() {
     &[("N.Ancestor.Base", &["Child"])],
   );
 }
+
+#[test]
+fn a_cpp_alias_target_can_bind_an_inherited_head_at_its_declaration() {
+  assert_hierarchies(
+    "scopes.cpp",
+    "namespace X { struct Base {}; } struct Ancestor { struct X { struct Base {}; }; }; struct A : Ancestor { using Alias = X; struct Child : Alias::Base {}; };",
+    &[("Ancestor.X.Base", &["Child"]), ("X.Base", &[])],
+  );
+}
+
+#[test]
+fn a_cpp_qualified_base_can_cross_more_than_one_alias() {
+  assert_hierarchies(
+    "scopes.cpp",
+    "namespace Real { struct Base {}; } namespace Owner { namespace Alias = Real; } namespace Export = Owner; struct Child : Export::Alias::Base {};",
+    &[("Real.Base", &["Child"])],
+  );
+}

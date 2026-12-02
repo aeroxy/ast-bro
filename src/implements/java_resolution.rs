@@ -23,14 +23,18 @@ impl Lookup<'_, '_> {
     }
     if segments.len() > 1 {
       let absolute = self.absolute_type(spelling.clone());
-      // A walked qualifier is conclusive. In a partial walk, a package-style
-      // qualifier stays absolute while a type-style head can use an imported package.
+      let package = segments[..segments.len() - 1].join(".");
       if possible.is_empty()
         || !matches!(absolute, BaseRef::External(_))
-        || head.chars().next().is_some_and(char::is_lowercase)
+        || self.imports.java_packages.contains(package.as_str())
+        || segments.first().is_some_and(|head| head == "java")
       {
         return absolute;
       }
+      let mut alternatives = Heads::default();
+      alternatives.push(possible.follow(self, spelling));
+      alternatives.push(absolute);
+      return alternatives.into_base();
     }
     if !possible.is_empty() {
       return possible.follow(self, spelling);

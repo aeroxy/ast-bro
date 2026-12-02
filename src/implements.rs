@@ -681,6 +681,7 @@ struct ImportIndex<'a> {
   rust_modules: Vec<Option<Rc<Module>>>,
   native_scopes: native_scope::Index,
   results: &'a [ParseResult],
+  java_packages: HashSet<&'a str>,
   csharp_namespaces: HashSet<String>,
   csharp_projects: Vec<CSharpProject>,
   csharp_globals: HashMap<CSharpProject, Vec<FileImport>>,
@@ -691,6 +692,13 @@ struct ImportIndex<'a> {
 impl<'a> ImportIndex<'a> {
   fn new(results: &'a [ParseResult]) -> Self {
     let ts_modules = TsModules::new(results);
+    let java_packages = results
+      .iter()
+      .filter(|file| file.language == "java")
+      .flat_map(|file| &file.declarations)
+      .filter(|declaration| declaration.kind == DeclarationKind::Namespace)
+      .map(|declaration| declaration.name.as_str())
+      .collect();
     let mut projects = CSharpProjects::default();
     let mut csharp_namespaces = HashSet::new();
     let csharp_projects: Vec<_> = results
@@ -721,6 +729,7 @@ impl<'a> ImportIndex<'a> {
     }
     Self {
       results,
+      java_packages,
       csharp_namespaces,
       csharp_projects,
       csharp_globals,
@@ -1535,6 +1544,10 @@ impl Lookup<'_, '_> {
   }
 
   fn member_types(&self, start: usize, name: &str, arity: usize) -> Vec<usize> {
+    self.member_types_at(start, name, arity, self.types[self.from].decl.start_byte)
+  }
+
+  fn member_types_at(&self, start: usize, name: &str, arity: usize, at: usize) -> Vec<usize> {
     let mut members = Vec::new();
     let mut seen = HashSet::new();
     let mut pending = vec![(start, true)];
@@ -1557,7 +1570,7 @@ impl Lookup<'_, '_> {
           };
         (t.owner == Some(owner)
           && accessible
-          && (t.lang != "cpp" || native_scope::cpp_type_visible(t, &self.types[self.from]))
+          && (t.lang != "cpp" || native_scope::cpp_type_visible_at(t, &self.types[self.from], at))
           && (t.lang != "csharp"
             || (t.type_parameter_count == arity && self.csharp_can_access_member(i))))
         .then_some(t.identity)
