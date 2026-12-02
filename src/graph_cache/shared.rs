@@ -131,6 +131,8 @@ pub fn get_or_init(root: &Path) -> std::io::Result<Arc<UnifiedGraph>> {
         &delta,
         entry.disk,
       ) {
+        #[cfg(test)]
+        IN_MEMORY_PATCHES.with(|n| n.set(n.get() + 1));
         let arc = Arc::new(graph);
         store(key, arc.clone(), records, disk);
         return Ok(arc);
@@ -142,6 +144,13 @@ pub fn get_or_init(root: &Path) -> std::io::Result<Arc<UnifiedGraph>> {
   let arc = Arc::new(graph);
   store(key, arc.clone(), Arc::new(records), disk);
   Ok(arc)
+}
+
+#[cfg(test)]
+thread_local! {
+  /// The in-memory patches this thread's [`get_or_init`] calls made, so a
+  /// test can tell one from a reload of `graph.bin`.
+  pub(crate) static IN_MEMORY_PATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Patch a cloned copy of `graph` for `delta` using the same per-file
