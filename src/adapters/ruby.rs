@@ -212,7 +212,8 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
 /// graph under the same qualified name; `attr_*` and the rest are read as in
 /// any body. `private` / `protected` / `public` set the visibility of the
 /// methods that follow, as in a class body. `class << other` opens another
-/// object's singleton class and is left out, as before.
+/// object's singleton class, and a `def self.x` inside the block defines a
+/// method on the singleton class itself: both are left out, as before.
 fn _singleton_class_decls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
   let mut out = Vec::new();
   if node.field("value").is_none_or(|v| v.kind() != "self") {
@@ -236,6 +237,12 @@ fn _singleton_class_decls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Dec
         };
         continue;
       }
+    }
+    // `def self.x` or `def Other.x` inside the block defines a method on
+    // another object (the singleton class itself, `Other`), not on the
+    // enclosing class: left out, as before.
+    if child.kind() == "singleton_method" {
+      continue;
     }
     let decl = if child.kind() == "method" {
       _method_to_decl(&child, src).map(|mut d| {
