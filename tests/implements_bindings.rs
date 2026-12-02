@@ -1,0 +1,112 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+  let dir = tempfile::tempdir().unwrap();
+  for (name, source) in files {
+    let path = dir.path().join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, source).unwrap();
+  }
+  dir
+}
+
+fn assert_children(dir: &Path, target: &str, expected: &[&str]) {
+  let out = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+    .args(["implements", target, "--json"])
+    .arg(dir)
+    .output()
+    .unwrap();
+  assert!(
+    out.status.success(),
+    "{target}: {}",
+    String::from_utf8_lossy(&out.stderr)
+  );
+  let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+  let mut names: Vec<_> = json["matches"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|m| m["name"].as_str().unwrap())
+    .collect();
+  names.sort_unstable();
+  assert_eq!(names, expected, "{target}: {json}");
+}
+
+#[test]
+fn explicit_import_keeps_its_target_as_the_walk_grows() {
+  let dir = project(&[
+    ("mylib/Widget.java", "package mylib; public class Widget {}"),
+    (
+      "app/Child.java",
+      "package app; import com.ext.Widget; class Child extends Widget {}",
+    ),
+  ]);
+  assert_children(dir.path(), "mylib.Widget", &[]);
+  assert_children(dir.path(), "com.ext.Widget", &["Child"]);
+  assert_children(&dir.path().join("app"), "com.ext.Widget", &["Child"]);
+}
+
+#[test]
+fn nested_java_class_is_visible_to_its_sibling_and_through_its_outer() {
+  let dir = project(&[
+    (
+      "p/Outer.java",
+      "package p; class Outer { static class Base {} static class Inside extends Base {} }",
+    ),
+    ("q/Base.java", "package q; public class Base {}"),
+    (
+      "p/Sub.java",
+      "package p; import q.*; class Sub extends Base {} class Explicit extends Outer.Base {}",
+    ),
+  ]);
+  assert_children(dir.path(), "q.Base", &["Sub"]);
+  assert_children(dir.path(), "p.Outer.Base", &["Explicit", "Inside"]);
+}
+
+#[test]
+fn nested_python_config_is_not_in_the_enclosing_module_scope() {
+  let dir = project(&[
+    ("settings/base.py", "class Config: pass\nclass Hidden:\n    class Config: pass"),
+    ("app.py", "from settings.base import Config\nclass Model:\n    class Config: pass\nclass Sub(Config): pass\nclass Nested(Model.Config): pass\n"),
+  ]);
+  assert_children(dir.path(), "settings.base.Config", &["Sub"]);
+  assert_children(dir.path(), "Model.Config", &["Nested"]);
+  assert_children(dir.path(), "settings.base.Hidden.Config", &[]);
+}
+
+#[test]
+fn python_qualified_reference_ignores_the_bare_import() {
+  let dir = project(&[
+    ("a/mod.py", "class Base: pass"),
+    ("b/mod.py", "class Base: pass"),
+    ("b/wrong/mod.py", "class Base: pass"),
+    ("app.py", "from a.mod import Base\nimport b.mod\nclass Plain(Base): pass\nclass Qualified(b.mod.Base): pass"),
+  ]);
+  assert_children(dir.path(), "a.mod.Base", &["Plain"]);
+  assert_children(dir.path(), "b.mod.Base", &["Qualified"]);
+  assert_children(dir.path(), "b.wrong.mod.Base", &[]);
+}
+
+#[test]
+fn typescript_namespace_import_ignores_the_bare_import() {
+  let dir = project(&[
+    ("a/base.ts", "export class Base {}"),
+    ("b/base/unrelated.ts", "export class Base {}"),
+    ("b/base.ts", "export class Base {}"),
+    ("app.ts", "import {Base} from './a/base';\nimport * as other from './b/base';\nclass Plain extends Base {}\nclass Qualified extends other.Base {}"),
+  ]);
+  assert_children(dir.path(), "a.base.Base", &["Plain"]);
+  assert_children(dir.path(), "b.base.Base", &["Qualified"]);
+  assert_children(dir.path(), "b.base.unrelated.Base", &[]);
+}
+
+#[test]
+fn rust_crate_path_ignores_the_bare_import() {
+  let dir = project(&[
+    ("lib.rs", "mod a { pub trait Base {} }\nmod b { pub trait Base {} }\nuse crate::a::Base;\nstruct Plain;\nimpl Base for Plain {}\nstruct Qualified;\nimpl crate::b::Base for Qualified {}"),
+  ]);
+  assert_children(dir.path(), "a.Base", &["Plain"]);
+  assert_children(dir.path(), "b.Base", &["Qualified"]);
+}

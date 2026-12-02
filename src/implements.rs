@@ -140,15 +140,17 @@ pub fn find_implementations(
     // means does not depend on which parent we happen to be expanding.
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); types.len()];
     let mut unpinned: Vec<(usize, &str, Vec<usize>, bool)> = Vec::new();
+    let mut external = Vec::new();
     let imports = ImportIndex::new(results);
     for (i, t) in types.iter().enumerate() {
         for b in &t.decl.bases {
             match _resolve_base(&imports, &types, &index, i, b) {
                 BaseRef::One(target) => edges[target].push(i),
-                BaseRef::Several { candidates, outside } => {
-                    unpinned.push((i, b.as_str(), candidates, outside))
-                }
-                BaseRef::None => {}
+                BaseRef::Several {
+                    candidates,
+                    outside,
+                } => unpinned.push((i, b.as_str(), candidates, outside)),
+                BaseRef::None => external.push((i, b)),
             }
         }
     }
@@ -157,7 +159,10 @@ pub fn find_implementations(
     // carries the subtypes of all of them, so the walk finds the same
     // subtypes whichever part it reaches.
     for parts in _parts_of_one_type(&types) {
-        let mut all: Vec<usize> = parts.iter().flat_map(|&p| edges[p].iter().copied()).collect();
+        let mut all: Vec<usize> = parts
+            .iter()
+            .flat_map(|&p| edges[p].iter().copied())
+            .collect();
         all.sort_unstable();
         all.dedup();
         for &p in &parts {
@@ -181,24 +186,15 @@ pub fn find_implementations(
     // `mylib.Runnable`.
     let direct: Vec<usize> = if roots.is_empty() {
         let need_qualifier = declared.is_some();
-        types
-            .iter()
-            .enumerate()
-            .filter(|(i, t)| {
-                t.decl.bases.iter().any(|b| {
-                    _names_external_target(b, &target_simple, &target_segments, need_qualifier)
-                        || _import_names_external_target(
-                            &imports,
-                            &types,
-                            *i,
-                            b,
-                            &target_simple,
-                            &target_segments,
-                        )
-                })
+        let mut found: Vec<_> = external
+            .into_iter()
+            .filter_map(|(i, base)| {
+                let spelled = _spelled_reference(&imports, &types, i, base, &target_simple)?;
+                _names_external_target(&spelled, &target_segments, need_qualifier).then_some(i)
             })
-            .map(|(i, _)| i)
-            .collect()
+            .collect();
+        found.dedup();
+        found
     } else {
         let mut v: Vec<usize> = roots
             .iter()
@@ -458,6 +454,7 @@ struct TypeEntry<'a> {
     /// the same-package rule then simply does not apply, which is correct:
     /// two Python modules in one directory do not see each other's names.
     package: String,
+    nested: bool,
     /// `package`, the enclosing type names, and this type's own name.
     qname: String,
 }
@@ -495,6 +492,7 @@ fn _collect_types_in<'a>(
                         .get(&d.start_byte)
                         .copied()
                         .unwrap_or(0),
+                    nested: !enclosing.is_empty(),
                     package: package.to_string(),
                     qname: _join_dot(&_join_dot(package, enclosing), &d.name),
                 });
@@ -522,10 +520,10 @@ fn _name_index<'a>(types: &[TypeEntry<'a>]) -> HashMap<String, Vec<usize>> {
 enum Bind {
     /// Exactly this simple name: `import a.b.TextCodec`, `use a::b::Client`.
     Name(String),
-    /// Some export of a module the specifier names, without saying which —
-    /// `import { Base } from './base'` puts the bound names in the clause
-    /// rather than the specifier, and the extractors keep the specifier.
+    /// Imports a module without identifying which names it contributes.
     Module,
+    /// A local name for a module or its default export.
+    ModuleName(String),
     /// A wildcard: `import a.b.*`, `from a.b import *`, `export * from …`.
     /// Ranks below the referring file's own package, in the resolver as in
     /// the languages.
@@ -543,11 +541,8 @@ struct FileImport {
     /// 1-indexed line the import was written on, which is what places it
     /// inside or outside a namespace body.
     line: u32,
-    /// Where a *relative* specifier (`./base`, `../a/b`) lands, extension
-    /// stripped. `None` for an absolute one. Resolving these is what makes
-    /// a TypeScript or Python sibling import decide between two files of
-    /// the same name — the specifier's own segments cannot.
-    resolved: Option<PathBuf>,
+    /// The file-relative module path and how many leading import segments it replaces.
+    resolved: Option<(PathBuf, usize)>,
     /// How wide the scope this import serves is, in lines, filled in by
     /// [`ImportIndex::visible_from`] against the file it was read from. It
     /// orders two bindings of one name — the narrower shadows the wider —
@@ -560,30 +555,11 @@ struct FileImport {
 /// life of one query, so a file is reparsed at most once however many
 /// references consult it.
 ///
-/// What it is not gated on is the name collision that motivated the index.
-/// Three rules read imports and each pays on its own terms. The rename rules
-/// ask [`may_rename`] first, and since a rename outranks the declaration
-/// index they run before it — so in a language that can rename, every
-/// reference in a file whose text hints at one pays. The qualifier expander
-/// and the two import narrowings ask nothing: they extract whenever they
-/// run, which is a reference spelling more than one segment, or a simple
-/// name two declarations carry. A Java tree therefore does extract, on
-/// exactly the queries this resolver exists for, however little Java can
-/// rename.
-///
-/// The cost that follows is about a `map` plus a `deps` extraction over the
-/// same tree — measured at 1.5s against 0.3s over 550 Python files of ~7 KB.
-/// A probe keyed on the name the reference spells would cut it and is the
-/// wrong trade: a false negative there deletes an edge and reports nothing.
-///
-/// Extraction itself is the one the dep graph uses, rather than a second one
-/// that could disagree with it.
-///
-/// [`may_rename`]: ImportIndex::may_rename
+/// TypeScript and JavaScript use the adapter's named bindings. The other
+/// languages share their extractor with the dependency graph.
 struct ImportIndex<'a> {
     results: &'a [ParseResult],
     cache: RefCell<HashMap<usize, std::rc::Rc<Vec<FileImport>>>>,
-    renames: RefCell<HashMap<usize, bool>>,
 }
 
 impl<'a> ImportIndex<'a> {
@@ -591,40 +567,7 @@ impl<'a> ImportIndex<'a> {
         Self {
             results,
             cache: RefCell::new(HashMap::new()),
-            renames: RefCell::new(HashMap::new()),
         }
-    }
-
-    /// Could this file rename an import at all?
-    ///
-    /// Extraction reparses the file, so a file that cannot possibly rename
-    /// anything is worth skipping — but the two failure directions are not
-    /// symmetric. A false positive costs one reparse; a false negative
-    /// deletes an edge and reports nothing. So the answer errs high, and
-    /// the work is split accordingly: the language check is a fact and does
-    /// the rejecting (Java has no import rename in any form, so no Java
-    /// file ever takes this path), while the text probes are whole-file and
-    /// loose and reject little else. `as` and `=>` are ordinary syntax in
-    /// C#, Rust and TypeScript, so those languages mostly pay the
-    /// extraction — measured at 0.16s against a 0.07s `map` baseline over
-    /// 2000 C# files, which buys no silent losses.
-    ///
-    /// Anchoring the probes to lines that *start* an import was the tighter
-    /// version and the wrong trade: `pub use a::B as C` and a rustfmt-wrapped
-    /// `use a::{\n  B as C,\n}` both begin their rename on a continuation
-    /// line, and both silently lost their edge.
-    fn may_rename(&self, file: usize) -> bool {
-        if let Some(hit) = self.renames.borrow().get(&file) {
-            return *hit;
-        }
-        let lang = crate::deps::resolver::build::Lang::from_path(&self.results[file].path);
-        let src = String::from_utf8_lossy(&self.results[file].source);
-        let hit = lang.is_some_and(_can_rename_an_import)
-            && (src.contains(" as ")
-                || src.contains("=>")
-                || (src.contains("using") && src.contains('=')));
-        self.renames.borrow_mut().insert(file, hit);
-        hit
     }
 
     /// Can an import written at `import_line` be seen from `decl_line`?
@@ -697,15 +640,41 @@ impl<'a> ImportIndex<'a> {
         }
         let path = &self.results[file].path;
         let lang = crate::deps::resolver::build::Lang::from_path(path);
-        let raw = match lang {
-            Some(lang) => crate::deps::extract::extract(path, lang),
-            None => Vec::new(),
+        let entries = if matches!(
+            lang,
+            Some(
+                crate::deps::resolver::build::Lang::TypeScript
+                    | crate::deps::resolver::build::Lang::Tsx
+                    | crate::deps::resolver::build::Lang::JavaScript
+            )
+        ) {
+            self.results[file]
+                .imports
+                .iter()
+                .map(|binding| {
+                    let mut segments = _module_segments(&binding.module);
+                    let binds = if let Some(item) = &binding.imported {
+                        segments.push(item.clone());
+                        Bind::Name(binding.local.clone())
+                    } else {
+                        Bind::ModuleName(binding.local.clone())
+                    };
+                    FileImport {
+                        binds,
+                        segments,
+                        resolved: _relative_module(&binding.module, path),
+                        line: binding.line,
+                        scope_span: usize::MAX,
+                    }
+                })
+                .collect()
+        } else {
+            lang.into_iter()
+                .flat_map(|lang| crate::deps::extract::extract(path, lang))
+                .map(|r| FileImport::from_raw(&r, path, lang))
+                .collect()
         };
-        let parsed = std::rc::Rc::new(
-            raw.iter()
-                .map(|r| FileImport::from_raw(r, path, lang))
-                .collect::<Vec<_>>(),
-        );
+        let parsed: std::rc::Rc<Vec<FileImport>> = std::rc::Rc::new(entries);
         self.cache.borrow_mut().insert(file, parsed.clone());
         parsed
     }
@@ -752,7 +721,7 @@ impl FileImport {
         Self {
             binds,
             line: raw.line,
-            resolved: _resolve_relative(module_spec, from),
+            resolved: _relative_module(module_spec, from),
             // Filled in per query by `ImportIndex::visible_from`, which is
             // the only place that knows the file the import was read from.
             scope_span: usize::MAX,
@@ -787,21 +756,9 @@ fn _namespaces_nest(lang: &str) -> bool {
 
 /// Is a module in this language a file rather than a declaration?
 ///
-/// Such a language writes no namespace a qualifier could be checked
-/// against, so a qualified reference there is a module path or a local
-/// alias — evidence the resolver can use, never evidence it can reject on.
+/// A qualified reference in these languages can identify a source file as well as a declaration.
 fn _module_is_a_file(lang: &str) -> bool {
     matches!(lang, "python" | "typescript" | "rust")
-}
-
-/// Can an import in this language bind a name other than the item's own?
-///
-/// Java is the one that cannot: it has no import rename in any form, so a
-/// Java file never needs its imports extracted for the rename path — which
-/// is a fact about the language rather than a guess about the text, and it
-/// is what keeps a large Java tree from paying for the loose probes above.
-fn _can_rename_an_import(lang: crate::deps::resolver::build::Lang) -> bool {
-    !matches!(lang, crate::deps::resolver::build::Lang::Java)
 }
 
 /// Does an ordinary import in this language name a namespace to search
@@ -826,7 +783,7 @@ fn _specifier_ends_at_the_item(lang: crate::deps::resolver::build::Lang) -> bool
 /// Where `spec` points when it is relative to the file that wrote it. The
 /// extractors normalise every language's relative form to `./x` / `../x`,
 /// so one rule covers Python, TypeScript and JavaScript alike.
-fn _resolve_relative(spec: &str, from: &Path) -> Option<PathBuf> {
+fn _relative_module(spec: &str, from: &Path) -> Option<(PathBuf, usize)> {
     if !spec.starts_with('.') {
         return None;
     }
@@ -853,7 +810,7 @@ fn _resolve_relative(spec: &str, from: &Path) -> Option<PathBuf> {
     {
         dir.set_extension("");
     }
-    Some(dir)
+    Some((dir, _module_segments(spec).len()))
 }
 
 /// Is `outer` the same namespace as `inner`, or an ancestor of it? The
@@ -931,10 +888,8 @@ enum BaseRef {
 
 /// Resolve the supertype reference `base`, written on the type at `from`.
 ///
-/// Each rule below is a *narrowing* applied only when it leaves something
-/// behind: a repository where the name is unique resolves on the last rule
-/// alone, exactly as the bare-name match used to, so the rules can only
-/// change an answer that was a guess to begin with.
+/// An explicit binding identifies the type even when its declaration is outside the walk.
+/// The remaining scope rules narrow declarations visible under the written name.
 fn _resolve_base(
     imports: &ImportIndex<'_>,
     types: &[TypeEntry<'_>],
@@ -1018,23 +973,24 @@ fn _resolve_base_by_rules(
 ) -> BaseRef {
     let simple = _normalize_type_name(base);
     let lang = types[from].lang;
-    if lang == "csharp" && _type_ref_segments(base).len() == 1 {
-        return _resolve_csharp_simple_name(imports, types, index, from, &simple);
-    }
-
-    // A rename is the strongest evidence there is, because it is local and
-    // explicit: `import a.b.Base as Alias` makes `Alias` mean `a.b.Base`
-    // inside this file, whatever some other package declares under that
-    // name. It therefore runs before the declaration index, not after it.
-    if let Some(renamed) = _resolve_rename(imports, types, index, from, &simple) {
-        return renamed;
-    }
-    if !index.contains_key(&simple) {
-        // No declaration carries this name: an external supertype, which is
-        // the common case rather than a problem.
-        return BaseRef::None;
-    }
+    let file = types[from].file;
+    let mut segments = _type_ref_segments(base);
+    let qualified = segments.len() > 1;
+    let visible = imports.visible_from(file, types[from].decl.start_line);
     let mut live = _candidates_for(types, index, from, &simple);
+    if !qualified {
+        if let Some(member) = _lexical_member(types, &live, from) {
+            return member;
+        }
+        if lang == "csharp" {
+            return _resolve_csharp_simple_name(
+                imports, types, index, &visible, live, from, &simple,
+            );
+        }
+        if let Some(bound) = _resolve_binding(&visible, types, index, from, &simple) {
+            return bound;
+        }
+    }
     if live.is_empty() {
         return BaseRef::None;
     }
@@ -1046,20 +1002,8 @@ fn _resolve_base_by_rules(
     //    resolver exists to stop, with no second candidate to make it
     //    visible.
     //
-    //    But a qualifier only *rules out* a declaration the language gives
-    //    it something to be compared with. Where a module is a file rather
-    //    than a declaration — Python, TypeScript, Rust — `api.Base` is as
-    //    likely a module alias as a package path, and rejecting on it
-    //    deleted the edge with no ambiguity to report. Such a qualifier says
-    //    nothing and leaves the reference to the rules below, which is also
-    //    why more than one survivor falls through rather than ending the
-    //    resolution here.
-    //
-    //    The test is the language, not an empty `package` string: a Java
-    //    file in the default package has no package clause and is still a
-    //    Java file, and letting it through here brought back exactly the
-    //    merge rule 1 exists to stop.
-    let mut segments = _type_ref_segments(base);
+    // A module qualifier is matched against the declaration's file after
+    // expanding any import of its leading segment.
     if lang == "php" && segments.first().is_some_and(|s| s == "namespace") {
         // PHP's `namespace\Root` means "Root in this file's namespace", the
         // way `self::` does elsewhere. The keyword is reserved, so a leading
@@ -1067,23 +1011,14 @@ fn _resolve_base_by_rules(
         segments.remove(0);
     }
     if segments.len() > 1 {
-        let expanded = _expand_alias_qualifier(imports, types, from, &mut segments);
-        live.retain(|&c| _qualifiers_agree(&types[c], &segments) || _module_is_a_file(lang));
-        // An expanded alias names a module the file spelled out, so where
-        // the language has no namespace to compare it with, compare it with
-        // the file. The import itself is the best evidence available: a
-        // relative one knows the exact path it lands on, which is what
-        // separates `./base` from every other `base.py` in the tree.
-        //
-        // It is evidence that stands whether or not it finds anything, for
-        // the reason a rename does: the head is bound to another name, so
-        // `api::Base` under `use external::stuff as api` is
-        // `external::stuff::Base` and no declaration this walk holds under
-        // some other module can be it. Keeping the candidates a rejecting
-        // rule left behind sent that reference to whichever unrelated
-        // `Base` the walk happened to declare.
-        if let Some(HeadExpansion::Renamed(alias)) = &expanded {
-            live.retain(|c| _import_names(&types[*c], alias, &simple));
+        let expanded = _expand_alias_qualifier(&visible, &mut segments);
+        if let Some(binding) = expanded {
+            live.retain(|&c| _matches_import_path(&types[c], binding, &segments));
+        } else {
+            live.retain(|&c| _qualifiers_agree(&types[c], &segments));
+        }
+        if _module_is_a_file(lang) {
+            return _resolved(live);
         }
         match live.len() {
             0 => return BaseRef::None,
@@ -1091,10 +1026,13 @@ fn _resolve_base_by_rules(
             _ => {}
         }
     }
+    if !qualified {
+        live.retain(|&c| !types[c].nested);
+        if live.is_empty() {
+            return BaseRef::None;
+        }
+    }
     if live.len() == 1 {
-        // The overwhelmingly common case, and the one the bare-name match
-        // always got right. Nothing below can change it, so skip the work —
-        // in particular, do not re-read the file for its imports.
         return BaseRef::One(live[0]);
     }
 
@@ -1104,7 +1042,6 @@ fn _resolve_base_by_rules(
     //    in another just because the two share a file: preferring it sent
     //    `namespace B { class Child : Base }` to the `A.Base` beside it
     //    rather than to the `B.Base` in another file.
-    let file = types[from].file;
     let package = &types[from].package;
     let file_is_not_a_scope = _namespace_is_the_scope(lang);
     _narrow(&mut live, |c| {
@@ -1120,11 +1057,9 @@ fn _resolve_base_by_rules(
     //    `org.postgresql.api.codec.TextCodec`, which is the one they mean
     //    (JLS 6.4.1 — a single-type import shadows a type of the same name
     //    from the compilation unit's package).
-    let file_imports = imports.visible_from(file, types[from].decl.start_line);
-    if let Some(undecided) = _tied_imports(&live, types, &file_imports, &simple) {
-        return undecided;
+    if !qualified {
+        _narrow_by_imports(&mut live, types, &visible, &simple, false);
     }
-    _narrow_by_imports(&mut live, types, &file_imports, &simple, false);
     if live.len() == 1 {
         return BaseRef::One(live[0]);
     }
@@ -1151,17 +1086,11 @@ fn _resolve_base_by_rules(
 
     // 5. Named by an on-demand import (`import a.b.*`), which ranks below
     //    the file's own package for the same reason it does in the language.
-    _narrow_by_imports(&mut live, types, &file_imports, &simple, true);
-
-    // 6. Nothing else declares the name.
-    if live.len() == 1 {
-        BaseRef::One(live[0])
-    } else {
-        BaseRef::Several {
-            candidates: live,
-            outside: false,
-        }
+    if !qualified {
+        _narrow_by_imports(&mut live, types, &visible, &simple, true);
     }
+
+    _resolved(live)
 }
 
 /// Resolve an unqualified C# type name the way the compiler does.
@@ -1184,36 +1113,21 @@ fn _resolve_csharp_simple_name(
     imports: &ImportIndex<'_>,
     types: &[TypeEntry<'_>],
     index: &HashMap<String, Vec<usize>>,
+    visible: &[FileImport],
+    candidates: Vec<usize>,
     from: usize,
     simple: &str,
 ) -> BaseRef {
     let file = types[from].file;
-    let line = types[from].decl.start_line;
-    let candidates = _candidates_for(types, index, from, simple);
-    // Extracting imports is a reparse, and a name with one declaration and
-    // no way for the file to rename anything has no other answer.
-    let visible = if candidates.len() == 1 && !imports.may_rename(file) {
-        Vec::new()
-    } else {
-        imports.visible_from(file, line)
-    };
-    let found = |live: Vec<usize>| match live.len() {
-        1 => BaseRef::One(live[0]),
-        _ => BaseRef::Several {
-            candidates: live,
-            outside: false,
-        },
-    };
-
     let mut level = Some(types[from].package.clone());
     while let Some(namespace) = level {
         let members: Vec<usize> = candidates
             .iter()
             .copied()
-            .filter(|&c| types[c].package == namespace)
+            .filter(|&c| !types[c].nested && types[c].package == namespace)
             .collect();
         if !members.is_empty() {
-            return found(members);
+            return _resolved(members);
         }
         let directives: Vec<&FileImport> = visible
             .iter()
@@ -1239,11 +1153,7 @@ fn _resolve_csharp_simple_name(
             }
             live.sort_unstable();
             live.dedup();
-            return if live.is_empty() {
-                BaseRef::None
-            } else {
-                found(live)
-            };
+            return _resolved(live);
         }
         let imported: Vec<usize> = candidates
             .iter()
@@ -1255,73 +1165,78 @@ fn _resolve_csharp_simple_name(
             })
             .collect();
         if !imported.is_empty() {
-            return found(imported);
+            return _resolved(imported);
         }
-        level = (!namespace.is_empty())
-            .then(|| namespace.rsplit_once('.').map_or(String::new(), |(outer, _)| outer.to_string()));
+        level = (!namespace.is_empty()).then(|| {
+            namespace
+                .rsplit_once('.')
+                .map_or(String::new(), |(outer, _)| outer.to_string())
+        });
     }
-    match candidates.len() {
-        0 => BaseRef::None,
-        _ => found(candidates),
+    _resolved(
+        candidates
+            .into_iter()
+            .filter(|&c| !types[c].nested)
+            .collect(),
+    )
+}
+
+fn _lexical_member(types: &[TypeEntry<'_>], candidates: &[usize], from: usize) -> Option<BaseRef> {
+    let owner = |c: usize| {
+        let t = &types[c];
+        let (owner, _) = t.qname.rsplit_once('.')?;
+        (t.nested && t.file == types[from].file && _encloses(owner, &types[from].qname))
+            .then_some(owner)
+    };
+    let innermost = candidates
+        .iter()
+        .filter_map(|&c| owner(c))
+        .max_by_key(|s| s.len())?;
+    Some(_resolved(
+        candidates
+            .iter()
+            .copied()
+            .filter(|&c| owner(c) == Some(innermost))
+            .collect(),
+    ))
+}
+
+fn _resolved(candidates: Vec<usize>) -> BaseRef {
+    match candidates.as_slice() {
+        [] => BaseRef::None,
+        [one] => BaseRef::One(*one),
+        _ => BaseRef::Several {
+            candidates,
+            outside: false,
+        },
     }
 }
 
-/// Resolve a name the referring file renamed on import: `import a.b.Base
-/// as Alias` makes `class Child : Alias` a subtype of `a.b.Base`, which a
-/// lookup for `Alias` can never find.
-///
-/// `None` means no import of this file binds the name, so the caller
-/// carries on with the declaration index. `Some` means a rename claims it,
-/// and its answer stands even where a declaration of the same name exists
-/// elsewhere — the rename shadows it, in the resolver as in the language.
-///
-/// A rename whose target is outside the walk still claims the name:
-/// `Some(BaseRef::None)`, not `None`. The distinction is the whole point of
-/// the rule. An external dependency is normally *not* in the walk, so
-/// falling through there sent the alias to whatever unrelated declaration
-/// happened to carry the same simple name — the silent merge this resolver
-/// exists to stop, in the case where it is most likely to happen.
-fn _resolve_rename(
-    imports: &ImportIndex<'_>,
+fn _bindings<'a>(visible: &'a [FileImport], name: &str) -> Vec<&'a FileImport> {
+    let mut named = visible
+        .iter()
+        .filter(|i| matches!(&i.binds, Bind::Name(n) if n == name))
+        .peekable();
+    let Some(span) = named.peek().map(|i| i.scope_span) else {
+        return Vec::new();
+    };
+    named.take_while(|i| i.scope_span == span).collect()
+}
+
+/// Resolve the innermost explicit imports of a bare reference, including imports from outside the walk.
+fn _resolve_binding(
+    visible: &[FileImport],
     types: &[TypeEntry<'_>],
     index: &HashMap<String, Vec<usize>>,
     from: usize,
     simple: &str,
 ) -> Option<BaseRef> {
-    let file = types[from].file;
-    if !imports.may_rename(file) {
-        return None;
-    }
-    let want = Bind::Name(simple.to_string());
-    let visible = imports.visible_from(file, types[from].decl.start_line);
-    let bindings: Vec<&FileImport> = visible.iter().filter(|i| i.binds == want).collect();
-    // Only the innermost scope's bindings speak; the rest are shadowed. Two
-    // at one scope tie, and a tie is not evidence — Python's `from a import
-    // Base` followed by `from b import Base` rebinds the name, so reading
-    // the first as decisive answers the losing side. Both are kept, and the
-    // reference is reported instead.
-    let innermost = bindings.iter().map(|i| i.scope_span).min()?;
-    let at_scope: Vec<&&FileImport> = bindings
-        .iter()
-        .filter(|i| i.scope_span == innermost)
-        .collect();
-    // The resolver does not order several bindings of one name at one scope
-    // by line, so none of them decides. That includes a mix of an ordinary
-    // import and a rename, which the rules below cannot settle: they look
-    // for declarations named `Base`, and the rename's target is not one.
-    // A tie between imports that rename nothing is the import rule's to
-    // decide, under the same single-declaration shortcut as a file that
-    // could not rename anything, so an unrelated rename elsewhere in the
-    // file does not change the answer.
-    if at_scope
-        .iter()
-        .all(|i| i.segments.last().map(String::as_str) == Some(simple))
-    {
+    let at_scope = _bindings(visible, simple);
+    if at_scope.is_empty() {
         return None;
     }
     let competing = at_scope.len() > 1;
     let mut live: Vec<usize> = Vec::new();
-    let mut bound = false;
     // How many of the competing bindings found anything, which is what tells
     // agreement from ignorance when they leave one candidate between them.
     let mut considered = 0;
@@ -1332,19 +1247,6 @@ fn _resolve_rename(
         };
         considered += 1;
         let before = live.len();
-        // The shadow rule is about the binding, not about whether it renames:
-        // reading past an ordinary import to find a rename let an outer `use
-        // other::Widget as Root` claim a name an inner `use api::Root` had
-        // already taken, and left two C# `using Root = …` aliases — the shape
-        // that exists precisely to say which same-named type is meant —
-        // deciding nothing between them.
-        if real == simple && !competing {
-            // The binding in force, and not a rename, so this rule has no
-            // answer of its own: `_narrow_by_imports` reads the same scopes
-            // and applies it with the package rule in its proper place.
-            return None;
-        }
-        bound = true;
         for c in _candidates_for(types, index, from, real) {
             if _import_names(&types[c], imp, real) {
                 live.push(c);
@@ -1362,8 +1264,7 @@ fn _resolve_rename(
     // the edge is dropped rather than handed to the survivor.
     let agreed = !competing || contributed == considered;
     match live.len() {
-        0 if bound => Some(BaseRef::None),
-        0 => None,
+        0 => Some(BaseRef::None),
         1 if agreed => Some(BaseRef::One(live[0])),
         _ => Some(BaseRef::Several {
             candidates: live,
@@ -1383,47 +1284,19 @@ fn _resolve_rename(
 /// trailing run of any same-shaped nesting until the head is expanded, so
 /// two such types in different packages were reported as ambiguous when
 /// the import had pinned one of them all along.
-fn _expand_alias_qualifier(
-    imports: &ImportIndex<'_>,
-    types: &[TypeEntry<'_>],
-    from: usize,
+fn _expand_alias_qualifier<'a>(
+    visible: &'a [FileImport],
     segments: &mut Vec<String>,
-) -> Option<HeadExpansion> {
-    let file = types[from].file;
-    let head = Bind::Name(segments[0].clone());
-    let import = imports
-        .visible_from(file, types[from].decl.start_line)
-        .into_iter()
-        .find(|i| i.binds == head)?;
-    let renamed = import.segments.last() != segments.first();
+) -> Option<&'a FileImport> {
+    let head = &segments[0];
+    let import = visible
+        .iter()
+        .find(|i| matches!(&i.binds, Bind::Name(name) | Bind::ModuleName(name) if name == head))?;
     segments.splice(..1, import.segments.clone());
-    Some(if renamed {
-        HeadExpansion::Renamed(import)
-    } else {
-        HeadExpansion::Outer
-    })
+    Some(import)
 }
 
-/// What an import contributed to a qualifier's leading segment.
-enum HeadExpansion {
-    /// The head was a rename, so the import itself is the best evidence
-    /// for what the reference means — a relative one knows the exact file.
-    Renamed(FileImport),
-    /// The head was an ordinary import of an enclosing type. Nothing more
-    /// is needed: the qualifier is absolute now and speaks for itself.
-    Outer,
-}
-
-/// Narrow to the candidates some import of the referring file could be
-/// naming. `on_demand` selects which half of the import list to consult:
-/// the two halves are separate rules with the package rule between them.
-///
-/// One binding of the name, not every visible one. `imports` arrives
-/// innermost-scope first, so the first import that binds the name is the one
-/// in force and the rest are enclosing scopes' — and this rule matches on
-/// "some spec names it", which took both and left a C# file with an inner
-/// `using Root = A.Root;` under an outer `using Root = B.Root;` unable to
-/// decide between two candidates the language tells apart.
+/// Apply module imports before package lookup and on-demand imports afterward.
 fn _narrow_by_imports(
     live: &mut Vec<usize>,
     types: &[TypeEntry<'_>],
@@ -1431,23 +1304,13 @@ fn _narrow_by_imports(
     simple: &str,
     on_demand: bool,
 ) {
-    // The innermost scope that binds the name, if any: bindings outside it
-    // are shadowed and must not be consulted. A *tie* is not shadowing —
-    // two imports written at one scope are ordered by nothing the source
-    // states — so every binding at that scope is kept and the rule below
-    // narrows on all of them, which reports the reference rather than
-    // picking whichever came first.
-    let innermost = imports
-        .iter()
-        .filter(|i| matches!(&i.binds, Bind::Name(n) if n == simple))
-        .map(|i| i.scope_span)
-        .min();
     let specs: Vec<&FileImport> = imports
         .iter()
         .filter(|i| match &i.binds {
             Bind::OnDemand => on_demand,
             Bind::Module => !on_demand,
-            Bind::Name(n) => !on_demand && n == simple && Some(i.scope_span) == innermost,
+            Bind::ModuleName(n) => !on_demand && n == simple,
+            Bind::Name(_) => false,
         })
         .collect();
     if specs.is_empty() {
@@ -1456,51 +1319,6 @@ fn _narrow_by_imports(
     _narrow(live, |c| {
         specs.iter().any(|i| _import_names(&types[*c], i, simple))
     });
-}
-
-/// Imports that bind `simple` at one scope and disagree about whether it is
-/// declared in the walk at all: `from a.base import Base` beside `from
-/// ext.base import Base`, where `ext` is not in the given paths.
-///
-/// The resolver does not order two bindings at one scope by line, so the
-/// one that names a declaration does not win by being the only one this
-/// walk can see. Python, the one language where such a tie compiles, binds
-/// the later import, which may be the one outside the walk.
-///
-/// `None` when there is no such tie and the ordinary narrowing applies.
-fn _tied_imports(
-    live: &[usize],
-    types: &[TypeEntry<'_>],
-    imports: &[FileImport],
-    simple: &str,
-) -> Option<BaseRef> {
-    let named = |i: &&FileImport| matches!(&i.binds, Bind::Name(n) if n == simple);
-    let innermost = imports.iter().filter(named).map(|i| i.scope_span).min()?;
-    let at_scope: Vec<&FileImport> = imports
-        .iter()
-        .filter(named)
-        .filter(|i| i.scope_span == innermost)
-        .collect();
-    if at_scope.len() < 2 {
-        return None;
-    }
-    let mut candidates: Vec<usize> = Vec::new();
-    let mut silent = false;
-    for imp in at_scope {
-        let names: Vec<usize> = live
-            .iter()
-            .copied()
-            .filter(|&c| _import_names(&types[c], imp, simple))
-            .collect();
-        silent |= names.is_empty();
-        candidates.extend(names);
-    }
-    candidates.sort_unstable();
-    candidates.dedup();
-    (silent && !candidates.is_empty()).then_some(BaseRef::Several {
-        candidates,
-        outside: true,
-    })
 }
 
 /// Keep the candidates `keep` accepts, unless it accepts none — a rule that
@@ -1538,21 +1356,16 @@ fn _resolve_target(
 /// extending `mylib.Runnable`. A bare reference matches a qualified target
 /// and the other way round, since neither side contradicts the other.
 fn _names_external_target(
-    base: &str,
-    simple: &str,
+    segments: &[String],
     target_segments: &[String],
     need_qualifier: bool,
 ) -> bool {
-    if _normalize_type_name(base) != simple {
-        return false;
-    }
-    let segments = _type_ref_segments(base);
     if segments.len() < 2 {
         return !need_qualifier;
     }
     target_segments.len() < 2
         || _qualifier_matches(&segments.join("."), target_segments)
-        || _qualifier_matches(&target_segments.join("."), &segments)
+        || _qualifier_matches(&target_segments.join("."), segments)
 }
 
 /// The path an inheritance clause spells for `simple`, once the imports of
@@ -1560,12 +1373,8 @@ fn _names_external_target(
 ///
 /// `None` means the clause is about some other type entirely.
 ///
-/// An import speaks in two shapes, and the clause text shows neither. It
-/// renames the type: `import com.api.Base as Alias` makes `Alias` the whole
-/// clause. Or it binds the qualifier's leading segment: `use
-/// external::stuff as api` makes `api::Handle` mean
-/// `external::stuff::Handle`. Both are a local rebinding, so both are read
-/// here rather than at one of the two call sites.
+/// A named import supplies the path for a bare reference; an import of a
+/// qualified reference's leading segment supplies the path for that segment.
 fn _spelled_reference(
     imports: &ImportIndex<'_>,
     types: &[TypeEntry<'_>],
@@ -1573,59 +1382,20 @@ fn _spelled_reference(
     base: &str,
     simple: &str,
 ) -> Option<Vec<String>> {
-    let written = _normalize_type_name(base);
-    let file = types[from].file;
-    if written == simple {
-        let mut segments = _type_ref_segments(base);
-        // An unqualified clause has no head to expand, and a file that
-        // renames nothing cannot have bound one — which is what keeps a
-        // large Java tree from being reparsed for a rule it has no syntax
-        // for.
-        if segments.len() > 1 && imports.may_rename(file) {
-            _expand_alias_qualifier(imports, types, from, &mut segments);
+    let mut segments = _type_ref_segments(base);
+    let visible = imports.visible_from(types[from].file, types[from].decl.start_line);
+    if segments.len() > 1 {
+        _expand_alias_qualifier(&visible, &mut segments);
+    } else {
+        let bindings = _bindings(&visible, segments.first()?);
+        if let Some(first) = bindings.first() {
+            if bindings.iter().any(|b| b.segments != first.segments) {
+                return None;
+            }
+            segments = first.segments.clone();
         }
-        return Some(segments);
     }
-    if !imports.may_rename(file) {
-        return None;
-    }
-    let want = Bind::Name(written);
-    imports
-        .visible_from(file, types[from].decl.start_line)
-        .into_iter()
-        .find(|i| i.binds == want && i.segments.last().map(String::as_str) == Some(simple))
-        .map(|i| i.segments)
-}
-
-/// Does the inheritance clause reach the out-of-walk target through an
-/// import?
-///
-/// `import com.api.Base as Alias` followed by `class Child : Alias`
-/// implements `com.api.Base`, and comparing the raw clause text alone never
-/// sees it — nor does it see `api::Handle` where `api` is bound to
-/// `external::stuff`.
-///
-/// Only a spelling the import *changed* is answered here; anything the
-/// clause text already says is [`_names_external_target`]'s, which is what
-/// keeps this from re-admitting the bare references a qualified target is
-/// meant to exclude.
-fn _import_names_external_target(
-    imports: &ImportIndex<'_>,
-    types: &[TypeEntry<'_>],
-    from: usize,
-    base: &str,
-    target_simple: &str,
-    target_segments: &[String],
-) -> bool {
-    let Some(segments) = _spelled_reference(imports, types, from, base, target_simple) else {
-        return false;
-    };
-    if segments == _type_ref_segments(base) {
-        return false; // Already handled by the plain comparison.
-    }
-    target_segments.len() < 2
-        || _qualifier_matches(&segments.join("."), target_segments)
-        || _qualifier_matches(&target_segments.join("."), &segments)
+    (segments.last()?.as_str() == simple).then_some(segments)
 }
 
 /// The distinct qualified spellings a bare external target answered for.
@@ -1715,14 +1485,23 @@ fn _qualifiers_agree(t: &TypeEntry<'_>, segments: &[String]) -> bool {
     if !tail.iter().zip(&have).all(|(a, b)| a == b) {
         return false;
     }
-    let in_path = |seg: &String| {
-        t.path
-            .components()
-            .any(|c| Path::new(c.as_os_str()).file_stem() == Some(std::ffi::OsStr::new(seg)))
-    };
-    extra
-        .iter()
-        .all(|seg| _is_an_anchor(t.lang, seg) || in_path(seg))
+    let extra: Vec<_> = extra.iter().filter(|s| !_is_an_anchor(t.lang, s)).collect();
+    let mut path = _path_segments(t.path);
+    if _directory_module(t) {
+        path.pop();
+    }
+    path.iter()
+        .rev()
+        .zip(extra.iter().rev())
+        .all(|(a, b)| a == *b)
+        && path.len() >= extra.len()
+}
+
+fn _directory_module(t: &TypeEntry<'_>) -> bool {
+    matches!(
+        (t.lang, t.path.file_stem().and_then(|s| s.to_str())),
+        ("typescript", Some("index")) | ("python", Some("__init__")) | ("rust", Some("mod"))
+    )
 }
 
 /// Does this leading segment name where to start looking rather than a
@@ -1800,41 +1579,31 @@ fn _import_names(t: &TypeEntry<'_>, imp: &FileImport, simple: &str) -> bool {
         full.push(simple.to_string());
     }
 
-    if !t.package.is_empty() {
-        // Either name may be the shorter one: a Java qname is absolute
-        // while a Rust `mod` chain is relative to a crate root the spec
-        // still spells out.
-        let have: Vec<String> = t.qname.split('.').map(str::to_string).collect();
-        return _qualifier_matches(&t.qname, &full) || _qualifier_matches(&full.join("."), &have);
-    }
+    _matches_import_path(t, imp, &full)
+}
 
-    if let Some(dir) = &imp.resolved {
-        // A relative specifier names one file, so compare paths: `./base`
-        // written in `impl/leaf.ts` is `impl/base.ts` and nothing else.
-        // `index.ts` / `__init__.py` / `mod.rs` stand for their directory.
-        return t.path.with_extension("") == *dir || t.path.parent() == Some(dir.as_path());
+fn _matches_import_path(t: &TypeEntry<'_>, imp: &FileImport, full: &[String]) -> bool {
+    if let Some((dir, prefix_len)) = &imp.resolved {
+        // The relative module pins a file. The rest names the exported type
+        // or, for Python's `from . import submodule`, the submodule and type.
+        let expected = full[*prefix_len..]
+            .iter()
+            .fold(dir.clone(), |p, segment| p.join(segment));
+        let module = if _directory_module(t) {
+            t.path.parent().unwrap_or(t.path).to_owned()
+        } else {
+            t.path.with_extension("")
+        };
+        return t
+            .qname
+            .split('.')
+            .fold(module, |p, segment| p.join(segment))
+            == expected;
     }
-    // An absolute specifier is matched against the file's own path from the
-    // right. Requiring two segments to line up is what separates
-    // `impl.base` from `api/base.py`; requiring only the last would call
-    // every `base.py` in the repository a match. A one-segment specifier
-    // has only one segment to offer and stays a weak signal.
-    //
-    // `crate`, `super` and `self` anchor a path without naming a directory,
-    // so they are dropped first: `use crate::a::Base` has one directory
-    // segment to offer, not two, and counting `crate` would sink it.
-    let module: Vec<&String> = full[..full.len() - 1]
-        .iter()
-        .filter(|s| !_is_an_anchor(t.lang, s))
-        .collect();
-    let have = _path_segments(t.path);
-    let common = module
-        .iter()
-        .rev()
-        .zip(have.iter().rev())
-        .take_while(|(a, b)| ***a == **b)
-        .count();
-    common >= module.len().min(2)
+    if matches!(t.lang, "java" | "kotlin") {
+        return t.qname == full.join(".");
+    }
+    _qualifiers_agree(t, full)
 }
 
 /// A file's path as module segments: directory names plus the file stem.

@@ -493,11 +493,8 @@ fn a_bare_external_target_reports_the_spellings_it_merged() {
     );
 }
 
-/// The guard still has to discriminate, or it is not a guard: Java has no
-/// import rename in any form, so a Java file never takes the rename path
-/// however its `=` is spaced.
 #[test]
-fn the_rename_guard_ignores_ordinary_assignments() {
+fn an_assignment_does_not_change_the_imported_java_base() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path();
     std::fs::write(
@@ -517,13 +514,8 @@ fn the_rename_guard_ignores_ordinary_assignments() {
     assert!(stdout.contains("Child"), "{stdout}");
 }
 
-/// A qualifier can only rule out a declaration it can be compared with.
-/// Where the declaration knows no namespace, `api.Base` is as likely a
-/// module alias as a package path, and treating a comparison that cannot be
-/// made as a disagreement deleted the edge — with no ambiguity to report,
-/// since one candidate leaves nothing to be ambiguous about.
 #[test]
-fn a_qualifier_the_walk_cannot_evaluate_does_not_delete_the_edge() {
+fn a_module_alias_identifies_the_qualified_reference() {
     for lang in ["typescript", "python", "csharp"] {
         let dir = format!("{}/{lang}", fixture("alias_qualifier"));
         let (code, stdout, _) = run(&["implements", "Base", &dir]);
@@ -552,12 +544,8 @@ fn a_partial_qualifier_still_reaches_the_package_rule() {
     assert!(stdout.contains("0 match(es)"), "{stdout}");
 }
 
-/// The rename guard errs toward extracting. A false positive costs one
-/// reparse; a false negative deletes an edge and reports nothing — which is
-/// what a scan anchored to lines *starting* an import did to `pub use` and
-/// to any rename a formatter had wrapped onto its own line.
 #[test]
-fn the_rename_guard_sees_wrapped_and_visibility_qualified_forms() {
+fn wrapped_and_visibility_qualified_rust_imports_bind_their_aliases() {
     let dir = format!("{}/rust", fixture("rename"));
     let (code, stdout, _) = run(&["implements", "Base", &dir]);
     assert_eq!(code, Some(0));
@@ -1332,18 +1320,17 @@ fn json_marks_a_meaning_outside_the_walk() {
     );
 }
 
-/// With one declaration of the name in the walk, the tie resolves to it as a
-/// unique name always does, whether or not the file renames something else.
+/// The walk may include only one of two same-scope imports. An unrelated
+/// alias in the file does not decide which imported name a base refers to.
 #[test]
 fn an_unrelated_rename_does_not_change_how_a_tie_resolves() {
     let dir = format!("{}/python_rebind_single", fixture("scope"));
     let (code, stdout, stderr) = run(&["implements", "a.mod.Rebound", &dir]);
     assert_eq!(code, Some(0), "{stderr}");
-    let matched: Vec<&str> = ["Plain", "Renaming"]
-        .into_iter()
-        .filter(|subtype| stdout.contains(&format!("class {subtype}")))
-        .collect();
-    assert_eq!(matched, ["Plain", "Renaming"], "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("0 match(es)"), "{stdout}");
+    for name in ["Plain", "Renaming"] {
+        assert!(stderr.lines().any(|line| line.contains(name) && line.contains("outside")), "{stderr}");
+    }
 }
 
 /// C# looks a name up one namespace at a time, outward from the reference:
