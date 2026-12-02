@@ -3,6 +3,25 @@ use super::{
   Spelling, TypeReference,
 };
 
+struct UsingTarget {
+  path: TypeReference,
+  alias_outside_walk: bool,
+}
+
+impl UsingTarget {
+  fn path(path: TypeReference) -> Self {
+    Self {
+      path,
+      alias_outside_walk: false,
+    }
+  }
+
+  fn with_tail(mut self, reference: &TypeReference) -> Self {
+    self.path = extend_path(self.path, reference, 1);
+    self
+  }
+}
+
 impl Lookup<'_, '_> {
   pub(super) fn resolve_csharp(
     &self,
@@ -17,7 +36,7 @@ impl Lookup<'_, '_> {
     if has_alias_qualifier(base, head) {
       return namespace_chain(namespace)
         .find_map(|scope| self.csharp_alias(visible, scope, &spelling, true))
-        .unwrap_or(BaseRef::None);
+        .unwrap_or(BaseRef::External(spelling));
     }
 
     let candidates = self.csharp_heads(head, arity);
@@ -92,14 +111,23 @@ impl Lookup<'_, '_> {
     let mut incompatible = false;
     for directive in aliases {
       for target in self.csharp_using_targets(visible, directive, spelling) {
-        if self.csharp_reference_names_namespace(&target) && reference.segments.len() == 1
-          || namespace_only && !self.csharp_can_qualify_alias(&target, spelling)
+        if !target.alias_outside_walk
+          && (self.csharp_reference_names_namespace(&target.path) && reference.segments.len() == 1
+            || namespace_only && !self.csharp_can_qualify_alias(&target.path, spelling))
         {
           incompatible = true;
           continue;
         }
-        let path = extend_path(target, reference, 1);
-        match self.csharp_absolute(path, spelling.clone()) {
+        let path = extend_path(target.path, reference, 1);
+        let resolved = if target.alias_outside_walk {
+          BaseRef::External(Spelling {
+            reference: path,
+            ..spelling.clone()
+          })
+        } else {
+          self.csharp_absolute(path, spelling.clone())
+        };
+        match resolved {
           BaseRef::One(candidate) => candidates.push(candidate),
           BaseRef::Several {
             candidates: more,
@@ -149,7 +177,7 @@ impl Lookup<'_, '_> {
     visible: &[FileImport],
     directive: &FileImport,
     spelling: &Spelling,
-  ) -> Vec<TypeReference> {
+  ) -> Vec<UsingTarget> {
     let reference = TypeReference {
       segments: directive.segments.clone(),
       arities: directive.csharp_arities.clone(),
@@ -160,7 +188,7 @@ impl Lookup<'_, '_> {
       return Vec::new();
     };
     if directive.csharp_global {
-      return vec![reference];
+      return vec![UsingTarget::path(reference)];
     }
     let arity = reference.arities[0];
     let candidates = self.csharp_heads(head, arity);
@@ -169,7 +197,7 @@ impl Lookup<'_, '_> {
         && (!self.csharp_namespace_types(scope, &candidates).is_empty()
           || arity == 0 && self.csharp_namespace(&_join_dot(scope, head)))
       {
-        return vec![prefix_namespace(scope, &reference)];
+        return vec![UsingTarget::path(prefix_namespace(scope, &reference))];
       }
       // A directive's right-hand side can see directives only in enclosing scopes.
       if scope == namespace {
@@ -180,10 +208,12 @@ impl Lookup<'_, '_> {
         if aliases.peek().is_some() {
           return aliases
             .flat_map(|alias| self.csharp_using_targets(visible, alias, spelling))
-            .filter(|path| {
-              !directive.csharp_target_alias || self.csharp_can_qualify_alias(path, spelling)
+            .filter(|target| {
+              !directive.csharp_target_alias
+                || target.alias_outside_walk
+                || self.csharp_can_qualify_alias(&target.path, spelling)
             })
-            .map(|path| extend_path(path, &reference, 1))
+            .map(|target| target.with_tail(&reference))
             .collect();
         }
       }
@@ -194,15 +224,16 @@ impl Lookup<'_, '_> {
       if !imported.is_empty() {
         return imported
           .into_iter()
-          .map(|candidate| extend_path(self.csharp_declared_path(candidate), &reference, 1))
+          .map(|candidate| {
+            UsingTarget::path(self.csharp_declared_path(candidate)).with_tail(&reference)
+          })
           .collect();
       }
     }
-    if directive.csharp_target_alias {
-      Vec::new()
-    } else {
-      vec![reference]
-    }
+    vec![UsingTarget {
+      path: reference,
+      alias_outside_walk: directive.csharp_target_alias,
+    }]
   }
 
   fn csharp_imported_heads(
@@ -218,8 +249,11 @@ impl Lookup<'_, '_> {
     let mut imported = Vec::new();
     for directive in directives_at(visible, scope).filter(|i| i.binds == Bind::OnDemand) {
       for target in self.csharp_using_targets(visible, directive, spelling) {
+        if target.alias_outside_walk {
+          continue;
+        }
         if directive.csharp_static {
-          let owners = match self.csharp_absolute(target, spelling.clone()) {
+          let owners = match self.csharp_absolute(target.path, spelling.clone()) {
             BaseRef::One(owner) => vec![owner],
             BaseRef::Several { candidates, .. } => candidates,
             _ => continue,
@@ -230,7 +264,7 @@ impl Lookup<'_, '_> {
               .any(|&owner| self.types[candidate].owner == Some(self.types[owner].identity))
           }));
         } else {
-          let namespace = target.segments.join(".");
+          let namespace = target.path.segments.join(".");
           imported.extend(self.csharp_namespace_types(&namespace, candidates));
         }
       }

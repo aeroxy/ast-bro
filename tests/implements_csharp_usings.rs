@@ -169,6 +169,25 @@ fn a_namespace_alias_preserves_the_path_to_a_type_outside_the_walk() {
   assert_matches(d.path(), "global::A.N.Base", &["Child"]);
 }
 
+#[test]
+fn a_csharp_extern_alias_preserves_the_spelling_of_an_external_base() {
+  let d = project(&[("Child.cs", "extern alias External; using Alias = External::Api.Base; class AliasedChild : Alias {} class DirectChild : External::Api.Base {}")]);
+  assert_matches(
+    d.path(),
+    "External.Api.Base",
+    &["AliasedChild", "DirectChild"],
+  );
+}
+
+#[test]
+fn a_csharp_extern_alias_does_not_bind_a_same_named_local_namespace() {
+  let d = project(&[
+    ("Local.cs", "namespace External.Api { public class Base {} }"),
+    ("Child.cs", "extern alias External; using Alias = External::Api.Base; class AliasedChild : Alias {} class DirectChild : External::Api.Base {}"),
+  ]);
+  assert_matches(d.path(), "External.Api.Base", &[]);
+}
+
 const STATIC_BASES: &str = "namespace A { public class Outer { public class Inner {} } public class Outer<T> { public class Inner {} } }";
 
 #[test]
