@@ -470,12 +470,17 @@ fn _base_types<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
 
   let mut out = Vec::new();
   if let Some(b) = base_list {
-    for c in b.children() {
-      if !c.is_named() {
-        continue;
-      }
-      let t = collapse_ws(&c.text()).trim_end_matches(',').to_string();
-      if !t.is_empty() {
+    for c in b.children().filter(|c| c.is_named()) {
+      let t = match c.kind().as_ref() {
+        // `record Person(string Name) : Base(Name)`: the base is the type,
+        // not the arguments passed to its constructor (#185).
+        "primary_constructor_base_type" => c.field("type").map(|t| collapse_ws(&t.text())),
+        // A class's `: Base(id)` writes those arguments as a node of their
+        // own, which is no base.
+        "argument_list" | "comment" => None,
+        _ => Some(collapse_ws(&c.text()).trim_end_matches(',').to_string()),
+      };
+      if let Some(t) = t.filter(|t| !t.is_empty()) {
         out.push(t);
       }
     }
@@ -654,6 +659,20 @@ fn _split_callee<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<(String, 
       let name_node = node.field("name")?;
       let raw = String::from_utf8_lossy(&src[name_node.range()]).to_string();
       Some((_strip_generics(&raw), None))
+    }
+    // `s?.Compute()`: the name is the member bound after `?.`, the receiver
+    // what comes before it, itself a conditional access in `a?.B?.C()`
+    // (#185). The receiver reads as the member chain it is, `a.B`.
+    "conditional_access_expression" => {
+      let binding = node
+        .children()
+        .find(|c| c.kind() == "member_binding_expression")?;
+      let name_node = binding.field("name")?;
+      let raw = String::from_utf8_lossy(&src[name_node.range()]).to_string();
+      let recv = node
+        .field("condition")
+        .map(|c| collapse_ws(&String::from_utf8_lossy(&src[c.range()])).replace("?.", "."));
+      Some((_strip_generics(&raw), recv))
     }
     _ => {
       let raw = String::from_utf8_lossy(&src[node.range()]).to_string();
