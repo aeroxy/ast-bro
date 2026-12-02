@@ -318,8 +318,17 @@ impl Index {
             // but one that arrives already over it changes nothing indexed.
             if delta.oversized != loaded.meta.oversized {
               loaded.meta.oversized = delta.oversized;
-              let _lock = acquire_lock(&paths)?;
-              write_meta(&paths.meta_json, &loaded.meta)?;
+              // Recorded under the lock, into the meta as it is then: another
+              // process may have rewritten it since it was read. A cache that
+              // cannot take the write still answers this search.
+              let recorded = acquire_lock(&paths).and_then(|_lock| {
+                let mut current = read_meta(&paths.meta_json)?;
+                current.oversized = loaded.meta.oversized.clone();
+                write_meta(&paths.meta_json, &current)
+              });
+              if let Err(e) = recorded {
+                eprintln!("ast-bro: could not record the files left out of the index ({e})");
+              }
             }
             return Ok(loaded);
           }
@@ -805,6 +814,11 @@ impl Index {
     !delta.requires_rebuild()
       && delta.mtime_only.is_empty()
       && delta.oversized == self.meta.oversized
+  }
+
+  /// The files this index left out for their size, home-relative.
+  pub fn oversized(&self) -> &[String] {
+    &self.meta.oversized
   }
 
   /// A `# note:` naming the files this index left out for their size, for a
@@ -1373,7 +1387,24 @@ fn oversized_list(oversized: &[String]) -> Option<String> {
   if oversized.is_empty() {
     return None;
   }
-  let mut names = oversized[..oversized.len().min(SHOWN)].join(", ");
+  // A file name can hold a newline or an escape sequence; printed raw, it
+  // would forge lines of output or drive the terminal.
+  let mut names = oversized[..oversized.len().min(SHOWN)]
+    .iter()
+    .map(|name| {
+      name
+        .chars()
+        .map(|c| {
+          if c.is_control() {
+            c.escape_default().to_string()
+          } else {
+            c.to_string()
+          }
+        })
+        .collect::<String>()
+    })
+    .collect::<Vec<_>>()
+    .join(", ");
   if oversized.len() > SHOWN {
     names.push_str(&format!(", +{} more", oversized.len() - SHOWN));
   }
@@ -1556,6 +1587,11 @@ mod tests {
       "7 file(s) over 2 MB (f0.rs, f1.rs, f2.rs, f3.rs, f4.rs, +2 more)"
     );
     assert_eq!(oversized_list(&[]), None);
+    // A control character in a name is printed escaped.
+    assert_eq!(
+      oversized_list(&["a\nb\u{1b}[2J.rs".to_string()]).unwrap(),
+      "1 file(s) over 2 MB (a\\nb\\u{1b}[2J.rs)"
+    );
   }
 
   #[test]
@@ -2005,7 +2041,10 @@ mod tests {
     write_file(dir.path(), "big.rs", &big);
     let index = Index::build(dir.path(), dir.path()).expect("build failed");
     assert_eq!(index.meta.oversized, ["big.rs"]);
-    assert!(index.oversized_note().unwrap().contains("big.rs"));
+    assert_eq!(
+      index.oversized_note().unwrap(),
+      "# note: left out of the index: 1 file(s) over 2 MB (big.rs)"
+    );
 
     fs::remove_file(dir.path().join("big.rs")).unwrap();
     assert!(!index.is_fresh(), "a cached index must notice");

@@ -34,12 +34,21 @@ pub fn render_search_text(query: &str, hits: &[SearchHit]) -> String {
   out
 }
 
-pub fn render_search_json(query: &str, alpha: f32, hits: &[SearchHit], pretty: bool) -> String {
+/// `oversized` names the files the index left out for their size (#112), so
+/// a JSON consumer, which reads no note, can tell an answer missing them.
+pub fn render_search_json(
+  query: &str,
+  alpha: f32,
+  hits: &[SearchHit],
+  oversized: &[String],
+  pretty: bool,
+) -> String {
   let v = json!({
       "schema": JSON_SCHEMA_SEARCH,
       "query": query,
       "alpha": alpha,
       "results": hits.iter().map(hit_to_json).collect::<Vec<_>>(),
+      "oversized": oversized,
   });
   to_json(&v, pretty)
 }
@@ -219,11 +228,18 @@ fn clip_line(line: &str, terms: &[String]) -> String {
   )
 }
 
-pub fn render_related_json(file_path: &str, line: u32, hits: &[SearchHit], pretty: bool) -> String {
+pub fn render_related_json(
+  file_path: &str,
+  line: u32,
+  hits: &[SearchHit],
+  oversized: &[String],
+  pretty: bool,
+) -> String {
   let v = json!({
       "schema": JSON_SCHEMA_RELATED,
       "source": { "path": file_path, "line": line },
       "results": hits.iter().map(hit_to_json).collect::<Vec<_>>(),
+      "oversized": oversized,
   });
   to_json(&v, pretty)
 }
@@ -479,13 +495,14 @@ mod tests {
   #[test]
   fn search_json_has_schema_and_results() {
     let h = hit("a.rs", 0.5, "x");
-    let out = render_search_json("q", 0.3, &[h], true);
+    let out = render_search_json("q", 0.3, &[h], &["big.rs".to_string()], true);
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["schema"], JSON_SCHEMA_SEARCH);
     assert_eq!(v["query"], "q");
     assert!((v["alpha"].as_f64().unwrap() - 0.3).abs() < 1e-6);
     assert_eq!(v["results"].as_array().unwrap().len(), 1);
     assert_eq!(v["results"][0]["path"], "a.rs");
+    assert_eq!(v["oversized"], serde_json::json!(["big.rs"]));
   }
 
   #[test]
@@ -493,7 +510,7 @@ mod tests {
     let h = hit("b.rs", 0.7, "y");
     let txt = render_related_text("a.rs", 12, std::slice::from_ref(&h));
     assert!(txt.contains("a.rs:12"));
-    let v: Value = serde_json::from_str(&render_related_json("a.rs", 12, &[h], true)).unwrap();
+    let v: Value = serde_json::from_str(&render_related_json("a.rs", 12, &[h], &[], true)).unwrap();
     assert_eq!(v["schema"], JSON_SCHEMA_RELATED);
     assert_eq!(v["source"]["path"], "a.rs");
     assert_eq!(v["source"]["line"], 12);
@@ -502,7 +519,8 @@ mod tests {
   #[test]
   fn related_json_not_found_is_empty_results_envelope() {
     // The not-found path renders this exact document in JSON mode.
-    let v: Value = serde_json::from_str(&render_related_json("missing.rs", 7, &[], false)).unwrap();
+    let v: Value =
+      serde_json::from_str(&render_related_json("missing.rs", 7, &[], &[], false)).unwrap();
     assert_eq!(v["schema"], JSON_SCHEMA_RELATED);
     assert_eq!(v["source"]["path"], "missing.rs");
     assert_eq!(v["source"]["line"], 7);
@@ -536,6 +554,24 @@ mod tests {
     assert_eq!(v["oversized"], serde_json::json!([]));
   }
 
+  /// `text` without its ANSI colour sequences.
+  fn strip_ansi(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+      if c == '\u{1b}' {
+        for c in chars.by_ref() {
+          if c.is_ascii_alphabetic() {
+            break;
+          }
+        }
+      } else {
+        out.push(c);
+      }
+    }
+    out
+  }
+
   #[test]
   fn index_stats_name_the_files_left_out_for_size() {
     let meta = Meta {
@@ -551,8 +587,8 @@ mod tests {
     };
     let home = Path::new("/r");
     let text = render_index_stats_text(&meta, 1, home);
-    assert!(text.contains("Skipped:"), "{text}");
-    assert!(text.contains("file(s) over 2 MB"), "{text}");
+    let plain = strip_ansi(&text);
+    assert!(plain.contains("Skipped: 2 file(s) over 2 MB"), "{plain}");
     let v: Value = serde_json::from_str(&render_index_stats_json(&meta, 1, home, false)).unwrap();
     assert_eq!(v["oversized"], serde_json::json!(["big.rs", "dist/app.js"]));
   }
