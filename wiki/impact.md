@@ -142,7 +142,12 @@ So `impact`, `callers` and `review` judge a caller by
   The declaration is looked for where Rust looks: `lib.rs`, `main.rs` or
   `mod.rs` beside the file, `<dir>.rs` beside its directory, and inline modules
   in the files above (`mod checks { mod fixtures; }` in `src/lib.rs` for
-  `src/checks/fixtures.rs`). A `#[path]` override is not followed.
+  `src/checks/fixtures.rs`). Only a `mod x;` loads a file, an inline
+  `mod x { … }` does not, and `src/lib.rs` and `src/main.rs` are crate roots
+  that no `mod` makes test code. A `#[path]` override is not followed.
+
+Two definitions under `#[cfg(test)]` and `#[cfg(not(test))]` share one name
+in the call graph, which is test code only when every definition with it is.
 
 The call graph records the test declarations as it is built
 (`CallGraph::tests`), from the declarations it parses anyway, so a query reads
