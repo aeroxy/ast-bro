@@ -13,6 +13,7 @@ use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEME
 mod cpp_aliases;
 mod csharp_project;
 mod csharp_resolution;
+mod native_scope;
 mod rust_modules;
 mod ts_modules;
 
@@ -672,6 +673,7 @@ struct FileImport {
 /// Project-wide C# directives are available before resolving any base.
 struct ImportIndex<'a> {
   rust_modules: Vec<Option<Rc<Module>>>,
+  native_scopes: native_scope::Index,
   results: &'a [ParseResult],
   csharp_namespaces: HashSet<String>,
   csharp_projects: Vec<CSharpProject>,
@@ -718,6 +720,7 @@ impl<'a> ImportIndex<'a> {
       csharp_globals,
       ts_modules,
       rust_modules: rust_modules::index(results),
+      native_scopes: native_scope::Index::new(results),
       cache: RefCell::new(HashMap::new()),
     }
   }
@@ -1405,11 +1408,8 @@ impl Lookup<'_, '_> {
         );
       }
     }
-    if matches!(lang, "cpp" | "ruby") && base.trim_start().starts_with("::") {
-      let qname = reference.segments.join(".");
-      let mut live = self.candidates(&reference);
-      live.retain(|&c| types[c].qname == qname);
-      return self.finish(live, spelling);
+    if let Some(resolved) = self.imports.native_scopes.resolve(self, base, &spelling) {
+      return resolved;
     }
     if lang == "csharp" {
       if let Some(path) = _csharp_global(base) {
