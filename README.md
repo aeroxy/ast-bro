@@ -245,6 +245,7 @@ ast-bro impact TakeDamage --exclude-tests  # drop test code from every section
 ast-bro context TakeDamage              # default budget 8000 tokens
 ast-bro context TakeDamage --budget 2000  # tight pack for smaller LLM windows
 ast-bro context Player --json           # schema: ast-bro.context.v1
+ast-bro context Job --kind type         # a function and a type share the name: pick the type
 
 # Hybrid BM25 + dense semantic search (builds an index on first call)
 ast-bro search "how does login work"

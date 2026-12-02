@@ -81,13 +81,31 @@ Budget-exhausted runs print two advisory lines at the top:
 JSON mode returns `ast-bro.context.v1` wrapped as `{"schema": "...", "report": {...}}`
 so MCP and CLI consumers see the same structure. Every entry carries `tokens`
 so the agent can decide whether to re-fetch at a larger budget. When the
-target matched more than one symbol, the report is about the first, a
+target matched more than one definition, the report is about the first, a
 `# note:` on stderr says so, and the envelope gains `candidates`: each
-match's `qualified_name` and `kind` (`callable` or `type`, since a PHP
-`function Foo` and `class Foo` share a name), the reported one first, so a consumer can ask
-again with one of them. The list stops at 25, since a bare `new` matches
-hundreds of symbols in a large repository; `candidates_total` carries the
-true count and `candidates_truncated` says whether the list was cut.
+definition's `qualified_name` and `kind` (`callable` or `type`), the reported
+one first, so a consumer can ask again with one of them. The list stops at
+25, since a bare `new` matches hundreds of symbols in a large repository;
+`candidates_total` carries the true count and `candidates_truncated` says
+whether the list was cut.
+
+A suffix picks between definitions with different qualified names, but a
+function and a type can share one: Kotlin's `fun Job()` beside
+`interface Job`, a TS interface merged with a function, C++'s `struct stat`
+beside `stat()`, a Ruby conversion method beside its class. `--kind callable`
+or `--kind type` picks between those (#192), and the note says which to pass
+instead of suggesting a suffix that cannot help:
+
+```
+# note: 'Job' matched 2 symbols; showing 'Job.kt::app::Job' (callable). A type shares that qualified name, so no suffix picks it: pass --kind type to see it.
+```
+
+A match that stands for a type (`cli_helpers::stands_for_type`, a class
+reached through its `new Foo()` edges) is that type, so a plain class is one
+definition: no note, no `candidates`. Its default report follows the
+constructions; `--kind type` walks the type (implementors, methods). A
+`--kind` that leaves no match exits 2 with a `symbol_not_found` error naming
+the kind the target does have.
 
 ## Internals (src/context.rs)
 
@@ -114,10 +132,12 @@ when hit.
 ## MCP integration
 
 MCP consumers get the same payload through the `context` tool — arguments:
-`target`, optional `path`, optional `budget` (default 8000), optional `json`
+`target`, optional `path`, optional `budget` (default 8000), optional `kind`
+(`callable` or `type`, as `--kind`), optional `json`
 (default false inside MCP — text unless `json: true`). The response is wrapped in the same `{"schema":
 "ast-bro.context.v1", "report": ...}` envelope the CLI emits with `--json`,
 so downstream tooling that parses the JSON doesn't need a code path split
 between MCP and CLI output. MCP has no stderr a client reads, so an
-ambiguous target's note leads the text response instead (#192); the JSON
-carries `candidates` as on the CLI.
+ambiguous target's note leads the text response instead (#192), spelling
+`--kind type` as `kind: "type"`; the JSON carries `candidates` as on the
+CLI.

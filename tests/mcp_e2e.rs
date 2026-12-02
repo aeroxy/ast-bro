@@ -1406,3 +1406,51 @@ fn a_capped_ancestor_walk_reports_its_frontier() {
   let doc: serde_json::Value = serde_json::from_slice(&cli.stdout).expect("cli json");
   assert_eq!(doc["frontier_truncated"], true);
 }
+
+#[test]
+fn mcp_context_kind_picks_either_half_of_a_shared_qualified_name() {
+  // MCP spells `--kind` as the `kind` argument, and the note says so (#192).
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::write(
+    dir.path().join("Job.kt"),
+    "package app\n\ninterface Job {\n    fun cancel()\n}\n\n\
+     fun Job(): Job = object : Job {\n    override fun cancel() {}\n}\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("Main.kt"),
+    "package app\n\nfun start(): Job = Job()\n",
+  )
+  .unwrap();
+
+  let resp = call_tool(dir.path(), "context", serde_json::json!({"target": "Job"}));
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(text.contains("pass kind: \"type\" to see it."), "{text}");
+
+  let resp = call_tool(
+    dir.path(),
+    "context",
+    serde_json::json!({"target": "Job", "kind": "type", "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  let target = doc["report"]["entries"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|e| e["label"] == "target")
+    .expect("target entry");
+  assert_eq!(target["kind"], "interface", "{text}");
+
+  let resp = call_tool(
+    dir.path(),
+    "context",
+    serde_json::json!({"target": "Job", "kind": "banana"}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(is_error, "{resp}");
+  assert!(text.contains("callable"), "{text}");
+}

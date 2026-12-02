@@ -347,6 +347,7 @@ pub fn list() -> Value {
                       "target": { "type": "string",  "description": "Symbol to build context for (same form as callers)." },
                       "path":   { "type": "string",  "description": format!("Repo root (default \"{}\").", crate::defaults::ROOT) },
                       "budget": { "type": "integer", "description": format!("Token budget (default {}). ~4 bytes per token rough.", crate::defaults::BUDGET), "minimum": 100 },
+                      "kind":   { "type": "string",  "enum": ["callable", "type"], "description": "Report only matches of this kind: for a function and a type that share the target's qualified name (Kotlin `fun Job()` beside `interface Job`), which no suffix tells apart. The JSON `candidates` name each match's kind." },
                       "json":   { "type": "boolean", "description": "Return JSON (schema `ast-bro.context.v1`) instead of text." }
                   },
                   "required": ["target"]
