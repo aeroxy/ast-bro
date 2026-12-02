@@ -1,6 +1,6 @@
 use crate::deps::extract::cpp_aliases::Alias;
 use crate::type_reference::TypeReference;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 enum Selection<'a> {
   Alias(&'a Alias, usize),
@@ -24,21 +24,29 @@ pub(super) fn expand(
   let mut rooted = written.trim_start().starts_with("::");
   let mut at = at;
   let mut tails = Vec::new();
-  let mut seen = HashSet::new();
+  let mut remaining = HashMap::new();
   let mut expanded = false;
 
   loop {
     match select(aliases, &reference, scope, rooted, at, &binding) {
       Selection::Alias(alias, consumed) => {
-        if !seen.insert((alias.declared_at, at, reference.segments.clone())) {
+        let suffix_len = reference.segments.len() - consumed;
+        // A repeated alias must consume part of the qualifier at this position.
+        let previous = remaining
+          .entry((alias.declared_at, at))
+          .or_insert(usize::MAX);
+        if suffix_len >= *previous {
           return None;
         }
+        *previous = suffix_len;
         expanded = true;
-        tails.push((
-          reference.segments.split_off(consumed),
-          reference.arities.split_off(consumed),
-          at,
-        ));
+        if suffix_len != 0 {
+          tails.push((
+            reference.segments.split_off(consumed),
+            reference.arities.split_off(consumed),
+            at,
+          ));
+        }
         reference = alias.target.clone();
         scope = &alias.scope;
         rooted = alias.rooted;

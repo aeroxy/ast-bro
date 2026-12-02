@@ -1,10 +1,16 @@
 mod common;
 
-use common::{stderr, Repo};
+use common::{bin, isolated, output_within, stderr, Repo};
 use serde_json::Value;
+use std::process::{Command, Output};
+use std::time::Duration;
 
 fn children(repo: &Repo, target: &str) -> Vec<String> {
   let out = repo.run(&["implements", target, ".", "--json"]);
+  matched_children(out, target)
+}
+
+fn matched_children(out: Output, target: &str) -> Vec<String> {
   assert!(out.status.success(), "{target}: {}", stderr(&out));
   let json: Value = serde_json::from_slice(&out.stdout).unwrap();
   let mut names: Vec<_> = json["matches"]
@@ -186,4 +192,38 @@ fn a_nearer_class_declaration_takes_precedence_over_an_outer_alias() {
     (children(&repo, "app.Alias"), children(&repo, "ns.Base")),
     (vec![String::from("Child")], vec![])
   );
+}
+
+#[test]
+fn an_unresolved_alias_target_cannot_expand_itself() {
+  let repo = Repo::new();
+  repo.write(
+    "types.cpp",
+    "struct Base {};\n\
+     using Alias = Alias::Missing;\n\
+     struct Plain : Alias {};\n\
+     struct Qualified : Alias::Other {};\n\
+     struct Control : Base {};\n",
+  );
+
+  let out = output_within(
+    isolated(&mut Command::new(bin()))
+      .current_dir(repo.path())
+      .args(["implements", "Base", ".", "--json"]),
+    b"",
+    Duration::from_secs(5),
+  );
+  assert_eq!(matched_children(out, "Base"), vec![String::from("Control")]);
+}
+
+#[test]
+fn repeated_namespace_aliases_can_consume_more_of_the_qualifier() {
+  let repo = Repo::new();
+  repo.write(
+    "types.cpp",
+    "namespace Model { namespace View = Model; struct Base {}; }\n\
+     struct Child : Model::View::View::Base {};\n",
+  );
+
+  assert_eq!(children(&repo, "Model.Base"), vec![String::from("Child")]);
 }
