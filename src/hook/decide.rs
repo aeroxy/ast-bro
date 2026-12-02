@@ -298,8 +298,28 @@ fn with_note(map: String, note: &str) -> String {
 fn shed_note(shed: &str, path: &Path, ceiling: usize) -> String {
   format!(
     "# note: {shed} dropped to fit the {ceiling} byte cap; `ast-bro map {}` for the rest\n",
-    path.display()
+    note_path(path)
   )
+}
+
+/// The longest path a note names whole.
+const NOTE_PATH_MAX: usize = 1024;
+
+/// How a note names `path`: whole, unless it runs past [`NOTE_PATH_MAX`] bytes,
+/// where the file name stands in. A trim note names the path twice, and a path
+/// a filesystem allows can be long enough to leave the note alone over the
+/// small budget of a failed read's payload, so the host would cut it to a
+/// preview after all. A file name is at most 255 characters on every common
+/// filesystem.
+fn note_path(path: &Path) -> String {
+  let whole = path.display().to_string();
+  if whole.len() <= NOTE_PATH_MAX {
+    return whole;
+  }
+  path
+    .file_name()
+    .map(|name| name.to_string_lossy().into_owned())
+    .unwrap_or_default()
 }
 
 /// How far down the ladder each unit of `units` survives.
@@ -457,8 +477,8 @@ fn trim_note(kept: usize, full_bytes: usize, dropped: usize, shed: &str, path: &
     } else {
       String::new()
     },
-    path.display(),
-    path.display()
+    note_path(path),
+    note_path(path)
   )
 }
 
@@ -755,6 +775,37 @@ mod tests {
       }
       other => panic!("expected a map: {other:?}"),
     }
+  }
+
+  /// A path long enough to fill the note on its own does not push a failed
+  /// read's payload over the host's cap: past `NOTE_PATH_MAX` the note names
+  /// the file alone.
+  #[test]
+  fn a_long_path_leaves_room_for_the_map() {
+    let long = format!("{}big.py", "deep/".repeat(1200));
+    let mut units = vec![preamble("# header")];
+    while map_bytes(&units) <= CONTEXT_BUDGET * 2 {
+      let id = units.len();
+      units.push(decl_unit(&format!("def f{id}()"), id, None));
+    }
+    let full = map_bytes(&units);
+    let out = cap_map(
+      &units,
+      &[],
+      &HashSet::new(),
+      "",
+      full,
+      Path::new(&long),
+      CONTEXT_BUDGET,
+    )
+    .payload;
+    assert!(out.len() <= CONTEXT_BUDGET, "{} bytes", out.len());
+    assert!(out.contains("def f1"), "the map was crowded out");
+    assert!(
+      out.contains("`ast-bro map big.py`"),
+      "{}",
+      out.lines().last().unwrap()
+    );
   }
 
   /// A map under the cap is handed over byte for byte.
