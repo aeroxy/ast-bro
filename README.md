@@ -474,6 +474,11 @@ A multi-file answer leads with its coverage, and caps rendered bodies at
 # 3 match(es) for 'greet' in 2 of 47 file(s) searched
 ```
 
+With several names, every name that matched keeps at least one body under the
+cap, so a common name cannot crowd out a rarer one, and a capped header names
+what it cut (`showing 3; new: 2 of 3`); `--json` carries the same counts per
+name in `per_symbol`.
+
 **Unquoted globs are recovered, not misread.** The shell expands
 `show src/*.cs Widget` before `ast-bro` starts, so the extra file names arrive
 in the argument list; they are taken as targets rather than as symbol names,
