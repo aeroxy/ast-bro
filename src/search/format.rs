@@ -157,13 +157,14 @@ fn render_hit_body(hit: &SearchHit, query: Option<&str>) -> String {
     last = i;
   }
   if hit.chunk.kind == ChunkKind::Outline {
-    // An outline's lines are entries, not source lines, so it says how many
-    // it showed rather than which lines of the file.
+    // An outline's lines are entries under the file's path, which opens it,
+    // not source lines, so it says which entries it showed.
+    let entry = |i: usize| i.max(1);
     out.push_str(&format!(
       "{INDENT}… an excerpt, entries {}-{} of the outline's {} ({} bytes)\n",
-      first + 1,
-      last + 1,
-      lines.len(),
+      entry(first),
+      entry(last),
+      lines.len().saturating_sub(1),
       content.len(),
     ));
   } else {
@@ -412,14 +413,23 @@ mod tests {
     assert_eq!(terms[0], "handlerstack", "longest first: {terms:?}");
   }
 
-  /// An outline's lines are entries, so its excerpt names no source lines.
+  /// An outline's lines are entries under the path that opens it, so its
+  /// excerpt names entries, counted without that path, and no source lines.
   #[test]
   fn an_outline_excerpt_names_entries_not_lines() {
-    let mut h = hit("src/a.rs", 0.5, &"sig :: fn x()\n".repeat(2_000));
+    let content = format!("src/a.rs\n{}", "sig :: fn x()\n".repeat(2_000));
+    let mut h = hit("src/a.rs", 0.5, &content);
     h.chunk.kind = ChunkKind::Outline;
     let out = render_search_text("x", &[h]);
     assert!(out.contains("entries 1-"), "{out}");
+    assert!(out.contains("of the outline's 2000 "), "{out}");
     assert!(!out.contains("read the range above"), "{out}");
+    // One long entry that holds the term is entry 1, not 2.
+    let one = format!("src/a.rs\nneedle {}", "x".repeat(400));
+    let mut h = hit("src/a.rs", 0.5, &one);
+    h.chunk.kind = ChunkKind::Outline;
+    let out = render_search_text("needle", &[h]);
+    assert!(out.contains("entries 1-1 of the outline's 1 "), "{out}");
   }
 
   /// With no query (`find-related`), the excerpt starts at the chunk's start.
