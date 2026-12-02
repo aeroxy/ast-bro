@@ -362,6 +362,7 @@ pub(crate) fn collect_callees(
       }
       SymbolKind::Type => {
         let mut group = collect_type_callees(calls, &c.qn, depth);
+        frontier_truncated |= group.frontier_truncated;
         // `--hide-external` narrows the query, so a base outside the
         // project goes in JSON as it already did in text.
         if !external {
@@ -424,6 +425,10 @@ pub struct TypeCalleesGroup {
   pub target_qn: Qn,
   pub kind: String,
   pub ancestors: Vec<Ancestor>,
+  /// `--depth` stopped the ancestor walk while a type at its edge still had
+  /// a project ancestor not visited, so `frontier_truncated` covers type
+  /// targets too.
+  pub frontier_truncated: bool,
   /// True ancestor count before `--limit` trimmed the display — so a group
   /// capped to zero still says "3 ancestor(s)" rather than claiming the
   /// type has none.
@@ -597,15 +602,17 @@ fn collect_type_callees(calls: &CallGraph, type_qn: &Qn, max_depth: usize) -> Ty
 
   let mut frontier: Vec<Qn> = vec![type_qn.clone()];
   let depth_cap = max_depth.max(1);
-
-  for d in 1..=depth_cap {
-    let mut next_frontier: Vec<Qn> = Vec::new();
-    for cur_qn in &frontier {
-      let cur_meta = match calls.types.get(cur_qn) {
-        Some(m) => m,
-        None => continue,
-      };
-      for base in &cur_meta.bases {
+  let mut frontier_truncated = false;
+  // A type's bases, each as the project types it names (`None` when it
+  // names none).
+  let bases_of = |cur_qn: &Qn| -> Vec<(String, Option<Vec<&Qn>>)> {
+    let Some(cur_meta) = calls.types.get(cur_qn) else {
+      return Vec::new();
+    };
+    cur_meta
+      .bases
+      .iter()
+      .map(|base| {
         let normalised = type_key(qn_lang(cur_qn), base);
         let resolved = calls
           .type_by_name
@@ -617,6 +624,15 @@ fn collect_type_callees(calls: &CallGraph, type_qn: &Qn, max_depth: usize) -> Ty
               .collect::<Vec<_>>()
           })
           .filter(|qns| !qns.is_empty());
+        (normalised, resolved)
+      })
+      .collect()
+  };
+
+  for d in 1..=depth_cap {
+    let mut next_frontier: Vec<Qn> = Vec::new();
+    for cur_qn in &frontier {
+      for (normalised, resolved) in bases_of(cur_qn) {
         match resolved {
           Some(qns) => {
             for parent_qn in qns {
@@ -651,6 +667,16 @@ fn collect_type_callees(calls: &CallGraph, type_qn: &Qn, max_depth: usize) -> Ty
       break;
     }
     frontier = next_frontier;
+    if d == depth_cap {
+      // The walk stops here: it was cut short only if a type at its edge
+      // has a project ancestor not visited yet.
+      frontier_truncated = frontier.iter().any(|q| {
+        bases_of(q)
+          .into_iter()
+          .flat_map(|(_, resolved)| resolved.unwrap_or_default())
+          .any(|p| !visited.contains(p))
+      });
+    }
   }
 
   ancestors.sort_by(|a, b| a.depth.cmp(&b.depth).then(a.qn.0.cmp(&b.qn.0)));
@@ -661,6 +687,7 @@ fn collect_type_callees(calls: &CallGraph, type_qn: &Qn, max_depth: usize) -> Ty
     kind,
     ancestors_total: ancestors.len(),
     ancestors,
+    frontier_truncated,
     unresolved_bases,
   }
 }
