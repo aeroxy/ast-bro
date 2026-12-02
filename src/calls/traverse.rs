@@ -361,11 +361,19 @@ pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> 
         continue;
       }
       let hit = if e.candidates.is_empty() {
-        // Only a target the call's language can reach (issue #96).
+        // Only a target the call's language can reach (issue #96), and no
+        // method for a call that reaches none without a receiver (#167).
         names.contains(name.as_str()) && {
-          targets
-            .iter()
-            .any(|t| t.name() == name && crate::calls::resolve::can_reach(lang, t))
+          targets.iter().any(|t| {
+            t.name() == name
+              && crate::calls::resolve::can_reach(lang, t)
+              && crate::calls::resolve::admits_by_method_rule(
+                lang,
+                e.receiver.as_deref(),
+                t,
+                &graph.callable_meta,
+              )
+          })
         }
       } else {
         e.candidates.iter().any(|c| target_set.contains(c))

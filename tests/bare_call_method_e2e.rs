@@ -79,6 +79,9 @@ fn a_bare_call_reaches_no_method_of_another_file() {
   r.write("calc.py", "def total(a, b):\n    return add(a, b)\n");
   let callees = ok(&r, &["callees", "total", "."]);
   assert!(!callees.contains("Store::add"), "{callees}");
+  // Not as a possible caller either.
+  let callers = ok(&r, &["callers", "Store.add", "."]);
+  assert!(!callers.contains("calc.py"), "{callers}");
 }
 
 #[test]
