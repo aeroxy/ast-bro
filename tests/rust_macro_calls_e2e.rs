@@ -72,7 +72,8 @@ fn nested_and_multiline_arguments_keep_their_lines() {
 /// A macro whose input need not be Rust expressions stays a call to the
 /// macro alone: `stringify!`, a project's own macro, and a project macro that
 /// takes a standard name, whether the file defines it or a path names it.
-/// `std::format!` is still the standard one.
+/// `std::format!` is still the standard one, though the file defines a
+/// `format!` of its own.
 #[test]
 fn other_macros_are_not_read_as_expressions() {
   let r = crate_with(
@@ -83,7 +84,8 @@ fn other_macros_are_not_read_as_expressions() {
      pub fn names() -> [&'static str; 4] {\n\
      \x20   [stringify!(make()), keep!(make()), println!(make()), other::format!(make())]\n\
      }\n\
-     pub fn real() -> String { std::format!(\"{}\", label()) }\n",
+     pub fn real() -> String { std::format!(\"{}\", label()) }\n\
+     macro_rules! format { ($e:expr) => { stringify!($e) } }\n",
   );
   let make = ok(r.run(&["callers", "make", "."]));
   assert!(make.contains("# 0 caller(s)"), "{make}");
@@ -98,10 +100,14 @@ fn matches_reads_its_scrutinee_alone() {
   let r = crate_with(
     "pub struct Shape { pub sides: u8 }\n\
      pub fn current() -> Option<Shape> { None }\n\
-     pub fn is_shape() -> bool { matches!(current(), Some(Shape { .. })) }\n",
+     pub fn is_shape() -> bool { matches!(current(), Some(Shape { .. })) }\n\
+     pub fn pick<A, B>(s: Option<Shape>) -> Option<Shape> { s }\n\
+     pub fn picked() -> bool { matches!(pick::<u8, u16>(current()), Some(s) if s.sides > 2) }\n",
   );
   let current = ok(r.run(&["callers", "current", "."]));
   assert!(current.contains("src/lib.rs::is_shape"), "{current}");
+  // A turbofish's comma does not end the scrutinee, nor does a guard.
+  assert!(current.contains("src/lib.rs::picked"), "{current}");
   let shape = ok(r.run(&["callers", "Shape", "."]));
   assert!(!shape.contains("is_shape"), "{shape}");
 }
