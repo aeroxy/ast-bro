@@ -8,21 +8,44 @@
 //! (`CallGraph::tests`) as it is built, so a query parses nothing.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::calls::graph::{CallGraph, Qn};
 
 pub(crate) struct TestMarks<'g> {
-  graph: &'g CallGraph,
+  root: &'g Path,
+  /// `CallGraph::tests`, `namespaces` and `external_modules`.
+  tests: &'g HashSet<Qn>,
+  namespaces: &'g HashSet<Qn>,
+  external_modules: &'g HashSet<Qn>,
   /// Per Rust file, whether its parent module declares it as test code.
   test_modules: RefCell<HashMap<PathBuf, bool>>,
 }
 
 impl<'g> TestMarks<'g> {
   pub(crate) fn new(graph: &'g CallGraph) -> Self {
+    Self::of(
+      &graph.root,
+      &graph.tests,
+      &graph.namespaces,
+      &graph.external_modules,
+    )
+  }
+
+  /// Marks read from the sets a graph is built from, for the resolver,
+  /// which judges callers before the graph exists.
+  pub(crate) fn of(
+    root: &'g Path,
+    tests: &'g HashSet<Qn>,
+    namespaces: &'g HashSet<Qn>,
+    external_modules: &'g HashSet<Qn>,
+  ) -> Self {
     TestMarks {
-      graph,
+      root,
+      tests,
+      namespaces,
+      external_modules,
       test_modules: RefCell::new(HashMap::new()),
     }
   }
@@ -37,18 +60,17 @@ impl<'g> TestMarks<'g> {
     let in_test_module = (1..segments.len().saturating_sub(1)).any(|i| {
       matches!(segments[i], "tests" | "test")
         && self
-          .graph
           .namespaces
           .contains(&Qn::new(segments[..=i].join("::")))
     });
-    self.graph.tests.contains(caller) || in_test_module || self.is_test_file(file)
+    self.tests.contains(caller) || in_test_module || self.is_test_file(file)
   }
 
   /// Whether `file` is test code as a whole: a test file by its path, or a
   /// Rust module its parent declares as a test module. `file` is relative to
   /// the root, or absolute under it.
   pub(crate) fn is_test_file(&self, file: &Path) -> bool {
-    let root = self.graph.root.as_path();
+    let root = self.root;
     let file = file.strip_prefix(root).unwrap_or(file);
     crate::file_filter::is_test_file(&root.join(file), root) || self.is_test_module_file(file)
   }
@@ -127,13 +149,13 @@ impl<'g> TestMarks<'g> {
           parent.to_string_lossy().replace('\\', "/"),
           path.join("::")
         ));
-        if !self.graph.external_modules.contains(&module) {
+        if !self.external_modules.contains(&module) {
           continue;
         }
         declared = true;
         // A module named `tests` or `test` is test code, as a scope is.
         let named_test = path.iter().any(|seg| seg == "tests" || seg == "test");
-        if !named_test && !self.graph.tests.contains(&module) && !self.is_test_file(&parent) {
+        if !named_test && !self.tests.contains(&module) && !self.is_test_file(&parent) {
           return false;
         }
       }

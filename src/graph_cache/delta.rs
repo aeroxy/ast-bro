@@ -208,6 +208,12 @@ pub fn apply_delta_to_calls(
     calls.callable_meta.keys(),
     calls.types.keys().chain(&calls.namespaces),
   );
+  let marks = crate::test_marks::TestMarks::of(
+    root,
+    &calls.tests,
+    &calls.namespaces,
+    &calls.external_modules,
+  );
   let resolved = resolve::run_with_table(
     root,
     deps,
@@ -216,6 +222,7 @@ pub fn apply_delta_to_calls(
     &scopes,
     &calls.type_by_name,
     &calls.callable_meta,
+    &marks,
   );
   for (qn, edges) in resolved.forward {
     calls.forward.entry(qn).or_default().extend(edges);
@@ -337,6 +344,12 @@ pub fn apply_delta_to_calls(
   //    the project candidates the dep filter had ruled out, so one
   //    unrelated file edit changed answers everywhere.
   let mut closures = crate::calls::resolve::ClosureCache::default();
+  let marks = crate::test_marks::TestMarks::of(
+    root,
+    &calls.tests,
+    &calls.namespaces,
+    &calls.external_modules,
+  );
   for edges in calls.forward.values_mut() {
     for e in edges.iter_mut() {
       // A scope receiver resolves by the cold build's scope rule, on
@@ -427,7 +440,7 @@ pub fn apply_delta_to_calls(
       } else {
         cands
       };
-      let cands = crate::calls::resolve::drop_test_only(root, &e.file, cands);
+      let cands = crate::calls::resolve::drop_test_only(&marks, &e.file, &e.source, cands);
       if cands.is_empty() {
         // What a cold build leaves: bare, with no candidates. Leaving
         // the edge as it was would keep candidates that may since
