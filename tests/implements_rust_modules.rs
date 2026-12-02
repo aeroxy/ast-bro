@@ -352,3 +352,27 @@ fn rust_disabled_library_discovery_keeps_lib_files_in_the_binary() {
   }
   assert_eq!(children(d.path(), "Base"), ["Child"]);
 }
+
+#[test]
+fn rust_rooted_reference_from_a_shared_file_has_no_single_crate() {
+  let d = tempfile::tempdir().unwrap();
+  for (root, subtype) in [("a", "OnlyA"), ("b", "OnlyB"), ("c", "OnlyC")] {
+    write(
+      d.path(),
+      &format!("{root}/lib.rs"),
+      &format!(
+        "#[path = \"../shared.rs\"] mod shared; pub trait Contract {{}} \
+         pub struct {subtype}; impl crate::Contract for {subtype} {{}}"
+      ),
+    );
+  }
+  write(
+    d.path(),
+    "shared.rs",
+    "pub struct Shared; impl crate::Contract for Shared {}",
+  );
+  assert_eq!(
+    children(d.path(), "crate::Contract"),
+    ["OnlyA", "OnlyB", "OnlyC"]
+  );
+}
