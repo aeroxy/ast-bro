@@ -945,8 +945,14 @@ fn _handle_require_decl<'a, D: Doc>(
         for prop in name.children() {
           let (local, imported) = match prop.kind().as_ref() {
             "shorthand_property_identifier_pattern" => (text(&prop), text(&prop)),
+            // A quoted key (`{ "parse": p }`) names what it quotes, and a
+            // computed one (`{ [k]: v }`) names nothing we can read.
             "pair_pattern" => match (prop.field("key"), prop.field("value")) {
-              (Some(k), Some(v)) if v.kind() == "identifier" => (text(&v), text(&k)),
+              (Some(k), Some(v)) if v.kind() == "identifier" => match k.kind().as_ref() {
+                "property_identifier" => (text(&v), text(&k)),
+                "string" => (text(&v), _unquote(&text(&k))),
+                _ => continue,
+              },
               _ => continue,
             },
             _ => continue,

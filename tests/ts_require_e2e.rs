@@ -23,11 +23,17 @@ fn repo() -> Repo {
   // Homonyms, so only the import can pick `utils`.
   r.write("lib/other.js", "function format(){}\nfunction parse(){}\n");
   r.write(
+    "lib/more.js",
+    "function more(){}\nmodule.exports = { more };\n",
+  );
+  r.write(
     "app.js",
     "const helpers = require('./lib/utils');\n\
      const { parse: p } = require('./lib/utils');\n\
      const x = myrequire('./lib/other');\n\
-     function run(){ helpers.format(); p(); }\n",
+     const { \"more\": m } = require(/* local */ './lib/more');\n\
+     function run(){ helpers.format(); p(); }\n\
+     function quoted(){ m(); }\n",
   );
   r
 }
@@ -39,6 +45,8 @@ fn an_assigned_require_is_a_dep_edge() {
   assert!(deps.contains("lib/utils.js"), "{deps}");
   // Read from the syntax tree: `myrequire(...)` is no import.
   assert!(!deps.contains("lib/other.js"), "{deps}");
+  // A comment before the specifier hides nothing.
+  assert!(deps.contains("lib/more.js"), "{deps}");
 }
 
 #[test]
@@ -54,4 +62,11 @@ fn an_assigned_require_binds_like_an_es_import() {
   assert!(callees.contains("lib/utils.js::format"), "{callees}");
   assert!(!callees.contains("other.js"), "{callees}");
   assert!(!callees.contains("[unresolved]"), "{callees}");
+}
+
+#[test]
+fn a_quoted_key_binds_the_name_it_quotes() {
+  let r = repo();
+  let callees = ok(&r, &["callees", "quoted", "."]);
+  assert!(callees.contains("lib/more.js::more  (Exact)"), "{callees}");
 }
