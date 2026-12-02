@@ -185,3 +185,19 @@ fn bases_stay_in_their_language_family() {
   let animal = ok(r.run(&["callers", "Animal", "."]));
   assert!(animal.contains("Dog.kt"), "{animal}");
 }
+
+#[test]
+fn a_comment_inside_a_python_base_list_is_no_base() {
+  // SQLAlchemy's `DeclarativeAttributeIntercept` carries a comment line
+  // between its bases, which was recorded as a base and printed inside the
+  // signature (#79).
+  let r = Repo::new();
+  r.write(
+    "c.py",
+    "class Base: ...\nclass Other: ...\n\n\nclass A(\n    Base,\n    # Inspectable is used only by the mypy plugin\n    Other,  # trailing note\n):\n    pass\n",
+  );
+  assert_eq!(bases(&r, "c.py", "A"), ["Base", "Other"]);
+  let map = ok(r.run(&["map", "c.py"]));
+  assert!(map.contains("class A(Base, Other)"), "{map}");
+  assert!(!map.contains("Inspectable"), "{map}");
+}

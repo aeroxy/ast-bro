@@ -302,7 +302,9 @@ fn _class_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
       if !c.is_named() {
         continue;
       }
-      if c.kind() == "keyword_argument" {
+      // A metaclass keyword is no base, and a comment between the bases
+      // is a named node too: SQLAlchemy writes one inside a base list (#79).
+      if matches!(c.kind().as_ref(), "keyword_argument" | "comment") {
         continue;
       }
       let t = collapse_ws(&c.text());
