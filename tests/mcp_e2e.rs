@@ -1247,3 +1247,129 @@ fn mcp_callers_and_callees_reject_a_symbol_that_does_not_exist() {
     );
   }
 }
+
+#[test]
+fn mcp_type_answers_honour_hide_ambiguous_and_hide_external() {
+  // The type groups MCP now returns take the same filters as the calls:
+  // an ambiguous construction under `hide_ambiguous`, a base outside the
+  // project under `hide_external`, on MCP and the CLI alike.
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  for (file, body) in [
+    (
+      "circle.ts",
+      "import { VendorBase } from 'vendor-lib';\nexport class Circle extends VendorBase {}\n",
+    ),
+    ("a.ts", "export class Cart { a = 1 }\n"),
+    ("b.ts", "export class Cart { b = 2 }\n"),
+    ("c.ts", "export function make() { return new Cart(); }\n"),
+  ] {
+    std::fs::write(dir.path().join(file), body).unwrap();
+  }
+
+  let resp = call_tool(
+    dir.path(),
+    "callers",
+    serde_json::json!({"target": "Cart", "hide_ambiguous": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(!text.contains("c.ts::make"), "{text}");
+  assert_eq!(
+    text,
+    cli_stdout(dir.path(), &["callers", "Cart", ".", "--hide-ambiguous"])
+  );
+
+  let bases = |args: serde_json::Value| {
+    let resp = call_tool(dir.path(), "callees", args);
+    let (_, is_error, text) = result_of(&resp);
+    assert!(!is_error, "{resp}");
+    let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+    doc["types"][0]["unresolved_bases"].clone()
+  };
+  assert_eq!(
+    bases(serde_json::json!({"target": "Circle", "json": true})),
+    serde_json::json!(["VendorBase"])
+  );
+  assert_eq!(
+    bases(serde_json::json!({"target": "Circle", "json": true, "hide_external": true})),
+    serde_json::json!([])
+  );
+}
+
+#[test]
+fn mcp_text_carries_no_colour_whatever_the_environment() {
+  // A host that launches the server with `CLICOLOR_FORCE=1` used to get
+  // ANSI escapes in every text answer.
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::write(
+    dir.path().join("a.py"),
+    "def helper():\n    return 1\n\ndef caller():\n    return helper()\n",
+  )
+  .unwrap();
+  let mut child = Command::new(bin())
+    .arg("mcp")
+    .current_dir(dir.path())
+    .env_remove("NO_COLOR")
+    .env("CLICOLOR_FORCE", "1")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
+    .expect("spawn mcp server");
+  {
+    let stdin = child.stdin.as_mut().expect("stdin");
+    writeln!(
+      stdin,
+      "{}",
+      serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    )
+    .unwrap();
+    writeln!(
+      stdin,
+      "{}",
+      serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "callers", "arguments": {"target": "helper"}}})
+    )
+    .unwrap();
+  }
+  let out = child.wait_with_output().expect("mcp output");
+  let stdout = String::from_utf8(out.stdout).expect("utf8");
+  let text = stdout
+    .lines()
+    .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+    .find(|v| v["id"] == 2)
+    .and_then(|v| {
+      v["result"]["content"][0]["text"]
+        .as_str()
+        .map(str::to_string)
+    })
+    .unwrap_or_else(|| panic!("no callers answer: {stdout}"));
+  assert!(text.contains("a.py::caller"), "{text}");
+  assert!(!text.contains('\u{1b}'), "{text:?}");
+}
+
+#[test]
+fn mcp_callees_text_says_when_depth_cut_the_walk() {
+  // MCP `callers` prepended the `--depth` note; `callees` never did, so a
+  // capped walk read as complete.
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::write(
+    dir.path().join("a.py"),
+    "def d():\n    return 1\n\ndef c():\n    return d()\n\ndef b():\n    return c()\n\ndef a():\n    return b()\n",
+  )
+  .unwrap();
+  let resp = call_tool(
+    dir.path(),
+    "callees",
+    serde_json::json!({"target": "a", "depth": 2}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(
+    text.starts_with("# note: --depth 2 reached with unexplored edges beyond it"),
+    "{text}"
+  );
+}

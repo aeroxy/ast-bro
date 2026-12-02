@@ -20,6 +20,10 @@ use protocol::{Request, Response, INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOU
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub fn run() -> i32 {
+  // A tool response is read by a model, never shown on a terminal, so no
+  // environment may colour it: `CLICOLOR_FORCE=1` in the host's environment
+  // put ANSI escapes into every text answer.
+  colored::control::set_override(false);
   let stdin = std::io::stdin();
   let stdout = std::io::stdout();
   let mut out = stdout.lock();
