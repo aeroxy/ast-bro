@@ -390,8 +390,8 @@ pub fn render_callers_text(
   for g in groups {
     if definitions > 1 {
       // A match standing for a type with nothing of its own to list is
-      // shown by that type's section, when there is one: MCP renders no
-      // type sections (#242), so there it keeps its own.
+      // shown by that type's section; without one it keeps its own, so the
+      // header never counts a definition the answer does not name.
       if g.of_type && g.total == 0 && type_groups.iter().any(|t| t.target_qn == g.qn) {
         continue;
       }
@@ -531,8 +531,8 @@ pub fn render_callees_text(
   for (g, rows) in groups.iter().zip(&kept) {
     if definitions > 1 {
       // A match standing for a type with nothing of its own to list is
-      // shown by that type's section, when there is one: MCP renders no
-      // type sections (#242), so there it keeps its own.
+      // shown by that type's section; without one it keeps its own, so the
+      // header never counts a definition the answer does not name.
       if g.of_type && g.total == 0 && type_groups.iter().any(|t| t.target_qn == g.qn) {
         continue;
       }

@@ -274,7 +274,7 @@ pub fn list() -> Value {
           },
           {
               "name": "callers",
-              "description": "Find callers of a symbol — AST-accurate, no grep noise. Suffix-matches the target like `show`/`implements`: `TakeDamage`, or `Type.method` when ambiguous. Ambiguous matches shown by default (tagged red). Returns text by default; set `json: true` for `ast-bro.callers.v1`.",
+              "description": "Find callers of a symbol — AST-accurate, no grep noise. Suffix-matches the target like `show`/`implements`: `TakeDamage`, or `Type.method` when ambiguous. A type target returns its implementations and constructions. Ambiguous matches shown by default (tagged red). Returns text by default; set `json: true` for `ast-bro.callers.v1`.",
               "inputSchema": {
                   "type": "object",
                   "properties": {
@@ -290,7 +290,7 @@ pub fn list() -> Value {
           },
           {
               "name": "callees",
-              "description": "What does this symbol call? — AST-accurate forward call traversal. Suffix-matches the target like `callers`. Unresolved/external callees shown by default (tagged cyan/red). Returns text by default; set `json: true` for `ast-bro.callees.v1`.",
+              "description": "What does this symbol call? — AST-accurate forward call traversal. Suffix-matches the target like `callers`; a type target walks its ancestors and the methods they declare. Unresolved/external callees shown by default (tagged cyan/red). Returns text by default; set `json: true` for `ast-bro.callees.v1`.",
               "inputSchema": {
                   "type": "object",
                   "properties": {

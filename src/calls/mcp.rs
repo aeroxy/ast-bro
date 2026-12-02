@@ -23,6 +23,16 @@ fn load_calls_graph(
   }
 }
 
+/// A target that matches nothing is a rejected call, not "0 callers": MCP's
+/// one error channel is `isError`, worded as `impact` and `context` word it
+/// (#97).
+fn no_symbol(target: &str) -> String {
+  format!(
+    "# note: no symbol matches '{}' (try a more specific suffix like 'Type.method').",
+    target
+  )
+}
+
 pub fn run_callers_text(
   target: &str,
   root: &Path,
@@ -31,82 +41,69 @@ pub fn run_callers_text(
   include_ambiguous: bool,
   json: bool,
 ) -> Result<String, String> {
-  use crate::calls::{render, traverse};
+  use crate::calls::render;
 
   let promoted = load_calls_graph(root)?;
   let calls = promoted
     .calls
     .as_ref()
     .ok_or_else(|| "call graph unavailable".to_string())?;
-  let qns = crate::calls::cli_helpers::resolve_target_qns(calls, target);
-  let marks = crate::test_marks::TestMarks::new(calls);
-  // One section per matched definition, as on the CLI (#192).
-  let mut groups = Vec::new();
-  let mut frontier_truncated = false;
-  for qn in &qns {
-    // Walk unbounded so the header carries the true total; `--limit`
-    // trims the display (issue #32). Filter inside the traversal so
-    // dropped ambiguous edges don't consume the limit.
-    let info = traverse::callers_info(calls, qn, depth.max(1), crate::UNLIMITED, |e| {
-      include_ambiguous || !matches!(e.confidence, crate::calls::graph::Confidence::Ambiguous)
-    });
-    frontier_truncated |= info.frontier_truncated;
-    let mut rows = info.hits;
-    traverse::production_first(&mut rows, &marks);
-    groups.push(render::DefinitionRows {
-      qn: qn.clone(),
-      of_type: crate::calls::cli_helpers::stands_for_type(calls, qn),
-      total: rows.len(),
-      rows,
-    });
+  let candidates = crate::calls::cli_helpers::resolve_target_full(calls, target);
+  if candidates.is_empty() {
+    return Err(no_symbol(target));
   }
-  let total = groups.iter().map(|g| g.total).sum();
-  let sections: Vec<(usize, usize)> = groups
-    .iter()
-    .map(|g| traverse::production_split(&g.rows, &marks))
-    .collect();
-  for (g, kept) in groups
-    .iter_mut()
-    .zip(traverse::share_budget(&sections, limit))
-  {
-    g.rows.truncate(kept);
-  }
+  // The CLI's own collection, so a type target gets its implementation and
+  // construction groups here too (#97). `tests` / `exclude_tests` are not
+  // MCP arguments yet (#58).
+  let answer = crate::calls::cli::collect_callers(
+    calls,
+    &candidates,
+    &crate::calls::cli::CallersQuery {
+      depth,
+      limit,
+      include_ambiguous,
+      tests: false,
+      exclude_tests: false,
+    },
+  );
   // Same unattributed-edge policy as the CLI path (issue #31), through
   // the one shared constructor so the two surfaces cannot drift. MCP has
   // no stderr channel, so when `include_ambiguous` is off the hidden
   // count is prepended to the response text instead of printed as a note
   // — silently dropping it would make "0 callers" read as authoritative.
-  let facts = render::UnattributedFacts::collect(calls, &qns, include_ambiguous, limit, &|_| true);
-  let hidden_note = facts
+  let hidden_note = answer
+    .unattributed
     .hidden_note(target, "include_ambiguous: false")
     .map(|n| format!("{n}\n"))
     .unwrap_or_default();
-  let unattributed = facts.view();
-  let trunc = render::Truncation {
-    total,
-    frontier_truncated,
-  };
+  let unattributed = answer.unattributed.view();
   if json {
     Ok(render::render_callers_json(
       target,
       depth.max(1),
-      &groups,
-      &[],
+      &answer.groups,
+      &answer.type_groups,
       &unattributed,
-      &trunc,
+      &answer.trunc,
       true,
     ))
   } else {
     // Same note as the CLI's stderr line, through the same helper so the
     // two can't drift. MCP's one channel is the response text.
-    let frontier_note = render::frontier_note(depth, frontier_truncated)
+    let frontier_note = render::frontier_note(depth, answer.trunc.frontier_truncated)
       .map(|n| format!("{n}\n"))
       .unwrap_or_default();
     Ok(format!(
       "{}{}{}",
       frontier_note,
       hidden_note,
-      render::render_callers_text(target, &groups, &[], &unattributed, &trunc)
+      render::render_callers_text(
+        target,
+        &answer.groups,
+        &answer.type_groups,
+        &unattributed,
+        &answer.trunc
+      )
     ))
   }
 }
@@ -146,54 +143,38 @@ pub fn run_callees_text(
   external: bool,
   json: bool,
 ) -> Result<String, String> {
-  use crate::calls::graph::Qn;
-  use crate::calls::{render, traverse};
+  use crate::calls::render;
 
   let promoted = load_calls_graph(root)?;
   let calls = promoted
     .calls
     .as_ref()
     .ok_or_else(|| "call graph unavailable".to_string())?;
-  let qns = crate::calls::cli_helpers::resolve_target_qns(calls, target);
-  // One section per matched definition through the CLI's own helper, so the
-  // frontier accounting and the `hide_external` filter can't drift
-  // (`ast-bro.callees.v1` promises the flag at any depth, here too).
-  let mut groups = Vec::new();
-  let mut frontier_truncated = false;
-  for qn in &qns {
-    let (rows, frontier) = traverse::callee_rows(calls, qn, depth, external);
-    frontier_truncated |= frontier;
-    groups.push(render::DefinitionRows {
-      qn: qn.clone(),
-      of_type: crate::calls::cli_helpers::stands_for_type(calls, qn),
-      total: rows.len(),
-      rows,
-    });
+  let candidates = crate::calls::cli_helpers::resolve_target_full(calls, target);
+  if candidates.is_empty() {
+    return Err(no_symbol(target));
   }
-  let first = qns
-    .first()
-    .cloned()
-    .unwrap_or_else(|| Qn::new(target.to_string()));
+  // The CLI's own collection, so a type target gets its ancestors here too
+  // (#97), with the same frontier accounting and `hide_external` filter.
   // `limit` bounds the payload, not the walk: the total stays exact so a
   // consumer can tell a capped answer from a complete one (issue #32).
-  let sections: Vec<(usize, usize)> = groups.iter().map(|g| (g.rows.len(), 0)).collect();
-  let total = sections.iter().map(|(n, _)| n).sum();
-  for (g, kept) in groups
-    .iter_mut()
-    .zip(traverse::share_budget(&sections, limit))
-  {
-    g.rows.truncate(kept);
-  }
+  let crate::calls::cli::CalleesAnswer {
+    groups,
+    type_groups,
+    total,
+    frontier_truncated,
+    ..
+  } = crate::calls::cli::collect_callees(calls, &candidates, depth, limit, external);
+  let first = candidates[0].qn.clone();
   if json {
-    // Same renderer as the CLI, with no type groups: a consumer reading
-    // `ast-bro.callees.v1` can't tell a missing key from a complete
-    // answer, so `total` / `truncated` / `frontier_truncated` are always
-    // present here too.
+    // Same renderer as the CLI: a consumer reading `ast-bro.callees.v1`
+    // can't tell a missing key from a complete answer, so `total` /
+    // `truncated` / `frontier_truncated` are always present here too.
     Ok(render::render_callees_json(
       &first,
       depth.max(1),
       &groups,
-      &[],
+      &type_groups,
       total,
       frontier_truncated,
       true,
@@ -202,7 +183,7 @@ pub fn run_callees_text(
     Ok(render::render_callees_text(
       target,
       &groups,
-      &[],
+      &type_groups,
       total,
       external,
     ))
