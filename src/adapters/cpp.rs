@@ -235,7 +235,12 @@ fn _walk_namespace<'a, D: Doc>(
   for child in &children {
     let item = _templated(child);
     if item.kind() == "declaration" && _is_static(&item) {
-      protos.statics.extend(_function_key(&item, &protos.path));
+      // `static int f(int), g(int);` declares both.
+      for declarator in item.field_children("declarator") {
+        protos
+          .statics
+          .extend(_function_key(&declarator, &protos.path));
+      }
     }
   }
   for child in children {
@@ -243,7 +248,10 @@ fn _walk_namespace<'a, D: Doc>(
     _namespace_item(&child, src, protos, out);
     let item = _templated(&child);
     if item.kind() == "function_definition"
-      && _function_key(&item, &protos.path).is_some_and(|key| protos.statics.contains(&key))
+      && item
+        .field("declarator")
+        .and_then(|d| _function_key(&d, &protos.path))
+        .is_some_and(|key| protos.statics.contains(&key))
     {
       for d in &mut out[start..] {
         d.visibility = "private".to_string();
@@ -263,15 +271,15 @@ fn _templated<'a, D: Doc>(item: &Node<'a, D>) -> Node<'a, D> {
     .unwrap_or_else(|| item.clone())
 }
 
-/// What tells a function declared or defined by `item`, in the namespaces
-/// `path`, from every other: its full name, as segments (`int N::f(int)`
-/// adds `N`), and its parameters' types. `None` for anything that declares
-/// no function.
+/// What tells the function `declarator` declares or defines, in the
+/// namespaces `path`, from every other: its full name, as segments
+/// (`int N::f(int)` adds `N`), and its parameters' types. `None` for a
+/// declarator of no function.
 fn _function_key<'a, D: Doc>(
-  item: &Node<'a, D>,
+  declarator: &Node<'a, D>,
   path: &[String],
 ) -> Option<(Vec<String>, Vec<String>)> {
-  let (func, _) = _function_declarator(&item.field("declarator")?)?;
+  let (func, _) = _function_declarator(declarator)?;
   // `int (f)(int)` keeps a macro `f` from expanding and names `f`.
   let name: String = func
     .field("declarator")?
@@ -291,7 +299,9 @@ fn _function_key<'a, D: Doc>(
       | "variadic_parameter_declaration" => Some(_param_type(&p)),
       _ => None,
     })
-    .collect();
+    .collect::<Vec<_>>();
+  // `f(void)` is `f()`.
+  let types = if types == ["void"] { Vec::new() } else { types };
   Some((segments, types))
 }
 
