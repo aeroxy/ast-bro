@@ -3,6 +3,7 @@ use super::base::{
 };
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// The source with each export or visibility macro between `class`,
@@ -220,7 +221,7 @@ struct Prototypes {
   /// The namespaces the walk is in, outermost first; an unnamed one is `?`.
   path: Vec<String>,
   /// Each `static` prototype's key; see [`_function_key`].
-  statics: Vec<(Vec<String>, Vec<String>)>,
+  statics: HashSet<(Vec<String>, Vec<String>)>,
 }
 
 /// The declarations among the items of a translation unit or a namespace
