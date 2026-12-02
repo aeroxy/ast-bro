@@ -516,8 +516,9 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
     }
 
     if kind == "call" {
-      if let Some(cs) = _call_site_from_call_ruby(node, src) {
-        match _attribute_write(node) {
+      let write = _attribute_write(node);
+      if let Some(cs) = _call_site_from_call_ruby(node, src, write.is_some()) {
+        match write {
           None => out.push(cs),
           // `Conf.level = 3` runs the setter `level=`, not the getter (#87).
           Some(AttributeWrite::Set) => out.push(CallSite {
@@ -565,7 +566,13 @@ fn _attribute_write<'a, D: Doc>(node: &Node<'a, D>) -> Option<AttributeWrite> {
   }
 }
 
-fn _call_site_from_call_ruby<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
+/// `write`: the call is an attribute write, so `Factory.new = x` names the
+/// setter `new=`, not a construction of `Factory`.
+fn _call_site_from_call_ruby<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  write: bool,
+) -> Option<CallSite> {
   let receiver_node = node.field("receiver");
   let name = match node.field("method") {
     Some(method_node) => {
@@ -594,7 +601,7 @@ fn _call_site_from_call_ruby<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Opti
   // Ruby idiom: `Foo.new(...)` is a constructor call. Classify as Construct
   // so callers/callees renderers can distinguish it from regular invocations
   // (mirrors the Construct edges produced by C++/C#/TS `new` expressions).
-  let kind = if name == "new" {
+  let kind = if name == "new" && !write {
     if let Some(rcv) = &receiver_text {
       if !rcv.is_empty() && _looks_like_constant_ruby(rcv) {
         CallKind::Construct
