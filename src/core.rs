@@ -1869,68 +1869,6 @@ fn _trail_matches(trail: &[String], parts: &[&str], substring: bool) -> bool {
   true
 }
 
-/// The bare name a type reference names, which is what `implements` and the
-/// call graph match a base by: generic arguments dropped wherever they appear,
-/// then the last `.`, `::` or `#` segment. `Outer<String>.Inner` is `Inner`,
-/// `Box<int>::type` is `type` and `Map<K, List<V>>` is `Map` (#212). Cutting
-/// at the first `<` instead kept the outer type and lost the segment that
-/// names the base, so the base matched the wrong type.
-pub(crate) fn normalize_type_name(name: &str) -> String {
-  let mut flat = String::with_capacity(name.len());
-  // Inside the arguments, a `>` that ends an arrow (`fn() -> u32`, `Int =>
-  // Int`) closes nothing, and neither does a comparison in parentheses, which
-  // is how C++ writes one there (`Base<(N > 3)>`), nor anything in a quoted
-  // literal (`Box<'('>`). A `'` opens a character literal only where one
-  // follows (`'x'`, `'\''`); otherwise it is a Rust lifetime (`Ref<'a>`),
-  // which closes nothing.
-  let chars: Vec<char> = name.trim().chars().collect();
-  let mut depth = 0usize;
-  let mut parens = 0usize;
-  let mut prev = ' ';
-  let mut i = 0usize;
-  while i < chars.len() {
-    let c = chars[i];
-    let literal = depth > 0
-      && match c {
-        '"' => true,
-        '\'' => chars.get(i + 1) == Some(&'\\') || chars.get(i + 2) == Some(&'\''),
-        _ => false,
-      };
-    if literal {
-      // Skip to the closing quote, past any escaped character.
-      i += 1;
-      while i < chars.len() && chars[i] != c {
-        i += if chars[i] == '\\' { 2 } else { 1 };
-      }
-      i += 1;
-      prev = c;
-      continue;
-    }
-    match c {
-      '(' if depth > 0 => parens += 1,
-      ')' if depth > 0 => parens = parens.saturating_sub(1),
-      '<' | '[' if parens == 0 => depth += 1,
-      '>' if parens == 0 && prev != '-' && prev != '=' => depth = depth.saturating_sub(1),
-      ']' if parens == 0 => depth = depth.saturating_sub(1),
-      _ if depth == 0 => flat.push(c),
-      _ => {}
-    }
-    prev = c;
-    i += 1;
-  }
-  let flat = flat.trim();
-  let start = [
-    flat.rfind('.').map(|i| i + 1),
-    flat.rfind("::").map(|i| i + 2),
-    flat.rfind('#').map(|i| i + 1),
-  ]
-  .into_iter()
-  .flatten()
-  .max()
-  .unwrap_or(0);
-  flat[start..].trim().to_string()
-}
-
 fn _digest_markdown(
   decls: &[Declaration],
   opts: &DigestOptions,
@@ -2275,39 +2213,5 @@ mod bounded_receiver_tests {
     assert!(b.contains('…'), "{b}");
     assert!(b.starts_with(&first), "{b}");
     assert!(b.ends_with(&format!(".{last}")), "{b}");
-  }
-}
-
-#[cfg(test)]
-mod normalize_type_name_tests {
-  #[test]
-  fn a_type_name_is_its_last_segment_past_every_generic_argument() {
-    for (written, bare) in [
-      ("LanguageAdapter", "LanguageAdapter"),
-      ("crate::base::LanguageAdapter", "LanguageAdapter"),
-      ("LanguageAdapter<T>", "LanguageAdapter"),
-      ("Map<K, List<V>>", "Map"),
-      ("Outer<String>.Inner", "Inner"),
-      ("Box<int>::type", "type"),
-      ("typing.List[int]", "List"),
-      ("Outer[Int]#Inner", "Inner"),
-      ("  ns::Shape  ", "Shape"),
-      // An arrow's `>` closes no argument list, nor does a comparison in
-      // parentheses.
-      ("Base<fn() -> u32>", "Base"),
-      ("Handler[Int => String]", "Handler"),
-      ("Box<(N > 3)>::type", "type"),
-      ("Box<(a < b)>::type", "type"),
-      // Nor does a bracket or a parenthesis in a quoted literal.
-      ("Box<'('>::type", "type"),
-      ("Box<'>'>::type", "type"),
-      ("Tag<\"a>(b\">::type", "type"),
-      ("Tag<'\\''>::type", "type"),
-      // A Rust lifetime opens no literal.
-      ("Ref<'a>::Target", "Target"),
-      ("Pair<'a, 'b, T>", "Pair"),
-    ] {
-      assert_eq!(super::normalize_type_name(written), bare, "{written}");
-    }
   }
 }

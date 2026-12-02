@@ -12,6 +12,7 @@
 use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEMENTS};
 mod rust_modules;
 
+use crate::type_reference::{normalize_type_name, TypeReference};
 use rust_modules::{Anchor, Module};
 use serde::Serialize;
 use std::cell::RefCell;
@@ -616,7 +617,7 @@ fn _name_index<'a>(types: &[TypeEntry<'a>]) -> HashMap<String, Vec<usize>> {
   let mut index: HashMap<String, Vec<usize>> = HashMap::new();
   for (i, t) in types.iter().enumerate() {
     index
-      .entry(_normalize_type_name(&t.decl.name))
+      .entry(normalize_type_name(&t.decl.name))
       .or_default()
       .push(i);
   }
@@ -1933,58 +1934,7 @@ fn _module_segments(spec: &str) -> Vec<String> {
     .collect()
 }
 
-/// A qualified type name and the number of generic arguments on each segment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TypeReference {
-  segments: Vec<String>,
-  arities: Vec<usize>,
-}
-
 impl TypeReference {
-  fn parse(raw: &str) -> Self {
-    let mut segments = Vec::new();
-    let mut arities = Vec::new();
-    let mut start = 0;
-    let mut name_end = None;
-    let mut depth = 0usize;
-    let mut arity = 0;
-    let mut in_arguments = false;
-    for (i, ch) in raw.char_indices().chain(std::iter::once((raw.len(), '.'))) {
-      match ch {
-        '<' | '[' | '(' | '{' => {
-          if depth == 0 && name_end.is_none() && matches!(ch, '<' | '[') {
-            name_end = Some(i);
-            in_arguments = ch == '<';
-            arity = usize::from(in_arguments);
-          }
-          depth += 1;
-        }
-        '>' | ']' | ')' | '}' => {
-          depth = depth.saturating_sub(1);
-          if depth == 0 {
-            in_arguments = false;
-          }
-        }
-        ',' if depth == 1 && in_arguments => arity += 1,
-        '.' | '\\' | ':'
-          if (i == raw.len() || depth == 0)
-            && (ch != ':' || raw[i..].starts_with("::") || raw[..i].ends_with(':')) =>
-        {
-          let name = raw[start..name_end.unwrap_or(i)].trim();
-          if !name.is_empty() {
-            segments.push(name.to_owned());
-            arities.push(arity);
-          }
-          start = i + ch.len_utf8();
-          name_end = None;
-          arity = 0;
-        }
-        _ => {}
-      }
-    }
-    Self { segments, arities }
-  }
-
   /// Expand the first segment to its import, retaining type arguments on
   /// both the imported name and the remaining nested types.
   fn through(&self, binding: &FileImport) -> Self {
@@ -2040,15 +1990,6 @@ fn _impl_match(path: &Path, d: &Declaration, via: Vec<String>) -> ImplMatch {
     name: d.name.clone(),
     via,
   }
-}
-
-/// The simple name a type reference ends in: `a.b.Map<K, V>` → `Map`.
-///
-/// Every separator the supported languages use has to be cut, including
-/// PHP's backslash — leaving it in made `implements \\Ns\\Root` a name no
-/// declaration index could ever carry, which is most PHP inheritance.
-fn _normalize_type_name(name: &str) -> String {
-  _type_ref_segments(name).pop().unwrap_or_default()
 }
 
 #[derive(Serialize)]

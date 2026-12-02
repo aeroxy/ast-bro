@@ -32,6 +32,7 @@ mod search;
 mod show;
 mod squeeze;
 mod surface;
+mod type_reference;
 
 use crate::core::{DigestOptions, MapOptions, ParseResult};
 
