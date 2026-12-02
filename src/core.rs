@@ -486,6 +486,9 @@ pub struct ParseResult {
   /// see `ObjectProperty`. Resolver input only.
   #[serde(skip)]
   pub object_properties: Vec<ObjectProperty>,
+  /// Generic C# types by declaration start byte, with their number of type parameters.
+  #[serde(skip)]
+  pub type_parameter_counts: std::collections::HashMap<usize, usize>,
 }
 
 /// A property of a module-level `const` object literal whose value is a

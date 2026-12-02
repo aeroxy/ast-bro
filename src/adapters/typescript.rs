@@ -30,6 +30,7 @@ impl LanguageAdapter for TypeScriptAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties,
+      type_parameter_counts: Default::default(),
     }
   }
 }

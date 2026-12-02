@@ -452,6 +452,7 @@ struct TypeEntry<'a> {
     lang: &'static str,
     path: &'a Path,
     decl: &'a Declaration,
+    type_parameter_count: usize,
     /// Enclosing `Namespace` chain, dot-joined. Empty for languages whose
     /// module is a file rather than a declaration (Python, TypeScript) —
     /// the same-package rule then simply does not apply, which is correct:
@@ -464,17 +465,15 @@ struct TypeEntry<'a> {
 fn _collect_types(results: &[ParseResult]) -> Vec<TypeEntry<'_>> {
     let mut out = Vec::new();
     for (file, r) in results.iter().enumerate() {
-        _collect_types_in(&r.declarations, &r.path, file, r.language, "", "", &mut out);
+        _collect_types_in(&r.declarations, r, file, "", "", &mut out);
     }
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn _collect_types_in<'a>(
     decls: &'a [Declaration],
-    path: &'a Path,
+    result: &'a ParseResult,
     file: usize,
-    lang: &'static str,
     package: &str,
     enclosing: &str,
     out: &mut Vec<TypeEntry<'a>>,
@@ -484,21 +483,25 @@ fn _collect_types_in<'a>(
         match d.kind {
             Namespace => {
                 let package = _join_dot(package, &d.name);
-                _collect_types_in(&d.children, path, file, lang, &package, "", out);
+                _collect_types_in(&d.children, result, file, &package, "", out);
             }
             Class | Struct | Interface | Record | Enum | Delegate => {
                 out.push(TypeEntry {
                     file,
-                    lang,
-                    path,
+                    lang: result.language,
+                    path: &result.path,
                     decl: d,
+                    type_parameter_count: result.type_parameter_counts
+                        .get(&d.start_byte)
+                        .copied()
+                        .unwrap_or(0),
                     package: package.to_string(),
                     qname: _join_dot(&_join_dot(package, enclosing), &d.name),
                 });
                 let enclosing = _join_dot(enclosing, &d.name);
-                _collect_types_in(&d.children, path, file, lang, package, &enclosing, out);
+                _collect_types_in(&d.children, result, file, package, &enclosing, out);
             }
-            _ => _collect_types_in(&d.children, path, file, lang, package, enclosing, out),
+            _ => _collect_types_in(&d.children, result, file, package, enclosing, out),
         }
     }
 }
@@ -941,31 +944,36 @@ fn _resolve_base(
 ) -> BaseRef {
     match _resolve_base_by_rules(imports, types, index, from, base) {
         BaseRef::Several { mut candidates, outside } if !outside => {
-            if let Some(first) = candidates.first().map(|&i| &types[i]) {
-                // In file-based modules the printed name omits the module path.
-                // Two unrelated modules can therefore print the same name.
-                if !_module_is_a_file(first.lang)
-                    && candidates.iter().all(|&i| _same_type(first, &types[i]))
-                    && _one_type(types, &candidates).is_none()
-                {
-                    let from_dir = types[from].path.parent().unwrap_or(Path::new(""));
-                    let shared = |i: &usize| from_dir.components()
-                        .zip(types[*i].path.parent().unwrap_or(Path::new("")).components())
-                        .take_while(|(a, b)| a == b).count();
-                    if let Some(best) = candidates.iter().map(shared).max() {
-                        candidates.retain(|i| shared(i) == best);
-                    }
-                    if candidates.len() == 1 {
-                        return BaseRef::One(candidates[0]);
-                    }
-                }
+            if let Some(one) = _one_type(types, &candidates) {
+                return BaseRef::One(one);
             }
-            match _one_type(types, &candidates) {
-                Some(one) => BaseRef::One(one),
-                None => BaseRef::Several { candidates, outside },
+            _nearest_source_root(types, from, &mut candidates);
+            match candidates.as_slice() {
+                [one] => BaseRef::One(*one),
+                _ => BaseRef::Several { candidates, outside },
             }
         }
         resolved => resolved,
+    }
+}
+
+/// Keep the nearest copies of a qualified type declared in several source trees.
+fn _nearest_source_root(types: &[TypeEntry<'_>], from: usize, candidates: &mut Vec<usize>) {
+    let Some(&first) = candidates.first() else { return };
+    let first = &types[first];
+    // File-based modules can print the same name for unrelated types.
+    if _module_is_a_file(first.lang) || !candidates.iter().all(|&i| {
+        let t = &types[i];
+        t.qname == first.qname && t.type_parameter_count == first.type_parameter_count
+    }) {
+        return;
+    }
+    let from_dir = types[from].path.parent().unwrap_or(Path::new(""));
+    let shared = |i: &usize| from_dir.components()
+        .zip(types[*i].path.parent().unwrap_or(Path::new("")).components())
+        .take_while(|(a, b)| a == b).count();
+    if let Some(best) = candidates.iter().map(shared).max() {
+        candidates.retain(|i| shared(i) == best);
     }
 }
 
@@ -974,62 +982,26 @@ fn _resolve_base(
 /// [`_parts_of_one_type`] shares them with the rest.
 fn _one_type(types: &[TypeEntry<'_>], candidates: &[usize]) -> Option<usize> {
     let first = *candidates.iter().min()?;
+    let key = _partial_type_key(&types[first])?;
     candidates
         .iter()
-        .all(|&c| _is_a_part(&types[c]) && _same_type(&types[c], &types[first]))
+        .all(|&c| _partial_type_key(&types[c]) == Some(key))
         .then_some(first)
 }
 
-/// Is this declaration one part of a type that several declarations make up?
-///
-/// C#'s `partial` is the one construct that splits a type, and its
-/// modifier is the evidence. Two declarations of one qualified name are
-/// otherwise two types: a Scala class and its companion `object`, one Java
-/// class in two modules, a Rust `mod m` that every file writes anew.
-fn _is_a_part(t: &TypeEntry<'_>) -> bool {
-    t.lang == "csharp" && t.decl.modifiers.iter().any(|m| m == "partial")
-}
-
-fn _same_type(a: &TypeEntry<'_>, b: &TypeEntry<'_>) -> bool {
-    a.lang == b.lang && a.package == b.package && a.qname == b.qname && _arity(a) == _arity(b)
-}
-
-/// How many type parameters the declaration's signature lists after its
-/// name. C# tells `Box<T>` from `Box` by this count, and the qualified name
-/// does not carry it.
-fn _arity(t: &TypeEntry<'_>) -> usize {
-    let sig = &t.decl.signature;
-    let Some(params) = sig
-        .match_indices(t.decl.name.as_str())
-        .find_map(|(at, name)| sig[at + name.len()..].strip_prefix('<'))
-    else {
-        return 0;
-    };
-    let mut depth = 1;
-    let mut count = 1;
-    for c in params.chars() {
-        match c {
-            '<' => depth += 1,
-            '>' => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            ',' if depth == 1 => count += 1,
-            _ => {}
-        }
-    }
-    count
+/// C# partial declarations with the same package, qualified name and arity
+/// are parts of one type.
+fn _partial_type_key<'a>(t: &'a TypeEntry<'_>) -> Option<(&'a str, &'a str, usize)> {
+    (t.lang == "csharp" && t.decl.modifiers.iter().any(|m| m == "partial"))
+        .then_some((&t.package, &t.qname, t.type_parameter_count))
 }
 
 /// The declarations that [`_one_type`] counts as one type, as groups of two
 /// or more.
 fn _parts_of_one_type(types: &[TypeEntry<'_>]) -> Vec<Vec<usize>> {
-    let mut by_name: HashMap<(&str, &str, &str, usize), Vec<usize>> = HashMap::new();
+    let mut by_name: HashMap<_, Vec<usize>> = HashMap::new();
     for (i, t) in types.iter().enumerate() {
-        if _is_a_part(t) {
-            let key = (t.lang, t.package.as_str(), t.qname.as_str(), _arity(t));
+        if let Some(key) = _partial_type_key(t) {
             by_name.entry(key).or_default().push(i);
         }
     }

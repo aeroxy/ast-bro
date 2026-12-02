@@ -27,6 +27,7 @@ impl LanguageAdapter for RustAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties: Vec::new(),
+      type_parameter_counts: Default::default(),
     }
   }
 }

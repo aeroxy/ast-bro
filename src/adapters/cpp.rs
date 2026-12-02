@@ -24,6 +24,7 @@ impl LanguageAdapter for CppAdapter {
       error_count: count_parse_errors(root.clone()),
       imports: Vec::new(),
       object_properties: Vec::new(),
+      type_parameter_counts: Default::default(),
     }
   }
 }

@@ -1491,3 +1491,21 @@ fn rust_modules_of_one_name_in_two_files_are_two_types() {
         "implements Twice over {dir} resolved a reference the two traits share:\n{stdout}\n{stderr}"
     );
 }
+
+#[test]
+fn a_generic_base_does_not_change_a_partial_class_arity() {
+    let dir = format!("{}/csharp_partial_parameters", fixture("scope"));
+    let (code, stdout, stderr) = run(&["implements", "A.Handler", &dir]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("class Child"), "{stdout}\n{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
+fn partial_types_with_the_same_parameters_allow_whitespace_after_the_name() {
+    let dir = format!("{}/csharp_partial_parameters", fixture("scope"));
+    let (code, stdout, stderr) = run(&["implements", "A.Pair", &dir]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("class PairChild"), "{stdout}\n{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+}
