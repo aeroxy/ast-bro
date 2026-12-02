@@ -210,12 +210,11 @@ impl Candidate {
 
 /// The payload `units` and `note` make, if it is one the hook may deliver.
 ///
-/// The size is taken from the assembled payload rather than from its parts:
-/// [`with_note`] puts the note on a line of its own, and a fit decided without
-/// that byte is a ceiling resting on how the renderer happened to end its last
-/// unit. Assembling it costs a copy of the map, so the parts are added up first
-/// — the payload is never smaller than they are — and a level already over the
-/// ceiling by that measure is refused without the copy.
+/// The size is taken from the assembled payload rather than from its parts, so
+/// the fit rests on what is delivered rather than on how [`with_note`] happens to
+/// join them. Assembling it costs a copy of the map, so the parts are added up
+/// first — the payload is never smaller than they are — and a level already over
+/// the ceiling by that measure is refused without the copy.
 fn whole_payload(units: &[MapUnit], note: &str, budget: usize) -> Option<String> {
   if map_bytes(units) + note.len() > budget {
     return None;
@@ -276,24 +275,18 @@ fn join_units(units: &[MapUnit]) -> String {
     .join("\n")
 }
 
-/// Appends `note` to `map`, on its own line.
+/// Puts `note` above `map`, where a reader meets it first (#194).
 ///
-/// A map whose last unit is a declaration does not end in a newline — a file with
-/// no declarations at all ends at its header — so the note has to be given one or
-/// it reads as part of that line.
+/// A host that cuts a payload down to a preview keeps its start, so a note at the
+/// end is the first thing such a cut loses, and the note is what says the map is
+/// not the file's whole shape. Every note ends in its own newline, so it never
+/// shares a line with the map's header.
 fn with_note(map: String, note: &str) -> String {
-  if note.is_empty() {
-    return map;
-  }
-  let mut out = map;
-  if !out.is_empty() && !out.ends_with('\n') {
-    out.push('\n');
-  }
-  out.push_str(note);
-  out
+  debug_assert!(note.is_empty() || note.ends_with('\n'));
+  format!("{note}{map}")
 }
 
-/// The line a shed map ends with, naming what is gone, the cap it was shed to
+/// The line a shed map opens with, naming what is gone, the cap it was shed to
 /// fit, and how to get the rest.
 fn shed_note(shed: &str, path: &Path, ceiling: usize) -> String {
   format!(
@@ -306,20 +299,20 @@ fn shed_note(shed: &str, path: &Path, ceiling: usize) -> String {
 const NOTE_PATH_MAX: usize = 1024;
 
 /// How a note names `path`: whole, unless it runs past [`NOTE_PATH_MAX`] bytes,
-/// where the file name stands in. A trim note names the path twice, and a path
-/// a filesystem allows can be long enough to leave the note alone over the
-/// small budget of a failed read's payload, so the host would cut it to a
-/// preview after all. A file name is at most 255 characters on every common
-/// filesystem.
+/// where `<path>` stands in, a placeholder like the `<symbol>` beside it, filled
+/// from the map's header, which names the file whole. A trim note names the path
+/// twice, and a path a filesystem allows can be long enough to leave the note
+/// alone over the small budget of a failed read's payload, so the host would cut
+/// it to a preview after all. The file name alone would read as a command to run
+/// as written, and from anywhere but the file's own directory it names another
+/// file or none.
 fn note_path(path: &Path) -> String {
   let whole = path.display().to_string();
   if whole.len() <= NOTE_PATH_MAX {
-    return whole;
+    whole
+  } else {
+    "<path>".to_string()
   }
-  path
-    .file_name()
-    .map(|name| name.to_string_lossy().into_owned())
-    .unwrap_or_default()
 }
 
 /// How far down the ladder each unit of `units` survives.
@@ -403,10 +396,8 @@ fn cap_map(
   // comes out of is never too small; the real numbers are no wider, since what
   // is kept never exceeds the whole map and what is dropped never exceeds the
   // declaration count.
-  // One more byte is held back for the newline the marker goes on.
   let room = budget
-    .saturating_sub(trim_note(map_bytes(units), full_bytes, entry_count(units), shed, path).len())
-    .saturating_sub(1);
+    .saturating_sub(trim_note(map_bytes(units), full_bytes, entry_count(units), shed, path).len());
   let ranks = survival_ranks(units, leaner);
   let mut order: Vec<usize> = (0..units.len()).collect();
   // Stable, which is what decides a parent before its members.
@@ -458,7 +449,7 @@ fn cap_map(
   }
 }
 
-/// The line a trimmed map ends with. Separate from the cut so its width can be
+/// The line a trimmed map opens with. Separate from the cut so its width can be
 /// measured before the cut is chosen.
 fn trim_note(kept: usize, full_bytes: usize, dropped: usize, shed: &str, path: &Path) -> String {
   let shed_clause = if shed.is_empty() {
@@ -779,7 +770,7 @@ mod tests {
 
   /// A path long enough to fill the note on its own does not push a failed
   /// read's payload over the host's cap: past `NOTE_PATH_MAX` the note names
-  /// the file alone.
+  /// it with a placeholder, not with a file name that would read as runnable.
   #[test]
   fn a_long_path_leaves_room_for_the_map() {
     let long = format!("{}big.py", "deep/".repeat(1200));
@@ -801,11 +792,9 @@ mod tests {
     .payload;
     assert!(out.len() <= CONTEXT_BUDGET, "{} bytes", out.len());
     assert!(out.contains("def f1"), "the map was crowded out");
-    assert!(
-      out.contains("`ast-bro map big.py`"),
-      "{}",
-      out.lines().last().unwrap()
-    );
+    let note = out.lines().next().unwrap();
+    assert!(note.contains("`ast-bro map <path>`"), "{note}");
+    assert!(!note.contains("big.py"), "{note}");
   }
 
   /// A map under the cap is handed over byte for byte.
@@ -823,18 +812,12 @@ mod tests {
     }
   }
 
-  /// A whole map is measured assembled, because its parts do not show the line
-  /// the marker takes.
-  ///
-  /// Every map a renderer produces ends in a newline — a top-level declaration
-  /// is followed by a separator — so on any real file the two measures agree
-  /// and the assembled check reads as redundant. It is not: on a map ending in
-  /// a declaration, parts adding up to exactly the budget are delivered a byte
-  /// over the ceiling. The three points are the budget on the nose, one byte
-  /// under it, and the same map ending in a separator, which is the shape that
-  /// hides the byte.
+  /// A whole map is spent to the byte: with the note on top, ending in its own
+  /// newline, the parts and the assembled payload agree, whether the map ends
+  /// in a declaration or in a separator. Parts adding up to the budget exactly
+  /// are delivered at the budget, and one byte more is refused.
   #[test]
-  fn a_map_is_measured_with_the_line_its_marker_takes() {
+  fn a_whole_map_spends_the_budget_to_the_byte() {
     let note = shed_note(map_levels()[1].0, Path::new("/tmp/x.rs"), MAX_MAP_BYTES);
     let exact = MAP_BUDGET - note.len();
 
@@ -847,31 +830,21 @@ mod tests {
     let last = exact - map_bytes(&units) - 1;
     units.push(decl_unit(&"x".repeat(last), units.len(), None));
     assert_eq!(map_bytes(&units), exact, "the fixture missed the boundary");
-
-    assert!(
-      whole_payload(&units, &note, MAP_BUDGET).is_none(),
-      "a map ending in a declaration costs a byte more than its parts"
-    );
-
-    let shorter = decl_unit(&"x".repeat(last - 1), units.len(), None);
-    units.pop();
-    units.push(shorter);
     let payload =
-      whole_payload(&units, &note, MAP_BUDGET).expect("one byte under the budget must fit");
+      whole_payload(&units, &note, MAP_BUDGET).expect("the budget on the nose must fit");
     assert_eq!(payload.len(), MAP_BUDGET, "the budget is there to be spent");
 
     units.push(separator());
-    assert_eq!(map_bytes(&units), exact, "the separator restores the byte");
     assert!(
-      whole_payload(&units, &note, MAP_BUDGET).is_some(),
-      "a map already ending in a newline pays nothing for the marker's line"
+      whole_payload(&units, &note, MAP_BUDGET).is_none(),
+      "a separator is one byte over"
     );
   }
 
-  /// A declaration unit ends without a newline, so `cap_map` has to give the
-  /// marker a line of its own rather than glue it to the last declaration.
+  /// A trimmed map opens with its marker on a line of its own, above the header,
+  /// though the last declaration kept ends without a newline.
   #[test]
-  fn cap_map_handles_a_map_without_a_trailing_newline() {
+  fn cap_map_puts_its_marker_on_top() {
     let mut units = vec![preamble("# header")];
     while map_bytes(&units) <= MAX_MAP_BYTES * 2 {
       let id = units.len();
@@ -889,10 +862,10 @@ mod tests {
     )
     .payload;
     assert!(out.len() <= MAP_BUDGET, "{} bytes", out.len());
-    assert!(out.starts_with("# header\n"));
-    assert!(out.contains("map trimmed to"));
-    let marker = out.lines().last().unwrap();
-    assert!(marker.starts_with("# note:"), "marker glued on: {marker}");
+    let (marker, map) = out.split_once('\n').unwrap();
+    assert!(marker.starts_with("# note:"), "{marker}");
+    assert!(marker.contains("map trimmed to"), "{marker}");
+    assert!(map.starts_with("# header\n"), "marker glued on: {map:.80}");
   }
 
   /// The size a trimmed map reports is the size it delivers.
@@ -905,12 +878,9 @@ mod tests {
   /// label sits in the same marker.
   #[test]
   fn a_trim_reports_the_bytes_it_delivers() {
-    /// The bytes above the marker, and the number the marker claims for them.
+    /// The bytes below the marker, and the number the marker claims for them.
     fn delivered_and_claimed(out: &str) -> (usize, usize) {
-      let (map, marker) = match out.rfind("\n# note:") {
-        Some(at) => (&out[..at], &out[at + 1..]),
-        None => ("", out),
-      };
+      let (marker, map) = out.split_once('\n').unwrap_or((out, ""));
       let claimed = marker
         .split("map trimmed to ")
         .nth(1)
@@ -1019,7 +989,7 @@ mod tests {
     match decide(&ev("Read", Some(p), false), &opts(), replacing()) {
       Decision::Substitute { map } => {
         assert!(map.len() <= MAP_BUDGET, "{} bytes", map.len());
-        let note = map.lines().last().unwrap();
+        let note = map.lines().next().unwrap();
         assert!(note.contains("dropped, then"), "shed label missing: {note}");
         assert!(
           note.contains(&full.len().to_string()),
@@ -1560,15 +1530,15 @@ mod tests {
     }
   }
 
-  /// A file with no declarations at all still gets a readable payload: the note
-  /// goes on its own line rather than gluing itself to the header.
+  /// The note opens the payload on a line of its own, so a host that keeps only
+  /// a payload's start keeps it, and it never glues itself to the header (#194).
   #[test]
-  fn a_note_never_glues_itself_to_the_header_line() {
+  fn a_note_opens_the_payload_on_its_own_line() {
     let header = "# /tmp/x.rs ([medium], 3000 lines, 1 chars, 3000 methods)".to_string();
     let note = shed_note("doc comments", Path::new("/tmp/x.rs"), MAX_MAP_BYTES);
     let out = with_note(header.clone(), &note);
-    assert!(out.starts_with(&format!("{header}\n")), "{out}");
-    assert!(out.ends_with(&note), "{out}");
+    assert_eq!(out.lines().next(), Some(note.trim_end()), "{out}");
+    assert!(out.ends_with(&format!("\n{header}")), "{out}");
   }
 
   #[test]
