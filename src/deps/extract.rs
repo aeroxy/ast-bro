@@ -690,7 +690,10 @@ fn consume_go_spec<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
   let path = node.field("path").map(|f| f.text().into_owned());
   let name = node.field("name").map(|f| f.text().into_owned());
   let Some(path) = path else { return };
-  let stripped = path.trim_matches('"').to_string();
+  // An import path is a string literal, interpreted (`"…"`) or raw (`` `…` ``,
+  // which `go build` accepts too), and the path is what lies between the
+  // delimiters either way (#207).
+  let stripped = path.trim_matches(|c| c == '"' || c == '`').to_string();
   out.push(RawImport {
     spec: stripped.clone(),
     kind: ImportKind::Bare,
