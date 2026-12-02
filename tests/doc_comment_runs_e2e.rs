@@ -116,3 +116,40 @@ fn a_long_doc_comment_stops_where_it_did() {
   spans(&docs_and_attrs(&r, "S.scala", "target").0, 0, 69);
   spans(&docs_and_attrs(&r, "p.go", "Target").0, 10, 79);
 }
+
+/// Many long doc comments in one scope are read from one listing of it, and
+/// each declaration keeps its own lines, in Rust at the top of a file and in
+/// a C# class body.
+#[test]
+fn long_doc_comments_side_by_side_each_keep_their_own() {
+  let r = Repo::new();
+  let rust: String = (0..30)
+    .map(|f| format!("{}pub fn f{f}() {{}}\n", lines(&format!("/// f{f}"), 0, 40)))
+    .collect();
+  r.write("many.rs", &rust);
+  let cs: String = (0..10)
+    .map(|m| {
+      format!(
+        "    // plain\n{}    public void M{m}() {{ }}\n",
+        lines(&format!("    /// m{m}"), 0, 30)
+      )
+    })
+    .collect();
+  r.write("Many.cs", &format!("public class Many {{\n{cs}}}\n"));
+  for f in [0, 1, 17, 29] {
+    let docs = docs_and_attrs(&r, "many.rs", &format!("f{f}")).0;
+    spans(&docs, 0, 39);
+    assert!(
+      docs.iter().all(|d| d.contains(&format!("/// f{f} "))),
+      "f{f}: {docs:?}"
+    );
+  }
+  for m in [0, 4, 9] {
+    let docs = docs_and_attrs(&r, "Many.cs", &format!("M{m}")).0;
+    spans(&docs, 0, 29);
+    assert!(
+      docs.iter().all(|d| d.contains(&format!("/// m{m} "))),
+      "M{m}: {docs:?}"
+    );
+  }
+}

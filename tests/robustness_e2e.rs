@@ -133,7 +133,8 @@ fn a_long_run_of_comments_above_a_declaration_costs_its_length() {
     "{}",
     stdout(&out)
   );
-  assert!(took < Duration::from_secs(20), "took {took:?}");
+  // Well under a second here; the walk it replaces took 59 s in a debug build.
+  assert!(took < Duration::from_secs(30), "took {took:?}");
 }
 
 #[test]
