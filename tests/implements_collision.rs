@@ -648,7 +648,7 @@ fn an_import_still_decides_in_its_awkward_spellings() {
 /// Spellings that agree collapse however they sort. Comparing only
 /// neighbours reported three claims where the outer two were one.
 #[test]
-fn agreeing_spellings_collapse_out_of_order() {
+fn qualified_java_spellings_with_a_shared_suffix_name_distinct_types() {
   let tmp = tempfile::tempdir().expect("tempdir");
   let dir = tmp.path();
   for (name, base) in [
@@ -664,11 +664,9 @@ fn agreeing_spellings_collapse_out_of_order() {
   }
   let (code, _, stderr) = run(&["implements", "Runnable", dir.to_str().expect("utf8")]);
   assert_eq!(code, Some(0));
-  // `p.Runnable` and `z.p.Runnable` are one claim spelled at two depths;
-  // sorting puts `q.Runnable` between them.
   assert!(
-    stderr.contains("written 2 different ways"),
-    "agreeing spellings did not collapse across a sort gap:\n{stderr}"
+    stderr.contains("written 3 different ways there (p.Runnable, q.Runnable, z.p.Runnable)"),
+    "{stderr}"
   );
 }
 

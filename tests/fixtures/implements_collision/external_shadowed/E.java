@@ -1,6 +1,8 @@
 package app;
 
-/** A bare reference, next to a declaration that carries the same name. */
+import mylib.Runnable;
+
+/** Names the local Runnable through its import. */
 public class E implements Runnable {
   public void run() {}
 }

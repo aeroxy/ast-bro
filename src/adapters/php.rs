@@ -285,7 +285,10 @@ fn _namespace_to_decl<'a, D: Doc>(
   src: &[u8],
   adapter: PhpAdapter,
 ) -> Option<Declaration> {
-  let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
+  let name = field_text(node, "name").unwrap_or_else(|| match adapter {
+    PhpAdapter::Scoped => String::new(),
+    PhpAdapter::MapV1 => "?".to_string(),
+  });
   let body = node.field("body");
   let mut children = Vec::new();
 
@@ -300,7 +303,11 @@ fn _namespace_to_decl<'a, D: Doc>(
     }
   }
 
-  let sig = format!("namespace {}", name);
+  let sig = if name.is_empty() {
+    "namespace".to_string()
+  } else {
+    format!("namespace {name}")
+  };
   let range = node.range();
   Some(Declaration {
     kind: DeclarationKind::Namespace,

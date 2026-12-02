@@ -166,7 +166,7 @@ pub fn find_implementations(
         from: i,
       };
       match lookup.resolve(b) {
-        BaseRef::One(target) => edges[target].push(i),
+        BaseRef::One(target) => edges[types[target].identity].push(i),
         BaseRef::Several {
           candidates,
           outside,
@@ -176,175 +176,105 @@ pub fn find_implementations(
       }
     }
   }
-  // A reference to a `partial` type resolves to one of its parts, while a
-  // base clause sits on whichever part wrote it. Every part therefore
-  // carries the subtypes of all of them, so the walk finds the same
-  // subtypes whichever part it reaches.
-  for parts in _parts_of_one_type(&types) {
-    let mut all: Vec<usize> = parts
+  let exact = |path: &Spelling| {
+    let target = csharp_global_target
+      .as_ref()
+      .filter(|_| path.lang == "csharp")
+      .unwrap_or(&target_reference);
+    target.segments == path.reference.segments
+      && target.matches_spelling(&path.reference, path.lang)
+  };
+  let prefer_exact = target_segments.len() > 1
+    && external
       .iter()
-      .flat_map(|&p| edges[p].iter().copied())
-      .collect();
-    all.sort_unstable();
-    all.dedup();
-    for &p in &parts {
-      edges[p] = all.clone();
-    }
-  }
-
-  // Direct subtypes. When the target resolved, they are the references
-  // that resolved to it. When it did not, the supertype is outside the
-  // walk — `implements Runnable` over an application tree names the JDK's
-  // — and the references that spell that name are the answer.
-  //
-  // How much a reference has to spell depends on what the walk can say.
-  // Where no declaration carries the name, a bare `implements Runnable`
-  // can mean nothing else, so it counts. Where the walk *does* declare
-  // the name and the qualifier rejected every declaration, a bare
-  // reference most likely means one of those declarations, and only a
-  // reference whose own qualifier agrees is evidence for the target: that
-  // is what keeps `implements no.such.TextCodec` a rejection while
-  // `implements java.lang.Runnable` still answers next to an unrelated
-  // `mylib.Runnable`.
+      .map(|(_, path)| path)
+      .chain(unpinned.iter().flat_map(|(_, _, _, outside)| outside))
+      .any(exact);
   let applies = |path: &Spelling| {
-    if path.lang == "csharp" {
-      if let Some(target) = &csharp_global_target {
-        return target.segments == path.reference.segments
-          && target.matches_spelling(&path.reference, path.lang);
-      }
+    if csharp_global_target.is_some() {
+      return exact(path);
+    }
+    if prefer_exact && path.reference.segments.len() > 1 {
+      return exact(path);
     }
     path.matches(&target_reference, absolute_target, declared.is_some())
   };
+
+  let root_ids: HashSet<_> = roots.iter().map(|&r| types[r].identity).collect();
   let mut spellings = Vec::new();
-  let direct: Vec<usize> = if roots.is_empty() {
-    let mut found = Vec::new();
-    for (i, path) in external {
+  let mut direct = Vec::new();
+  if root_ids.is_empty() {
+    for (subtype, path) in external {
       if applies(&path) {
-        found.push(i);
+        direct.push((subtype, None));
         if path.reference.segments.len() > 1 && target_segments.len() == 1 {
           spellings.push(path.reference.segments.join("."));
         }
       }
     }
-    found.dedup();
-    found
   } else {
-    let mut v: Vec<usize> = roots
-      .iter()
-      .flat_map(|&r| edges[r].iter().copied())
-      .collect();
-    v.sort_unstable();
-    v.dedup();
-    v
-  };
-  // Which roots each direct subtype came from, so the walk can keep a type
-  // out of its own answer. Every one of them, not the first: a subtype two
-  // roots both name is two branches of the walk, and past a cycle they do
-  // not see the same nodes. A target the walk does not declare has no root
-  // to come from, and `usize::MAX` is an index no type has.
-  let origins_of = |d: usize| -> Vec<usize> {
-    let out: Vec<usize> = roots
-      .iter()
-      .copied()
-      .filter(|&r| edges[r].contains(&d))
-      .collect();
-    if out.is_empty() {
-      vec![usize::MAX]
-    } else {
-      out
-    }
-  };
-
-  let external_spellings = _external_spellings(spellings);
-
-  let mut closure: Vec<(usize, Vec<String>)> = Vec::new();
-  // Nothing is visited before the walk starts, roots included: a bare
-  // target that several declarations answer for can hold one that inherits
-  // from another — `b.Base extends a.Base` — and that one is an answer to
-  // the query as much as any other subtype is. Seeding the visited set with
-  // the roots deleted it, while the note beside the answer went on claiming
-  // to cover every declaration the name matched.
-  //
-  // What a type must not be is its own subtype, and the seeded set was what
-  // enforced that. It is not a self-edge — `_candidates_for` already refuses
-  // one — but a cycle: `class A extends B` beside `class B extends A` walks
-  // out of `A` and back into it, and `implements A` reported `class A [via
-  // B]`. Each branch of the walk therefore carries the root it started
-  // from, which is the only thing it may not arrive at.
-  //
-  // Which makes the visited set per branch rather than shared. A type two
-  // roots both reach is one answer, but it is two branches, and stopping
-  // the second at the shared node would leave whatever lies past it
-  // reachable only through the origin the first branch may not return to.
-  // The closure dedupes on its own, so a node still appears once, under the
-  // first chain that found it.
-  let mut seen: HashSet<(usize, usize)> = HashSet::new();
-  let mut in_closure: HashSet<usize> = HashSet::new();
-  // A direct subtype carries no chain; every hop past it appends the type
-  // it came through, and the renderer shows the last one.
-  let mut frontier: Vec<(usize, usize, Vec<String>)> = Vec::new();
-  for d in direct {
-    for origin in origins_of(d) {
-      if d == origin || !seen.insert((origin, d)) {
-        continue;
-      }
-      if in_closure.insert(d) {
-        closure.push((d, Vec::new()));
-      }
-      frontier.push((origin, d, Vec::new()));
+    for &root in &root_ids {
+      direct.extend(edges[root].iter().map(|&subtype| (subtype, Some(root))));
     }
   }
-  while transitive && !frontier.is_empty() {
+  direct.sort_unstable();
+  direct.dedup();
+
+  let external_spellings = _external_spellings(spellings);
+  let mut closure = Vec::new();
+  let mut seen = HashSet::new();
+  let mut reached_from = HashMap::new();
+  let mut frontier: Vec<_> = direct
+    .into_iter()
+    .map(|(subtype, origin)| (subtype, origin, Vec::new()))
+    .collect();
+  while !frontier.is_empty() {
     let mut next = Vec::new();
-    for (origin, parent, via) in frontier {
-      for &child in &edges[parent] {
-        if child == origin || !seen.insert((origin, child)) {
-          continue;
+    for (part, origin, via) in frontier {
+      let subtype = types[part].identity;
+      if Some(subtype) == origin || !seen.insert((origin, subtype)) {
+        continue;
+      }
+      match reached_from.entry(subtype) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+          slot.insert(origin);
+          closure.push((part, via.clone()));
         }
-        let mut chain = via.clone();
-        chain.push(types[parent].decl.name.clone());
-        if in_closure.insert(child) {
-          closure.push((child, chain.clone()));
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+          if *slot.get() != origin {
+            slot.insert(None);
+          }
         }
-        next.push((origin, child, chain));
+      }
+      if transitive {
+        for &child in &edges[subtype] {
+          let mut chain = via.clone();
+          chain.push(types[part].decl.name.clone());
+          next.push((child, origin, chain));
+        }
       }
     }
     frontier = next;
   }
 
   let matches = closure
-    .iter()
-    .map(|(i, via)| _impl_match(types[*i].path, types[*i].decl, via.clone()))
+    .into_iter()
+    .map(|(i, via)| _impl_match(types[i].path, types[i].decl, via))
     .collect();
 
-  // An unpinned reference is only worth reporting when pinning it the
-  // other way would have grown the answer: one of its candidates is in the
-  // answer and the subtype is not there already. Everything else is a
-  // collision somewhere else in the repository, which this query is not
-  // about.
-  //
-  // The answer is the closure plus the roots, which the walk no longer
-  // visits on its own. What a candidate has to be, though, depends on how
-  // deep this answer goes: with `--direct` a reference pinned to anything
-  // but a root would have made the referring type a *transitive* subtype,
-  // which this answer does not report at all, so reporting it asks the
-  // reader to disambiguate something that cannot change what they see.
-  let in_answer: HashSet<usize> = in_closure
-    .iter()
-    .copied()
-    .chain(roots.iter().copied())
-    .collect();
-  let could_grow: HashSet<usize> = if transitive {
-    in_answer.clone()
-  } else {
-    roots.iter().copied().collect()
-  };
   let mut ambiguous: Vec<AmbiguousBase> = unpinned
     .into_iter()
-    .filter(|(subtype, _, cands, outside)| {
-      !in_answer.contains(subtype)
-        && (cands.iter().any(|c| could_grow.contains(c))
-          || (roots.is_empty() && outside.iter().any(&applies)))
+    .filter(|(part, _, cands, outside)| {
+      let subtype = types[*part].identity;
+      !reached_from.contains_key(&subtype)
+        && (cands.iter().any(|&candidate| {
+          let candidate = types[candidate].identity;
+          (root_ids.contains(&candidate) && candidate != subtype)
+            || (transitive
+              && reached_from
+                .get(&candidate)
+                .is_some_and(|&origin| origin != Some(subtype)))
+        }) || (root_ids.is_empty() && outside.iter().any(&applies)))
     })
     .map(|(subtype, base, cands, outside)| {
       let t = &types[subtype];
@@ -729,10 +659,14 @@ impl<'a> ImportIndex<'a> {
   }
 
   fn base_spelling<'b>(&'b self, file: usize, base: &'b str) -> &'b str {
-    if let Some((object, property)) = base.split_once('.') {
-      for binding in &self.results[file].object_properties {
-        if binding.object == object && binding.property == property {
-          return &binding.value;
+    let properties = &self.results[file].object_properties;
+    if !properties.is_empty() {
+      let reference = TypeReference::parse(base);
+      if let [object, property] = reference.segments.as_slice() {
+        for binding in properties {
+          if &binding.object == object && &binding.property == property {
+            return &binding.value;
+          }
         }
       }
     }
@@ -1184,9 +1118,11 @@ impl Spelling {
       return segments.ends_with(target);
     }
     if segments.len() == 1 {
-      return !need_qualifier;
+      return !need_qualifier
+        || (self.lang == "java"
+          && matches!(target.as_slice(), [java, lang, _] if java == "java" && lang == "lang"));
     }
-    segments.ends_with(target) || target.ends_with(segments)
+    segments.ends_with(target)
   }
 }
 
@@ -1264,21 +1200,6 @@ fn _one_type(types: &[TypeEntry<'_>], candidates: &[usize]) -> Option<usize> {
 
 fn _is_partial(t: &TypeEntry<'_>) -> bool {
   t.lang == "csharp" && t.decl.modifiers.iter().any(|m| m == "partial")
-}
-
-/// The declarations that [`_one_type`] counts as one type, as groups of two
-/// or more.
-fn _parts_of_one_type(types: &[TypeEntry<'_>]) -> Vec<Vec<usize>> {
-  let mut parts = HashMap::new();
-  for (i, t) in types.iter().enumerate() {
-    if t.identity != i {
-      parts
-        .entry(t.identity)
-        .or_insert_with(|| vec![t.identity])
-        .push(i);
-    }
-  }
-  parts.into_values().collect()
 }
 
 impl Lookup<'_, '_> {
@@ -1402,8 +1323,12 @@ impl Lookup<'_, '_> {
         },
       );
     }
-    if lang == "java" && qualified {
-      return self.java_qualified(spelling);
+    if lang == "java" {
+      return if qualified {
+        self.java_qualified(spelling)
+      } else {
+        self.java_unqualified(live, &visible, spelling)
+      };
     }
     if qualified {
       live.retain(|&c| _qualifiers_agree(&types[c], segments));
@@ -1566,6 +1491,67 @@ impl Lookup<'_, '_> {
         .collect(),
       spelling,
     )
+  }
+
+  fn java_unqualified(
+    &self,
+    mut candidates: Vec<usize>,
+    visible: &[FileImport],
+    spelling: Spelling,
+  ) -> BaseRef {
+    let package = &self.types[self.from].package;
+    let local: Vec<_> = candidates
+      .iter()
+      .copied()
+      .filter(|&c| self.types[c].owner.is_none() && self.types[c].package == *package)
+      .collect();
+    if !local.is_empty() {
+      return self.finish(local, spelling);
+    }
+
+    let mut imported: Vec<_> = candidates
+      .iter()
+      .copied()
+      .filter(|&c| self.types[c].owner.is_none() && self.types[c].package == "java.lang")
+      .collect();
+    let mut outside = Vec::new();
+    for directive in visible.iter().filter(|i| i.binds == Bind::OnDemand) {
+      let mut path = directive.segments.clone();
+      path.extend_from_slice(&spelling.reference.segments);
+      let spelling = Spelling {
+        reference: TypeReference {
+          arities: vec![0; path.len()],
+          segments: path,
+        },
+        ..spelling.clone()
+      };
+      match self.absolute_type(spelling) {
+        BaseRef::One(candidate) => imported.push(candidate),
+        BaseRef::Several { candidates, .. } => imported.extend(candidates),
+        BaseRef::External(path) if !outside.contains(&path) => outside.push(path),
+        _ => {}
+      }
+    }
+    imported.sort_unstable();
+    imported.dedup();
+    if !imported.is_empty() {
+      return self.finish(imported, spelling);
+    }
+    match outside.len() {
+      1 => return BaseRef::External(outside.pop().unwrap()),
+      2.. => {
+        return BaseRef::Several {
+          candidates: Vec::new(),
+          outside,
+        }
+      }
+      _ => {}
+    }
+    candidates.retain(|&c| self.types[c].owner.is_none());
+    if candidates.len() > 1 {
+      return self.finish(candidates, spelling);
+    }
+    BaseRef::External(spelling)
   }
 
   fn java_qualified(&self, spelling: Spelling) -> BaseRef {
@@ -1856,25 +1842,10 @@ fn _resolve_target(
 fn _external_spellings(mut out: Vec<String>) -> Vec<String> {
   out.sort();
   out.dedup();
-  // Two qualified spellings that agree are one claim spelled at different
-  // depths (`codec.TextCodec` and `org.postgresql.codec.TextCodec`). They
-  // need not be neighbours after sorting, so each is compared against the
-  // ones already kept rather than against the previous element alone.
-  let mut kept: Vec<String> = Vec::new();
-  for spelling in out {
-    let segments = _type_ref_segments(&spelling);
-    if !kept.iter().any(|k| {
-      _qualifier_matches(k, &segments) || _qualifier_matches(&spelling, &_type_ref_segments(k))
-    }) {
-      kept.push(spelling);
-    }
+  if out.len() <= 1 {
+    out.clear();
   }
-  let out = kept;
-  if out.len() > 1 {
-    out
-  } else {
-    Vec::new()
-  }
+  out
 }
 
 /// Can `segments` — a qualified target, or a qualified supertype reference —
@@ -1937,17 +1908,6 @@ fn _directory_module(t: &TypeEntry<'_>) -> bool {
 /// Does `qname` end with the segments the reference spelled out? A bare
 /// reference (one segment) matches everything, so callers apply this only
 /// as a narrowing.
-fn _qualifier_matches(qname: &str, segments: &[String]) -> bool {
-  if segments.len() < 2 {
-    return false;
-  }
-  let have: Vec<&str> = qname.split('.').collect();
-  have.len() >= segments.len()
-    && have[have.len() - segments.len()..]
-      .iter()
-      .zip(segments)
-      .all(|(a, b)| a == b)
-}
 
 /// Append `name` to the qualified name it sits under, in the one spelling
 /// every rule here compares against: dot-separated segments.
