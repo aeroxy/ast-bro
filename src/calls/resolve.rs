@@ -110,12 +110,20 @@ pub fn run_with_table(
   let mut ambiguous_buffer: Vec<(RawEdge, PathBuf, Vec<Qn>)> = Vec::new();
 
   for fp in passes {
-    let file_qns: HashSet<String> = fp.defined.iter().map(|q| q.name().to_string()).collect();
     let local_qn_by_name: HashMap<String, Qn> = fp
       .defined
       .iter()
       .map(|q| (q.name().to_string(), q.clone()))
       .collect();
+    // Pass A's lookups, built once per file rather than searched per call:
+    // a scan of the file's definitions for every call made a large file's
+    // graph quadratic (#197).
+    let defined_qns: HashSet<&str> = fp.defined.iter().map(|q| q.0.as_str()).collect();
+    let mut defined_by_name: HashMap<&str, Vec<&Qn>> = HashMap::new();
+    for q in &fp.defined {
+      defined_by_name.entry(q.name()).or_default().push(q);
+    }
+    let local = |want: String| defined_qns.contains(want.as_str()).then(|| Qn::new(want));
 
     // Build a quick `local_name -> binding` lookup for pass A.
     let import_lookup: HashMap<String, ImportBinding> = fp
@@ -260,7 +268,7 @@ pub fn run_with_table(
       // -------- Pass A: same-file -------- //
       // A held import is no call on this file's own declarations, whatever
       // the object is called (`cls.get()` in TypeScript).
-      if held.is_none() && file_qns.contains(&raw.bare_name) {
+      if held.is_none() && defined_by_name.contains_key(raw.bare_name.as_str()) {
         let local_target = if self_like && !scope_shifting {
           // Prefer the sibling under the caller's own scope:
           // `self.shared()` inside `Greeter::caller` is
@@ -271,7 +279,7 @@ pub fn run_with_table(
             .0
             .rfind("::")
             .map(|i| format!("{}::{}", &raw.source.0[..i], raw.bare_name))
-            .and_then(|want| fp.defined.iter().find(|q| q.0 == want).cloned())
+            .and_then(local)
             .or_else(|| local_qn_by_name.get(&raw.bare_name).cloned())
         } else {
           raw.receiver.as_deref().and_then(|recv| {
@@ -367,8 +375,7 @@ pub fn run_with_table(
                   if !is_crate_root(file) {
                     return None;
                   }
-                  let want = format!("{}{}", file, want_tail);
-                  fp.defined.iter().find(|q| q.0 == want).cloned()
+                  local(format!("{}{}", file, want_tail))
                 }
                 // `self::P` starts at the caller's
                 // enclosing scope; each `super::` skips one
@@ -391,10 +398,7 @@ pub fn run_with_table(
                     Some(cur)
                   })
                   .skip(skip)
-                  .find_map(|base| {
-                    let want = format!("{}{}", base, want_tail);
-                    fp.defined.iter().find(|q| q.0 == want).cloned()
-                  })
+                  .find_map(|base| local(format!("{}{}", base, want_tail)))
                 }
               };
             }
@@ -410,8 +414,12 @@ pub fn run_with_table(
             // rule keeps the edge honestly Ambiguous instead of
             // taking whichever match came first.
             let caller = raw.source.0.as_str();
-            fp.defined
-              .iter()
+            // A qn that ends in `::path::name` is named `name`.
+            defined_by_name
+              .get(raw.bare_name.as_str())
+              .into_iter()
+              .flatten()
+              .copied()
               .filter(|q| q.0.ends_with(&full))
               .filter(|q| {
                 let scope = &q.0[..q.0.len() - full.len()];
