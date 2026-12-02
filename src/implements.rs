@@ -13,6 +13,7 @@ use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEME
 mod cpp_aliases;
 mod csharp_project;
 mod csharp_resolution;
+mod java_resolution;
 mod native_scope;
 mod rust_modules;
 mod ts_modules;
@@ -485,11 +486,8 @@ pub(crate) fn implements_notes(
 /// One declared type, with the two names that decide what a bare reference
 /// to it can mean: the package it sits in and its fully qualified name.
 ///
-/// Every type-shaped kind is collected, enums and C# delegates included.
-/// They are legitimate `implements` targets — an answer of "this enum has
-/// no subtypes" is a real answer, not a rejected query — and in Java, C#
-/// and Kotlin an enum implements interfaces, so it belongs in a closure as
-/// a subtype too.
+/// Enums and C# delegates can be queried even when they have no subtypes.
+/// Java and Kotlin enums can also contribute interface edges.
 struct TypeEntry<'a> {
   /// Index of the owning `ParseResult`, so a reference can consult the
   /// imports of the file it was written in.
@@ -663,6 +661,7 @@ struct FileImport {
   csharp_global: bool,
   csharp_static: bool,
   csharp_target_alias: bool,
+  java_static: bool,
   /// The file-relative module path and how many leading import segments it replaces.
   resolved: Option<ImportModule>,
   /// Narrower scopes shadow wider ones. All bindings in a scope have the same span.
@@ -824,6 +823,7 @@ impl<'a> ImportIndex<'a> {
             csharp_global: false,
             csharp_static: false,
             csharp_target_alias: false,
+            java_static: false,
             resolved: Some(ImportModule::Script {
               file: selected,
               prefix_len,
@@ -851,6 +851,7 @@ impl<'a> ImportIndex<'a> {
             csharp_global: false,
             csharp_static: false,
             csharp_target_alias: false,
+            java_static: import.is_static,
             resolved: None,
             scope_span: usize::MAX,
           })
@@ -914,7 +915,9 @@ impl<'a> ImportIndex<'a> {
           .iter()
           .map(|raw| FileImport::from_raw(raw, path, Some(*lang)))
           .collect(),
-        HierarchyImports::Adapter | HierarchyImports::Script(_) => Vec::new(),
+        HierarchyImports::Adapter | HierarchyImports::Script(_) | HierarchyImports::Java { .. } => {
+          Vec::new()
+        }
       }
     };
     let parsed: std::rc::Rc<Vec<FileImport>> = std::rc::Rc::new(entries);
@@ -991,6 +994,7 @@ impl FileImport {
           .first()
           .is_some_and(|head| csharp_resolution::has_alias_qualifier(path, head)),
       binds,
+      java_static: false,
       resolved: _relative_module(module_spec, from),
       // Compilation-unit scope. `visible_from` narrows this for scoped imports.
       scope_span: usize::MAX,
@@ -1211,9 +1215,7 @@ impl Spelling {
       return segments.ends_with(target);
     }
     if segments.len() == 1 {
-      return !need_qualifier
-        || (self.lang == "java"
-          && matches!(target.as_slice(), [java, lang, _] if java == "java" && lang == "lang"));
+      return !need_qualifier;
     }
     segments.ends_with(target)
   }
@@ -1417,18 +1419,13 @@ impl Lookup<'_, '_> {
       }
       return self.resolve_csharp(&visible, spelling, base);
     }
-    if lang == "java" && qualified {
-      return self.java_qualified(&visible, spelling);
+    if lang == "java" {
+      return self.resolve_java(&visible, spelling);
     }
     let mut live = self.candidates(&reference);
     if !php_global && !php_relative {
       if !qualified {
-        let members = if lang == "java" {
-          self.inherited_lexical_member(simple, 0)
-        } else {
-          _lexical_member(types, &live, from)
-        };
-        if let Some(members) = members {
+        if let Some(members) = _lexical_member(types, &live, from) {
           return self.finish(members, spelling);
         }
       }
@@ -1453,9 +1450,6 @@ impl Lookup<'_, '_> {
         },
       );
     }
-    if lang == "java" {
-      return self.java_unqualified(live, &visible, spelling);
-    }
     if qualified {
       live.retain(|&c| _qualifiers_agree(&types[c], segments));
       if _module_is_a_file(lang) || live.len() <= 1 {
@@ -1467,12 +1461,7 @@ impl Lookup<'_, '_> {
       return self.finish(live, spelling);
     }
 
-    // 2. Declared in the same file — and, where a namespace rather than the
-    //    file is the scope, in the same namespace. A C#, C++ or PHP file may
-    //    hold several namespaces, and a type in one of them is not in scope
-    //    in another just because the two share a file: preferring it sent
-    //    `namespace B { class Child : Base }` to the `A.Base` beside it
-    //    rather than to the `B.Base` in another file.
+    // A source file can hold several namespaces. Same-file lookup still uses the referring scope.
     let package = &types[from].package;
     let file_is_not_a_scope = _namespace_is_the_scope(lang);
     _narrow(&mut live, |c| {
@@ -1481,24 +1470,14 @@ impl Lookup<'_, '_> {
         && (!file_is_not_a_scope || &types[*c].package == package)
     });
 
-    // 3. Named by an explicit single-type import. This outranks the
-    //    referring file's own package, and has to: `org.postgresql.jdbc.codec`
-    //    declares `TextCodec` and its members still import
-    //    `org.postgresql.api.codec.TextCodec`, which is the one they mean
-    //    (JLS 6.4.1 — a single-type import shadows a type of the same name
-    //    from the compilation unit's package).
+    // A binding that names a module can identify a declaration in that module.
     if !qualified {
       _narrow(&mut live, |c| {
         _imported(&types[*c], &visible, simple, false)
       });
     }
 
-    // 4. Declared in the same package — Java's own rule, and Kotlin's. C#
-    //    and C++ go on outward through the enclosing namespaces, innermost
-    //    first and the global namespace last, so in `namespace A.B` an
-    //    `A.Base` outranks an unrelated `C.Base`. A file with no package
-    //    clause has none, and an empty package must not merge every such
-    //    file into one scope.
+    // Prefer the local scope and, where namespaces nest, its nearest enclosing match.
     if !package.is_empty() {
       let depth = |c: &usize| {
         if !in_scope(c) {
@@ -1513,8 +1492,7 @@ impl Lookup<'_, '_> {
       }
     }
 
-    // 5. Named by an on-demand import (`import a.b.*`), which ranks below
-    //    the file's own package for the same reason it does in the language.
+    // On-demand imports apply after the package or namespace scope.
     if !qualified {
       let on_demand: Vec<_> = live
         .iter()
@@ -1528,87 +1506,6 @@ impl Lookup<'_, '_> {
     }
 
     self.finish(live, spelling)
-  }
-
-  fn java_unqualified(
-    &self,
-    mut candidates: Vec<usize>,
-    visible: &[FileImport],
-    spelling: Spelling,
-  ) -> BaseRef {
-    let package = &self.types[self.from].package;
-    let local: Vec<_> = candidates
-      .iter()
-      .copied()
-      .filter(|&c| self.types[c].owner.is_none() && self.types[c].package == *package)
-      .collect();
-    if !local.is_empty() {
-      return self.finish(local, spelling);
-    }
-
-    let mut imported: Vec<_> = candidates
-      .iter()
-      .copied()
-      .filter(|&c| self.types[c].owner.is_none() && self.types[c].package == "java.lang")
-      .collect();
-    let mut outside = Vec::new();
-    for directive in visible.iter().filter(|i| i.binds == Bind::OnDemand) {
-      let mut path = directive.segments.clone();
-      path.extend_from_slice(&spelling.reference.segments);
-      let spelling = Spelling {
-        reference: TypeReference {
-          arities: vec![0; path.len()],
-          segments: path,
-        },
-        ..spelling.clone()
-      };
-      match self.absolute_type(spelling) {
-        BaseRef::One(candidate) => imported.push(candidate),
-        BaseRef::Several { candidates, .. } => imported.extend(candidates),
-        BaseRef::External(path) if !outside.contains(&path) => outside.push(path),
-        _ => {}
-      }
-    }
-    imported.sort_unstable();
-    imported.dedup();
-    if !imported.is_empty() {
-      return self.finish(imported, spelling);
-    }
-    match outside.len() {
-      1 => return BaseRef::External(outside.pop().unwrap()),
-      2.. => {
-        return BaseRef::Several {
-          candidates: Vec::new(),
-          outside,
-        }
-      }
-      _ => {}
-    }
-    candidates.retain(|&c| self.types[c].owner.is_none());
-    if candidates.len() > 1 {
-      return self.finish(candidates, spelling);
-    }
-    BaseRef::External(spelling)
-  }
-
-  fn java_qualified(&self, visible: &[FileImport], spelling: Spelling) -> BaseRef {
-    let head = &spelling.reference.segments[0];
-    if let Some(members) = self.inherited_lexical_member(head, 0) {
-      return self.nested_type(members, spelling);
-    }
-    if let Some(bound) = self.bound(visible.iter(), &spelling.reference) {
-      return bound;
-    }
-    let candidates = _candidates_for(self.types, self.index, self.from, head);
-    let package = &self.types[self.from].package;
-    let local: Vec<_> = candidates
-      .into_iter()
-      .filter(|&c| self.types[c].owner.is_none() && self.types[c].package == *package)
-      .collect();
-    if !local.is_empty() {
-      return self.nested_type(local, spelling);
-    }
-    self.absolute_type(spelling)
   }
 
   fn csharp_absolute(&self, path: TypeReference, mut spelling: Spelling) -> BaseRef {
@@ -1840,12 +1737,7 @@ impl Lookup<'_, '_> {
               .map(Path::to_owned)
           }),
       };
-      let resolved = if spelling.lang == "java" {
-        self.absolute_type(spelling)
-      } else {
-        self.finish(live, spelling)
-      };
-      match resolved {
+      match self.finish(live, spelling) {
         BaseRef::One(one) => candidates.push(one),
         BaseRef::Several {
           candidates: more,
@@ -1998,10 +1890,6 @@ fn _directory_module(t: &TypeEntry<'_>) -> bool {
     ("typescript", Some("index")) | ("python", Some("__init__")) | ("rust", Some("mod"))
   )
 }
-
-/// Does `qname` end with the segments the reference spelled out? A bare
-/// reference (one segment) matches everything, so callers apply this only
-/// as a narrowing.
 
 /// Append `name` to the qualified name it sits under, in the one spelling
 /// every rule here compares against: dot-separated segments.

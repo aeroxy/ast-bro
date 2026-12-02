@@ -167,11 +167,15 @@ fn parse_source_for(path: &Path, source: String, purpose: ParseFor) -> Option<Pa
     SupportLang::Elixir => ElixirAdapter.parse(path, source.as_bytes(), root),
     _ => return None,
   };
-  // Script exports and C# global usings can come from files that declare no bases.
+  // Another file can supply an exported class, a Java static type, or a C# global using.
   if purpose == ParseFor::Hierarchy
     && (matches!(
       lang,
-      SupportLang::CSharp | SupportLang::TypeScript | SupportLang::Tsx | SupportLang::JavaScript
+      SupportLang::CSharp
+        | SupportLang::Java
+        | SupportLang::TypeScript
+        | SupportLang::Tsx
+        | SupportLang::JavaScript
     ) || has_base_reference(&result.declarations))
   {
     result.hierarchy_imports = crate::deps::extract::hierarchy_imports(lang, &ast.root(), &source);

@@ -1,0 +1,337 @@
+use std::{fs, path::Path, process::Command};
+
+fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+  let dir = tempfile::tempdir().unwrap();
+  for (name, source) in files {
+    let path = dir.path().join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, source).unwrap();
+  }
+  dir
+}
+
+fn query(dir: &Path, target: &str) -> serde_json::Value {
+  let output = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+    .args(["implements", target, "--json"])
+    .arg(dir)
+    .output()
+    .unwrap();
+  assert!(
+    output.status.success(),
+    "{target}: {}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+  serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn assert_matches(dir: &Path, target: &str, expected: &[&str]) {
+  let result = query(dir, target);
+  let mut names: Vec<_> = result["matches"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|entry| entry["name"].as_str().unwrap())
+    .collect();
+  names.sort_unstable();
+  assert_eq!(
+    (
+      names.as_slice(),
+      result["ambiguous"].as_array().map_or(0, Vec::len)
+    ),
+    (expected, 0),
+    "{target}: {result}"
+  );
+}
+
+#[test]
+fn a_package_wildcard_imports_the_head_of_a_qualified_base() {
+  let d = project(&[
+    (
+      "dep/Outer.java",
+      "package dep; public class Outer { public static class Nested {} }",
+    ),
+    (
+      "other/Outer.java",
+      "package other; public class Outer { public static class Nested {} }",
+    ),
+    (
+      "app/Child.java",
+      "package app; import dep.*; public class Child extends Outer.Nested {}",
+    ),
+  ]);
+  assert_matches(d.path(), "dep.Outer.Nested", &["Child"]);
+  assert_matches(d.path(), "other.Outer.Nested", &[]);
+}
+
+fn qualified_and_bare_wildcard(import: &str) {
+  let d = project(&[
+    ("dep/Parent.java", "package dep; public class Parent { public static class Outer { public static class Nested {} } }"),
+    ("dep/Owner.java", "package dep; public class Owner extends Parent {}"),
+    ("app/Child.java", &format!("package app; {import} public class Child extends Outer.Nested {{}}")),
+    ("app/Bare.java", &format!("package app; {import} public class Bare extends Outer {{}}")),
+  ]);
+  assert_matches(d.path(), "dep.Parent.Outer.Nested", &["Child"]);
+  assert_matches(d.path(), "dep.Parent.Outer", &["Bare"]);
+}
+
+#[test]
+fn a_type_wildcard_imports_a_directly_declared_member_as_the_head() {
+  qualified_and_bare_wildcard("import dep.Parent.*;");
+}
+
+#[test]
+fn a_type_wildcard_excludes_members_inherited_by_its_import_target() {
+  let d = project(&[
+    ("dep/Parent.java", "package dep; public class Parent { public static class Outer { public static class Nested {} } }"),
+    ("dep/Owner.java", "package dep; public class Owner extends Parent {}"),
+    ("other/Outer.java", "package other; public class Outer { public static class Nested {} }"),
+    ("app/Child.java", "package app; import dep.Owner.*; import other.*; public class Child extends Outer.Nested {}"),
+  ]);
+  assert_matches(d.path(), "other.Outer.Nested", &["Child"]);
+  assert_matches(d.path(), "dep.Parent.Outer.Nested", &[]);
+}
+
+#[test]
+fn a_static_wildcard_exposes_an_inherited_head_to_bare_and_qualified_references() {
+  qualified_and_bare_wildcard("import static dep.Owner.*;");
+}
+
+#[test]
+fn an_absolute_base_remains_visible_beside_a_wildcard() {
+  let d = project(&[
+    ("dep/Marker.java", "package dep; public class Marker {}"),
+    (
+      "util/Outer.java",
+      "package util; public class Outer { public static class Nested {} }",
+    ),
+    (
+      "app/Child.java",
+      "package app; import dep.*; public class Child extends util.Outer.Nested {}",
+    ),
+  ]);
+  assert_matches(d.path(), "util.Outer.Nested", &["Child"]);
+}
+
+#[test]
+fn an_unresolved_wildcard_does_not_claim_a_known_implicit_platform_type() {
+  let d = project(&[
+    ("dep/Marker.java", "package dep; public class Marker {}"),
+    ("p/Object.java", "package p; public class Object {}"),
+    (
+      "app/Child.java",
+      "package app; import dep.*; public class Child extends Object {}",
+    ),
+  ]);
+  assert_matches(d.path(), "java.lang.Object", &["Child"]);
+  assert_matches(d.path(), "p.Object", &[]);
+}
+
+#[test]
+fn unrelated_declarations_do_not_make_an_implicit_platform_type_ambiguous() {
+  let d = project(&[
+    ("p/Object.java", "package p; public class Object {}"),
+    ("q/Object.java", "package q; public class Object {}"),
+    (
+      "app/Child.java",
+      "package app; public class Child extends Object {}",
+    ),
+  ]);
+  assert_matches(d.path(), "java.lang.Object", &["Child"]);
+  assert_matches(d.path(), "p.Object", &[]);
+  assert_matches(d.path(), "q.Object", &[]);
+}
+
+#[test]
+fn a_wildcard_candidate_can_conflict_with_an_implicit_platform_type() {
+  let d = project(&[
+    ("dep/Object.java", "package dep; public class Object {}"),
+    (
+      "app/Child.java",
+      "package app; import dep.*; public class Child extends Object {}",
+    ),
+  ]);
+  let result = query(d.path(), "dep.Object");
+  let entries = result["ambiguous"]
+    .as_array()
+    .unwrap_or_else(|| panic!("{result}"));
+  assert_eq!(
+    (&result["matches"], entries.len()),
+    (&serde_json::json!([]), 1)
+  );
+  assert_eq!(entries[0]["outside_walk"], true);
+  assert_eq!(entries[0]["candidates"][0]["qname"], "dep.Object");
+}
+
+#[test]
+fn an_implicit_platform_type_can_qualify_an_external_member() {
+  let d = project(&[("app/Child.java", "package app; public class Child implements Thread.UncaughtExceptionHandler { public void uncaughtException(Thread t, Throwable e) {} }")]);
+  assert_matches(
+    d.path(),
+    "java.lang.Thread.UncaughtExceptionHandler",
+    &["Child"],
+  );
+}
+
+#[test]
+fn an_explicit_type_import_outranks_the_implicit_platform_type() {
+  let d = project(&[
+    ("dep/Object.java", "package dep; public class Object {}"),
+    (
+      "app/Child.java",
+      "package app; import dep.Object; public class Child extends Object {}",
+    ),
+  ]);
+  assert_matches(d.path(), "dep.Object", &["Child"]);
+}
+
+#[test]
+fn a_missing_nonplatform_type_can_still_come_from_an_outside_walk_package() {
+  let d = project(&[
+    ("dep/Marker.java", "package dep; public class Marker {}"),
+    (
+      "other/Unknown.java",
+      "package other; public class Unknown {}",
+    ),
+    (
+      "app/Child.java",
+      "package app; import dep.*; public class Child extends Unknown {}",
+    ),
+  ]);
+  assert_matches(d.path(), "dep.Unknown", &["Child"]);
+  assert_matches(d.path(), "other.Unknown", &[]);
+}
+
+#[test]
+fn a_static_field_import_does_not_hide_a_type_in_the_current_package() {
+  let d = project(&[
+    (
+      "dep/Constants.java",
+      "package dep; public class Constants { public static int Base; }",
+    ),
+    ("app/Base.java", "package app; public class Base {}"),
+    (
+      "app/Child.java",
+      "package app; import static dep.Constants.Base; public class Child extends Base {}",
+    ),
+  ]);
+  assert_matches(d.path(), "app.Base", &["Child"]);
+}
+
+#[test]
+fn a_static_method_import_does_not_hide_a_type_in_the_current_package() {
+  let d = project(&[
+    (
+      "dep/Factories.java",
+      "package dep; public class Factories { public static void Base() {} }",
+    ),
+    ("app/Base.java", "package app; public class Base {}"),
+    (
+      "app/Child.java",
+      "package app; import static dep.Factories.Base; public class Child extends Base {}",
+    ),
+  ]);
+  assert_matches(d.path(), "app.Base", &["Child"]);
+}
+
+#[test]
+fn an_explicit_static_type_from_an_outside_walk_owner_keeps_its_spelling() {
+  let d = project(&[(
+    "app/Child.java",
+    "package app; import static dep.Holder.Base; public class Child extends Base {}",
+  )]);
+  assert_matches(d.path(), "dep.Holder.Base", &["Child"]);
+}
+
+#[test]
+fn a_static_wildcard_does_not_import_an_inner_class() {
+  let d = project(&[
+    (
+      "dep/Owner.java",
+      "package dep; public class Owner { public /* static */ class Base {} }",
+    ),
+    ("other/Base.java", "package other; public class Base {}"),
+    (
+      "app/Child.java",
+      "package app; import static dep.Owner.*; import other.*; public class Child extends Base {}",
+    ),
+  ]);
+  assert_matches(d.path(), "other.Base", &["Child"]);
+  assert_matches(d.path(), "dep.Owner.Base", &[]);
+}
+
+#[test]
+fn an_ordinary_wildcard_can_import_an_inner_class() {
+  let d = project(&[
+    ("dep/Owner.java", "package dep; public class Owner { public class Base {} }"),
+    ("app/Child.java", "package app; import dep.Owner.*; public class Child extends Base { public Child(dep.Owner owner) { owner.super(); } }"),
+  ]);
+  assert_matches(d.path(), "dep.Owner.Base", &["Child"]);
+}
+
+fn implicit_static(member: &str, holder: &str) {
+  let d = project(&[
+    ("dep/Holder.java", holder),
+    (
+      "app/Child.java",
+      &format!(
+        "package app; import static dep.Holder.*; public class Child extends {member}.Base {{}}"
+      ),
+    ),
+  ]);
+  assert_matches(d.path(), &format!("dep.Holder.{member}.Base"), &["Child"]);
+}
+
+#[test]
+fn a_member_class_of_an_interface_is_implicitly_static() {
+  implicit_static(
+    "Box",
+    "package dep; public interface Holder { class Box { public static class Base {} } }",
+  );
+}
+
+#[test]
+fn a_member_enum_is_implicitly_static() {
+  implicit_static(
+    "Box",
+    "package dep; public class Holder { public enum Box { VALUE; public static class Base {} } }",
+  );
+}
+
+#[test]
+fn a_member_record_is_implicitly_static() {
+  implicit_static("Box", "package dep; public class Holder { public record Box(int value) { public static class Base {} } }");
+}
+
+#[test]
+fn a_member_interface_is_implicitly_static() {
+  implicit_static(
+    "Box",
+    "package dep; public class Holder { public interface Box { class Base {} } }",
+  );
+}
+
+#[test]
+fn a_name_outside_the_platform_catalog_is_not_assumed_to_be_an_implicit_import() {
+  let d = project(&[
+    (
+      "other/Unlisted.java",
+      "package other; public class Unlisted {}",
+    ),
+    (
+      "app/Child.java",
+      "package app; public class Child extends Unlisted {}",
+    ),
+  ]);
+  let output = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+    .args(["implements", "java.lang.Unlisted", "--json"])
+    .arg(d.path())
+    .output()
+    .unwrap();
+  assert_eq!(
+    output.status.code(),
+    Some(2),
+    "stdout = {}, stderr = {}",
+    String::from_utf8_lossy(&output.stdout),
+    String::from_utf8_lossy(&output.stderr)
+  );
+}

@@ -380,3 +380,15 @@ fn csharp_qualified_base_ignores_trivia_between_its_segments() {
   )]);
   assert_matches(dir.path(), "P.Base", &["Child"]);
 }
+
+#[test]
+fn java_package_access_does_not_cross_an_intermediate_superclass_in_another_package() {
+  let dir = project(&[
+    ("p/Base.java", "package p; public class Base { static class Nested {} }"),
+    ("q/Middle.java", "package q; public class Middle extends p.Base {}"),
+    ("p/Outer.java", "package p; import types.Nested; public class Outer extends q.Middle { public static class Child extends Nested {} }"),
+    ("types/Nested.java", "package types; public class Nested {}"),
+  ]);
+  assert_matches(dir.path(), "types.Nested", &["Child"]);
+  assert_matches(dir.path(), "p.Base.Nested", &[]);
+}

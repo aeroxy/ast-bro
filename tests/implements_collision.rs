@@ -345,19 +345,23 @@ fn a_supertype_outside_the_walk_is_still_a_target() {
   assert_eq!(code, Some(2), "{stderr}");
 }
 
-/// Two qualified spellings that disagree name different types, even when
-/// neither is in the walk. A bare spelling contradicts neither.
 #[test]
 fn a_qualified_external_target_respects_the_qualifier() {
-  let (code, stdout, _) = run(&["implements", "mylib.Runnable", &fixture("external")]);
-  assert_eq!(code, Some(0));
+  let (code, stdout, stderr) = run(&["implements", "mylib.Runnable", &fixture("external")]);
+  assert_eq!(code, Some(0), "{stderr}");
   assert!(
-    stdout.contains("class A"),
-    "a bare reference should answer a qualified target:\n{stdout}"
+    stdout.contains("1 match(es)") && stdout.contains("class F"),
+    "{stdout}"
   );
+}
+
+#[test]
+fn an_implicit_java_platform_base_has_its_qualified_hierarchy() {
+  let (code, stdout, stderr) = run(&["implements", "java.lang.Runnable", &fixture("external")]);
+  assert_eq!(code, Some(0), "{stderr}");
   assert!(
-    !stdout.contains("class C"),
-    "'otherlib.Runnable' is not 'mylib.Runnable':\n{stdout}"
+    stdout.contains("2 match(es)") && stdout.contains("class A") && stdout.contains("class B"),
+    "{stdout}"
   );
 }
 
@@ -558,25 +562,33 @@ fn a_bare_external_target_reports_the_spellings_it_merged() {
     "{stdout}"
   );
   assert!(
-    stderr.contains("written 2 different ways")
+    stderr.contains("written 3 different ways")
+      && stderr.contains("java.lang.Runnable")
       && stderr.contains("otherlib.Runnable")
       && stderr.contains("mylib.Runnable"),
     "the merged spellings went unreported:\n{stderr}"
   );
+}
 
-  // A bare spelling beside a qualified one is ordinary mixed style within
-  // one language, not two types. Counting it would fire this note on most
-  // repositories and advise a split that drops half the answer.
-  let (_, _, stderr) = run(&[
+#[test]
+fn a_mixed_bare_and_qualified_spelling_counts_one_java_platform_type() {
+  let temp = tempfile::tempdir().unwrap();
+  let extra = temp.path().join("Explicit.java");
+  std::fs::write(&extra, "class Explicit implements java.lang.Runnable {}").unwrap();
+  let (code, stdout, stderr) = run(&[
     "implements",
     "Runnable",
     &format!("{}/A.java", fixture("external")),
-    &format!("{}/C.java", fixture("external")),
+    extra.to_str().unwrap(),
   ]);
+  assert_eq!(code, Some(0), "{stderr}");
   assert!(
-    !stderr.contains("different ways"),
-    "bare plus qualified was reported as a merge:\n{stderr}"
+    stdout.contains("2 match(es)")
+      && stdout.contains("class A")
+      && stdout.contains("class Explicit"),
+    "{stdout}"
   );
+  assert!(stderr.is_empty(), "{stderr}");
 }
 
 #[test]
