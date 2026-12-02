@@ -128,11 +128,12 @@ pub fn find_implementations(
   // The target is a type reference like any other, so it goes through the
   // same narrowing: `implements TextCodec` names both `TextCodec`s and
   // answers for both, `implements jdbc.codec.TextCodec` names one.
-  let target_segments = _type_ref_segments(type_name);
-  let target_simple = _normalize_type_name(type_name);
+  let target_reference = TypeReference::parse(type_name);
+  let target_segments = &target_reference.segments;
+  let target_simple = target_segments.last().cloned().unwrap_or_default();
   let declared = index.get(&target_simple);
   let mut roots: Vec<usize> = declared
-    .map(|v| _resolve_target(&types, v, &target_segments))
+    .map(|v| _resolve_target(&types, v, &target_reference))
     .unwrap_or_default();
   roots.sort_unstable();
 
@@ -190,7 +191,7 @@ pub fn find_implementations(
       .into_iter()
       .filter_map(|(i, base)| {
         let spelled = _spelled_reference(&imports, &types, i, base, &target_simple)?;
-        _names_external_target(&spelled, &target_segments, need_qualifier).then_some(i)
+        _names_external_target(&spelled, target_segments, need_qualifier).then_some(i)
       })
       .collect();
     found.dedup();
@@ -614,6 +615,7 @@ struct FileImport {
   /// Segments of the imported path: `["org", "postgresql", "api",
   /// "codec", "TextCodec"]`, or `["helpers"]` for `from './helpers'`.
   segments: Vec<String>,
+  csharp_arities: Vec<usize>,
   /// 1-indexed line the import was written on, which is what places it
   /// inside or outside a namespace body.
   line: u32,
@@ -777,6 +779,7 @@ impl<'a> ImportIndex<'a> {
           FileImport {
             binds,
             segments,
+            csharp_arities: Vec::new(),
             resolved,
             line: binding.line,
             scope_span: usize::MAX,
@@ -807,7 +810,14 @@ impl FileImport {
     lang: Option<crate::deps::resolver::build::Lang>,
   ) -> Self {
     use crate::deps::graph::ImportKind::{Glob, StarFrom};
-    let segments = _module_segments(raw.raw_path.as_deref().unwrap_or(&raw.spec));
+    let path = raw.raw_path.as_deref().unwrap_or(&raw.spec);
+    let (segments, csharp_arities) =
+      if matches!(lang, Some(crate::deps::resolver::build::Lang::CSharp)) {
+        let reference = TypeReference::parse(path);
+        (reference.segments, reference.arities)
+      } else {
+        (_module_segments(path), Vec::new())
+      };
     let binds = if matches!(raw.kind, Glob | StarFrom) {
       Bind::OnDemand
     } else if let Some(alias) = raw.local_name.clone() {
@@ -839,6 +849,7 @@ impl FileImport {
       _ => &raw.spec,
     };
     Self {
+      csharp_arities,
       binds,
       line: raw.line,
       resolved: _relative_module(module_spec, from),
@@ -1491,15 +1502,15 @@ fn _narrow(live: &mut Vec<usize>, keep: impl Fn(&usize) -> bool) {
 fn _resolve_target(
   types: &[TypeEntry<'_>],
   candidates: &[usize],
-  segments: &[String],
+  target: &TypeReference,
 ) -> Vec<usize> {
-  if segments.len() < 2 {
-    return candidates.to_vec();
-  }
   candidates
     .iter()
     .copied()
-    .filter(|&c| _qualifiers_agree(&types[c], segments))
+    .filter(|&c| {
+      target.matches_declaration(types, c, true)
+        && (target.segments.len() < 2 || _qualifiers_agree(&types[c], &target.segments))
+    })
     .collect()
 }
 
@@ -1789,21 +1800,103 @@ fn _module_segments(spec: &str) -> Vec<String> {
     .collect()
 }
 
-/// Split a type reference into its path segments, dropping generic
-/// arguments and array brackets: `a.b.Map<K, V>` → `["a", "b", "Map"]`.
+/// A qualified type name and the number of generic arguments on each segment.
+#[derive(Clone, Debug)]
+struct TypeReference {
+  segments: Vec<String>,
+  arities: Vec<usize>,
+}
+
+impl TypeReference {
+  fn parse(raw: &str) -> Self {
+    let mut segments = Vec::new();
+    let mut arities = Vec::new();
+    let mut start = 0;
+    let mut name_end = None;
+    let mut depth = 0usize;
+    let mut arity = 0;
+    let mut in_arguments = false;
+    for (i, ch) in raw.char_indices().chain(std::iter::once((raw.len(), '.'))) {
+      match ch {
+        '<' | '[' | '(' | '{' => {
+          if depth == 0 && name_end.is_none() && matches!(ch, '<' | '[') {
+            name_end = Some(i);
+            in_arguments = ch == '<';
+            arity = usize::from(in_arguments);
+          }
+          depth += 1;
+        }
+        '>' | ']' | ')' | '}' => {
+          depth = depth.saturating_sub(1);
+          if depth == 0 {
+            in_arguments = false;
+          }
+        }
+        ',' if depth == 1 && in_arguments => arity += 1,
+        '.' | '\\' | ':'
+          if (i == raw.len() || depth == 0)
+            && (ch != ':' || raw[i..].starts_with("::") || raw[..i].ends_with(':')) =>
+        {
+          let name = raw[start..name_end.unwrap_or(i)].trim();
+          if !name.is_empty() {
+            segments.push(name.to_owned());
+            arities.push(arity);
+          }
+          start = i + ch.len_utf8();
+          name_end = None;
+          arity = 0;
+        }
+        _ => {}
+      }
+    }
+    Self { segments, arities }
+  }
+
+  /// Expand the first segment to its import, retaining type arguments on
+  /// both the imported name and the remaining nested types.
+  fn through(&self, binding: &FileImport) -> Self {
+    let mut segments = binding.segments.clone();
+    segments.extend(self.segments.iter().skip(1).cloned());
+    let mut arities = binding.csharp_arities.clone();
+    arities.resize(binding.segments.len(), 0);
+    arities.extend(self.arities.iter().skip(1).copied());
+    Self { segments, arities }
+  }
+
+  /// A C# source reference specifies arity on every type it names. A query
+  /// that omits type arguments on its final name searches all its arities.
+  fn matches_declaration(&self, types: &[TypeEntry<'_>], candidate: usize, query: bool) -> bool {
+    if types[candidate].lang != "csharp" {
+      return true;
+    }
+    let owners = std::iter::successors(Some(candidate), |&i| types[i].owner)
+      .map(|i| types[i].type_parameter_count)
+      .chain(std::iter::repeat(0));
+    self
+      .arities
+      .iter()
+      .rev()
+      .zip(owners)
+      .enumerate()
+      .all(|(depth, (&written, declared))| {
+        (query && depth == 0 && written == 0) || written == declared
+      })
+  }
+
+  fn matches_spelling(&self, reference: &Self, lang: &str) -> bool {
+    lang != "csharp"
+      || self
+        .arities
+        .iter()
+        .rev()
+        .zip(reference.arities.iter().rev())
+        .enumerate()
+        .all(|(depth, (&target, &written))| (depth == 0 && target == 0) || target == written)
+  }
+}
+
 fn _type_ref_segments(name: &str) -> Vec<String> {
-  let mut name = name.trim();
-  if let Some(i) = name.find('<') {
-    name = &name[..i];
-  }
-  if let Some(i) = name.find('[') {
-    name = &name[..i];
-  }
-  crate::core::qualified_segments(name)
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .map(str::to_string)
-    .collect()
+  TypeReference::parse(name).segments
 }
 
 fn _impl_match(path: &Path, d: &Declaration, via: Vec<String>) -> ImplMatch {
