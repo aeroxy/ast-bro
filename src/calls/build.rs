@@ -250,6 +250,12 @@ fn walk(
         line: d.start_line as u32,
         kind: d.kind.to_string(),
         arities: crate::calls::elixir::arities(rel_file, d),
+        // A C++ free function has no access level, so `private` on one is
+        // the adapter's mark for internal linkage. A private method is
+        // still callable from the class's other files.
+        file_local: language == "cpp"
+          && d.kind == DeclarationKind::Function
+          && d.visibility == "private",
       });
       for cs in &d.calls {
         raw_edges.push(call_to_raw(qn.clone(), cs, nesting));

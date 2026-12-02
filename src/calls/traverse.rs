@@ -361,8 +361,9 @@ pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> 
         continue;
       }
       let hit = if e.candidates.is_empty() {
-        // Only a target the call's language can reach (issue #96), and no
-        // method for a call that reaches none without a receiver (#167).
+        // Only a target the call's language can reach (issue #96), no
+        // method for a call that reaches none without a receiver (#167),
+        // and no other file's function with internal linkage (#172).
         names.contains(name.as_str()) && {
           targets.iter().any(|t| {
             t.name() == name
@@ -373,6 +374,7 @@ pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> 
                 t,
                 &graph.callable_meta,
               )
+              && crate::calls::resolve::admits_by_linkage(&e.file, t, &graph.callable_meta)
           })
         }
       } else {

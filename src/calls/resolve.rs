@@ -573,6 +573,8 @@ pub fn run_with_table(
         cands,
       );
       let cands = drop_methods(lang, raw.receiver.as_deref(), cands, callable_meta);
+      // A C++ function with internal linkage is its own file's alone.
+      let cands = drop_file_local(Path::new(&caller_file), cands, callable_meta);
       let cands = drop_builtin_namesakes(
         lang,
         raw.receiver.as_deref(),
@@ -869,6 +871,34 @@ pub(crate) fn drop_methods(
   cands
     .into_iter()
     .filter(|qn| admits_by_method_rule(lang, recv, qn, callable_meta))
+    .collect()
+}
+
+/// Whether a call in `caller_file` can reach `qn` by its linkage: a
+/// file-local callable (a C++ `static` function, or one in an unnamed
+/// namespace) takes calls from its own file alone (#172). A call elsewhere
+/// that names it is to a function of that name that file declares and
+/// another translation unit, or a library, defines.
+pub(crate) fn admits_by_linkage(
+  caller_file: &Path,
+  qn: &Qn,
+  callable_meta: &HashMap<Qn, CallableMeta>,
+) -> bool {
+  callable_meta
+    .get(qn)
+    .is_none_or(|m| !m.file_local || m.file == caller_file)
+}
+
+/// `cands` without the file-local callables of other files than
+/// `caller_file`; see [`admits_by_linkage`].
+pub(crate) fn drop_file_local(
+  caller_file: &Path,
+  cands: Vec<Qn>,
+  callable_meta: &HashMap<Qn, CallableMeta>,
+) -> Vec<Qn> {
+  cands
+    .into_iter()
+    .filter(|qn| admits_by_linkage(caller_file, qn, callable_meta))
     .collect()
 }
 

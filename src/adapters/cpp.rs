@@ -248,12 +248,16 @@ fn _namespace_item<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<De
 }
 
 fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
+  let unnamed = node.field("name").is_none();
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
   let body = node.field("body")?;
   // The same walk as the file's top level, so a namespace nested in braces
   // inside another is read too (#76).
   let mut children = Vec::new();
   _walk_namespace(&body, src, &mut children);
+  if unnamed {
+    _mark_internal(&mut children);
+  }
 
   let sig = format!("namespace {}", name);
   let range = node.range();
@@ -266,7 +270,7 @@ fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Decl
     docs: Vec::new(),
     docs_inside: false,
     group: None,
-    visibility: String::new(),
+    visibility: if unnamed { "private" } else { "" }.to_string(),
     start_line: node.start_pos().line() + 1,
     end_line: node.end_pos().line() + 1,
     start_byte: range.start,
@@ -278,6 +282,28 @@ fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Decl
     children,
     calls: Vec::new(),
   })
+}
+
+/// What an unnamed namespace declares has internal linkage: only its own
+/// translation unit can name it, its nested namespaces' members included
+/// (#172). Each is `private`, as a `static` function is, so `--no-private`
+/// leaves it out and the call graph keeps other files' calls off it. A
+/// class's members keep their access.
+fn _mark_internal(decls: &mut [Declaration]) {
+  for d in decls {
+    d.visibility = "private".to_string();
+    if d.kind == DeclarationKind::Namespace {
+      _mark_internal(&mut d.children);
+    }
+  }
+}
+
+/// Whether a definition is declared `static`. At namespace scope that is
+/// internal linkage: only its own translation unit can call it (#172).
+fn _is_static<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  node
+    .children()
+    .any(|c| c.kind() == "storage_class_specifier" && c.text() == "static")
 }
 
 fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
@@ -754,6 +780,14 @@ fn _function_to_decl<'a, D: Doc>(
     sig.push_str(&trailing);
   }
 
+  // A `static` free function is its translation unit's alone; in a class,
+  // `static` means no `this`, not linkage.
+  let visibility = if !inside_class && _is_static(node) {
+    "private"
+  } else {
+    ""
+  };
+
   let calls = _extract_calls(node, src);
   let range = node.range();
   Some(Declaration {
@@ -765,7 +799,7 @@ fn _function_to_decl<'a, D: Doc>(
     docs: Vec::new(),
     docs_inside: false,
     group: None,
-    visibility: String::new(),
+    visibility: visibility.to_string(),
     start_line: node.start_pos().line() + 1,
     end_line: node.end_pos().line() + 1,
     start_byte: range.start,
