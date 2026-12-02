@@ -13,19 +13,36 @@ use std::path::Path;
 /// and every offset and line stays where it was, so the adapter still reads
 /// the file's own bytes.
 ///
-/// A macro is an upper-case word with the type's name and a `{`, `:`,
-/// `final` or `<` after it, a place only a macro can hold. A `;` after the
-/// name does not count: `struct FOO bar;` declares a variable in C.
+/// A macro is an upper-case word with the type's name after it and then
+/// `:`, `final`, `<`, or a `{` opening a body that declares something (a
+/// `;` at its top level), a place only a macro can hold. Neither `class FOO
+/// final {` (no macro, `FOO` is the name) nor the field `struct STAT st{};`
+/// counts, and neither does a `;` after the name, since in C `struct FOO
+/// bar;` declares a variable. Comments and string literals are left alone.
 pub(crate) fn blank_export_macros(source: &str) -> Option<String> {
   static TYPE_WITH_MACROS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-      r"\b(?:class|struct|union)\s+((?:[A-Z][A-Z0-9_]*\s+)+)[A-Za-z_][A-Za-z0-9_]*\s*(?:final\b|\{|<|:[^:])",
+      r"\b(?:class|struct|union)\s+((?:[A-Z][A-Z0-9_]*\s+)+)([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\s*(final\b|\{|<|:[^:])",
     )
     .unwrap()
   });
+  if !TYPE_WITH_MACROS.is_match(source) {
+    return None;
+  }
+  let code = code_mask(source.as_bytes());
   let mut out: Option<Vec<u8>> = None;
   for caps in TYPE_WITH_MACROS.captures_iter(source) {
-    let macros = caps.get(1)?;
+    let (Some(whole), Some(macros), Some(name), Some(after)) =
+      (caps.get(0), caps.get(1), caps.get(2), caps.get(3))
+    else {
+      continue;
+    };
+    if !code[whole.start()]
+      || name.as_str() == "final"
+      || (after.as_str() == "{" && !declares_members(source.as_bytes(), &code, after.start()))
+    {
+      continue;
+    }
     let bytes = out.get_or_insert_with(|| source.as_bytes().to_vec());
     for b in &mut bytes[macros.range()] {
       if !b.is_ascii_whitespace() {
@@ -35,6 +52,85 @@ pub(crate) fn blank_export_macros(source: &str) -> Option<String> {
   }
   // Only ASCII letters, digits and `_` were replaced, by spaces.
   out.map(|b| String::from_utf8(b).expect("ASCII replaced by ASCII"))
+}
+
+/// Whether the braces opening at `open` hold a `;` at their own top level,
+/// as a class body does (`{ void run(); }`) and a braced initializer
+/// (`st{}`, `v{1, 2}`) does not.
+fn declares_members(src: &[u8], code: &[bool], open: usize) -> bool {
+  let mut depth = 0usize;
+  for (i, &b) in src.iter().enumerate().skip(open) {
+    if !code[i] {
+      continue;
+    }
+    match b {
+      b'{' => depth += 1,
+      b'}' => {
+        if depth <= 1 {
+          return false;
+        }
+        depth -= 1;
+      }
+      b';' if depth == 1 => return true,
+      _ => {}
+    }
+  }
+  false
+}
+
+/// Per byte of C++ source, whether it is code: not inside a comment, a
+/// string or character literal, or a raw string.
+fn code_mask(src: &[u8]) -> Vec<bool> {
+  let mut code = vec![true; src.len()];
+  let mut i = 0;
+  while i < src.len() {
+    let start = i;
+    let end = match src[i] {
+      b'/' if src.get(i + 1) == Some(&b'/') => src[i..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(src.len(), |n| i + n),
+      b'/' if src.get(i + 1) == Some(&b'*') => src[i + 2..]
+        .windows(2)
+        .position(|w| w == b"*/")
+        .map_or(src.len(), |n| i + 2 + n + 2),
+      b'"' if i > 0 && src[i - 1] == b'R' => {
+        // A raw string, `R"delim( … )delim"`.
+        let open = src[i + 1..].iter().position(|&b| b == b'(');
+        match open {
+          Some(n) => {
+            let delim = &src[i + 1..i + 1 + n];
+            let mut close = Vec::with_capacity(delim.len() + 2);
+            close.push(b')');
+            close.extend_from_slice(delim);
+            close.push(b'"');
+            let body = i + 2 + n;
+            src[body..]
+              .windows(close.len())
+              .position(|w| w == close.as_slice())
+              .map_or(src.len(), |m| body + m + close.len())
+          }
+          None => src.len(),
+        }
+      }
+      quote @ (b'"' | b'\'') => {
+        let mut j = i + 1;
+        while j < src.len() && src[j] != quote && src[j] != b'\n' {
+          j += if src[j] == b'\\' { 2 } else { 1 };
+        }
+        (j + 1).min(src.len())
+      }
+      _ => {
+        i += 1;
+        continue;
+      }
+    };
+    for c in &mut code[start..end] {
+      *c = false;
+    }
+    i = end.max(start + 1);
+  }
+  code
 }
 
 pub struct CppAdapter;
@@ -794,7 +890,20 @@ fn _function_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> 
   };
   if let Some(pl) = param_list {
     for child in pl.children() {
-      if child.is_named() && child.kind() == "parameter_declaration" {
+      // A parameter with a default (`int n = 0`) and a variadic one
+      // (`Args... args`, `...`) are parameters too; reading the first kind
+      // alone dropped them from the signature.
+      if child.kind() == "..." {
+        params.push("...".to_string());
+      } else if child.is_named()
+        && matches!(
+          child.kind().as_ref(),
+          "parameter_declaration"
+            | "optional_parameter_declaration"
+            | "variadic_parameter_declaration"
+            | "variadic_parameter"
+        )
+      {
         let text = collapse_ws(&child.text());
         if !text.is_empty() {
           params.push(text);
