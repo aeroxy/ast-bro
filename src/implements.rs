@@ -382,9 +382,14 @@ pub fn implements_notes(report: &ImplementsReport, target: &str) -> Vec<String> 
         ));
     }
     if !report.target_candidates.is_empty() {
+        let distinct: HashSet<_> = report.target_candidates.iter().map(|c| &c.qname).collect();
+        let hint = if distinct.len() == report.target_candidates.len() {
+            "Qualify the target to pick one."
+        } else {
+            "Narrow the search paths to select a source root."
+        };
         out.push(format!(
-            "# note: '{}' is declared in {} places ({}); the answer covers all of them. \
-             Qualify the target to pick one.",
+            "# note: '{}' is declared in {} places ({}); the answer covers all of them. {hint}",
             target,
             report.target_candidates.len(),
             report
@@ -935,7 +940,26 @@ fn _resolve_base(
     base: &str,
 ) -> BaseRef {
     match _resolve_base_by_rules(imports, types, index, from, base) {
-        BaseRef::Several { candidates, outside } if !outside => {
+        BaseRef::Several { mut candidates, outside } if !outside => {
+            if let Some(first) = candidates.first().map(|&i| &types[i]) {
+                // In file-based modules the printed name omits the module path.
+                // Two unrelated modules can therefore print the same name.
+                if !_module_is_a_file(first.lang)
+                    && candidates.iter().all(|&i| _same_type(first, &types[i]))
+                    && _one_type(types, &candidates).is_none()
+                {
+                    let from_dir = types[from].path.parent().unwrap_or(Path::new(""));
+                    let shared = |i: &usize| from_dir.components()
+                        .zip(types[*i].path.parent().unwrap_or(Path::new("")).components())
+                        .take_while(|(a, b)| a == b).count();
+                    if let Some(best) = candidates.iter().map(shared).max() {
+                        candidates.retain(|i| shared(i) == best);
+                    }
+                    if candidates.len() == 1 {
+                        return BaseRef::One(candidates[0]);
+                    }
+                }
+            }
             match _one_type(types, &candidates) {
                 Some(one) => BaseRef::One(one),
                 None => BaseRef::Several { candidates, outside },
