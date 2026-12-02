@@ -125,11 +125,22 @@ fn a_write_through_new_calls_the_new_setter() {
   let r = Repo::new();
   r.write(
     "lib/factory.rb",
-    "class Factory\n  def self.new=(value); end\nend\n\ndef reset_it\n  Factory.new = 3\nend\n",
+    "class Factory\n  def self.new=(value); end\nend\n\ndef reset_it\n  Factory.new = 3\nend\n\ndef bump_it\n  Factory.new ||= 3\nend\n",
   );
   let callees = ok(&r, &["callees", "reset_it", "."]);
   assert!(
     callees.contains("lib/factory.rb::Factory::new=  (Exact)"),
     "{callees}"
+  );
+  // A compound write still reads `Factory.new` first: a construction.
+  let constructions = ok(&r, &["callers", "Factory", "."]);
+  assert!(
+    constructions.contains("construction(s) of class Factory") && constructions.contains("bump_it"),
+    "{constructions}"
+  );
+  let bump = ok(&r, &["callees", "bump_it", "."]);
+  assert!(
+    bump.contains("lib/factory.rb::Factory::new=  (Exact)"),
+    "{bump}"
   );
 }
