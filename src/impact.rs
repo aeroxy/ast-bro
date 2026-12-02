@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::calls::cli::collect_type_callers;
-use crate::calls::cli_helpers::{resolve_target_full, ResolvedTarget, SymbolKind};
+use crate::calls::cli_helpers::{resolve_target_full, stands_for_type, ResolvedTarget, SymbolKind};
 use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Confidence, Qn};
 use crate::calls::traverse::{self, CallHit};
 use crate::deps::traverse as dep_traverse;
@@ -107,17 +107,18 @@ pub fn run_impact(target: &str, path: &Path, opts: &ImpactOptions, rebuild: bool
     return crate::cli_error::symbol_not_found("impact", target, opts.json);
   }
 
-  if candidates.len() > 1 {
+  let reports: Vec<ImpactReport> = candidates
+    .iter()
+    .map(|c| compute_impact(c, calls, graph.deps(), &root, opts))
+    .collect();
+  let reports = fold_function_sides(calls, &candidates, reports);
+
+  if reports.len() > 1 {
     eprintln!(
             "# note: '{}' matched {} symbols; showing all. Use a more specific suffix (e.g. 'Type.method') to narrow.",
             target,
-            candidates.len(),
+            reports.len(),
         );
-  }
-
-  let mut reports = Vec::new();
-  for c in &candidates {
-    reports.push(compute_impact(c, calls, graph.deps(), &root, opts));
   }
 
   if let Some(note) = crate::calls::render::frontier_note(
@@ -130,12 +131,58 @@ pub fn run_impact(target: &str, path: &Path, opts: &ImpactOptions, rebuild: bool
   if opts.json {
     println!(
       "{}",
-      render_json(target, &reports, opts.pretty, candidates.len())
+      render_json(target, &reports, opts.pretty, reports.len())
     );
   } else {
-    print!("{}", render_text(&reports, candidates.len()));
+    print!("{}", render_text(&reports, reports.len()));
   }
   0
+}
+
+/// `reports` without the report of a callable match that stands for a type
+/// matched too, when the type's report already lists everything it does: a
+/// TS `new Foo()` is one of the class's constructions, so the function side
+/// only repeats it under `matched 2 symbols` (#100). A Rust tuple-struct
+/// call `TFoo(3)` reaches the type through its function side alone, so that
+/// report stays, and so does any report a `--limit` cut, whose entries say
+/// too little to compare.
+fn fold_function_sides(
+  calls: &CallGraph,
+  candidates: &[ResolvedTarget],
+  reports: Vec<ImpactReport>,
+) -> Vec<ImpactReport> {
+  let entries = |r: &ImpactReport| -> Option<std::collections::HashSet<String>> {
+    let sections = r.sections.as_deref().unwrap_or_default();
+    if sections.iter().any(|s| s.truncated) {
+      return None;
+    }
+    Some(
+      sections
+        .iter()
+        .flat_map(|s| s.entries.iter().map(|e| e.qn.clone()))
+        .collect(),
+    )
+  };
+  let repeats: Vec<bool> = candidates
+    .iter()
+    .enumerate()
+    .map(|(i, c)| {
+      c.kind == SymbolKind::Callable
+        && stands_for_type(calls, &c.qn)
+        && candidates
+          .iter()
+          .position(|t| t.kind == SymbolKind::Type && t.qn == c.qn)
+          .is_some_and(|j| match (entries(&reports[i]), entries(&reports[j])) {
+            (Some(mine), Some(theirs)) => mine.is_subset(&theirs),
+            _ => false,
+          })
+    })
+    .collect();
+  reports
+    .into_iter()
+    .zip(repeats)
+    .filter_map(|(r, repeat)| (!repeat).then_some(r))
+    .collect()
 }
 
 fn compute_impact(
@@ -1081,12 +1128,13 @@ pub mod mcp {
       json: true,
       pretty: true,
     };
-    let mut reports = Vec::new();
-    for c in &candidates {
-      reports.push(compute_impact(c, calls, &graph.deps, &root, &opts));
-    }
+    let reports: Vec<ImpactReport> = candidates
+      .iter()
+      .map(|c| compute_impact(c, calls, &graph.deps, &root, &opts))
+      .collect();
+    let reports = fold_function_sides(calls, &candidates, reports);
     let body = if a.json {
-      render_json(&a.target, &reports, true, candidates.len())
+      render_json(&a.target, &reports, true, reports.len())
     } else {
       // JSON carries `frontier_truncated` per report; text mode needs
       // the note spelled out, and MCP's one channel is the response
@@ -1097,7 +1145,7 @@ pub mod mcp {
       )
       .map(|n| format!("{n}\n"))
       .unwrap_or_default();
-      format!("{}{}", note, render_text(&reports, candidates.len()))
+      format!("{}{}", note, render_text(&reports, reports.len()))
     };
     crate::mcp::tools::CallResult::Text(body)
   }
