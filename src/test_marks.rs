@@ -120,7 +120,7 @@ impl<'g> TestMarks<'g> {
           parent.to_string_lossy().replace('\\', "/"),
           path.join("::")
         ));
-        if !self.graph.namespaces.contains(&module) {
+        if !self.graph.external_modules.contains(&module) {
           continue;
         }
         declared = true;

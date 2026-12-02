@@ -295,7 +295,29 @@ pub(crate) fn attr_marks_test(attr: &str) -> bool {
       || args
         .strip_prefix("(all(")
         .and_then(|list| list.strip_suffix("))"))
-        .is_some_and(|list| list.split(',').any(|p| p == "test")))
+        .is_some_and(|list| top_level_operands(list).any(|p| p == "test")))
+}
+
+/// The comma-separated operands of a `cfg` predicate list, splitting only at
+/// the top level: `test` inside a nested `any(unix, test)` is no operand of
+/// the `all` around it.
+fn top_level_operands(list: &str) -> impl Iterator<Item = &str> {
+  let mut depth = 0usize;
+  let mut start = 0;
+  let mut parts = Vec::new();
+  for (i, c) in list.char_indices() {
+    match c {
+      '(' => depth += 1,
+      ')' => depth = depth.saturating_sub(1),
+      ',' if depth == 0 => {
+        parts.push(&list[start..i]);
+        start = i + 1;
+      }
+      _ => {}
+    }
+  }
+  parts.push(&list[start..]);
+  parts.into_iter()
 }
 
 fn match_level<'a>(
@@ -1485,6 +1507,7 @@ mod tests {
       "#[tokio::test(flavor = \"multi_thread\")]",
       "#[cfg(test)]",
       "#[cfg(all(test, unix))]",
+      "#[cfg(all(unix, any(windows, unix), test))]",
       "@Test",
       "@org.junit.jupiter.api.Test",
       "[Test]",
@@ -1494,6 +1517,8 @@ mod tests {
     for no in [
       "#[cfg(not(test))]",
       "#[cfg(any(test, feature = \"x\"))]",
+      "#[cfg(all(any(unix, test, windows)))]",
+      "#[cfg(all(unix, not(test)))]",
       "#[cfg_attr(test, derive(Debug))]",
       "#[doc = \"a test helper\"]",
       "#[test_case(1)]",

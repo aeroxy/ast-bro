@@ -42,9 +42,11 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   let mut implementors: HashMap<String, Vec<Qn>> = HashMap::new();
   let mut namespaces: HashSet<Qn> = HashSet::new();
   let mut tests: HashSet<Qn> = HashSet::new();
+  let mut external_modules: HashSet<Qn> = HashSet::new();
   for fp in &passes {
     namespaces.extend(fp.namespaces.iter().cloned());
     tests.extend(fp.tests.iter().cloned());
+    external_modules.extend(fp.external_modules.iter().cloned());
     for (qn, meta) in fp.defined.iter().zip(fp.callable_locations.iter()) {
       add_callable(&mut callable_meta, qn, meta);
     }
@@ -80,6 +82,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   graph.types = types;
   graph.namespaces = namespaces;
   graph.tests = tests;
+  graph.external_modules = external_modules;
   graph.type_by_name = type_by_name;
   graph.implementors = implementors;
   graph.rebuild_reverse();
@@ -117,7 +120,11 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
   let mut raw_edges = Vec::new();
   let mut types = Vec::new();
   let mut namespaces = Vec::new();
-  let mut tests = Vec::new();
+  let mut marks = Marks {
+    source: &parse.source,
+    rust: parse.language == "rust",
+    ..Marks::default()
+  };
   walk(
     &parse.declarations,
     &rel,
@@ -129,8 +136,20 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     &mut raw_edges,
     &mut types,
     &mut namespaces,
-    &mut tests,
+    &mut marks,
   );
+  // Two definitions can share a qn (`#[cfg(test)] fn now()` beside
+  // `#[cfg(not(test))] fn now()`), and the graph holds them as one node; it
+  // is test code only when every one of them is. A qn names its file, so
+  // the file's own definitions settle it.
+  let production: HashSet<&Qn> = marks.production.iter().collect();
+  let tests: Vec<Qn> = marks
+    .tests
+    .iter()
+    .filter(|q| !production.contains(q))
+    .cloned()
+    .collect();
+  let external_modules = marks.external_modules;
 
   Some(FilePass {
     file: file.to_path_buf(),
@@ -142,6 +161,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     types,
     namespaces,
     tests,
+    external_modules,
   })
 }
 
@@ -157,12 +177,26 @@ struct Nesting {
   test: bool,
 }
 
+/// What `walk` records about tests in one file.
+#[derive(Default)]
+struct Marks<'s> {
+  source: &'s [u8],
+  rust: bool,
+  /// Callables, types and namespaces that are test code.
+  tests: Vec<Qn>,
+  /// The ones that are not.
+  production: Vec<Qn>,
+  /// Rust `mod x;` declarations, which load their module from a file.
+  external_modules: Vec<Qn>,
+}
+
 /// Recursive walker collecting:
 /// - one `Qn` per callable declaration (functions / methods / ctors).
 /// - one `RawEdge` per `CallSite` attached to a callable declaration.
 /// - one `(Qn, TypeMeta)` per type declaration (class / struct / interface
 ///   / enum / record — Rust traits land here as `Interface` via the adapter).
-/// - the qn of each of those, and of each namespace, that is test code.
+/// - the qn of each of those, and of each namespace, as test code or not,
+///   and of each Rust `mod x;`.
 #[allow(clippy::too_many_arguments)]
 fn walk(
   decls: &[Declaration],
@@ -175,7 +209,7 @@ fn walk(
   raw_edges: &mut Vec<RawEdge>,
   types: &mut Vec<(Qn, TypeMeta)>,
   namespaces: &mut Vec<Qn>,
-  tests: &mut Vec<Qn>,
+  marks: &mut Marks,
 ) {
   for d in decls {
     let test = nesting.test || crate::changes::compare::marks_test(d);
@@ -191,8 +225,19 @@ fn walk(
 
     let named =
       (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace) && !d.name.is_empty();
-    if test && named {
-      tests.push(qn_from(rel_file, &next_parents));
+    if named {
+      let qn = qn_from(rel_file, &next_parents);
+      if marks.rust
+        && d.kind == DeclarationKind::Namespace
+        && marks.source.get(d.end_byte.wrapping_sub(1)) == Some(&b';')
+      {
+        marks.external_modules.push(qn.clone());
+      }
+      if test {
+        marks.tests.push(qn);
+      } else {
+        marks.production.push(qn);
+      }
     }
     if is_callable(d) && !d.name.is_empty() {
       let qn = qn_from(rel_file, &next_parents);
@@ -239,7 +284,7 @@ fn walk(
         raw_edges,
         types,
         namespaces,
-        tests,
+        marks,
       );
     }
   }

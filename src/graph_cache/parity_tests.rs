@@ -79,6 +79,7 @@ fn normalize(v: Value) -> Value {
   }
   sort_list(&mut obj["namespaces"]);
   sort_list(&mut obj["tests"]);
+  sort_list(&mut obj["external_modules"]);
   v
 }
 

@@ -334,6 +334,10 @@ pub struct CallGraph {
   /// through `test_marks::TestMarks`.
   #[serde(default)]
   pub tests: HashSet<Qn>,
+  /// Rust `mod x;` declarations: the namespaces that load their module from
+  /// another file, as an inline `mod x { … }` does not.
+  #[serde(default)]
+  pub external_modules: HashSet<Qn>,
   /// Bare type-name → list of type qns. Lets `resolve_target_qns` find
   /// `LanguageAdapter` even though traits aren't in `symbol_table`.
   #[serde(default)]
@@ -358,6 +362,7 @@ impl CallGraph {
       types: HashMap::new(),
       namespaces: HashSet::new(),
       tests: HashSet::new(),
+      external_modules: HashSet::new(),
       type_by_name: HashMap::new(),
       implementors: HashMap::new(),
       root,
