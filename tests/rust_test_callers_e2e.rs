@@ -190,6 +190,9 @@ fn test_impls_test_modules_and_lib_named_modules() {
     "use crate::engine;\npub fn in_test_rs() -> i32 { engine::compute(4) }\n",
   );
   r.write("src/feature.rs", "#[cfg(test)]\nmod lib;\n");
+  // The binary loading the library's root as a test module leaves the
+  // library what it is.
+  r.write("src/main.rs", "#[cfg(test)]\nmod lib;\nfn main() {}\n");
   r.write(
     "src/feature/lib.rs",
     "use crate::engine;\npub fn in_lib_named_module() -> i32 { engine::compute(5) }\n",

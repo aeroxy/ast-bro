@@ -84,8 +84,15 @@ impl<'g> TestMarks<'g> {
       .file_stem()
       .and_then(|s| s.to_str())
       .unwrap_or_default();
-    // A module's own file: `dir/name.rs`, or `dir/name/mod.rs`. A crate root
-    // finds no declaration below, so it stays production.
+    // `src/lib.rs` and `src/main.rs` are the crate roots Cargo builds, which
+    // no `mod` of another crate turns into test code; a `lib.rs` elsewhere
+    // may be a module, and is looked up like any other.
+    if matches!(stem, "lib" | "main")
+      && file.parent().and_then(|p| p.file_name()) == Some("src".as_ref())
+    {
+      return false;
+    }
+    // A module's own file: `dir/name.rs`, or `dir/name/mod.rs`.
     let (name, dir) = match stem {
       "mod" => match file.parent() {
         Some(own) => (
