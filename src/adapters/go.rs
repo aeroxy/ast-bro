@@ -144,8 +144,10 @@ fn _walk_top<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declarati
       } else {
         &mut out[idx]
       };
-      target.end_line = std::cmp::max(target.end_line, method.end_line);
-      target.end_byte = std::cmp::max(target.end_byte, method.end_byte);
+      // The method joins the type as a member, but the type keeps its own
+      // range: Go declares methods apart from their type, so a range run on
+      // to the last method took in everything declared between them, which
+      // `show`, `context` and `diff` then read as the type's (#206).
       target.children.push(method);
     } else if let Some(ns) = &mut package_ns {
       ns.children.push(method);
@@ -155,9 +157,15 @@ fn _walk_top<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declarati
   }
 
   if let Some(mut ns) = package_ns {
-    if let Some(last) = ns.children.last() {
-      ns.end_line = std::cmp::max(ns.end_line, last.end_line);
-      ns.end_byte = std::cmp::max(ns.end_byte, last.end_byte);
+    // The package runs to its furthest declaration, a method included: a
+    // type's own range no longer covers the methods attached to it.
+    for d in ns
+      .children
+      .iter()
+      .flat_map(|c| std::iter::once(c).chain(c.children.iter()))
+    {
+      ns.end_line = std::cmp::max(ns.end_line, d.end_line);
+      ns.end_byte = std::cmp::max(ns.end_byte, d.end_byte);
     }
     // replace the first element which is the original empty package_ns
     out[0] = ns;
