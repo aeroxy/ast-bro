@@ -76,3 +76,23 @@ fn an_overlapping_name_keeps_its_match_and_its_count() {
   );
   assert_eq!(counts[0]["total"], 3, "{counts}");
 }
+
+/// One query can find the same match twice: overloads on one line share its
+/// range and name. A name still counts that match once.
+#[test]
+fn a_match_found_twice_by_one_name_counts_once() {
+  let r = Repo::new();
+  r.write("ov.hpp", "struct C { void f(int); void f(double); };\n");
+  r.write("other.hpp", "void g();\n");
+  let json: serde_json::Value =
+    serde_json::from_str(&ok(r.run(&["show", ".", "f", "--json"]))).unwrap();
+  let shown: usize = json["files"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|f| f["matches"].as_array().unwrap().len())
+    .sum();
+  let count = &json["per_symbol"][0];
+  assert_eq!(count["total"], shown, "{json}");
+  assert_eq!(count["shown"], shown, "{json}");
+}
