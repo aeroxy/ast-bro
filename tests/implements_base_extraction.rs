@@ -100,3 +100,56 @@ fn generic_typescript_subclasses_match_the_unparameterized_query() {
   let out = repo.run(&["implements", "Box", "app.ts", "--json"]);
   assert_eq!(match_names(&out), ["Nested", "Simple"]);
 }
+
+#[test]
+fn implements_byte_does_not_match_an_enum_with_byte_storage() {
+  let repo = Repo::new();
+  repo.write("Enums.cs", "namespace P { enum Small : byte { A } }");
+
+  let out = repo.run(&["implements", "byte", "Enums.cs", "--json"]);
+  assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+#[test]
+fn implements_long_does_not_match_an_enum_with_long_storage() {
+  let repo = Repo::new();
+  repo.write("Enums.cs", "namespace P { enum Big : long { A } }");
+
+  let out = repo.run(&["implements", "long", "Enums.cs", "--json"]);
+  assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+#[test]
+fn csharp_enum_storage_type_stays_in_the_signature() {
+  let repo = Repo::new();
+  repo.write("Enums.cs", "enum Small : byte { A }");
+
+  let out = repo.run(&["map", "Enums.cs", "--json"]);
+  let doc = output_json(&out);
+  let decl = &doc["files"][0]["declarations"][0];
+  assert_eq!(
+    (&decl["signature"], decl.get("bases")),
+    (&json!("enum Small : byte"), None)
+  );
+}
+
+#[test]
+fn a_declared_csharp_enum_is_a_valid_query_target() {
+  let repo = Repo::new();
+  repo.write("Enums.cs", "namespace P { enum Small : byte { A } }");
+
+  let out = repo.run(&["implements", "P.Small", "Enums.cs", "--json"]);
+  assert_eq!(match_names(&out), Vec::<String>::new());
+}
+
+#[test]
+fn java_enum_is_a_subtype_of_an_interface_it_implements() {
+  let repo = Repo::new();
+  repo.write(
+    "Choice.java",
+    "package p; interface Root {} enum Choice implements Root { FIRST }",
+  );
+
+  let out = repo.run(&["implements", "p.Root", "Choice.java", "--json"]);
+  assert_eq!(match_names(&out), ["Choice"]);
+}

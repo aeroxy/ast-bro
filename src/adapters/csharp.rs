@@ -491,6 +491,10 @@ fn _parent_type_kind<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
 }
 
 fn _base_types<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
+  // The colon clause of an enum specifies its storage type.
+  if node.kind() == "enum_declaration" {
+    return Vec::new();
+  }
   let base_list = node
     .field("bases")
     .or_else(|| node.children().find(|c| c.kind() == "base_list"));
