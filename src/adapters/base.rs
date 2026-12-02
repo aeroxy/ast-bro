@@ -39,6 +39,57 @@ pub fn walk_preorder<'r, D: Doc>(root: &Node<'r, D>, mut visit: impl FnMut(&Node
   }
 }
 
+/// The named children of `node`, with the contents of each preprocessor
+/// conditional (`#if`, `#ifdef`, `#elif`, `#else`) in its place (#182).
+///
+/// C-family grammars nest everything between `#if` and `#endif` under the
+/// directive, so a walk over direct children loses an include-guarded header
+/// whole, every `#ifdef _WIN32` branch and a C# member under `#if DEBUG`.
+/// Every branch is read, since which one is built is not known, except one
+/// switched off with `#if 0` (`#if false` in C#), the idiom for code that is
+/// not built at all. The directive's own condition or macro name is not
+/// returned. An `#elif` chain nests each branch inside the one before, so
+/// they are unwrapped on a stack of their own rather than by recursion
+/// (#161).
+pub fn children_through_conditionals<'r, D: Doc>(node: &Node<'r, D>) -> Vec<Node<'r, D>> {
+  let mut out = Vec::new();
+  let mut stack: Vec<Node<'r, D>> = node.children().collect();
+  stack.reverse();
+  while let Some(n) = stack.pop() {
+    let kind = n.kind();
+    let is_if = matches!(kind.as_ref(), "preproc_if" | "preproc_elif");
+    if !is_if
+      && !matches!(
+        kind.as_ref(),
+        "preproc_ifdef" | "preproc_elifdef" | "preproc_else"
+      )
+    {
+      if n.is_named() {
+        out.push(n);
+      }
+      continue;
+    }
+    let condition = n.field("condition");
+    let first = stack.len();
+    if is_if
+      && condition
+        .as_ref()
+        .is_some_and(|c| matches!(c.text().trim(), "0" | "false"))
+    {
+      stack.extend(n.field("alternative"));
+    } else {
+      let own: Vec<_> = condition
+        .into_iter()
+        .chain(n.field("name"))
+        .map(|c| c.range())
+        .collect();
+      stack.extend(n.children().filter(|c| !own.contains(&c.range())));
+    }
+    stack[first..].reverse();
+  }
+  out
+}
+
 pub fn field_text<'a, D: Doc>(node: &Node<'a, D>, field_name: &str) -> Option<String> {
   node.field(field_name).map(|n| n.text().into_owned())
 }

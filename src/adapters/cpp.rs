@@ -1,4 +1,6 @@
-use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
+use super::base::{
+  children_through_conditionals, collapse_ws, count_parse_errors, field_text, LanguageAdapter,
+};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
@@ -26,11 +28,10 @@ impl LanguageAdapter for CppAdapter {
   }
 }
 
+/// The declarations among the items of a translation unit or a namespace
+/// body, preprocessor conditionals looked through.
 fn _walk_namespace<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
-  for child in node.children() {
-    if !child.is_named() {
-      continue;
-    }
+  for child in children_through_conditionals(node) {
     let kind = child.kind();
     if kind == "namespace_definition" {
       if let Some(decl) = _namespace_to_decl(&child, src) {
@@ -59,30 +60,10 @@ fn _walk_namespace<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Dec
 fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
   let body = node.field("body")?;
+  // The same walk as the file's top level, so a namespace nested in braces
+  // inside another is read too (#76).
   let mut children = Vec::new();
-  for child in body.children() {
-    if !child.is_named() {
-      continue;
-    }
-    let kind = child.kind();
-    if kind == "class_specifier" || kind == "struct_specifier" {
-      if let Some(decl) = _class_to_decl(&child, src) {
-        children.push(decl);
-      }
-    } else if kind == "function_definition" {
-      if let Some(decl) = _function_to_decl(&child, src, false) {
-        children.push(decl);
-      }
-    } else if kind == "template_declaration" {
-      if let Some(decl) = _template_to_decl(&child, src) {
-        children.push(decl);
-      }
-    } else if kind == "enum_specifier" {
-      if let Some(decl) = _enum_to_decl(&child, src) {
-        children.push(decl);
-      }
-    }
-  }
+  _walk_namespace(&body, src, &mut children);
 
   let sig = format!("namespace {}", name);
   let range = node.range();
@@ -122,10 +103,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
   let mut children = Vec::new();
 
   if let Some(b) = body {
-    for child in b.children() {
-      if !child.is_named() {
-        continue;
-      }
+    for child in children_through_conditionals(&b) {
       let kind = child.kind();
       if kind == "function_definition" {
         if let Some(decl) = _function_to_decl(&child, src, true) {
