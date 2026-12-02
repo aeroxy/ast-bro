@@ -100,6 +100,14 @@ A zero that a depth cap produced is exactly the confidently-wrong answer issue
 callable or type), then for each candidate builds an `ImpactReport` by calling
 these helper functions in priority order:
 
+A constructed class also matches as a callable, its function side, since a TS
+`new Foo()` targets the class's qn. `fold_function_sides` drops that report when
+the class's own report already lists every entry it does, so `impact Foo` shows
+the class once instead of `matched 2 symbols` (#100). A Rust tuple-struct call
+`TFoo(3)` reaches the type through its function side alone, so that report stays,
+as does any report a `--limit` cut. The `matched N symbols` note counts the
+reports left.
+
 1. `build_callees_section(c, calls, opts)` — calls one-hop `callees_one_hop`.
 2. `build_file_deps_section(file, deps, root)` — `dep_traverse::forward` depth 1.
 3. `build_callers_section(c, calls, opts, marks)` — `traverse::callers` depth 1,
