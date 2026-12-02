@@ -179,6 +179,27 @@ pub(crate) fn collect_callers(
     }
   }
 
+  // A type constructed where it is called reaches the answer twice: through
+  // its function side, which the construction targets, and among its
+  // constructions. A depth-1 row that is one of the type's constructions is
+  // left to the constructions; the deeper rows, the callers of the
+  // constructing functions, stay, which is what the function side is for
+  // (#252).
+  for g in groups.iter_mut().filter(|g| g.of_type) {
+    let Some(t) = type_groups.iter().find(|t| t.target_qn == g.qn) else {
+      continue;
+    };
+    let built: std::collections::HashSet<(&Qn, &std::path::Path, u32)> = t
+      .constructions
+      .iter()
+      .map(|e| (&e.source, e.file.as_path(), e.line))
+      .collect();
+    g.rows.retain(|h| {
+      h.depth != 1 || !built.contains(&(&h.edge.source, h.edge.file.as_path(), h.edge.line))
+    });
+    g.total = g.rows.len();
+  }
+
   // Combined true total across every section — callable hits plus type
   // groups — so `callers <Type> --limit N` cannot report a small total
   // while printing unbounded implementation/construction lists.

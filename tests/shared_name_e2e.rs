@@ -316,8 +316,9 @@ fn two_classes_sharing_a_name_are_two_definitions() {
     "import { Foo } from './a';\nexport function make(): Foo { return new Foo(); }\n",
   );
   let out = ok(r.run(&["callers", "Foo", "."]));
+  // One construction, counted once (#252).
   assert!(
-    out.starts_with("# 2 caller(s) for 'Foo' across 2 definitions:\n"),
+    out.starts_with("# 1 caller(s) for 'Foo' across 2 definitions:\n"),
     "{out}"
   );
   assert!(
@@ -332,7 +333,7 @@ fn two_classes_sharing_a_name_are_two_definitions() {
   assert_eq!(
     doc["definitions"],
     serde_json::json!([
-      {"qn": "a.ts::Foo", "kind": "type", "total": 2},
+      {"qn": "a.ts::Foo", "kind": "type", "total": 1},
       {"qn": "b.ts::Foo", "kind": "type", "total": 0},
     ]),
     "{doc}"
