@@ -81,3 +81,30 @@ fn a_dots_only_import_binds_the_package_s_own_name() {
     );
   }
 }
+
+#[test]
+fn a_package_s_own_name_beats_a_submodule_of_that_name() {
+  // Python reads `from X import name` as `X`'s attribute first and imports
+  // the submodule `X.name` only when `X` has none: `helper` here is the
+  // function in `pkg/__init__.py`, not anything in `pkg/helper.py`.
+  let r = Repo::new();
+  r.write("pkg/__init__.py", "def helper():\n    return 1\n");
+  r.write("pkg/helper.py", "def helper():\n    return 2\n");
+  r.write(
+    "pkg/use.py",
+    "from . import helper\n\n\ndef go():\n    return helper()\n",
+  );
+  r.write(
+    "app.py",
+    "from pkg import helper\n\n\ndef top():\n    return helper()\n",
+  );
+  for target in ["pkg/use.py::go", "app.py::top"] {
+    let out = r.run(&["callees", target, "."]);
+    assert!(out.status.success(), "{target}: stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+      text.contains("pkg/__init__.py::helper  (Exact)"),
+      "{target}: {text}"
+    );
+  }
+}

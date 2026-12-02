@@ -1312,6 +1312,57 @@ pub(crate) fn resolve_via_imports(
     }
     _ => binding.module.clone(),
   };
+  // The name the module declares: `real` in `real as alias`. A binding of
+  // a whole module or a default export has none, and goes by its local name.
+  let name = binding.imported.as_deref().unwrap_or(&binding.local);
+
+  // A function in `file`, or a type there: a construction targets its
+  // type's qn. A method is not something a module exports, so `A::real`
+  // is not the `real` it exports.
+  let declared_in = |file: &Path| -> Option<Qn> {
+    let rel = file_rel(root, file);
+    symbol_table
+      .get(name)
+      .into_iter()
+      .flatten()
+      .filter(|qn| callable_meta.get(*qn).is_some_and(|m| m.kind == "function"))
+      .chain(
+        type_by_name
+          .get(&crate::calls::graph::type_key(Lang::from_path(file), name))
+          .into_iter()
+          .flatten()
+          .filter(|qn| qn.name() == name),
+      )
+      .filter(|cand| cand.file() == rel)
+      .filter_map(|cand| Some((import_scope(cand, &rel, name, binding, lang)?, cand)))
+      // The deepest match, and the first of equals: `max_by_key` would take
+      // the last.
+      .fold(
+        None,
+        |best: Option<(usize, &Qn)>, (depth, cand)| match best {
+          Some((d, _)) if d >= depth => best,
+          _ => Some((depth, cand)),
+        },
+      )
+      .map(|(_, cand)| cand.clone())
+  };
+
+  // Python reads `from X import name` as an attribute of `X` first and
+  // imports a submodule `X.name` only when `X` has none, so a package whose
+  // `__init__.py` defines `helper` gives that `helper` even beside a
+  // `helper.py`. The binding's module is `X.name` either way (see
+  // `joined_module` in the adapter), and `resolve_from_import` tries the
+  // submodule first.
+  if lang == Lang::Python {
+    if let Some(imported) = binding.imported.as_deref() {
+      let parent =
+        python_import_parent(&module, imported).and_then(|p| resolve_spec(&p, &ctx, idx));
+      if let Some(qn) = parent.and_then(|parent| declared_in(&parent)) {
+        return Imported::Declared(qn);
+      }
+    }
+  }
+
   // A binding of one declaration (`from a import real`) may name it in
   // the module's spec; see `resolve_from_import`.
   let target_file = if binding.imported.is_some() {
@@ -1322,45 +1373,23 @@ pub(crate) fn resolve_via_imports(
   let Some(target_file) = target_file else {
     return Imported::Outside;
   };
-  let rel = file_rel(root, &target_file);
-  // The name the module declares: `real` in `real as alias`. A binding of
-  // a whole module or a default export has none, and goes by its local name.
-  let name = binding.imported.as_deref().unwrap_or(&binding.local);
-
-  // A function in the resolved file, or a type there: a construction
-  // targets its type's qn. A method is not something a module exports, so
-  // `A::real` is not the `real` it exports.
-  let declared = symbol_table
-    .get(name)
-    .into_iter()
-    .flatten()
-    .filter(|qn| callable_meta.get(*qn).is_some_and(|m| m.kind == "function"))
-    .chain(
-      type_by_name
-        .get(&crate::calls::graph::type_key(
-          Lang::from_path(&target_file),
-          name,
-        ))
-        .into_iter()
-        .flatten()
-        .filter(|qn| qn.name() == name),
-    )
-    .filter(|cand| cand.file() == rel)
-    .filter_map(|cand| Some((import_scope(cand, &rel, name, binding, lang)?, cand)))
-    // The deepest match, and the first of equals: `max_by_key` would take
-    // the last.
-    .fold(
-      None,
-      |best: Option<(usize, &Qn)>, (depth, cand)| match best {
-        Some((d, _)) if d >= depth => best,
-        _ => Some((depth, cand)),
-      },
-    )
-    .map(|(_, cand)| cand);
-  match declared {
-    Some(qn) => Imported::Declared(qn.clone()),
+  match declared_in(&target_file) {
+    Some(qn) => Imported::Declared(qn),
     None => Imported::Undeclared(name.to_string()),
   }
+}
+
+/// The module `from X import name` imports `name` from, given the binding's
+/// spec `X.name` (or `./name`, `../name` for a relative one): `X`, or the
+/// importer's own package (`./`) for `from . import name`.
+fn python_import_parent(module: &str, name: &str) -> Option<String> {
+  let parent = module.strip_suffix(name)?;
+  let parent = if parent.ends_with('/') {
+    parent
+  } else {
+    parent.strip_suffix('.')?
+  };
+  (!parent.is_empty()).then(|| parent.to_string())
 }
 
 /// Whether an import binding names `cand`, a declaration of `name` in the
