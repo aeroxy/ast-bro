@@ -46,10 +46,8 @@ pub struct ImplMatch {
   pub via: Vec<String>,
 }
 
-/// A supertype reference that could mean more than one type, where at
-/// least one of the declarations it could mean is inside the answer. The
-/// edge is dropped rather than guessed, and a dropped edge is reported for
-/// the same reason a `--limit` or `--depth` cutoff is.
+/// A supertype reference whose competing meanings could change this answer.
+/// The candidates may include types outside the walk.
 #[derive(Clone, Serialize)]
 pub struct AmbiguousBase {
   /// File holding the subtype whose supertype reference could not be
@@ -106,8 +104,7 @@ pub struct ImplementsReport {
   /// Declarations the target name itself matched, when more than one; the
   /// answer then covers all of them. Empty otherwise.
   pub target_candidates: Vec<BaseCandidate>,
-  /// Whether the target resolved to at least one declaration in the walk.
-  /// Separate from `matches` being empty, which is a legitimate answer.
+  /// Whether a declaration or an ambiguous external reference identifies the target.
   pub target_found: bool,
   /// Distinct qualified spellings a bare out-of-walk target covered, when
   /// the walk holds more than one. Empty otherwise.

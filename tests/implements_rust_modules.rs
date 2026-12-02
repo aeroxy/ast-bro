@@ -98,7 +98,7 @@ fn rust_anchors_cross_split_modules_only_inside_the_referring_crate() {
     children(d.path(), "client.src.api.Contract"),
     ["ClientChild"]
   );
-  assert!(children(d.path(), "ClientOnly").is_empty());
+  assert_eq!(children(d.path(), "ClientOnly"), Vec::<String>::new());
 }
 
 #[test]
