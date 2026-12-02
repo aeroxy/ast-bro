@@ -222,7 +222,10 @@ fn _class_member<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<Decl
       // are the class's. An unnamed type an object is declared with is only
       // that object's type, and the field shows it.
       // The members of an unnamed type an object is declared with are listed
-      // under that object's field, the only place they can be reached from.
+      // under that object's field, the only place they can be reached from;
+      // under the first object only, when there are several (`struct { … }
+      // a, b;`), since a copy under each would double the tree at every
+      // level of nesting.
       let mut anonymous_members = Vec::new();
       if let Some(ty) = child.field("type") {
         let has_body = ty.field("body").is_some();
@@ -248,10 +251,10 @@ fn _class_member<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<Decl
             }
           }
           None if kind == "field_declaration" => {
-            out.extend(_field_to_decl(child, d).map(|mut field| {
-              field.children = anonymous_members.clone();
-              field
-            }))
+            if let Some(mut field) = _field_to_decl(child, d) {
+              field.children = std::mem::take(&mut anonymous_members);
+              out.push(field);
+            }
           }
           None => {}
         }

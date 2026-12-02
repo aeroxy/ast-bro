@@ -148,3 +148,25 @@ fn a_definition_shows_its_parameters() {
   assert!(map.contains("char* dup(const char* s, int n)"), "{map}");
   assert!(map.contains("void m(int x)"), "{map}");
 }
+
+/// Unnamed types nested with two objects at every level are listed once per
+/// level, under the first object, not copied under each: a copy per object
+/// doubles the tree with each level. Ten levels tell the two apart (one
+/// `leaf` against 1,024) without costing a regressed build much memory.
+#[test]
+fn nested_unnamed_types_are_not_copied_per_object() {
+  let r = Repo::new();
+  let depth = 10;
+  let mut src = String::from("struct Outer { ");
+  for _ in 0..depth {
+    src.push_str("struct { ");
+  }
+  src.push_str("int leaf; ");
+  for i in 0..depth {
+    src.push_str(&format!("}} a{i}, b{i}; "));
+  }
+  src.push_str("};\n");
+  r.write("deep.hpp", &src);
+  let map = ok(r.run(&["map", "deep.hpp"]));
+  assert_eq!(map.matches("int leaf").count(), 1, "{:.400}", map);
+}
