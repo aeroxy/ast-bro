@@ -800,51 +800,12 @@ impl Index {
       ));
     }
 
-    let (chunks, chunks_sum): (Vec<Chunk>, u64) = read_bincode(&paths.chunks_bin)?;
-    // meta.json is written last, so a write that stopped partway leaves the
-    // previous meta beside some newer files. The checks above catch that
-    // when the encoder settings changed, and this one when the chunk count
-    // did; a mix that keeps both still loads (#119).
-    if meta.chunk_count as usize != chunks.len() {
-      return Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-          "meta.json counts {} chunks but chunks.bin holds {}; a write was interrupted",
-          meta.chunk_count,
-          chunks.len()
-        ),
-      ));
-    }
-    let (files, files_sum): (Vec<FileRecord>, u64) = read_bincode(&paths.files_bin)?;
-    let (bm25, bm25_sum): (Bm25Index, u64) = read_bincode(&paths.bm25_bin)?;
-    let (embeddings, embeddings_sum) = read_embeddings(&paths.embeddings_f32)?;
-
-    if embeddings.len() != chunks.len() * DIM {
-      return Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-          "embeddings.f32 length {} != chunks ({}) × DIM ({DIM})",
-          embeddings.len(),
-          chunks.len()
-        ),
-      ));
-    }
-
-    // The files have to be the ones this meta's write produced: the counts
-    // above let through a mix that keeps them, new chunks beside the old
-    // vectors (#119). Checked before the model loads.
-    let found = IndexSums {
-      chunks: chunks_sum,
-      files: files_sum,
-      bm25: bm25_sum,
-      embeddings: embeddings_sum,
-    };
-    if meta.sums != Some(found) {
-      return Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "the index files are not the ones meta.json records; a write was interrupted",
-      ));
-    }
+    let Binaries {
+      chunks,
+      files,
+      bm25,
+      embeddings,
+    } = read_binaries(paths, &meta)?;
 
     let model_dir = ensure_model(&ModelInfo::potion_code_16m())?;
     let embedder = Arc::new(Embedder::open(&model_dir)?);
@@ -1534,6 +1495,72 @@ fn read_meta(path: &Path) -> io::Result<Meta> {
   serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// The four binary files of an index, as one write produced them.
+struct Binaries {
+  chunks: Vec<Chunk>,
+  files: Vec<FileRecord>,
+  bm25: Bm25Index,
+  embeddings: Vec<f32>,
+}
+
+/// Read the binary files `meta` describes, and check they are the ones its
+/// write produced: the chunk count and vector length it implies, and the
+/// checksums it records. Kept apart from the model load, so a test can tell
+/// an index from a mix without the model.
+fn read_binaries(paths: &IndexPaths, meta: &Meta) -> io::Result<Binaries> {
+  let (chunks, chunks_sum): (Vec<Chunk>, u64) = read_bincode(&paths.chunks_bin)?;
+  // meta.json is written last, so a write that stopped partway leaves the
+  // previous meta beside some newer files (#119). The count is the cheap
+  // check; the checksums below catch a mix that keeps it.
+  if meta.chunk_count as usize != chunks.len() {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidData,
+      format!(
+        "meta.json counts {} chunks but chunks.bin holds {}; a write was interrupted",
+        meta.chunk_count,
+        chunks.len()
+      ),
+    ));
+  }
+  let (files, files_sum): (Vec<FileRecord>, u64) = read_bincode(&paths.files_bin)?;
+  let (bm25, bm25_sum): (Bm25Index, u64) = read_bincode(&paths.bm25_bin)?;
+  let (embeddings, embeddings_sum) = read_embeddings(&paths.embeddings_f32)?;
+
+  if embeddings.len() != chunks.len() * DIM {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidData,
+      format!(
+        "embeddings.f32 length {} != chunks ({}) × DIM ({DIM})",
+        embeddings.len(),
+        chunks.len()
+      ),
+    ));
+  }
+
+  // The files have to be the ones this meta's write produced: the counts
+  // above let through a mix that keeps them, new chunks beside the old
+  // vectors (#119). Checked before the model loads.
+  let found = IndexSums {
+    chunks: chunks_sum,
+    files: files_sum,
+    bm25: bm25_sum,
+    embeddings: embeddings_sum,
+  };
+  if meta.sums != Some(found) {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidData,
+      "the index files are not the ones meta.json records; a write was interrupted",
+    ));
+  }
+
+  Ok(Binaries {
+    chunks,
+    files,
+    bm25,
+    embeddings,
+  })
+}
+
 /// Write the four binary files of an index, and return their sums for its
 /// `meta.json`.
 fn write_binaries(
@@ -1878,21 +1905,26 @@ mod tests {
     };
 
     write_meta(&paths.meta_json, &meta).unwrap();
-    write_bincode(&paths.chunks_bin, &chunks).unwrap();
-    write_bincode(&paths.files_bin, &files).unwrap();
-    write_bincode(&paths.bm25_bin, &bm25).unwrap();
-    write_embeddings(&paths.embeddings_f32, &embeddings).unwrap();
+    let written = write_binaries(&paths, &chunks, &files, &bm25, &embeddings).unwrap();
 
     let meta2: Meta = read_meta(&paths.meta_json).unwrap();
-    let (chunks2, _): (Vec<Chunk>, u64) = read_bincode(&paths.chunks_bin).unwrap();
-    let (files2, _): (Vec<FileRecord>, u64) = read_bincode(&paths.files_bin).unwrap();
-    let (_bm25_2, _): (Bm25Index, u64) = read_bincode(&paths.bm25_bin).unwrap();
-    let (emb2, _) = read_embeddings(&paths.embeddings_f32).unwrap();
+    let (chunks2, chunks_sum): (Vec<Chunk>, u64) = read_bincode(&paths.chunks_bin).unwrap();
+    let (files2, files_sum): (Vec<FileRecord>, u64) = read_bincode(&paths.files_bin).unwrap();
+    let (_bm25_2, bm25_sum): (Bm25Index, u64) = read_bincode(&paths.bm25_bin).unwrap();
+    let (emb2, embeddings_sum) = read_embeddings(&paths.embeddings_f32).unwrap();
 
     assert_eq!(meta2.chunk_count, 1);
     assert_eq!(chunks2, chunks);
     assert_eq!(files2, files);
     assert_eq!(emb2, embeddings);
+    // Each reader returns the sum its writer recorded.
+    let read = IndexSums {
+      chunks: chunks_sum,
+      files: files_sum,
+      bm25: bm25_sum,
+      embeddings: embeddings_sum,
+    };
+    assert_eq!(read, written);
   }
 
   /// A write that stopped partway leaves the previous meta.json beside some
@@ -1938,6 +1970,9 @@ mod tests {
       sums: Some(sums),
     };
     write_meta(&paths.meta_json, &meta).unwrap();
+    // The files of one write pass every check.
+    let read = read_binaries(&paths, &meta).expect("an index reads");
+    assert_eq!(read.chunks, vec![chunk("old")]);
     let rejected = |paths: &IndexPaths| match Index::load_unlocked(paths) {
       Ok(_) => panic!("a mix loaded as an index"),
       Err(e) => e.to_string(),
