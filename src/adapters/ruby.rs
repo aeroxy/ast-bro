@@ -508,10 +508,10 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
   crate::adapters::base::walk_preorder(node, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
-    if matches!(
-      kind,
-      "method" | "singleton_method" | "class" | "module" | "lambda"
-    ) {
+    // A nested definition is its own scope. A `-> { }` lambda literal is
+    // not: like a `lambda { }` or `proc { }` block it is a closure over the
+    // enclosing method, so its calls count for that method (#88).
+    if matches!(kind, "method" | "singleton_method" | "class" | "module") {
       return false;
     }
 
@@ -525,10 +525,17 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
 }
 
 fn _call_site_from_call_ruby<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
-  let method_node = node.field("method")?;
   let receiver_node = node.field("receiver");
-  let name_raw = String::from_utf8_lossy(&src[method_node.range()]).to_string();
-  let name = collapse_ws(&name_raw).trim().to_string();
+  let name = match node.field("method") {
+    Some(method_node) => {
+      let name_raw = String::from_utf8_lossy(&src[method_node.range()]).to_string();
+      collapse_ws(&name_raw).trim().to_string()
+    }
+    // `Job.(1)` is Ruby's shorthand for `Job.call(1)`: a call with a
+    // receiver and no method name (#89).
+    None if receiver_node.is_some() => "call".to_string(),
+    None => return None,
+  };
   if name.is_empty() {
     return None;
   }
