@@ -110,7 +110,7 @@ fn signatures_keep_qualifiers_and_member_templates_their_header() {
     "class Q {\n  const int& get() const;\n  int& get();\n  operator int*() const;\n\
      operator const int&() &&;\n  int size() const { return 0; }\n  int (max)(int a, int b);\n\
      template <typename T>\n  T convert(T t);\n  class Impl;\n  struct Inner { int x; } value;\n\
-     typedef struct { int y; } Pt;\n};\n",
+     typedef struct { int y; } Pt;\n  struct { int anon_x; } anon_value;\n};\n",
   );
   let map = ok(r.run(&["map", "q.hpp"]));
   for entry in [
@@ -125,6 +125,9 @@ fn signatures_keep_qualifiers_and_member_templates_their_header() {
     "struct Inner",
     "struct Inner value",
     "struct Pt",
+    // An unnamed type's members are listed under the field declared with it.
+    "struct {…} anon_value",
+    "int anon_x",
   ] {
     assert!(map.contains(entry), "{entry}: {map}");
   }
