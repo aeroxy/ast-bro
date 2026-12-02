@@ -122,12 +122,15 @@ pub fn apply_delta_to_calls(
   calls.forward.retain(|qn, _| !changed.contains(qn.file()));
 
   // The definitions of each name the changed files held before the update,
-  // for step 8's homonym check.
+  // for step 8's homonym check. Only one another file can call: a C++
+  // function with internal linkage is a candidate for no other file's call,
+  // so it counts once it loses its `static` (#172).
   let names_before = names_of(
     calls
       .callable_meta
-      .keys()
-      .filter(|qn| changed.contains(qn.file())),
+      .iter()
+      .filter(|(qn, meta)| changed.contains(qn.file()) && !meta.file_local)
+      .map(|(qn, _)| qn),
   );
 
   // 3. Drop changed-file qns from per-callable + per-type metadata.
@@ -177,7 +180,13 @@ pub fn apply_delta_to_calls(
   // they were gains none.
   let gained = gained_names(
     &names_before,
-    names_of(new_passes.iter().flat_map(|fp| fp.defined.iter())),
+    names_of(new_passes.iter().flat_map(|fp| {
+      fp.defined
+        .iter()
+        .zip(&fp.callable_locations)
+        .filter(|(_, meta)| !meta.file_local)
+        .map(|(qn, _)| qn)
+    })),
   );
 
   // 6. Splice new qns into the live indices before resolving — so when

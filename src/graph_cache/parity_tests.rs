@@ -285,6 +285,28 @@ fn a_cpp_function_that_gains_and_loses_internal_linkage() {
 }
 
 #[test]
+fn a_cpp_homonym_that_loses_and_regains_internal_linkage() {
+  // `c.cpp` calls `f`: `a.cpp`'s is the one candidate while `b.cpp`'s is
+  // `static`, and the two are ambiguous once `b.cpp`'s is not (#172).
+  let setup = |root: &Path| {
+    write(root, "a.cpp", "int f(int x) { return x; }\n");
+    write(root, "b.cpp", "static int f(int x) { return x; }\n");
+    write(
+      root,
+      "c.cpp",
+      "int f(int x);\nint use_c() { return f(1); }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "b.cpp", "int f(int x) { return x; }\n"),
+      &|r| write(r, "b.cpp", "static int f(int x) { return x; }\n"),
+    ],
+  );
+}
+
+#[test]
 fn a_python_bare_call_whose_only_function_arrives_and_leaves() {
   // A method of the name stays throughout; a bare call never reaches it,
   // so the call binds only while the function exists (#167, #109).

@@ -191,6 +191,12 @@ impl LanguageAdapter for CppAdapter {
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
     _walk_namespace(&root, source, &mut decls);
+    // What has internal linkage in a header is copied into every file that
+    // includes it and is callable from each, so the walk's `private` on it
+    // stands only in a translation unit (#172).
+    if !_is_translation_unit(path) {
+      _clear_internal(&mut decls);
+    }
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -207,9 +213,29 @@ impl LanguageAdapter for CppAdapter {
 /// The declarations among the items of a translation unit or a namespace
 /// body, preprocessor conditionals looked through.
 fn _walk_namespace<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
-  for child in children_through_conditionals(node) {
+  let children = children_through_conditionals(node);
+  // A function's linkage is its first declaration's: after
+  // `static int f(int);`, the definition `int f(int x) { … }` is internal
+  // too (#172).
+  let static_names: Vec<String> = children.iter().filter_map(_static_prototype).collect();
+  for child in children {
+    let start = out.len();
     _namespace_item(&child, src, out);
+    for d in &mut out[start..] {
+      if d.kind == DeclarationKind::Function && static_names.contains(&d.name) {
+        d.visibility = "private".to_string();
+      }
+    }
   }
+}
+
+/// The name a `static` function prototype declares (`static int f(int);`).
+fn _static_prototype<'a, D: Doc>(item: &Node<'a, D>) -> Option<String> {
+  if item.kind() != "declaration" || !_is_static(item) {
+    return None;
+  }
+  let (func, _) = _function_declarator(&item.field("declarator")?)?;
+  _function_name_and_params(&func).map(|(name, _, _)| name)
 }
 
 /// The declarations one item of a translation unit or a namespace body makes.
@@ -294,6 +320,29 @@ fn _mark_internal(decls: &mut [Declaration]) {
     d.visibility = "private".to_string();
     if d.kind == DeclarationKind::Namespace {
       _mark_internal(&mut d.children);
+    }
+  }
+}
+
+/// Whether `path` is compiled on its own, as a translation unit, rather
+/// than included: not a header (`.hpp`, `.hh`), nor an Arduino sketch
+/// file, which the build joins with the sketch's others.
+fn _is_translation_unit(path: &Path) -> bool {
+  path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+    ["cpp", "cc", "cxx", "c++", "cu"]
+      .iter()
+      .any(|unit| e.eq_ignore_ascii_case(unit))
+  })
+}
+
+/// Takes the walk's internal-linkage marks back off: they are on
+/// namespace-scope declarations, where nothing else is `private`. A
+/// class's members keep their access.
+fn _clear_internal(decls: &mut [Declaration]) {
+  for d in decls {
+    d.visibility.clear();
+    if d.kind == DeclarationKind::Namespace {
+      _clear_internal(&mut d.children);
     }
   }
 }

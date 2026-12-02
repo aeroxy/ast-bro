@@ -51,6 +51,23 @@ fn another_file_s_call_does_not_reach_a_file_local_function() {
 }
 
 #[test]
+fn a_static_prototype_gives_the_later_definition_its_linkage() {
+  let r = repo();
+  r.write(
+    "p.cpp",
+    "static int proto(int);\nint use_p() { return proto(1); }\nint proto(int x) { return x; }\n",
+  );
+  r.write(
+    "q.cpp",
+    "int proto(int x);\nint use_q() { return proto(2); }\n",
+  );
+  let callees = ok(&r, &["callees", "use_q", "."]);
+  assert!(!callees.contains("p.cpp"), "{callees}");
+  let callees = ok(&r, &["callees", "use_p", "."]);
+  assert!(callees.contains("p.cpp::proto  (Exact)"), "{callees}");
+}
+
+#[test]
 fn its_own_file_still_calls_it() {
   let r = repo();
   let callees = ok(&r, &["callees", "use_a", "."]);
@@ -79,6 +96,33 @@ fn a_function_with_external_linkage_still_takes_the_call() {
   let callees = ok(&r, &["callees", "use_e", "."]);
   assert!(callees.contains("c.cpp::shared  (Exact)"), "{callees}");
   assert!(callees.contains("d.cpp::over  (Exact)"), "{callees}");
+}
+
+#[test]
+fn a_header_s_internal_linkage_is_every_includer_s() {
+  // A header's `static` function, or one in its unnamed namespace, is
+  // copied into each file that includes it, so each can call it.
+  let r = repo();
+  r.write(
+    "util.hpp",
+    "static inline int clamp0(int x) { return x < 0 ? 0 : x; }\n\
+     namespace { int helper_h() { return 1; } }\n",
+  );
+  r.write(
+    "main.cpp",
+    "#include \"util.hpp\"\nint run() { return clamp0(-1) + helper_h(); }\n",
+  );
+  let callees = ok(&r, &["callees", "run", "."]);
+  assert!(callees.contains("util.hpp::clamp0  (Exact)"), "{callees}");
+  assert!(
+    callees.contains("util.hpp::?::helper_h  (Exact)"),
+    "{callees}"
+  );
+  let public = ok(&r, &["map", "util.hpp", "--no-private"]);
+  assert!(
+    public.contains("clamp0") && public.contains("helper_h"),
+    "{public}"
+  );
 }
 
 #[test]
