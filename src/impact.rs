@@ -140,18 +140,20 @@ pub fn run_impact(target: &str, path: &Path, opts: &ImpactOptions, rebuild: bool
 }
 
 /// `reports` without the report of a callable match that stands for a type
-/// matched too, when the type's report already lists everything it does: a
+/// matched too, when the type's report already says everything it does: a
 /// TS `new Foo()` is one of the class's constructions, so the function side
-/// only repeats it under `matched 2 symbols` (#100). A Rust tuple-struct
-/// call `TFoo(3)` reaches the type through its function side alone, so that
-/// report stays, and so does any report a `--limit` cut, whose entries say
-/// too little to compare.
+/// only repeats it under `matched 2 symbols` (#100). Each entry must appear
+/// at the same depth, so a direct caller is not taken for the same name
+/// two levels down, and a depth cut the function side's walk reports must
+/// show in the type's too. A Rust tuple-struct call `TFoo(3)` reaches the
+/// type through its function side alone, so that report stays, and so does
+/// any report a `--limit` cut, whose entries say too little to compare.
 fn fold_function_sides(
   calls: &CallGraph,
   candidates: &[ResolvedTarget],
   reports: Vec<ImpactReport>,
 ) -> Vec<ImpactReport> {
-  let entries = |r: &ImpactReport| -> Option<std::collections::HashSet<String>> {
+  let entries = |r: &ImpactReport| -> Option<std::collections::HashSet<(String, Option<usize>)>> {
     let sections = r.sections.as_deref().unwrap_or_default();
     if sections.iter().any(|s| s.truncated) {
       return None;
@@ -159,7 +161,7 @@ fn fold_function_sides(
     Some(
       sections
         .iter()
-        .flat_map(|s| s.entries.iter().map(|e| e.qn.clone()))
+        .flat_map(|s| s.entries.iter().map(|e| (e.qn.clone(), e.depth)))
         .collect(),
     )
   };
@@ -172,9 +174,12 @@ fn fold_function_sides(
         && candidates
           .iter()
           .position(|t| t.kind == SymbolKind::Type && t.qn == c.qn)
-          .is_some_and(|j| match (entries(&reports[i]), entries(&reports[j])) {
-            (Some(mine), Some(theirs)) => mine.is_subset(&theirs),
-            _ => false,
+          .is_some_and(|j| {
+            (!reports[i].frontier_truncated || reports[j].frontier_truncated)
+              && match (entries(&reports[i]), entries(&reports[j])) {
+                (Some(mine), Some(theirs)) => mine.is_subset(&theirs),
+                _ => false,
+              }
           })
     })
     .collect();

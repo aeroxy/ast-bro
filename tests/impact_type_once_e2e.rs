@@ -55,3 +55,51 @@ fn a_function_sharing_the_class_s_name_keeps_its_report() {
   let doc = json(&r, &["impact", "Foo", "--json", "."]);
   assert_eq!(doc["impacts"].as_array().map(Vec::len), Some(2), "{doc}");
 }
+
+/// A Rust tuple struct `TFoo` that `make` calls (`TFoo(3)`) and `literal`
+/// builds (`TFoo { 0: 3 }`), with `make` also calling `literal`.
+fn tuple_struct(b: &str) -> Repo {
+  let r = Repo::new();
+  r.write(
+    "Cargo.toml",
+    "[package]\nname=\"x\"\nversion=\"0.0.0\"\nedition=\"2021\"\n",
+  );
+  r.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+  r.write("src/a.rs", "pub struct TFoo(pub i32);\n");
+  r.write("src/b.rs", b);
+  r
+}
+
+#[test]
+fn a_direct_caller_is_not_covered_by_the_same_name_deeper() {
+  // The struct's report reaches `make` only at depth 2, through `literal`;
+  // the function side lists it as a direct caller, so it stays.
+  let r = tuple_struct(
+    "use crate::a::TFoo;\npub fn literal() -> TFoo { TFoo { 0: 3 } }\n\
+     pub fn make() -> TFoo { literal(); TFoo(3) }\n",
+  );
+  let doc = json(&r, &["impact", "TFoo", "--depth", "2", "--json", "."]);
+  assert_eq!(doc["impacts"].as_array().map(Vec::len), Some(2), "{doc}");
+}
+
+#[test]
+fn a_depth_cut_the_type_does_not_report_keeps_its_report() {
+  // The struct has no construction to start a walk from, so only the
+  // function side's walk meets the depth cut before the test.
+  let r = tuple_struct(
+    "use crate::a::TFoo;\npub fn make() -> TFoo { TFoo(3) }\npub fn mid() -> TFoo { make() }\n\
+     #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { super::mid(); }\n}\n",
+  );
+  let doc = json(
+    &r,
+    &[
+      "impact", "TFoo", "--mode", "tests", "--depth", "2", "--json", ".",
+    ],
+  );
+  let cut = doc["impacts"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .any(|r| r["frontier_truncated"] == true);
+  assert!(cut, "{doc}");
+}
