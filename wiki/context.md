@@ -80,7 +80,11 @@ Budget-exhausted runs print two advisory lines at the top:
 
 JSON mode returns `ast-bro.context.v1` wrapped as `{"schema": "...", "report": {...}}`
 so MCP and CLI consumers see the same structure. Every entry carries `tokens`
-so the agent can decide whether to re-fetch at a larger budget.
+so the agent can decide whether to re-fetch at a larger budget. When the
+target matched more than one symbol, the report is about the first, a
+`# note:` on stderr says so, and the envelope gains `candidates`: every
+qualified name that matched, the reported one first, so a consumer can ask
+again with one of them.
 
 ## Internals (src/context.rs)
 
@@ -111,4 +115,6 @@ MCP consumers get the same payload through the `context` tool — arguments:
 (default false inside MCP — text unless `json: true`). The response is wrapped in the same `{"schema":
 "ast-bro.context.v1", "report": ...}` envelope the CLI emits with `--json`,
 so downstream tooling that parses the JSON doesn't need a code path split
-between MCP and CLI output.
+between MCP and CLI output. MCP has no stderr a client reads, so an
+ambiguous target's note leads the text response instead (#192); the JSON
+carries `candidates` as on the CLI.
