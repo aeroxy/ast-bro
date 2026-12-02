@@ -249,7 +249,7 @@ Renderers colour the tag (green / yellow / red) and downstream tooling can filte
 
 ## Per-language extraction
 
-Every adapter that emits `Declaration`s now also emits `Declaration::calls`. Each adapter ships an `_extract_call_sites` (or `_walk_calls_in_body`) helper, called from inside its existing function/method/constructor walker. The walker bails on nested type or callable declarations so each `Declaration` owns exactly the calls textually inside its own body.
+Every adapter that emits `Declaration`s now also emits `Declaration::calls`. Each adapter ships an `_extract_call_sites` (or `_walk_calls_in_body`) helper, called from inside its existing function/method/constructor walker. The walker bails on nested type or callable declarations so each `Declaration` owns exactly the calls textually inside its own body. It goes *through* an anonymous closure (a Rust closure, a Java, Scala, C# or C++ lambda, a Kotlin lambda or anonymous `fun`, a Go function literal, a TypeScript arrow), and a C# local function: no adapter makes a declaration of one, so its calls are the enclosing declaration's (#179, #130, #23), which is most of the call graph in iterator, stream and LINQ code.
 
 | Language | AST node kinds | `Construct` source | Notes |
 |---|---|---|---|
@@ -408,7 +408,7 @@ Same pattern as the search index: `fs2` advisory exclusive lock at `.ast-bro/dep
 
 If you've already added a `Declaration`-emitting adapter (see [architecture.md](architecture.md)), call-site extraction is one helper and one wiring step:
 
-1. Add an `_extract_call_sites` (or `_walk_calls_in_body`) function in your `src/adapters/<lang>.rs` that walks the function body, bails on nested type/callable declarations, and emits one `CallSite` per recognised AST node kind.
+1. Add an `_extract_call_sites` (or `_walk_calls_in_body`) function in your `src/adapters/<lang>.rs` that walks the function body, bails on nested type/callable declarations (but not on anonymous closures, whose calls belong to the enclosing declaration), and emits one `CallSite` per recognised AST node kind.
 2. Call it from inside each `_function_to_decl` / `_method_to_decl` / `_class_to_decl` builder so the populated `calls` ride along on the returned `Declaration`.
 3. If the language has its own import syntax not already covered by `src/deps/extract.rs` and `src/surface/imports.rs`, populate `ParseResult::imports` so pass A can resolve same-file `use` / `import` / `using` bindings.
 4. Set `CallSite::receiver_scope` only where the syntax tells a scope receiver from an object, and only if the [scope-receiver rule](#scope-receivers) matches how the language looks up that name. Check the lookup first: C++ also finds names through `using` and namespace aliases, and PHP through `use` imports, and PHP does not search enclosing namespaces. A language whose lookup differs needs its own rule, or the marker produces wrong `Exact` edges.

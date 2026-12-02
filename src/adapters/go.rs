@@ -880,10 +880,9 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
   crate::adapters::base::walk_preorder(node, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
-    if matches!(
-      kind,
-      "function_declaration" | "method_declaration" | "func_literal"
-    ) {
+    if matches!(kind, "function_declaration" | "method_declaration") {
+      // A function literal is walked through: an anonymous closure is no declaration of its own, so
+      // its calls are the enclosing one's (#130).
       return false;
     }
 

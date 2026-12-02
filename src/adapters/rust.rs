@@ -528,9 +528,10 @@ fn _function_to_decl<'a, D: Doc>(
 // Call-site extraction
 //
 // Walks every descendant of a function body, emitting one `CallSite` per
-// call/macro invocation. Nested function-like decls (`function_item`,
-// `closure_expression`, `impl_item`, etc.) get their own `Declaration::calls`
-// so we stop descending into them here.
+// call/macro invocation. Nested items (`function_item`, `impl_item`, etc.)
+// are named scopes of their own, so the walk stops at them; it goes through a
+// closure, which is no declaration of its own, so the calls in
+// `.map(|x| helper(x))` are the enclosing function's (#179).
 // ---------------------------------------------------------------------------
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
@@ -540,7 +541,6 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
     if matches!(
       kind,
       "function_item"
-        | "closure_expression"
         | "impl_item"
         | "trait_item"
         | "struct_item"

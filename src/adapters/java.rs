@@ -580,8 +580,9 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
         | "method_declaration"
         | "constructor_declaration"
         | "compact_constructor_declaration"
-        | "lambda_expression"
     ) {
+      // A lambda is walked through: an anonymous closure is no declaration of its own, so its calls
+      // are the enclosing one's (#179).
       return false;
     }
 
