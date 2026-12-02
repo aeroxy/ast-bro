@@ -101,3 +101,35 @@ fn kotlin_supertypes_are_recorded() {
   let ancestors = ok(r.run(&["callees", "RepoImpl", "."]));
   assert!(ancestors.contains("BaseRepo"), "{ancestors}");
 }
+
+/// A base written through a generic outer type is matched by its own name,
+/// not the outer one's (#212), in `implements` and in the call graph.
+#[test]
+fn a_base_through_a_generic_outer_type_is_the_inner_type() {
+  let r = Repo::new();
+  r.write(
+    "Sub.java",
+    "class Outer<T> { class Inner {} }\nclass Sub extends Outer<String>.Inner {}\n",
+  );
+  r.write(
+    "box.hpp",
+    "template <class T> struct Box { struct type {}; };\nstruct type {};\nstruct S : Box<int>::type {};\n",
+  );
+  r.write(
+    "Sub2.kt",
+    "class Wrap<T> { open inner class Part }\nclass Sub2 : Wrap<Int>.Part()\n",
+  );
+  let inner = ok(r.run(&["implements", "Inner", "."]));
+  assert!(inner.contains("class Sub"), "{inner}");
+  let outer = ok(r.run(&["implements", "Outer", "."]));
+  assert!(outer.contains("# 0 match(es)"), "{outer}");
+  let ty = ok(r.run(&["implements", "type", "."]));
+  assert!(ty.contains("class S") || ty.contains("struct S"), "{ty}");
+  let boxed = ok(r.run(&["implements", "Box", "."]));
+  assert!(boxed.contains("# 0 match(es)"), "{boxed}");
+  let part = ok(r.run(&["implements", "Part", "."]));
+  assert!(part.contains("class Sub2"), "{part}");
+  // The call graph keys bases the same way.
+  let ancestors = ok(r.run(&["callees", "Sub", "."]));
+  assert!(ancestors.contains("Inner"), "{ancestors}");
+}
