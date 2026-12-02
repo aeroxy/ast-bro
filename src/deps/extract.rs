@@ -68,6 +68,13 @@ pub fn extract(path: &Path, lang: Lang) -> Vec<RawImport> {
 // ---- Rust ----
 
 fn extract_rust(src: &str) -> Vec<RawImport> {
+  scoped_rust_imports(src)
+    .into_iter()
+    .map(|(_, raw)| raw)
+    .collect()
+}
+
+pub(crate) fn scoped_rust_imports(src: &str) -> Vec<(usize, RawImport)> {
   let imports = surface_imports::extract_rust_imports(src);
   let mut out = Vec::new();
   for u in imports.uses {
@@ -75,27 +82,33 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
       surface_imports::UseSegmentKind::Item => ImportKind::Use,
       surface_imports::UseSegmentKind::Glob => ImportKind::Glob,
     };
-    out.push(RawImport {
-      spec: u.path.clone(),
-      kind,
-      line: u.line as u32,
-      statement: u.statement,
-      local_name: u.alias,
-      raw_path: Some(u.path),
-    });
+    out.push((
+      u.start_byte,
+      RawImport {
+        spec: u.path.clone(),
+        kind,
+        line: u.line as u32,
+        statement: u.statement,
+        local_name: u.alias,
+        raw_path: Some(u.path),
+      },
+    ));
   }
   for m in imports.mods {
     if !m.is_external_file {
       continue;
     }
-    out.push(RawImport {
-      spec: format!("self::{}", m.name),
-      kind: ImportKind::Mod,
-      line: m.line as u32,
-      statement: format!("mod {};", m.name),
-      local_name: None,
-      raw_path: Some(m.name),
-    });
+    out.push((
+      m.start_byte,
+      RawImport {
+        spec: format!("self::{}", m.name),
+        kind: ImportKind::Mod,
+        line: m.line as u32,
+        statement: format!("mod {};", m.name),
+        local_name: None,
+        raw_path: Some(m.name),
+      },
+    ));
   }
   out
 }

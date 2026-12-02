@@ -33,6 +33,7 @@ pub struct UseItem {
   pub alias: Option<String>,
   pub kind: UseSegmentKind,
   pub line: usize,
+  pub start_byte: usize,
   pub statement: String,
 }
 
@@ -45,6 +46,7 @@ pub struct ModRef {
   pub is_external_file: bool,
   #[allow(dead_code)]
   pub line: usize,
+  pub start_byte: usize,
   /// `#[path = "..."]` override, if present on the immediately-preceding
   /// attribute. `None` means standard resolution rules apply.
   pub path_attr: Option<String>,
@@ -152,6 +154,7 @@ fn _flatten_use_tree<'a, D: Doc>(
         alias: None,
         kind: UseSegmentKind::Glob,
         line,
+        start_byte: node.range().start,
         statement: stmt.to_string(),
       });
     }
@@ -172,6 +175,7 @@ fn _flatten_use_tree<'a, D: Doc>(
         alias,
         kind: UseSegmentKind::Item,
         line,
+        start_byte: node.range().start,
         statement: stmt.to_string(),
       });
     }
@@ -188,6 +192,7 @@ fn _flatten_use_tree<'a, D: Doc>(
         alias: None,
         kind: UseSegmentKind::Item,
         line,
+        start_byte: node.range().start,
         statement: stmt.to_string(),
       });
     }
@@ -207,6 +212,7 @@ fn _consume_mod<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut RustImports
     name,
     is_external_file,
     line: node.start_pos().line() + 1,
+    start_byte: node.range().start,
     path_attr,
   });
 }

@@ -10,10 +10,14 @@
 //! Shared by the CLI and the MCP tool so the two cannot drift.
 
 use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEMENTS};
+mod rust_modules;
+
+use rust_modules::{Anchor, Module};
 use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Whether any *type* declaration in `results` matches `target`. Only
 /// type-shaped kinds count as proof: a function named `helper` must not
@@ -122,7 +126,8 @@ pub fn find_implementations(
   type_name: &str,
   transitive: bool,
 ) -> ImplementsReport {
-  let types = _collect_types(results);
+  let imports = ImportIndex::new(results);
+  let types = _collect_types(results, &imports.rust_modules);
   let index = _name_index(&types);
 
   // The target is a type reference like any other, so it goes through the
@@ -151,7 +156,6 @@ pub fn find_implementations(
   let mut edges: Vec<Vec<usize>> = vec![Vec::new(); types.len()];
   let mut unpinned = Vec::new();
   let mut external = Vec::new();
-  let imports = ImportIndex::new(results);
   for (i, t) in types.iter().enumerate() {
     for b in &t.decl.bases {
       match _resolve_base(&imports, &types, &index, i, b) {
@@ -473,6 +477,7 @@ struct TypeEntry<'a> {
   decl: &'a Declaration,
   type_parameter_count: usize,
   project: CSharpProject,
+  rust_module: Option<Rc<Module>>,
   /// Enclosing `Namespace` chain, dot-joined. Empty for languages whose
   /// module is a file rather than a declaration (Python, TypeScript) —
   /// the same-package rule then simply does not apply, which is correct:
@@ -486,10 +491,16 @@ struct TypeEntry<'a> {
   qname: String,
 }
 
-fn _collect_types(results: &[ParseResult]) -> Vec<TypeEntry<'_>> {
+fn _collect_types<'a>(
+  results: &'a [ParseResult],
+  modules: &[Option<Rc<Module>>],
+) -> Vec<TypeEntry<'a>> {
   let mut out = Vec::new();
   for (file, r) in results.iter().enumerate() {
     _collect_types_in(&r.declarations, r, file, "", None, &mut out);
+  }
+  for entry in &mut out {
+    entry.rust_module = modules[entry.file].clone();
   }
   if out.iter().any(_is_partial) {
     let mut projects = HashMap::new();
@@ -586,6 +597,7 @@ fn _collect_types_in<'a>(
           path: &result.path,
           decl: d,
           project: CSharpProject::NoManifest,
+          rust_module: None,
           type_parameter_count: result
             .type_parameter_counts
             .get(&d.start_byte)
@@ -633,6 +645,8 @@ enum Bind {
 /// it: the name it binds and the path it names.
 #[derive(Clone)]
 struct FileImport {
+  rust_anchor: Option<Anchor>,
+  rust_scope: Option<String>,
   binds: Bind,
   /// Segments of the imported path: `["org", "postgresql", "api",
   /// "codec", "TextCodec"]`, or `["helpers"]` for `from './helpers'`.
@@ -659,6 +673,7 @@ struct FileImport {
 /// TypeScript and JavaScript use the adapter's named bindings. The other
 /// languages share their extractor with the dependency graph.
 struct ImportIndex<'a> {
+  rust_modules: Vec<Option<Rc<Module>>>,
   results: &'a [ParseResult],
   csharp_namespaces: HashSet<String>,
   ts_defaults: HashMap<PathBuf, Option<&'a str>>,
@@ -688,6 +703,7 @@ impl<'a> ImportIndex<'a> {
       results,
       csharp_namespaces,
       ts_defaults,
+      rust_modules: rust_modules::index(results),
       cache: RefCell::new(HashMap::new()),
     }
   }
@@ -760,13 +776,20 @@ impl<'a> ImportIndex<'a> {
   ///
   /// The innermost scope that binds a name shadows enclosing scopes.
   /// Every binding of the name at that scope participates in lookup.
-  fn visible_from(&self, file: usize, line: usize) -> Vec<FileImport> {
+  fn visible_from(&self, file: usize, line: usize, package: &str) -> Vec<FileImport> {
     let mut out: Vec<FileImport> = self
       .all(file)
       .iter()
-      .filter(|i| self.visible_at(file, i.line, line))
+      .filter(|i| match &i.rust_scope {
+        Some(scope) => scope == package,
+        None => self.visible_at(file, i.line, line),
+      })
       .map(|i| FileImport {
-        scope_span: self.scope_span(file, i.line),
+        scope_span: if i.rust_scope.is_some() {
+          0
+        } else {
+          self.scope_span(file, i.line)
+        },
         ..i.clone()
       })
       .collect();
@@ -780,7 +803,7 @@ impl<'a> ImportIndex<'a> {
     }
     let path = &self.results[file].path;
     let lang = crate::deps::resolver::build::Lang::from_path(path);
-    let entries = if matches!(
+    let entries: Vec<FileImport> = if matches!(
       lang,
       Some(
         crate::deps::resolver::build::Lang::TypeScript
@@ -804,6 +827,8 @@ impl<'a> ImportIndex<'a> {
             Bind::ModuleName(binding.local.clone())
           };
           FileImport {
+            rust_anchor: None,
+            rust_scope: None,
             binds,
             segments,
             csharp_arities: Vec::new(),
@@ -812,6 +837,27 @@ impl<'a> ImportIndex<'a> {
             line: binding.line,
             scope_span: usize::MAX,
           }
+        })
+        .collect()
+    } else if self.results[file].language == "rust" {
+      let result = &self.results[file];
+      let source = String::from_utf8_lossy(&result.source);
+      crate::deps::extract::scoped_rust_imports(&source)
+        .into_iter()
+        .map(|(byte, raw)| {
+          let scope = _rust_scope_at_byte(&result.declarations, byte, "");
+          let mut binding = FileImport::from_raw(&raw, path, lang);
+          if raw.kind == crate::deps::graph::ImportKind::Mod {
+            binding.binds = Bind::ModuleName(binding.segments.join("."));
+            binding.segments.insert(0, "self".to_string());
+          }
+          binding.rust_anchor = Anchor::resolve(
+            self.rust_modules[file].as_deref(),
+            &scope,
+            &mut binding.segments,
+          );
+          binding.rust_scope = Some(scope);
+          binding
         })
         .collect()
     } else {
@@ -883,6 +929,8 @@ impl FileImport {
       _ => &raw.spec,
     };
     Self {
+      rust_scope: None,
+      rust_anchor: None,
       csharp_arities,
       csharp_global,
       binds,
@@ -989,6 +1037,15 @@ fn _encloses(outer: &str, inner: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('.')))
 }
 
+fn _rust_scope_at_byte(decls: &[Declaration], byte: usize, prefix: &str) -> String {
+  for d in decls {
+    if d.kind == DeclarationKind::Namespace && d.start_byte < byte && byte < d.end_byte {
+      return _rust_scope_at_byte(&d.children, byte, &_join_dot(prefix, &d.name));
+    }
+  }
+  prefix.to_owned()
+}
+
 /// The dotted name of the innermost namespace in `decls` whose body holds
 /// `line`, `prefix` included.
 fn _namespace_at(decls: &[Declaration], line: usize, prefix: &str) -> String {
@@ -1092,6 +1149,9 @@ impl Spelling {
     }
     if absolute {
       return self.lang == "php" && segments == target;
+    }
+    if self.lang == "rust" && target.first().is_some_and(|s| s == "crate") {
+      return segments == target;
     }
     if self.lang == "php" {
       return segments.ends_with(target);
@@ -1246,13 +1306,38 @@ impl Lookup<'_, '_> {
     let file = types[from].file;
     let lang = types[from].lang;
     let base = self.imports.base_spelling(file, base);
-    let reference = TypeReference::parse(base);
+    let mut reference = TypeReference::parse(base);
+    if lang == "rust" {
+      if let Some(anchor) = Anchor::resolve(
+        types[from].rust_module.as_deref(),
+        &types[from].package,
+        &mut reference.segments,
+      ) {
+        let Some(root) = anchor.root() else {
+          return BaseRef::None;
+        };
+        reference.arities = vec![0; reference.segments.len()];
+        let mut live = self.candidates(&reference);
+        live.retain(|&c| anchor.matches(&types[c], &reference.segments));
+        return self.finish(
+          live,
+          Spelling {
+            reference,
+            lang,
+            module: Some(root.to_owned()),
+          },
+        );
+      }
+    }
     let segments = &reference.segments;
     let Some(simple) = segments.last() else {
       return BaseRef::None;
     };
     let qualified = segments.len() > 1;
-    let visible = self.imports.visible_from(file, types[from].decl.start_line);
+    let visible =
+      self
+        .imports
+        .visible_from(file, types[from].decl.start_line, &types[from].package);
     let php_global = lang == "php" && base.trim_start().starts_with('\\');
     let php_relative = lang == "php"
       && segments
@@ -1545,7 +1630,9 @@ impl Lookup<'_, '_> {
     let mut module_only = false;
     for binding in bindings.take_while(|i| i.scope_span == scope) {
       let rest = &reference.segments[1..];
-      if rest.is_empty() && matches!(binding.binds, Bind::ModuleName(_)) {
+      if matches!(binding.rust_anchor, Some(Anchor::Invalid))
+        || rest.is_empty() && matches!(binding.binds, Bind::ModuleName(_))
+      {
         module_only = true;
         continue;
       }
@@ -1561,7 +1648,12 @@ impl Lookup<'_, '_> {
       let spelling = Spelling {
         reference: path,
         lang: self.types[self.from].lang,
-        module: binding.resolved.as_ref().map(|(dir, _)| dir.clone()),
+        module: binding
+          .rust_anchor
+          .as_ref()
+          .and_then(Anchor::root)
+          .map(Path::to_owned)
+          .or_else(|| binding.resolved.as_ref().map(|(dir, _)| dir.clone())),
       };
       match self.finish(live, spelling) {
         BaseRef::One(one) => candidates.push(one),
@@ -1681,15 +1773,15 @@ fn _external_spellings(mut out: Vec<String>) -> Vec<String> {
 /// show up in the path of the file that declares it — otherwise every
 /// invented qualifier would match every bare name.
 ///
-/// The exception is an *anchor*: a leading segment that names where to start
-/// looking rather than a namespace or a directory. Rust writes `crate`,
-/// `super` and `self`; C# writes `global`, and generated C# writes it on
-/// nearly every reference (`class Child : global::Example.Base`), where
-/// reading it as a namespace rejected the declaration it names and dropped
-/// the edge in silence. Which word is an anchor is a fact about the
-/// language, not about the spelling: `global` is an ordinary directory name
-/// in every other one.
+/// Rust paths rooted in `crate` identify a logical module. In C# the reserved
+/// prefix `global::` starts the namespace path.
 fn _qualifiers_agree(t: &TypeEntry<'_>, segments: &[String]) -> bool {
+  if t.lang == "rust" && segments.first().is_some_and(|s| s == "crate") {
+    return t
+      .rust_module
+      .as_deref()
+      .is_some_and(|m| m.declares(segments, &t.qname));
+  }
   let have: Vec<&str> = t.qname.split('.').collect();
   if have.len() >= segments.len() {
     return have[have.len() - segments.len()..]
@@ -1701,7 +1793,11 @@ fn _qualifiers_agree(t: &TypeEntry<'_>, segments: &[String]) -> bool {
   if !tail.iter().zip(&have).all(|(a, b)| a == b) {
     return false;
   }
-  let extra: Vec<_> = extra.iter().filter(|s| !_is_an_anchor(t.lang, s)).collect();
+  let extra = if t.lang == "csharp" && extra.first().is_some_and(|s| s == "global") {
+    &extra[1..]
+  } else {
+    extra
+  };
   let mut path = _path_segments(t.path);
   if _directory_module(t) {
     path.pop();
@@ -1710,7 +1806,7 @@ fn _qualifiers_agree(t: &TypeEntry<'_>, segments: &[String]) -> bool {
     .iter()
     .rev()
     .zip(extra.iter().rev())
-    .all(|(a, b)| a == *b)
+    .all(|(a, b)| a == b)
     && path.len() >= extra.len()
 }
 
@@ -1719,22 +1815,6 @@ fn _directory_module(t: &TypeEntry<'_>) -> bool {
     (t.lang, t.path.file_stem().and_then(|s| s.to_str())),
     ("typescript", Some("index")) | ("python", Some("__init__")) | ("rust", Some("mod"))
   )
-}
-
-/// Does this leading segment name where to start looking rather than a
-/// namespace or a directory?
-///
-/// Rust's `crate`, `super` and `self` and C#'s `global` are reserved words,
-/// so a segment spelling one is never a real qualifier — in that language.
-/// Elsewhere they are ordinary directory names, and `global` is a common one
-/// (`src/global/`), so accepting it everywhere would satisfy a qualifier
-/// segment for free and let a path that has no such directory match.
-fn _is_an_anchor(lang: &str, segment: &str) -> bool {
-  match lang {
-    "rust" => matches!(segment, "crate" | "super" | "self"),
-    "csharp" => segment == "global",
-    _ => false,
-  }
 }
 
 /// Does `qname` end with the segments the reference spelled out? A bare
@@ -1802,6 +1882,9 @@ fn _import_names(t: &TypeEntry<'_>, imp: &FileImport, simple: &str) -> bool {
 fn _matches_import_path(t: &TypeEntry<'_>, imp: &FileImport, full: &[String]) -> bool {
   if imp.csharp_global {
     return t.qname == full.join(".");
+  }
+  if let Some(anchor) = &imp.rust_anchor {
+    return anchor.matches(t, full);
   }
   if let Some((dir, prefix_len)) = &imp.resolved {
     // The relative module pins a file. The rest names the exported type
