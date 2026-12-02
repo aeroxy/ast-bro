@@ -456,10 +456,13 @@ fn _field_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declara
 /// The base types a class or struct names after its `:`, as written
 /// (`Base<int>`, `ns::Shape`); the matcher reduces them to the bare name.
 ///
-/// The `base_class_clause` is a child of the class, not a field of it (#178),
-/// and beside each base it holds what is not one: the `public` before it, a
-/// `virtual`, an attribute, a comment. Only the kinds a base type parses as are
-/// kept.
+/// The `base_class_clause` is a child of the class, not a field of it (#178).
+/// Beside each base it holds what is not one, and those are what is dropped:
+/// the `public` before it (an `access_specifier`), a `virtual`, an attribute,
+/// a comment, and the anonymous colon and commas. Naming those rather than the
+/// kinds a base can take keeps a kind the list never heard of, such as
+/// `decltype(expr)`, where a list of base kinds would drop it in silence, and
+/// a class whose base went missing reads as a class with none.
 fn _class_bases<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
   let Some(clause) = node.children().find(|c| c.kind() == "base_class_clause") else {
     return Vec::new();
@@ -467,12 +470,15 @@ fn _class_bases<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
   clause
     .children()
     .filter(|c| {
-      matches!(
-        c.kind().as_ref(),
-        "type_identifier" | "qualified_identifier" | "template_type"
-      )
+      c.is_named()
+        && !matches!(
+          c.kind().as_ref(),
+          "access_specifier" | "virtual" | "attribute_declaration" | "comment"
+        )
     })
     .map(|c| collapse_ws(&c.text()))
+    // A base the parser had to invent (`struct X : public {}`) has no text.
+    .filter(|t| !t.is_empty())
     .collect()
 }
 

@@ -38,13 +38,16 @@ fn cpp_base_classes_are_recorded() {
      template <typename T> class Base {};\n\
      class Derived : public Base<int> {};\n\
      namespace ns { struct Drawable {}; }\n\
-     struct Sprite : public virtual ns::Drawable, private Shape {};\n",
+     struct Sprite : public virtual ns::Drawable, private /* only */ Shape {};\n\
+     class [[nodiscard]] Tagged : [[deprecated]] public Shape {};\n",
   );
 
-  // The access specifiers and `virtual` beside a base are not bases.
+  // The access specifiers, `virtual`, comments and attributes beside a base
+  // are not bases.
   assert_eq!(bases(&r, "shapes.hpp", "Sprite"), ["ns::Drawable", "Shape"]);
+  assert_eq!(bases(&r, "shapes.hpp", "Tagged"), ["Shape"]);
   let shape = ok(r.run(&["implements", "Shape", "."]));
-  assert!(shape.contains("# 2 match(es)"), "{shape}");
+  assert!(shape.contains("# 3 match(es)"), "{shape}");
   assert!(
     shape.contains("Circle") && shape.contains("Sprite"),
     "{shape}"
@@ -58,9 +61,19 @@ fn cpp_base_classes_are_recorded() {
   assert!(ancestors.contains("class Shape"), "{ancestors}");
   let implementors = ok(r.run(&["callers", "Shape", "."]));
   assert!(
-    implementors.contains("2 implementation(s)"),
+    implementors.contains("3 implementation(s)"),
     "{implementors}"
   );
+  for implementor in ["class Circle", "struct Sprite", "class Tagged"] {
+    assert!(
+      implementors.contains(implementor),
+      "{implementor}: {implementors}"
+    );
+  }
+
+  // A base the parser had to invent leaves no empty name behind.
+  r.write("broken.hpp", "struct Broken : public {};\n");
+  assert!(bases(&r, "broken.hpp", "Broken").is_empty());
 }
 
 #[test]
