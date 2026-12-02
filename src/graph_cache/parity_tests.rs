@@ -270,22 +270,22 @@ fn a_python_bare_call_whose_only_function_arrives_and_leaves() {
 }
 
 #[test]
-fn a_python_bare_call_beside_a_module_that_gains_the_name() {
-  // No import binds `helper`, so a module that comes to define one is no
-  // target; a star import of it then is (#166).
+fn a_python_builtin_call_beside_a_module_that_gains_the_name() {
+  // No import binds `open`, so it is the builtin, and a module that comes
+  // to define an `open` is no target; a star import of it then is (#166).
   let setup = |root: &Path| {
-    write(root, "app.py", "def go():\n    return helper()\n");
+    write(root, "app.py", "def go():\n    return open(\"x\")\n");
     write(root, "other.py", "def unrelated():\n    return 1\n");
   };
   incremental_matches_cold(
     &setup,
     &[
-      &|r| write(r, "tools.py", "def helper():\n    return 2\n"),
+      &|r| write(r, "tools.py", "def open(path):\n    return path\n"),
       &|r| {
         write(
           r,
           "app.py",
-          "from tools import *\n\n\ndef go():\n    return helper()\n",
+          "from tools import *\n\n\ndef go():\n    return open(\"x\")\n",
         )
       },
       &|r| remove(r, "tools.py"),

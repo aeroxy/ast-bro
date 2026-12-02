@@ -6583,30 +6583,16 @@ fn a_bare_call_does_not_bind_into_another_language() {
   assert!(!out.contains("app.py"), "{}", out);
 }
 
-/// A PHP call beside a Ruby method of its name. A PHP bare call reaches a
-/// global function of another file, so the language rule shows here; a
-/// Python one reaches no other module without an import (#166).
-fn php_beside_ruby() -> tempfile::TempDir {
-  let tmp = tempfile::tempdir().unwrap();
-  let root = tmp.path();
-  write(
-    &root.join("app.php"),
-    "<?php\nfunction main() {\n    helper();\n}\n",
-  );
-  write(&root.join("util.rb"), "def helper\n  1\nend\n");
-  tmp
-}
-
 #[test]
 fn a_bare_call_takes_its_own_language_over_another() {
-  // Two `helper`s, one per language: the PHP one is the only candidate
-  // the PHP call has, so it binds as a single match does.
-  let tmp = php_beside_ruby();
+  // Two `helper`s, one per language: the Python one is the only candidate
+  // the Python call has, so it binds as a single match does.
+  let tmp = python_beside_ruby();
   let root = tmp.path();
-  write(&root.join("lib.php"), "<?php\nfunction helper() {}\n");
+  write(&root.join("lib.py"), "def helper():\n    pass\n");
   let (out, code) = run_in(root, &["callees", "main", ".", "--rebuild"]);
   assert_eq!(code, 0, "{}", out);
-  assert!(out.contains("lib.php::helper  (Exact)"), "{}", out);
+  assert!(out.contains("lib.py::helper  (Exact)"), "{}", out);
   assert!(!out.contains("util.rb"), "{}", out);
 }
 
@@ -6649,7 +6635,7 @@ fn a_bare_call_binds_within_a_language_family() {
 fn an_incremental_update_keeps_a_bare_call_in_its_language() {
   // The updater re-resolves bare calls itself, so it must apply the same
   // language rule as a cold build, whichever language's file comes or goes.
-  let tmp = php_beside_ruby();
+  let tmp = python_beside_ruby();
   let root = tmp.path();
   let callees = |rebuild: bool| {
     let mut args = vec!["callees", "main", ".", "--json", "--compact"];
@@ -6659,25 +6645,25 @@ fn an_incremental_update_keeps_a_bare_call_in_its_language() {
     run_in(root, &args).0
   };
   assert!(!callees(true).contains("util.rb"));
-  // A PHP `helper` arrives: the call binds to it.
-  write(&root.join("lib.php"), "<?php\nfunction helper() {}\n");
+  // A Python `helper` arrives: the call binds to it.
+  write(&root.join("lib.py"), "def helper():\n    pass\n");
   let warm = callees(false);
-  assert!(warm.contains("lib.php::helper"), "{}", warm);
+  assert!(warm.contains("lib.py::helper"), "{}", warm);
   assert_eq!(warm, callees(true), "incremental and cold builds disagree");
   // It goes again: the call must not fall back to the Ruby method.
-  std::fs::remove_file(root.join("lib.php")).unwrap();
+  std::fs::remove_file(root.join("lib.py")).unwrap();
   let warm = callees(false);
   assert!(!warm.contains("util.rb"), "{}", warm);
   assert_eq!(warm, callees(true), "incremental and cold builds disagree");
-  // Two PHP `helper`s leave the call ambiguous between them; once both
+  // Two Python `helper`s leave the call ambiguous between them; once both
   // are gone it names neither, and still not the Ruby one.
-  write(&root.join("lib.php"), "<?php\nfunction helper() {}\n");
-  write(&root.join("lib2.php"), "<?php\nfunction helper() {}\n");
+  write(&root.join("lib.py"), "def helper():\n    pass\n");
+  write(&root.join("lib2.py"), "def helper():\n    pass\n");
   let warm = callees(false);
-  assert!(warm.contains("lib2.php::helper"), "{}", warm);
+  assert!(warm.contains("lib2.py::helper"), "{}", warm);
   assert_eq!(warm, callees(true), "incremental and cold builds disagree");
-  std::fs::remove_file(root.join("lib.php")).unwrap();
-  std::fs::remove_file(root.join("lib2.php")).unwrap();
+  std::fs::remove_file(root.join("lib.py")).unwrap();
+  std::fs::remove_file(root.join("lib2.py")).unwrap();
   let warm = callees(false);
   assert!(
     !warm.contains("lib") && !warm.contains("util.rb"),
