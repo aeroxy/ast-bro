@@ -10,7 +10,10 @@
 //! Shared by the CLI and the MCP tool so the two cannot drift.
 
 use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEMENTS};
+mod csharp_project;
 mod rust_modules;
+
+use csharp_project::{CSharpProject, CSharpProjects};
 
 use crate::type_reference::{normalize_type_name, TypeReference};
 use rust_modules::{Anchor, Module};
@@ -126,7 +129,7 @@ pub fn find_implementations(
   transitive: bool,
 ) -> ImplementsReport {
   let imports = ImportIndex::new(results);
-  let types = _collect_types(results, &imports.rust_modules);
+  let types = _collect_types(results, &imports.rust_modules, &imports.csharp_projects);
   let index = _name_index(&types);
   let member_ancestors = RefCell::new(HashMap::new());
 
@@ -431,6 +434,7 @@ struct TypeEntry<'a> {
 fn _collect_types<'a>(
   results: &'a [ParseResult],
   modules: &[Option<Rc<Module>>],
+  projects: &[CSharpProject],
 ) -> Vec<TypeEntry<'a>> {
   let mut out = Vec::new();
   for (file, r) in results.iter().enumerate() {
@@ -438,16 +442,9 @@ fn _collect_types<'a>(
   }
   for entry in &mut out {
     entry.rust_module = modules[entry.file].clone();
+    entry.project = projects[entry.file];
   }
   if out.iter().any(_is_partial) {
-    let mut projects = HashMap::new();
-    for t in out.iter_mut().filter(|t| t.lang == "csharp") {
-      if let Ok(path) = std::path::absolute(t.path) {
-        if let Some(dir) = path.parent() {
-          t.project = _csharp_project(dir, &mut projects);
-        }
-      }
-    }
     _identify_partial_types(&mut out);
   }
   out
@@ -461,53 +458,11 @@ fn _identify_partial_types(types: &mut [TypeEntry<'_>]) {
     let owner = types[i].owner.map(|owner| types[owner].identity);
     let t = &mut types[i];
     t.owner = owner;
-    if _is_partial(t) && t.project != CSharpProject::Several {
+    if _is_partial(t) && t.project.permits_partial_merge() {
       let key = (t.project, owner, t.qname.clone(), t.type_parameter_count);
       t.identity = *partials.entry(key).or_insert(i);
     }
   }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum CSharpProject {
-  NoManifest,
-  One(usize),
-  Several,
-}
-
-/// The closest project directory owns its descendants. Several project files
-/// beside one another need MSBuild's compile items to tell their sources apart.
-fn _csharp_project(dir: &Path, cache: &mut HashMap<PathBuf, CSharpProject>) -> CSharpProject {
-  if let Some(project) = cache.get(dir) {
-    return *project;
-  }
-  let manifest_count = std::fs::read_dir(dir)
-    .map(|entries| {
-      entries
-        .filter_map(Result::ok)
-        .filter(|entry| {
-          let path = entry.path();
-          path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"))
-            && path.is_file()
-        })
-        .take(2)
-        .count()
-    })
-    .unwrap_or(0);
-  let project = match manifest_count {
-    0 => dir
-      .parent()
-      .filter(|_| !dir.join(".git").exists())
-      .map_or(CSharpProject::NoManifest, |parent| {
-        _csharp_project(parent, cache)
-      }),
-    1 => CSharpProject::One(cache.len()),
-    _ => CSharpProject::Several,
-  };
-  cache.insert(dir.to_owned(), project);
-  project
 }
 
 fn _collect_types_in<'a>(
@@ -617,6 +572,7 @@ struct ImportIndex<'a> {
   rust_modules: Vec<Option<Rc<Module>>>,
   results: &'a [ParseResult],
   csharp_namespaces: HashSet<String>,
+  csharp_projects: Vec<CSharpProject>,
   ts_defaults: HashMap<PathBuf, Option<&'a str>>,
   cache: RefCell<HashMap<usize, std::rc::Rc<Vec<FileImport>>>>,
 }
@@ -636,13 +592,23 @@ impl<'a> ImportIndex<'a> {
           .or_insert(file.default_export.as_deref());
       }
     }
+    let mut projects = CSharpProjects::default();
     let mut csharp_namespaces = HashSet::new();
-    for file in results.iter().filter(|file| file.language == "csharp") {
-      _csharp_namespaces(&file.declarations, "", &mut csharp_namespaces);
-    }
+    let csharp_projects = results
+      .iter()
+      .map(|file| {
+        if file.language == "csharp" {
+          _csharp_namespaces(&file.declarations, "", &mut csharp_namespaces);
+          projects.project_for(&file.path)
+        } else {
+          CSharpProject::NoManifest
+        }
+      })
+      .collect();
     Self {
       results,
       csharp_namespaces,
+      csharp_projects,
       ts_defaults,
       rust_modules: rust_modules::index(results),
       cache: RefCell::new(HashMap::new()),
