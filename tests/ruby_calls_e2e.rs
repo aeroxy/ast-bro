@@ -1,5 +1,6 @@
-//! Ruby call sites the walker used to miss: calls inside a `-> { }` lambda
-//! literal (#88), and `Job.(1)`, the `.()` shorthand for `Job.call(1)` (#89).
+//! Ruby call sites the walker used to miss or misname: calls inside a
+//! `-> { }` lambda literal (#88), `Job.(1)`, the `.()` shorthand for
+//! `Job.call(1)` (#89), and an attribute write, which runs the setter (#87).
 
 mod common;
 
@@ -50,4 +51,64 @@ fn the_dot_paren_shorthand_is_a_call_to_call() {
   );
   let callers = ok(&r, &["callers", "Job.call", "."]);
   assert!(callers.contains("lib/job.rb::run_job"), "{callers}");
+}
+
+#[test]
+fn an_attribute_write_calls_the_setter() {
+  // `Conf.level = 3` runs `level=`; it was recorded as a call to the getter,
+  // `Exact`, and the setter had no callers. `+=` reads, then writes.
+  let r = Repo::new();
+  r.write(
+    "lib/conf.rb",
+    "class Conf
+  def self.level; puts \"getter\"; end
+  def self.level=(v); puts \"setter\"; end
+end
+
+\
+     def set_it
+  Conf.level = 3
+end
+
+\
+     def bump_it
+  Conf.level += 1
+end
+
+\
+     def read_it
+  Conf.level
+end
+
+\
+     def both_at_once
+  Conf.level, x = 1, 2
+end
+",
+  );
+  let set_it = ok(&r, &["callees", "set_it", "."]);
+  assert!(
+    set_it.contains("lib/conf.rb::Conf::level=  (Exact)"),
+    "{set_it}"
+  );
+  assert!(!set_it.contains("Conf::level  "), "{set_it}");
+  let bump_it = ok(&r, &["callees", "bump_it", "."]);
+  assert!(
+    bump_it.contains("lib/conf.rb::Conf::level  (Exact)"),
+    "{bump_it}"
+  );
+  assert!(
+    bump_it.contains("lib/conf.rb::Conf::level=  (Exact)"),
+    "{bump_it}"
+  );
+  let setter = ok(&r, &["callers", "Conf.level=", "."]);
+  for caller in ["set_it", "bump_it", "both_at_once"] {
+    assert!(setter.contains(caller), "{caller}: {setter}");
+  }
+  let getter = ok(&r, &["callers", "Conf.level", "."]);
+  assert!(
+    getter.starts_with("# 2 caller(s) for 'Conf.level':"),
+    "{getter}"
+  );
+  assert!(!getter.contains("set_it"), "{getter}");
 }

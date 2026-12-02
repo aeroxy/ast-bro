@@ -517,11 +517,52 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
 
     if kind == "call" {
       if let Some(cs) = _call_site_from_call_ruby(node, src) {
-        out.push(cs);
+        match _attribute_write(node) {
+          None => out.push(cs),
+          // `Conf.level = 3` runs the setter `level=`, not the getter (#87).
+          Some(AttributeWrite::Set) => out.push(CallSite {
+            name: format!("{}=", cs.name),
+            ..cs
+          }),
+          // `Conf.level += 1` reads through the getter, then writes
+          // through the setter.
+          Some(AttributeWrite::Update) => {
+            let setter = CallSite {
+              name: format!("{}=", cs.name),
+              ..cs.clone()
+            };
+            out.push(cs);
+            out.push(setter);
+          }
+        }
       }
     }
     true
   });
+}
+
+/// How an attribute call is written to, if it is the target of an
+/// assignment rather than a read.
+enum AttributeWrite {
+  /// `a.b = x`, or one target of `a.b, c.d = x, y`.
+  Set,
+  /// `a.b += x`, `a.b ||= x`: a read, then a write.
+  Update,
+}
+
+fn _attribute_write<'a, D: Doc>(node: &Node<'a, D>) -> Option<AttributeWrite> {
+  let parent = node.parent()?;
+  let is_left = || {
+    parent
+      .field("left")
+      .is_some_and(|left| left.range() == node.range())
+  };
+  match parent.kind().as_ref() {
+    "assignment" if is_left() => Some(AttributeWrite::Set),
+    "operator_assignment" if is_left() => Some(AttributeWrite::Update),
+    "left_assignment_list" => Some(AttributeWrite::Set),
+    _ => None,
+  }
 }
 
 fn _call_site_from_call_ruby<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
