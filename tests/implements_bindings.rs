@@ -149,3 +149,48 @@ fn absolute_module_import_prefers_its_own_source_root() {
   assert_children(dir.path(), "Desktop", &["DeskChild", "Root"]);
   assert_children(dir.path(), "Mobile", &["MobileChild", "Root"]);
 }
+
+#[test]
+fn java_type_import_on_demand_exposes_only_immediate_member_types() {
+  let dir = project(&[
+    ("p/Outer.java", "package p; public class Outer { public static class Base {} public static class Inner { public static class Base {} } }"),
+    ("member/Member.java", "package member; import p.Outer.*; class Member extends Base {}"),
+    ("deeper/Deeper.java", "package deeper; import p.Outer.Inner.*; class Deeper extends Base {}"),
+    ("packageonly/Invisible.java", "package packageonly; import p.*; class Invisible extends Base {}"),
+  ]);
+  assert_children(dir.path(), "p.Outer.Base", &["Member"]);
+  assert_children(dir.path(), "p.Outer.Inner.Base", &["Deeper"]);
+}
+
+#[test]
+fn java_same_package_type_outranks_an_on_demand_member_import() {
+  let dir = project(&[
+    (
+      "p/Outer.java",
+      "package p; public class Outer { public static class Base {} }",
+    ),
+    ("q/Base.java", "package q; public class Base {}"),
+    (
+      "q/Sub.java",
+      "package q; import p.Outer.*; class Sub extends Base {}",
+    ),
+    (
+      "r/Explicit.java",
+      "package r; import q.Base; import p.Outer.*; class Explicit extends Base {}",
+    ),
+  ]);
+  assert_children(dir.path(), "q.Base", &["Explicit", "Sub"]);
+  assert_children(dir.path(), "p.Outer.Base", &[]);
+}
+
+#[test]
+fn kotlin_type_import_on_demand_exposes_its_nested_class() {
+  let dir = project(&[
+    ("p/Outer.kt", "package p\nclass Outer { open class Base }"),
+    (
+      "q/Child.kt",
+      "package q\nimport p.Outer.*\nclass Child : Base()",
+    ),
+  ]);
+  assert_children(dir.path(), "p.Outer.Base", &["Child"]);
+}

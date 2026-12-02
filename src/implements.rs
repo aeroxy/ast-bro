@@ -1085,13 +1085,8 @@ fn _resolve_base_by_rules(
       _ => {}
     }
   }
-  if !qualified {
-    live.retain(|&c| !types[c].nested);
-    if live.is_empty() {
-      return BaseRef::None;
-    }
-  }
-  if live.len() == 1 {
+  let in_scope = |c: &usize| qualified || !types[*c].nested;
+  if live.len() == 1 && in_scope(&live[0]) {
     return BaseRef::One(live[0]);
   }
 
@@ -1104,11 +1099,8 @@ fn _resolve_base_by_rules(
   let package = &types[from].package;
   let file_is_not_a_scope = _namespace_is_the_scope(lang);
   _narrow(&mut live, |c| {
-    types[*c].file == file && (!file_is_not_a_scope || &types[*c].package == package)
+    in_scope(c) && types[*c].file == file && (!file_is_not_a_scope || &types[*c].package == package)
   });
-  if live.len() == 1 {
-    return BaseRef::One(live[0]);
-  }
 
   // 3. Named by an explicit single-type import. This outranks the
   //    referring file's own package, and has to: `org.postgresql.jdbc.codec`
@@ -1117,10 +1109,9 @@ fn _resolve_base_by_rules(
   //    (JLS 6.4.1 — a single-type import shadows a type of the same name
   //    from the compilation unit's package).
   if !qualified {
-    _narrow_by_imports(&mut live, types, &visible, &simple, false);
-  }
-  if live.len() == 1 {
-    return BaseRef::One(live[0]);
+    _narrow(&mut live, |c| {
+      _imported(&types[*c], &visible, &simple, false)
+    });
   }
 
   // 4. Declared in the same package — Java's own rule, and Kotlin's. C#
@@ -1131,6 +1122,9 @@ fn _resolve_base_by_rules(
   //    file into one scope.
   if !package.is_empty() {
     let depth = |c: &usize| {
+      if !in_scope(c) {
+        return None;
+      }
       let p = &types[*c].package;
       let enclosing = _namespaces_nest(lang) && (p.is_empty() || _encloses(p, package));
       (p == package || enclosing).then(|| p.split('.').filter(|s| !s.is_empty()).count())
@@ -1138,15 +1132,20 @@ fn _resolve_base_by_rules(
     if let Some(innermost) = live.iter().filter_map(depth).max() {
       _narrow(&mut live, |c| depth(c) == Some(innermost));
     }
-    if live.len() == 1 {
-      return BaseRef::One(live[0]);
-    }
   }
 
   // 5. Named by an on-demand import (`import a.b.*`), which ranks below
   //    the file's own package for the same reason it does in the language.
   if !qualified {
-    _narrow_by_imports(&mut live, types, &visible, &simple, true);
+    let on_demand: Vec<_> = live
+      .iter()
+      .copied()
+      .filter(|&c| _imported(&types[c], &visible, &simple, true))
+      .collect();
+    if !on_demand.is_empty() {
+      return _resolved(on_demand);
+    }
+    live.retain(in_scope);
   }
 
   _resolved(live)
@@ -1355,29 +1354,16 @@ fn _expand_alias_qualifier<'a>(
   Some(import)
 }
 
-/// Apply module imports before package lookup and on-demand imports afterward.
-fn _narrow_by_imports(
-  live: &mut Vec<usize>,
-  types: &[TypeEntry<'_>],
-  imports: &[FileImport],
-  simple: &str,
-  on_demand: bool,
-) {
-  let specs: Vec<&FileImport> = imports
-    .iter()
-    .filter(|i| match &i.binds {
+fn _imported(t: &TypeEntry<'_>, imports: &[FileImport], simple: &str, on_demand: bool) -> bool {
+  imports.iter().any(|i| {
+    let applies = match &i.binds {
       Bind::OnDemand => on_demand,
       Bind::Module => !on_demand,
       Bind::ModuleName(n) => !on_demand && n == simple,
       Bind::Name(_) => false,
-    })
-    .collect();
-  if specs.is_empty() {
-    return;
-  }
-  _narrow(live, |c| {
-    specs.iter().any(|i| _import_names(&types[*c], i, simple))
-  });
+    };
+    applies && _import_names(t, i, simple)
+  })
 }
 
 /// Keep the candidates `keep` accepts, unless it accepts none — a rule that
