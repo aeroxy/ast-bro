@@ -102,3 +102,23 @@ fn mcp_squeeze_of_a_fifo_answers_with_an_error() {
   let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
   assert!(text.contains("not a regular file"), "{text}");
 }
+
+#[test]
+fn a_fifo_in_the_graph_cache_leaves_the_query_answering() {
+  // A FIFO standing as the cache's lock or its temporary file held the
+  // save's open for writing until a reader came.
+  for name in ["lock", "graph.bin.tmp"] {
+    let dir = project();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let cache = dir.path().join(".ast-bro/deps");
+    std::fs::create_dir_all(&cache).unwrap();
+    mkfifo(&cache.join(name));
+    let out = run(dir.path(), &["callers", "ok", "."], b"");
+    assert!(out.status.success(), "{name}: {}", stderr(&out));
+    assert!(
+      stdout(&out).contains("ok.ts::use"),
+      "{name}: {}",
+      stdout(&out)
+    );
+  }
+}

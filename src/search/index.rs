@@ -1407,7 +1407,7 @@ fn read_embeddings(path: &Path) -> io::Result<Vec<f32>> {
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
   let tmp = path.with_extension("tmp");
-  let mut file = fs::File::create(&tmp)?;
+  let mut file = crate::file_filter::create_regular(&tmp, true)?;
   file.write_all(bytes)?;
   file.sync_all()?;
   drop(file);

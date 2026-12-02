@@ -402,11 +402,7 @@ pub fn save_checked(
   fs::create_dir_all(&dir)?;
   write_gitignore(&dir)?;
 
-  let lock = fs::OpenOptions::new()
-    .create(true)
-    .write(true)
-    .truncate(false)
-    .open(lock_path(root))?;
+  let lock = crate::file_filter::create_regular(lock_path(root), false)?;
   lock.lock_exclusive()?;
 
   // Another process wrote or removed the file since the caller saw it.
@@ -444,7 +440,7 @@ pub fn save_checked(
   // keeps the inode, length and times: a removal right after the rename
   // still shows as a change.
   let written = {
-    let mut f = fs::File::create(&tmp)?;
+    let mut f = crate::file_filter::create_regular(&tmp, true)?;
     f.write_all(&bytes)?;
     f.sync_all()?;
     DiskStamp::of(&f.metadata()?)
