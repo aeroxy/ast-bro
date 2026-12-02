@@ -413,3 +413,41 @@ fn php_qualified_names_expand_only_their_unanchored_head() {
     assert_children(dir.path(), "A.X.Root", &["Imported"]);
   }
 }
+
+#[test]
+fn csharp_aliases_stay_in_the_namespace_block_that_declares_them() {
+  let dir = project(&[
+    ("Types.cs", "namespace A { public class Base { public class Nested {} } } namespace B { public class Base { public class Nested {} } }"),
+    ("Children.cs", "namespace Shared { using Pick = A.Base; class Left : Pick {} class LeftNested : Pick.Nested {} } namespace Shared { using Pick = B.Base; class Right : Pick {} class RightNested : Pick.Nested {} }"),
+  ]);
+  assert_children(dir.path(), "A.Base", &["Left"]);
+  assert_children(dir.path(), "B.Base", &["Right"]);
+  assert_children(dir.path(), "A.Base.Nested", &["LeftNested"]);
+  assert_children(dir.path(), "B.Base.Nested", &["RightNested"]);
+}
+
+#[test]
+fn csharp_namespace_alias_shadows_an_outer_alias_on_the_same_line() {
+  let dir = project(&[
+    ("Types.cs", "namespace A { public class Base {} } namespace B { public class Base {} }"),
+    ("Children.cs", "using Pick = A.Base; namespace N { class Outer : Pick {} namespace M { using Pick = B.Base; class Inner : Pick {} } }"),
+  ]);
+  assert_children(dir.path(), "A.Base", &["Outer"]);
+  assert_children(dir.path(), "B.Base", &["Inner"]);
+}
+
+#[test]
+fn csharp_file_scoped_namespace_starts_after_compilation_unit_usings() {
+  let dir = project(&[
+    (
+      "Types.cs",
+      "namespace A { public class Base {} } namespace B { public class Base {} }",
+    ),
+    (
+      "Children.cs",
+      "using Pick = A.Base; namespace N; using Pick = B.Base; class Child : Pick {}",
+    ),
+  ]);
+  assert_children(dir.path(), "A.Base", &[]);
+  assert_children(dir.path(), "B.Base", &["Child"]);
+}

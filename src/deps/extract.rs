@@ -624,6 +624,13 @@ fn _walk_kotlin<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
 // ---- C# ----
 
 fn extract_csharp(src: &str) -> Vec<RawImport> {
+  scoped_csharp_imports(src)
+    .into_iter()
+    .map(|(_, raw)| raw)
+    .collect()
+}
+
+pub(crate) fn scoped_csharp_imports(src: &str) -> Vec<(usize, RawImport)> {
   let lang = SupportLang::CSharp;
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return Vec::new();
@@ -634,7 +641,7 @@ fn extract_csharp(src: &str) -> Vec<RawImport> {
   out
 }
 
-fn _walk_csharp<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
+fn _walk_csharp<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<(usize, RawImport)>) {
   for c in node.children() {
     if !c.is_named() {
       continue;
@@ -656,31 +663,37 @@ fn _walk_csharp<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
       if !is_static {
         if let Some((alias, target)) = rest.split_once('=') {
           let dotted = target.trim().to_string();
-          out.push(RawImport {
-            spec: dotted.replace('.', "/"),
-            kind: ImportKind::Alias,
-            line,
-            statement: stmt,
-            local_name: Some(alias.trim().to_string()),
-            raw_path: Some(dotted),
-          });
+          out.push((
+            c.range().start,
+            RawImport {
+              spec: dotted.replace('.', "/"),
+              kind: ImportKind::Alias,
+              line,
+              statement: stmt,
+              local_name: Some(alias.trim().to_string()),
+              raw_path: Some(dotted),
+            },
+          ));
           continue;
         }
       }
 
       let dotted = rest.to_string();
-      out.push(RawImport {
-        spec: dotted.replace('.', "/"),
-        kind: if is_static {
-          ImportKind::Static
-        } else {
-          ImportKind::Bare
+      out.push((
+        c.range().start,
+        RawImport {
+          spec: dotted.replace('.', "/"),
+          kind: if is_static {
+            ImportKind::Static
+          } else {
+            ImportKind::Bare
+          },
+          line,
+          statement: stmt,
+          local_name: None,
+          raw_path: Some(dotted),
         },
-        line,
-        statement: stmt,
-        local_name: None,
-        raw_path: Some(dotted),
-      });
+      ));
     } else if matches!(
       kind,
       "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list"

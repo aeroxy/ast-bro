@@ -640,28 +640,31 @@ enum Bind {
   OnDemand,
 }
 
+#[derive(Clone)]
+enum ImportScope {
+  Line(u32),
+  Rust(String),
+  CSharp {
+    namespace: String,
+    bytes: std::ops::Range<usize>,
+  },
+}
+
 /// One import statement, reduced to what a supertype reference needs from
 /// it: the name it binds and the path it names.
 #[derive(Clone)]
 struct FileImport {
   rust_anchor: Option<Anchor>,
-  rust_scope: Option<String>,
+  scope: ImportScope,
   binds: Bind,
   /// Segments of the imported path: `["org", "postgresql", "api",
   /// "codec", "TextCodec"]`, or `["helpers"]` for `from './helpers'`.
   segments: Vec<String>,
   csharp_arities: Vec<usize>,
   csharp_global: bool,
-  /// 1-indexed line the import was written on, which is what places it
-  /// inside or outside a namespace body.
-  line: u32,
   /// The file-relative module path and how many leading import segments it replaces.
   resolved: Option<(PathBuf, usize)>,
-  /// How wide the scope this import serves is, in lines, filled in by
-  /// [`ImportIndex::visible_from`] against the file it was read from. It
-  /// orders two bindings of one name — the narrower shadows the wider —
-  /// and, just as importantly, says when they *tie*: two imports at one
-  /// scope are not ordered by anything the source states.
+  /// Narrower scopes shadow wider ones. All bindings in a scope have the same span.
   scope_span: usize,
 }
 
@@ -716,43 +719,6 @@ impl<'a> ImportIndex<'a> {
       .unwrap_or("default")
   }
 
-  /// Can an import written at `import_line` be seen from `decl_line`?
-  ///
-  /// A C# `using X = …` inside `namespace A` is invisible in a sibling
-  /// `namespace B`, and a Rust `use … as …` inside a `mod` block is
-  /// invisible outside it. The extractor reports one flat list per file
-  /// with no scope attached, but the scope is recoverable: an import
-  /// inside a namespace's line range serves only declarations in that
-  /// range, and one outside every namespace serves the whole file.
-  fn visible_at(&self, file: usize, import_line: u32, decl_line: usize) -> bool {
-    match _innermost_namespace(&self.results[file].declarations, import_line as usize) {
-      Some((start, end)) => decl_line >= start && decl_line <= end,
-      None => true,
-    }
-  }
-
-  /// How wide the scope an import written at `import_line` serves is, in
-  /// lines.
-  ///
-  /// The whole file is the widest there is. The span orders two visible
-  /// bindings of one name, which is a question visibility alone cannot
-  /// answer: a `using Base = B.Root` inside
-  /// `namespace N` and a file-scope `using Base = A.Root` are both visible
-  /// to a class in `N`, and the language says the narrower one is the one
-  /// in force.
-  fn scope_span(&self, file: usize, import_line: u32) -> usize {
-    match _innermost_namespace(&self.results[file].declarations, import_line as usize) {
-      Some((start, end)) => end.saturating_sub(start),
-      None => usize::MAX,
-    }
-  }
-
-  /// The dotted name of the namespace whose body holds `line` in `file`,
-  /// or the empty string for the compilation unit itself.
-  fn namespace_at(&self, file: usize, line: usize) -> String {
-    _namespace_at(&self.results[file].declarations, line, "")
-  }
-
   fn base_spelling<'b>(&'b self, file: usize, base: &'b str) -> &'b str {
     if let Some((object, property)) = base.split_once('.') {
       for binding in &self.results[file].object_properties {
@@ -764,7 +730,7 @@ impl<'a> ImportIndex<'a> {
     base
   }
 
-  /// The imports of `file` that a declaration at `line` can see, innermost
+  /// The imports of `file` that the declaration can see, innermost
   /// scope first.
   ///
   /// This is the only way in. Scoping was a check applied at the call
@@ -779,7 +745,7 @@ impl<'a> ImportIndex<'a> {
     &self,
     imports: &'imports [FileImport],
     file: usize,
-    line: usize,
+    decl: &Declaration,
     package: &str,
   ) -> Cow<'imports, [FileImport]> {
     if self.results[file].language == "java" {
@@ -787,17 +753,25 @@ impl<'a> ImportIndex<'a> {
     }
     let mut out: Vec<FileImport> = imports
       .iter()
-      .filter(|i| match &i.rust_scope {
-        Some(scope) => scope == package,
-        None => self.visible_at(file, i.line, line),
-      })
-      .map(|i| FileImport {
-        scope_span: if i.rust_scope.is_some() {
-          0
-        } else {
-          self.scope_span(file, i.line)
-        },
-        ..i.clone()
+      .filter_map(|i| {
+        let span = match &i.scope {
+          ImportScope::Rust(scope) => (scope == package).then_some(0),
+          ImportScope::CSharp { bytes, .. } => {
+            bytes.contains(&decl.start_byte).then_some(bytes.len())
+          }
+          ImportScope::Line(line) => {
+            match _innermost_namespace(&self.results[file].declarations, *line as usize) {
+              Some((start, end)) => (start..=end)
+                .contains(&decl.start_line)
+                .then_some(end - start),
+              None => Some(usize::MAX),
+            }
+          }
+        }?;
+        Some(FileImport {
+          scope_span: span,
+          ..i.clone()
+        })
       })
       .collect();
     out.sort_by_key(|i| i.scope_span);
@@ -835,13 +809,12 @@ impl<'a> ImportIndex<'a> {
           };
           FileImport {
             rust_anchor: None,
-            rust_scope: None,
+            scope: ImportScope::Line(binding.line),
             binds,
             segments,
             csharp_arities: Vec::new(),
             csharp_global: false,
             resolved,
-            line: binding.line,
             scope_span: usize::MAX,
           }
         })
@@ -857,13 +830,25 @@ impl<'a> ImportIndex<'a> {
           FileImport::from_raw(&raw, path, lang)
         })
         .collect()
+    } else if self.results[file].language == "csharp" {
+      let result = &self.results[file];
+      let source = String::from_utf8_lossy(&result.source);
+      crate::deps::extract::scoped_csharp_imports(&source)
+        .into_iter()
+        .map(|(byte, raw)| {
+          let (namespace, bytes) = _namespace_at_byte(&result.declarations, byte);
+          let mut binding = FileImport::from_raw(&raw, path, lang);
+          binding.scope = ImportScope::CSharp { namespace, bytes };
+          binding
+        })
+        .collect()
     } else if self.results[file].language == "rust" {
       let result = &self.results[file];
       let source = String::from_utf8_lossy(&result.source);
       crate::deps::extract::scoped_rust_imports(&source)
         .into_iter()
         .map(|(byte, raw)| {
-          let scope = _rust_scope_at_byte(&result.declarations, byte, "");
+          let (scope, _) = _namespace_at_byte(&result.declarations, byte);
           let mut binding = FileImport::from_raw(&raw, path, lang);
           if raw.kind == crate::deps::graph::ImportKind::Mod {
             binding.binds = Bind::ModuleName(binding.segments.join("."));
@@ -874,7 +859,7 @@ impl<'a> ImportIndex<'a> {
             &scope,
             &mut binding.segments,
           );
-          binding.rust_scope = Some(scope);
+          binding.scope = ImportScope::Rust(scope);
           binding
         })
         .collect()
@@ -947,12 +932,11 @@ impl FileImport {
       _ => &raw.spec,
     };
     Self {
-      rust_scope: None,
+      scope: ImportScope::Line(raw.line),
       rust_anchor: None,
       csharp_arities,
       csharp_global,
       binds,
-      line: raw.line,
       resolved: _relative_module(module_spec, from),
       // Compilation-unit scope. `visible_from` narrows this for scoped imports.
       scope_span: usize::MAX,
@@ -1054,25 +1038,19 @@ fn _encloses(outer: &str, inner: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('.')))
 }
 
-fn _rust_scope_at_byte(decls: &[Declaration], byte: usize, prefix: &str) -> String {
-  for d in decls {
-    if d.kind == DeclarationKind::Namespace && d.start_byte < byte && byte < d.end_byte {
-      return _rust_scope_at_byte(&d.children, byte, &_join_dot(prefix, &d.name));
-    }
+/// The innermost namespace block containing the byte, or the compilation unit.
+fn _namespace_at_byte(mut decls: &[Declaration], byte: usize) -> (String, std::ops::Range<usize>) {
+  let mut name = String::new();
+  let mut bytes = 0..usize::MAX;
+  while let Some(d) = decls
+    .iter()
+    .find(|d| d.kind == DeclarationKind::Namespace && d.start_byte < byte && byte < d.end_byte)
+  {
+    name = _join_dot(&name, &d.name);
+    bytes = d.start_byte..d.end_byte;
+    decls = &d.children;
   }
-  prefix.to_owned()
-}
-
-/// The dotted name of the innermost namespace in `decls` whose body holds
-/// `line`, `prefix` included.
-fn _namespace_at(decls: &[Declaration], line: usize, prefix: &str) -> String {
-  for d in decls {
-    if d.kind != DeclarationKind::Namespace || line < d.start_line || line > d.end_line {
-      continue;
-    }
-    return _namespace_at(&d.children, line, &_join_dot(prefix, &d.name));
-  }
-  prefix.to_string()
+  (name, bytes)
 }
 
 /// The line range of the innermost namespace containing `line`, if any.
@@ -1352,12 +1330,10 @@ impl Lookup<'_, '_> {
     };
     let qualified = segments.len() > 1;
     let file_imports = self.imports.all(file);
-    let visible = self.imports.visible_from(
-      &file_imports,
-      file,
-      types[from].decl.start_line,
-      &types[from].package,
-    );
+    let visible =
+      self
+        .imports
+        .visible_from(&file_imports, file, types[from].decl, &types[from].package);
     let php_global = lang == "php" && base.trim_start().starts_with('\\');
     let php_relative = lang == "php"
       && segments
@@ -1505,7 +1481,6 @@ impl Lookup<'_, '_> {
     if let Some(members) = _lexical_member(types, &candidates, from) {
       return self.csharp_nested(members, spelling);
     }
-    let file = types[from].file;
     let mut level = Some(types[from].package.clone());
     while let Some(namespace) = level {
       let members: Vec<usize> = candidates
@@ -1532,7 +1507,7 @@ impl Lookup<'_, '_> {
       }
       let directives: Vec<&FileImport> = visible
         .iter()
-        .filter(|i| self.imports.namespace_at(file, i.line as usize) == namespace)
+        .filter(|i| matches!(&i.scope, ImportScope::CSharp { namespace: scope, .. } if scope == &namespace))
         .collect();
       if head.arities[0] == 0 {
         if let Some(bound) = self.bound(directives.iter().copied(), reference) {
