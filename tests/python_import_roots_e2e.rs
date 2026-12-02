@@ -50,9 +50,11 @@ fn a_folder_that_is_no_package_is_an_import_root() {
   r.write("src/lay/sub/__init__.py", "def f():\n    return 1\n");
   // A test folder with no `__init__.py`, which pytest puts on the path.
   r.write("tests/helpers.py", "def h():\n    return 1\n");
+  // A package whose name merely ends in `__init__`.
+  r.write("odd__init__/__init__.py", "def o():\n    return 1\n");
   r.write(
     "tests/test_lay.py",
-    "import lay.sub\nimport helpers\nfrom lay.mod import x\n\n\n\
+    "import lay.sub\nimport helpers\nimport odd__init__\nfrom lay.mod import x\n\n\n\
      def test_g():\n    return lay.sub.f() + helpers.h() + x()\n",
   );
 
@@ -61,5 +63,6 @@ fn a_folder_that_is_no_package_is_an_import_root() {
   assert!(deps.contains("src/lay/sub/__init__.py"), "{deps}");
   assert!(deps.contains("tests/helpers.py"), "{deps}");
   assert!(deps.contains("src/lay/mod.py"), "{deps}");
+  assert!(deps.contains("odd__init__/__init__.py"), "{deps}");
   assert!(!deps.contains("[external]"), "{deps}");
 }
