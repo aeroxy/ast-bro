@@ -842,9 +842,11 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
     let kind: &str = kind.as_ref();
     if matches!(
       kind,
+      // A lambda or an anonymous `fun` is walked through: an anonymous closure
+      // is no declaration of its own, so its calls are the enclosing one's
+      // (#179), which is most of the calls in `forEach { }` and scope-function
+      // code.
       "function_declaration"
-        | "anonymous_function"
-        | "lambda_literal"
         | "class_declaration"
         | "object_declaration"
         | "secondary_constructor"

@@ -572,10 +572,11 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
         | "destructor_declaration"
         | "operator_declaration"
         | "conversion_operator_declaration"
-        | "local_function_statement"
-        | "lambda_expression"
-        | "anonymous_method_expression"
     ) {
+      // A lambda, an anonymous method and a local function are walked
+      // through: none is a declaration of its own here, and a local function
+      // can only be called from the member around it, so their calls are that
+      // member's (#179).
       return false;
     }
 

@@ -950,12 +950,13 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
     let kind: &str = kind.as_ref();
     if matches!(
       kind,
+      // A lambda is walked through: an anonymous closure is no declaration of its own, so its calls
+      // are the enclosing one's (#179).
       "function_definition"
         | "function_declaration"
         | "class_definition"
         | "trait_definition"
         | "object_definition"
-        | "lambda_expression"
         | "case_class_pattern"
     ) {
       return false;
