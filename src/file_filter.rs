@@ -67,12 +67,15 @@ pub const HARDCODED_IGNORE_DIRS: &[&str] = &[
 /// from its `.gitignore`.
 const MIX_OUTPUT_DIRS: &[&str] = &["deps", "_build"];
 
-/// Wire `.ast-bro-ignore` into a `WalkBuilder`.
+/// Wire `.ast-bro-ignore` into a `WalkBuilder`, and keep the walk out of
+/// linked worktrees of the repository it starts in ([`LinkedWorktrees`]).
 ///
 /// Call this on every walker that should observe ast-bro's per-repo
 /// excludes. It's separate from `should_skip_path` because the `ignore` crate
 /// can prune ignored directories before recursing into them — much faster
-/// than visiting every entry and post-filtering.
+/// than visiting every entry and post-filtering. A walker that sets its own
+/// `filter_entry` replaces the one set here, so it must ask
+/// [`LinkedWorktrees::contains`] itself, as `deps_walk` does.
 ///
 /// Also accepts `.ast-outline-ignore` for backward compatibility. If only the
 /// old file exists, it is auto-renamed to `.ast-bro-ignore` with a stderr
@@ -85,6 +88,89 @@ pub fn add_filters(builder: &mut WalkBuilder, repo_root: &Path) {
     builder.add_custom_ignore_filename(old_name);
   }
   builder.add_custom_ignore_filename(new_name);
+  let worktrees = LinkedWorktrees::of(repo_root);
+  builder.filter_entry(move |entry| !worktrees.skips(entry));
+}
+
+/// The linked worktrees of the repository a walk starts in, which the walk does
+/// not enter (#187).
+///
+/// A worktree (`git worktree add .claude/worktrees/wt1`) is a second checkout of
+/// the same repository, not more code, and git leaves its directory untracked
+/// rather than ignored, so a walk from the repository's root read every file
+/// twice: `callers` counted each call site twice and `show` returned each
+/// definition twice. A worktree keeps a `.git` file whose `gitdir:` names
+/// `<repository>/.git/worktrees/<name>`, the only kind of git directory that
+/// holds a `commondir` file, which names the repository's own git directory.
+/// A submodule's checkout (`.git/modules/<name>`, no `commondir`), a clone with
+/// its own `.git` directory, and a worktree of an unrelated repository are
+/// other code, and are walked. A worktree of a submodule is skipped too, since
+/// its common git directory lies under the repository's. A walk that starts
+/// inside a worktree walks it, and a file named on the command line is read
+/// wherever it is.
+#[derive(Debug, Clone)]
+pub struct LinkedWorktrees {
+  /// The repository's common git directory, canonical; `None` when the walk
+  /// starts outside any repository, where no worktree is anyone's copy.
+  common_dir: Option<PathBuf>,
+}
+
+impl LinkedWorktrees {
+  /// The worktrees of the repository `root` belongs to.
+  pub fn of(root: &Path) -> Self {
+    let common_dir = fs::canonicalize(root).ok().and_then(|root| {
+      root
+        .ancestors()
+        .find_map(|dir| match fs::symlink_metadata(dir.join(".git")) {
+          Ok(meta) if meta.is_dir() => Some(common_git_dir(&dir.join(".git"))),
+          Ok(meta) if meta.is_file() => Some(git_dir_of(dir).and_then(|g| common_git_dir(&g))),
+          _ => None,
+        })
+        .flatten()
+    });
+    LinkedWorktrees { common_dir }
+  }
+
+  /// Whether a walk should leave out `entry`: a directory below the walk's root
+  /// that is one of these worktrees.
+  pub fn skips(&self, entry: &ignore::DirEntry) -> bool {
+    entry.depth() > 0
+      && entry.file_type().is_some_and(|t| t.is_dir())
+      && self.contains(entry.path())
+  }
+
+  /// Whether `dir` is a linked worktree of this repository. It costs one
+  /// `stat` for a directory without a `.git` file.
+  pub fn contains(&self, dir: &Path) -> bool {
+    let Some(common) = &self.common_dir else {
+      return false;
+    };
+    if !fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_file()) {
+      return false;
+    }
+    let Some(git_dir) = git_dir_of(dir) else {
+      return false;
+    };
+    git_dir.join("commondir").is_file()
+      && common_git_dir(&git_dir).is_some_and(|c| c.starts_with(common))
+  }
+}
+
+/// The git directory a `.git` file in `dir` names (`gitdir: <path>`, relative to
+/// `dir` or absolute).
+fn git_dir_of(dir: &Path) -> Option<PathBuf> {
+  let text = read_regular_to_string(dir.join(".git")).ok()?;
+  let named = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+  Some(dir.join(named))
+}
+
+/// The common git directory of `git_dir`, canonical: the one its `commondir`
+/// file names, for a linked worktree, or `git_dir` itself.
+fn common_git_dir(git_dir: &Path) -> Option<PathBuf> {
+  match fs::read_to_string(git_dir.join("commondir")) {
+    Ok(named) => fs::canonicalize(git_dir.join(named.trim())).ok(),
+    Err(_) => fs::canonicalize(git_dir).ok(),
+  }
 }
 
 /// Per-process guard so the `.ast-outline-ignore` -> `.ast-bro-ignore`

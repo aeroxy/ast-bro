@@ -38,6 +38,19 @@ The list is in [`src/file_filter.rs`](../src/file_filter.rs) — `HARDCODED_IGNO
 - huge enough to slow indexing meaningfully
 - a stable, conventional name
 
+**Linked worktrees** of the repository are not entered either (#187). A worktree (`git worktree add .claude/worktrees/wt1`) is a second checkout of the same code, and git leaves its directory untracked rather than ignored. Walking it counted every call site and definition twice.
+
+`file_filter::LinkedWorktrees` decides what counts as one. A directory below the walk's root qualifies when it holds a `.git` *file* whose `gitdir:` names a git directory with a `commondir` file, and that common directory lies under the root repository's.
+- Only a linked worktree's git directory has a `commondir` file.
+- The "lies under" test also takes in a submodule's worktrees.
+
+Other code is still walked:
+- a submodule checkout;
+- a clone with its own `.git` directory;
+- a worktree of an unrelated repository.
+
+A walk that starts inside a worktree walks it. `add_filters` installs the check for every walker, and `deps_walk`, which sets its own entry filter, asks it too. It costs a `stat` per directory.
+
 ### 3. `.ast-bro-ignore`
 
 Per-repo escape hatch. A file at any level using gitignore syntax — handled by `ignore::WalkBuilder::add_custom_ignore_filename(".ast-bro-ignore")` so the rules are applied identically to `.gitignore` (including `!` un-ignore patterns and nested files in subdirectories).
@@ -158,6 +171,7 @@ If `rg --files` shows a file but `ast-bro digest` doesn't:
 1. Check the extension — is it in the allowlist for the command you're running?
 2. Check for `.ast-bro-ignore` files at any level.
 3. Check the hardcoded denylist (some directory in the path is in `HARDCODED_IGNORE_DIRS`).
+4. Check whether a directory in the path is a linked worktree of the repository (its `.git` is a file naming `.git/worktrees/<name>`).
 
 If `ast-bro` shows a file but you want it excluded:
 
