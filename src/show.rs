@@ -259,7 +259,10 @@ pub fn resolve(
       for m in found {
         let key = (m.start_line, m.end_line, m.qualified_name.clone());
         match seen.get(&key) {
-          Some(&at) => owner[at].push(i),
+          // Once per name: one query can find the same match twice (C++
+          // overloads on one line share its range and name).
+          Some(&at) if !owner[at].contains(&i) => owner[at].push(i),
+          Some(_) => {}
           None => {
             seen.insert(key, matches.len());
             matches.push(m);
