@@ -615,13 +615,19 @@ fn _property_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
     .to_string()
 }
 
+/// The supertypes a class, interface or object names after its `:`.
+///
+/// The bundled grammar (tree-sitter-kotlin-sg 0.4.0) puts each
+/// `delegation_specifier` directly under the declaration (#178); a grammar that
+/// wraps them in `delegation_specifiers` is read through the wrapper.
 fn _delegation_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
-  for c in node.children() {
-    if c.kind() == "delegation_specifiers" {
-      return _collect_delegation_types(&c);
-    }
+  match node
+    .children()
+    .find(|c| c.kind() == "delegation_specifiers")
+  {
+    Some(wrapper) => _collect_delegation_types(&wrapper),
+    None => _collect_delegation_types(node),
   }
-  Vec::new()
 }
 
 fn _collect_delegation_types<'a, D: Doc>(container: &Node<'a, D>) -> Vec<String> {

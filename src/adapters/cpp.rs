@@ -453,20 +453,27 @@ fn _field_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declara
   })
 }
 
+/// The base types a class or struct names after its `:`, as written
+/// (`Base<int>`, `ns::Shape`); the matcher reduces them to the bare name.
+///
+/// The `base_class_clause` is a child of the class, not a field of it (#178),
+/// and beside each base it holds what is not one: the `public` before it, a
+/// `virtual`, an attribute, a comment. Only the kinds a base type parses as are
+/// kept.
 fn _class_bases<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
-  let mut bases = Vec::new();
-  let base_clause = node.field("base_class_clause");
-  if let Some(bc) = base_clause {
-    for child in bc.children() {
-      if child.is_named() && child.kind() != "::" {
-        let text = collapse_ws(&child.text());
-        if !text.is_empty() {
-          bases.push(text);
-        }
-      }
-    }
-  }
-  bases
+  let Some(clause) = node.children().find(|c| c.kind() == "base_class_clause") else {
+    return Vec::new();
+  };
+  clause
+    .children()
+    .filter(|c| {
+      matches!(
+        c.kind().as_ref(),
+        "type_identifier" | "qualified_identifier" | "template_type"
+      )
+    })
+    .map(|c| collapse_ws(&c.text()))
+    .collect()
 }
 
 fn _function_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
