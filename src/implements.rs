@@ -739,10 +739,8 @@ impl<'a> ImportIndex<'a> {
   /// out-of-walk path took a rename that was never in scope. Putting the
   /// filter inside the accessor leaves no call site able to forget.
   ///
-  /// The order is part of the answer, for the same reason: where two
-  /// visible imports bind one name, the inner one shadows the outer, so a
-  /// caller that takes the first match takes the binding in force. Sorting
-  /// is stable, so imports sharing a scope keep source order.
+  /// The innermost scope that binds a name shadows enclosing scopes.
+  /// Every binding of the name at that scope participates in lookup.
   fn visible_from(&self, file: usize, line: usize) -> Vec<FileImport> {
     let mut out: Vec<FileImport> = self
       .all(file)
