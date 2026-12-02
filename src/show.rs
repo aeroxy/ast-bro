@@ -91,9 +91,11 @@ pub fn looks_like_glob(p: &Path) -> bool {
 /// Needed because a non-existent path and a symbol are both "not a target",
 /// and collapsing them means `show a.rs missing.rs greet` searches for a
 /// *symbol* called `missing.rs` and reports it as absent — diagnosing the
-/// wrong thing about the wrong argument. A symbol never contains a separator,
-/// and `Type.method` (the suffix form) has no source extension, so the two
-/// cases separate cleanly.
+/// wrong thing about the wrong argument. A code symbol never contains a
+/// separator, and `Type.method` (the suffix form) has no source extension.
+/// A Markdown heading's name can hold a separator (`Config (src/main.rs)`):
+/// the caller asks `declares_name` before treating such an argument as a
+/// mistyped path (#55).
 pub fn looks_like_path(arg: &Path) -> bool {
   let s = arg.to_string_lossy();
   if s.contains('/') || s.contains('\\') {
@@ -172,12 +174,12 @@ pub fn partition(args: &[String]) -> (Vec<PathBuf>, Vec<String>) {
 /// the argument as a path restores the right diagnosis — exit 2, path not
 /// found, with a repair hint — instead of a confident claim about a symbol
 /// nobody asked for.
-pub fn misread_path(symbols: &[String]) -> Option<&str> {
+pub fn misread_path<'a>(symbols: &'a [String], results: &[ParseResult]) -> Option<&'a str> {
   symbols
     .iter()
     .find(|s| {
       let p = Path::new(s.as_str());
-      !p.exists() && looks_like_path(p)
+      !p.exists() && looks_like_path(p) && !declares_name(results, s)
     })
     .map(|s| s.as_str())
 }
@@ -188,12 +190,23 @@ pub fn misread_path(symbols: &[String]) -> Option<&str> {
 /// (#55). Exact on purpose: a path that only appears inside a heading's text
 /// is still a mistyped path.
 pub fn declares_name(results: &[ParseResult], name: &str) -> bool {
-  fn walk(decls: &[crate::core::Declaration], name: &str) -> bool {
-    decls
-      .iter()
-      .any(|d| d.name == name || walk(&d.children, name))
+  // A declaration's own name, or the dotted trail `show` prints for it
+  // (`Title.Config (src/main.rs)`), compared whole.
+  fn walk(decls: &[crate::core::Declaration], trail: &mut Vec<String>, name: &str) -> bool {
+    for d in decls {
+      trail.push(d.name.clone());
+      let hit = (0..trail.len()).any(|i| trail[i..].join(".") == name);
+      let found = hit || walk(&d.children, trail, name);
+      trail.pop();
+      if found {
+        return true;
+      }
+    }
+    false
   }
-  results.iter().any(|r| walk(&r.declarations, name))
+  results
+    .iter()
+    .any(|r| walk(&r.declarations, &mut Vec::new(), name))
 }
 
 /// Parse every target into a `ParseResult`, deduped and in path order.

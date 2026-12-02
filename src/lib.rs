@@ -1972,18 +1972,6 @@ fn run_show(
   // not answered as an absent symbol. At a revision, "mistyped" means
   // absent there, or a glob that matched nothing there (one that matched
   // would be a target).
-  let misread = match &tree {
-    None => crate::show::misread_path(&symbols),
-    Some(_) => symbols
-      .iter()
-      .enumerate()
-      .find(|(j, s)| {
-        matches!(kinds[targets.len() + j], At::Missing | At::Glob)
-          && crate::show::looks_like_path(Path::new(s.as_str()))
-      })
-      .map(|(_, s)| s.as_str()),
-  };
-
   // Multi-target mode: anything other than one explicit file. Its
   // answer carries a coverage header, because a caller who did not
   // name the file cannot otherwise tell an absent symbol from a
@@ -1996,7 +1984,19 @@ fn run_show(
   }
   // A "path" the targets declare as a name is a symbol after all: a
   // Markdown heading carries slashes routinely, and `map` lists it (#55).
-  let misread = misread.filter(|bad| !crate::show::declares_name(&results, bad));
+  // The first path-like argument they do not declare is the mistyped one.
+  let misread = match &tree {
+    None => crate::show::misread_path(&symbols, &results),
+    Some(_) => symbols
+      .iter()
+      .enumerate()
+      .find(|(j, s)| {
+        matches!(kinds[targets.len() + j], At::Missing | At::Glob)
+          && crate::show::looks_like_path(Path::new(s.as_str()))
+          && !crate::show::declares_name(&results, s)
+      })
+      .map(|(_, s)| s.as_str()),
+  };
   if let Some(bad) = misread {
     let mut hint = "This argument reads as a path, not a symbol, so it was not searched for.\n\
                      Fix the path, or drop it if you meant a symbol."

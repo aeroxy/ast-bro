@@ -1827,29 +1827,53 @@ fn _search_walk(
 /// query is split at every dot (`Release 1`, `2`), so the two only line up
 /// that way (#146). A code segment never holds a dot, so it takes one part.
 fn _trail_matches(trail: &[String], parts: &[&str], substring: bool) -> bool {
-  let Some((segment, rest)) = trail.split_last() else {
-    return parts.is_empty();
-  };
-  if parts.is_empty() {
-    return true;
-  }
-  let hit = |p: &str| {
-    if substring {
-      segment.to_lowercase().contains(&p.to_lowercase())
-    } else {
-      segment == p
-    }
-  };
-  for taken in 1..=parts.len() {
-    if taken > 1 && !segment.contains('.') {
-      break;
-    }
-    let (head, tail) = parts.split_at(parts.len() - taken);
-    if hit(&tail.join(".")) && _trail_matches(rest, head, substring) {
+  // `memo[i][j]`: do `parts[..j]` match the end of `trail[..i]`? Memoized
+  // because under substring matching a dotted segment can take several
+  // groupings of the parts, and retrying them blindly grows combinatorially.
+  fn go(
+    trail: &[String],
+    parts: &[&str],
+    i: usize,
+    j: usize,
+    substring: bool,
+    memo: &mut [Vec<Option<bool>>],
+  ) -> bool {
+    if j == 0 {
       return true;
     }
+    if i == 0 {
+      return false;
+    }
+    if let Some(known) = memo[i][j] {
+      return known;
+    }
+    let segment = &trail[i - 1];
+    let mut found = false;
+    for taken in 1..=j {
+      if taken > 1 && !segment.contains('.') {
+        break;
+      }
+      let joined = parts[j - taken..j].join(".");
+      let hit = if substring {
+        segment.to_lowercase().contains(&joined.to_lowercase())
+      } else {
+        *segment == joined
+      };
+      if hit && go(trail, parts, i - 1, j - taken, substring, memo) {
+        found = true;
+        break;
+      }
+    }
+    memo[i][j] = Some(found);
+    found
   }
-  false
+  // The declaration itself (the trail's last segment) must take the last
+  // part, so the walk starts aligned at both ends.
+  if trail.is_empty() {
+    return parts.is_empty();
+  }
+  let mut memo = vec![vec![None; parts.len() + 1]; trail.len() + 1];
+  go(trail, parts, trail.len(), parts.len(), substring, &mut memo)
 }
 
 /// Whether any *type* declaration in `results` matches `target` — the gate
