@@ -23,7 +23,7 @@ pub struct ResolveCtx<'a> {
   /// Manifest path-alias mappings (TS `tsconfig.json` `paths` field).
   /// Keys are bare prefixes (`@app/`); values are the substitution paths
   /// (`src/app/`), relative to the root, that the prefix expands to.
-  pub path_aliases: &'a [(String, String)],
+  pub path_aliases: &'a [crate::deps::manifest::PathAlias],
   /// TS `tsconfig.json` `compilerOptions.baseUrl`, relative to the root: a
   /// bare specifier no `paths` entry maps resolves under it.
   pub base_url: Option<&'a str>,
@@ -125,9 +125,17 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
       }
       probe_path(&idx.root.join(target), ctx, |p| idx.by_file.contains_key(p))
     };
-    for (prefix, replacement) in ctx.path_aliases {
-      if let Some(rest) = spec.strip_prefix(prefix.as_str()) {
-        if let Some(p) = join_in_root("", &format!("{replacement}{rest}")).and_then(under_root) {
+    // One key, picked as `tsc` picks it, and its targets in order (#141).
+    if let Some((alias, star)) = crate::deps::manifest::best_path_alias(ctx.path_aliases, spec) {
+      for (before, after) in &alias.targets {
+        // A target's `*` takes the matched part. A key without a `*` has
+        // none to give, and `tsc` reads such a target's `*` literally.
+        let target = match after {
+          Some(_) if alias.suffix.is_none() => continue,
+          Some(after) => format!("{before}{star}{after}"),
+          None => before.clone(),
+        };
+        if let Some(p) = join_in_root("", &target).and_then(under_root) {
           return Some(p);
         }
       }
