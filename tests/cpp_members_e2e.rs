@@ -261,3 +261,38 @@ fn defaulted_and_variadic_parameters_reach_the_signature() {
     assert!(map.contains(sig), "{sig}: {map}");
   }
 }
+
+/// A class body with only inline methods, an access label, a constructor's
+/// initializer list or a digit separator is still a class body; a braced
+/// initializer with calls in it is still a field.
+#[test]
+fn an_export_macro_before_inline_only_bodies_is_blanked() {
+  let r = Repo::new();
+  r.write(
+    "inl.hpp",
+    "void helper() {}\nclass API Worker { public: void run() {} };\n\
+     class API Inline { void go() { helper(); } };\n\
+     class API Config {\n  int n = 1'000;\n};\n\
+     class API Ctor { Ctor() : x(1) {} int x; };\n\
+     struct STAT { int v; };\nstruct Holder { struct STAT u{ make(1), 2 }; };\n\
+     char c = 'a';\nclass API After { void z(); };\n",
+  );
+  for (class, member) in [
+    ("Worker", "run"),
+    ("Inline", "go"),
+    ("Config", "n"),
+    ("Ctor", "x"),
+    ("After", "z"),
+  ] {
+    let members = members(&r, "inl.hpp", class);
+    assert!(
+      members.iter().any(|(_, n)| n == member),
+      "{class}.{member}: {members:?}"
+    );
+  }
+  let holder = members(&r, "inl.hpp", "Holder");
+  assert!(
+    holder.iter().any(|(k, n)| n == "u" && k == "field"),
+    "{holder:?}"
+  );
+}

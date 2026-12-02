@@ -54,28 +54,64 @@ pub(crate) fn blank_export_macros(source: &str) -> Option<String> {
   out.map(|b| String::from_utf8(b).expect("ASCII replaced by ASCII"))
 }
 
-/// Whether the braces opening at `open` hold a `;` at their own top level,
-/// as a class body does (`{ void run(); }`) and a braced initializer
-/// (`st{}`, `v{1, 2}`) does not.
+/// Whether the braces opening at `open` declare something, as a class body
+/// does and a braced initializer (`st{}`, `v{1, f(2)}`) does not: a `;` at
+/// their own top level, an access label (`public:`), or a member function
+/// defined inline, a `{` that follows a parameter list. Empty braces cannot
+/// be told from `st{}`, and do not count.
 fn declares_members(src: &[u8], code: &[bool], open: usize) -> bool {
   let mut depth = 0usize;
+  // A parameter list since the last top-level `;` or `,`.
+  let mut params = false;
   for (i, &b) in src.iter().enumerate().skip(open) {
     if !code[i] {
       continue;
     }
     match b {
-      b'{' => depth += 1,
+      b'{' => {
+        if depth == 1 && params {
+          return true;
+        }
+        depth += 1;
+      }
       b'}' => {
         if depth <= 1 {
           return false;
         }
         depth -= 1;
       }
-      b';' if depth == 1 => return true,
+      _ if depth != 1 => {}
+      b';' => return true,
+      b',' => params = false,
+      b'(' => params = true,
+      b':' if ends_with_access_label(&src[open..i]) => return true,
       _ => {}
     }
   }
   false
+}
+
+/// Whether `text` ends in `public`, `private` or `protected`, as a word.
+fn ends_with_access_label(text: &[u8]) -> bool {
+  let text = text.trim_ascii_end();
+  ["public", "private", "protected"].iter().any(|label| {
+    text.ends_with(label.as_bytes())
+      && text[..text.len() - label.len()]
+        .last()
+        .is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
+  })
+}
+
+/// Whether the token `before` ends in starts with a digit: a number.
+fn starts_with_digit(before: &[u8]) -> bool {
+  let token = before
+    .iter()
+    .rev()
+    .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'\'' || c == b'.')
+    .count();
+  before[before.len() - token..]
+    .first()
+    .is_some_and(u8::is_ascii_digit)
 }
 
 /// Per byte of C++ source, whether it is code: not inside a comment, a
@@ -112,6 +148,12 @@ fn code_mask(src: &[u8]) -> Vec<bool> {
           }
           None => src.len(),
         }
+      }
+      // A digit separator (`1'000`, `0xFF'FF`) is no quote: the token it
+      // sits in starts with a digit.
+      b'\'' if starts_with_digit(&src[..i]) => {
+        i += 1;
+        continue;
       }
       quote @ (b'"' | b'\'') => {
         let mut j = i + 1;
