@@ -2,6 +2,19 @@ use clap::{Parser, Subcommand};
 use ignore::WalkBuilder;
 use std::path::{Path, PathBuf};
 
+// Notes, hints and progress lines go to stderr, and std's `eprintln!` panics
+// when that write fails. A stderr whose reader has gone (`2>&1 | head -1`)
+// then killed the process with exit 101, outside the 0/1/2/3 contract, and
+// `search` lost the index build it interrupted (#114). This shadows std's
+// macro for the whole crate, defined before any module so every module sees
+// it: a note nobody can read is dropped, and the work goes on.
+macro_rules! eprintln {
+  ($($arg:tt)*) => {{
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), $($arg)*);
+  }};
+}
+
 mod adapters;
 mod calls;
 mod changes;
