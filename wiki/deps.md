@@ -142,7 +142,7 @@ Cycles sort by member count descending; members within each cycle sort lexicogra
 
 ## Caching
 
-Disk format: `.ast-bro/deps/graph.bin` (bincode-serialized `CacheFile = { schema, graph, files }`). Sibling to `.ast-bro/index/`. The `.ast-bro/.gitignore` written by the search subsystem (`*` content) covers it for free.
+Disk format: `.ast-bro/deps/graph.bin` (bincode-serialized `CacheFile = { schema, version, graph, files }`, followed by an xxh3-64 of those bytes; a load that does not match it rebuilds, #202). Sibling to `.ast-bro/index/`. The `.ast-bro/.gitignore` written by the search subsystem (`*` content) covers it for free.
 
 Refresh strategy: load → run `graph_cache::cache::compute_graph_delta` against the recorded `Vec<FileRecord>`. It tracks what the graph depends on, in two kinds: the *contents* of every file `deps_walk` + `is_deps_input` yield (the walk and rule `build_suffix_index` uses — hidden files included, no size cap, each `go.mod`) and of every file `detect_aliases` reads (`manifest::alias_sources`: the `manifest::ROOT_MANIFESTS` that exist and the configs a root `tsconfig.json` extends, one that does not parse included, so the edit that fixes it is seen); and the *existence* of every other walked file, because a relative import may name any file and the resolver checks that it exists (`./data.json`, `./logo.svg`). An existence-only file gets a placeholder record and is never hashed: adding or deleting it is a change, editing it is not. The search corpus walk is not reused: it skips hidden and oversized files, so changes the graph depends on went unseen (#123); both walks compare through `search::cache::delta_from_files`. The fingerprints are taken before the build or the patch reads any file, so a file saved while the graph reads it shows up as a change on the next check instead of being recorded against the old contents. A file changed when its `(mtime, size)` changed (cheap path) and its `xxhash3-64` differs (expensive path, only on size/mtime mismatch). `graph_cache::delta::apply_delta_to_deps` then parses only the added and modified files, and resolves *every* file again against a fresh suffix index, from the imports the cache keeps per file (`DepGraph::imports`). Resolving only the changed files is not enough (#93): a deleted target, a new file that satisfies an external import or sits nearer than the old target, or an Elixir module that moves between two edited files all change where an *unchanged* file's import lands. `build_graph` and the update share `deps::resolve_all`, so the two cannot drift.
 
@@ -174,7 +174,7 @@ Disable per-call with `--no-dep-boost`. Configurable depth with `--dep-depth N`.
 .ast-bro/
 ├── .gitignore             # auto-written: "*"
 ├── deps/
-│   ├── graph.bin          # bincode CacheFile { schema, graph, files }
+│   ├── graph.bin          # bincode CacheFile { schema, version, graph, files }, then an xxh3-64 of it
 │   └── lock               # fs2 advisory exclusive lock during writes
 └── index/                 # see search.md
     └── ...

@@ -147,15 +147,9 @@ pub fn run_index(path: &Path, rebuild: bool, stats: bool, json: bool, pretty: bo
         return 2;
       }
     };
-    let file_count = std::fs::read(&index.paths.files_bin)
-      .ok()
-      .and_then(|b| {
-        let cfg = bincode::config::standard();
-        bincode::serde::decode_from_slice::<Vec<crate::search::cache::FileRecord>, _>(&b, cfg)
-          .ok()
-          .map(|(v, _)| v.len())
-      })
-      .unwrap_or(0);
+    // The count of the index just loaded, whose files passed their checksum;
+    // reading `files.bin` again would count whatever is there now.
+    let file_count = index.file_count();
     if json {
       println!(
         "{}",
