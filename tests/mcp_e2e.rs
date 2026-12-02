@@ -972,6 +972,36 @@ fn mcp_context_carries_the_ambiguity_note_in_the_response() {
   let candidates = doc["candidates"].as_array().expect("candidates listed");
   assert_eq!(candidates.len(), 2, "{text}");
   assert_eq!(candidates[0], doc["report"]["symbol"], "{text}");
+  assert_eq!(doc["candidates_total"], 2, "{text}");
+  assert_eq!(doc["candidates_truncated"], false, "{text}");
+}
+
+#[test]
+fn mcp_context_caps_the_candidate_list_and_keeps_the_count() {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::create_dir(tmp.path().join(".git")).unwrap();
+  for i in 0..30 {
+    std::fs::write(
+      tmp.path().join(format!("m{i}.py")),
+      "def run():\n    return 1\n",
+    )
+    .unwrap();
+  }
+  let resp = call_tool(
+    tmp.path(),
+    "context",
+    serde_json::json!({"target": "run", "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  assert_eq!(
+    doc["candidates"].as_array().map(Vec::len),
+    Some(25),
+    "{text}"
+  );
+  assert_eq!(doc["candidates_total"], 30, "{text}");
+  assert_eq!(doc["candidates_truncated"], true, "{text}");
 }
 
 #[test]
@@ -980,14 +1010,17 @@ fn mcp_context_of_a_unique_target_has_no_note() {
   std::fs::create_dir(tmp.path().join(".git")).unwrap();
   std::fs::write(tmp.path().join("a.py"), "def run():\n    return 1\n").unwrap();
   let resp = call_tool(tmp.path(), "context", serde_json::json!({"target": "run"}));
-  let (_, _, text) = result_of(&resp);
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(text.contains("def run():"), "{text}");
   assert!(!text.starts_with("# note"), "{text}");
   let resp = call_tool(
     tmp.path(),
     "context",
     serde_json::json!({"target": "run", "json": true}),
   );
-  let (_, _, text) = result_of(&resp);
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
   let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
   assert!(doc.get("candidates").is_none(), "{text}");
 }

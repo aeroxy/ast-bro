@@ -191,9 +191,15 @@ fn ambiguity_note(target: &str, candidates: &[ResolvedTarget]) -> Option<String>
   })
 }
 
-/// The `ast-bro.context.v1` document. `candidates` lists every symbol the
-/// target matched, the reported one first, and is present only when there
-/// was more than one.
+/// How many of an ambiguous target's matches the JSON names. A bare `new`
+/// matches hundreds of symbols in a large repository, and the list must not
+/// outweigh the report it qualifies.
+const CANDIDATE_CAP: usize = 25;
+
+/// The `ast-bro.context.v1` document. When the target matched more than one
+/// symbol, `candidates` names up to `CANDIDATE_CAP` of them, the reported
+/// one first, with the true count in `candidates_total` and
+/// `candidates_truncated` set when the list was cut.
 fn context_doc(report: &ContextReport, candidates: &[ResolvedTarget]) -> serde_json::Value {
   let mut doc = json!({
       "schema": "ast-bro.context.v1",
@@ -202,9 +208,12 @@ fn context_doc(report: &ContextReport, candidates: &[ResolvedTarget]) -> serde_j
   if candidates.len() > 1 {
     doc["candidates"] = candidates
       .iter()
+      .take(CANDIDATE_CAP)
       .map(|c| c.qn.as_str())
       .collect::<Vec<_>>()
       .into();
+    doc["candidates_total"] = candidates.len().into();
+    doc["candidates_truncated"] = (candidates.len() > CANDIDATE_CAP).into();
   }
   doc
 }
