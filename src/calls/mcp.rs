@@ -55,6 +55,7 @@ pub fn run_callers_text(
     traverse::production_first(&mut rows, &marks);
     groups.push(render::DefinitionRows {
       qn: qn.clone(),
+      of_type: crate::calls::cli_helpers::stands_for_type(calls, qn),
       total: rows.len(),
       rows,
     });
@@ -164,6 +165,7 @@ pub fn run_callees_text(
     frontier_truncated |= frontier;
     groups.push(render::DefinitionRows {
       qn: qn.clone(),
+      of_type: crate::calls::cli_helpers::stands_for_type(calls, qn),
       total: rows.len(),
       rows,
     });

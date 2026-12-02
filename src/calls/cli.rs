@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::calls::cli_helpers::{resolve_target_full, SymbolKind};
+use crate::calls::cli_helpers::{resolve_target_full, stands_for_type, SymbolKind};
 use crate::calls::graph::{
   same_type_space, type_key, type_key_of, CallEdge, CallGraph, CallKindCompat, CallTarget,
   Confidence, Qn,
@@ -71,6 +71,7 @@ pub fn run_callers(
         traverse::production_first(&mut rows, &marks);
         groups.push(render::DefinitionRows {
           qn: c.qn.clone(),
+          of_type: stands_for_type(calls, &c.qn),
           total: rows.len(),
           rows,
         });
@@ -236,6 +237,7 @@ pub fn run_callees(
         frontier_truncated |= frontier;
         groups.push(render::DefinitionRows {
           qn: c.qn.clone(),
+          of_type: stands_for_type(calls, &c.qn),
           total: rows.len(),
           rows,
         });
