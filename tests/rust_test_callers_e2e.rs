@@ -144,6 +144,80 @@ fn a_test_module_file_is_found_from_mod_rs_and_dir_rs() {
   assert!(tests.contains("src/b/checks.rs::from_dir_rs"), "{tests}");
 }
 
+/// A file an inline test module declares is test code, and a file the
+/// library loads stays production though a test module declares it too.
+#[test]
+fn a_module_file_follows_every_declaration_that_loads_it() {
+  let r = Repo::new();
+  r.write(
+    "src/lib.rs",
+    "pub mod engine;\npub mod shared;\n#[cfg(test)]\nmod checks {\n    mod fixtures;\n}\n",
+  );
+  r.write("src/main.rs", "#[cfg(test)]\nmod shared;\nfn main() {}\n");
+  r.write("src/engine.rs", "pub fn compute(x: i32) -> i32 { x + 1 }\n");
+  r.write(
+    "src/checks/fixtures.rs",
+    "use crate::engine;\npub fn fixture() -> i32 { engine::compute(1) }\n",
+  );
+  r.write(
+    "src/shared.rs",
+    "use crate::engine;\npub fn helper() -> i32 { engine::compute(2) }\n",
+  );
+  let tests = ok(r.run(&["callers", "compute", ".", "--tests"]));
+  assert!(tests.contains("# 1 caller(s)"), "{tests}");
+  assert!(tests.contains("src/checks/fixtures.rs::fixture"), "{tests}");
+  let production = ok(r.run(&["callers", "compute", ".", "--exclude-tests"]));
+  assert!(production.contains("src/shared.rs::helper"), "{production}");
+}
+
+/// The other places a Rust test hides: the methods of a `#[cfg(test)] impl`
+/// (merged into their type), a file loaded as `mod test;`, and a module file
+/// named `lib.rs` that a test module loads. A type named `tests` is no module.
+#[test]
+fn test_impls_test_modules_and_lib_named_modules() {
+  let r = Repo::new();
+  r.write(
+    "src/lib.rs",
+    "pub mod engine;\npub mod feature;\nmod test;\n\n\
+     pub struct Worker;\nimpl Worker {\n    pub fn run(&self) -> i32 { engine::compute(1) }\n}\n\
+     #[cfg(test)]\nimpl Worker {\n    fn exercise(&self) -> i32 { engine::compute(2) }\n}\n\
+     #[allow(non_camel_case_types)]\npub struct tests;\n\
+     impl tests {\n    pub fn serve(&self) -> i32 { engine::compute(3) }\n}\n",
+  );
+  r.write("src/engine.rs", "pub fn compute(x: i32) -> i32 { x + 1 }\n");
+  r.write(
+    "src/test.rs",
+    "use crate::engine;\npub fn in_test_rs() -> i32 { engine::compute(4) }\n",
+  );
+  r.write("src/feature.rs", "#[cfg(test)]\nmod lib;\n");
+  r.write(
+    "src/feature/lib.rs",
+    "use crate::engine;\npub fn in_lib_named_module() -> i32 { engine::compute(5) }\n",
+  );
+  let tests = ok(r.run(&["callers", "compute", ".", "--tests"]));
+  assert!(tests.contains("# 3 caller(s)"), "{tests}");
+  for caller in [
+    "src/lib.rs::Worker::exercise",
+    "src/test.rs::in_test_rs",
+    "src/feature/lib.rs::in_lib_named_module",
+  ] {
+    assert!(tests.contains(caller), "{caller}: {tests}");
+  }
+  let production = ok(r.run(&["callers", "compute", ".", "--exclude-tests"]));
+  assert!(production.contains("# 2 caller(s)"), "{production}");
+  assert!(
+    production.contains("src/lib.rs::Worker::run"),
+    "{production}"
+  );
+  assert!(
+    production.contains("src/lib.rs::tests::serve"),
+    "{production}"
+  );
+  // The test-only method shows its mark; the type keeps none.
+  let map = ok(r.run(&["map", "src/lib.rs"]));
+  assert!(map.contains("#[cfg(test)]"), "{map}");
+}
+
 /// An edit that adds `#[cfg(test)]`, or takes it away, reaches a cached
 /// graph through the incremental update, as it does a fresh build.
 #[test]

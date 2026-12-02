@@ -29,16 +29,19 @@ impl<'g> TestMarks<'g> {
 
   /// Whether `caller`, declared in the repo-relative `file`, is test code:
   /// its file is, it is a test or sits inside one, or a module enclosing it
-  /// is named `tests` or `test`. The declaration's own name is not a module:
-  /// a plain `fn test()` in the library is not a test.
+  /// is named `tests` or `test`. The declaration's own name is not a module
+  /// (a plain `fn test()` in the library is not a test), and neither is a
+  /// type's.
   pub(crate) fn is_test(&self, file: &Path, caller: &Qn) -> bool {
     let segments: Vec<&str> = caller.as_str().split("::").collect();
-    let scopes = segments
-      .get(1..segments.len().saturating_sub(1))
-      .unwrap_or_default();
-    self.graph.tests.contains(caller)
-      || scopes.iter().any(|seg| *seg == "tests" || *seg == "test")
-      || self.is_test_file(file)
+    let in_test_module = (1..segments.len().saturating_sub(1)).any(|i| {
+      matches!(segments[i], "tests" | "test")
+        && self
+          .graph
+          .namespaces
+          .contains(&Qn::new(segments[..=i].join("::")))
+    });
+    self.graph.tests.contains(caller) || in_test_module || self.is_test_file(file)
   }
 
   /// Whether `file` is test code as a whole: a test file by its path, or a
@@ -50,11 +53,10 @@ impl<'g> TestMarks<'g> {
     crate::file_filter::is_test_file(&root.join(file), root) || self.is_test_module_file(file)
   }
 
-  /// Whether `file` is a Rust module its parent declares as a test module
-  /// (`#[cfg(test)] mod tests;` in `src/lib.rs` for `src/tests.rs`), or one
-  /// a test file declares. The parent is the file that can declare it:
-  /// `lib.rs`, `main.rs` or `mod.rs` beside it, or `<dir>.rs` beside its
-  /// directory.
+  /// Whether `file` is a Rust module that only test code loads: every
+  /// `mod` declaring it is under test (`#[cfg(test)] mod tests;` in
+  /// `src/lib.rs` for `src/tests.rs`) or in a test file, and there is one.
+  /// A file the library also loads is compiled outside tests too.
   fn is_test_module_file(&self, file: &Path) -> bool {
     // A path outside the root has no parent module in the graph.
     if file.is_absolute() || file.extension().and_then(|e| e.to_str()) != Some("rs") {
@@ -82,10 +84,9 @@ impl<'g> TestMarks<'g> {
       .file_stem()
       .and_then(|s| s.to_str())
       .unwrap_or_default();
-    // A module's own file: `dir/name.rs`, or `dir/name/mod.rs`. Crate roots
-    // declare modules but are none.
+    // A module's own file: `dir/name.rs`, or `dir/name/mod.rs`. A crate root
+    // finds no declaration below, so it stays production.
     let (name, dir) = match stem {
-      "lib" | "main" => return false,
       "mod" => match file.parent() {
         Some(own) => (
           own.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
@@ -98,21 +99,43 @@ impl<'g> TestMarks<'g> {
     if name.is_empty() {
       return false;
     }
-    let mut parents: Vec<PathBuf> = ["lib.rs", "main.rs", "mod.rs"]
-      .iter()
-      .map(|p| dir.join(p))
-      .collect();
-    if let (Some(up), Some(dir_name)) = (dir.parent(), dir.file_name()) {
-      parents.push(up.join(format!("{}.rs", dir_name.to_string_lossy())));
+    // The files whose modules live in `dir` declare `name`: `lib.rs`,
+    // `main.rs` or `mod.rs` in it, or `<dir>.rs` beside it. One level up,
+    // an inline module declares it (`mod checks { mod fixtures; }` in
+    // `src/lib.rs` for `src/checks/fixtures.rs`), and so on to the root.
+    let mut declared = false;
+    let mut path = vec![name.to_string()];
+    let mut at = Some(dir);
+    while let Some(d) = at {
+      let mut parents: Vec<PathBuf> = ["lib.rs", "main.rs", "mod.rs"]
+        .iter()
+        .map(|p| d.join(p))
+        .collect();
+      if let (Some(up), Some(dir_name)) = (d.parent(), d.file_name()) {
+        parents.push(up.join(format!("{}.rs", dir_name.to_string_lossy())));
+      }
+      for parent in parents {
+        let module = Qn::new(format!(
+          "{}::{}",
+          parent.to_string_lossy().replace('\\', "/"),
+          path.join("::")
+        ));
+        if !self.graph.namespaces.contains(&module) {
+          continue;
+        }
+        declared = true;
+        // A module named `tests` or `test` is test code, as a scope is.
+        let named_test = path.iter().any(|seg| seg == "tests" || seg == "test");
+        if !named_test && !self.graph.tests.contains(&module) && !self.is_test_file(&parent) {
+          return false;
+        }
+      }
+      let Some(dir_name) = d.file_name() else {
+        break;
+      };
+      path.insert(0, dir_name.to_string_lossy().into_owned());
+      at = d.parent();
     }
-    parents.into_iter().any(|parent| {
-      let module = Qn::new(format!(
-        "{}::{}",
-        parent.to_string_lossy().replace('\\', "/"),
-        name
-      ));
-      self.graph.tests.contains(&module)
-        || (self.graph.namespaces.contains(&module) && self.is_test_file(&parent))
-    })
+    declared
   }
 }
