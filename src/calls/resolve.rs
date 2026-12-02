@@ -251,6 +251,29 @@ pub fn run_with_table(
         continue;
       }
 
+      // A Go call without a receiver takes Go's scope; see `calls::go`.
+      if crate::calls::go::is_bare_call(lang, raw.receiver.as_deref(), raw.kind) {
+        let (target, confidence, candidates) = crate::calls::go::resolve_bare(
+          root,
+          deps,
+          &fp.file,
+          &raw.source,
+          &raw.bare_name,
+          &symbol_table,
+          callable_meta,
+          marks,
+        );
+        let edge = raw_to_edge(
+          raw,
+          target,
+          confidence,
+          rel_path(root, &fp.file),
+          candidates,
+        );
+        forward.entry(edge.source.clone()).or_default().push(edge);
+        continue;
+      }
+
       // An explicit receiver disqualifies same-file binding: a local
       // homonym must not shadow `connection.getCtx()` — the receiver
       // says the target lives on another object (issue #31). Self-like
@@ -521,6 +544,16 @@ pub fn run_with_table(
         symbol_table
           .get(&raw.bare_name)
           .map_or(&[][..], Vec::as_slice),
+      );
+      // A Go name in lower case is its own package's alone.
+      let cands = crate::calls::go::drop_unexported(
+        lang,
+        root,
+        deps,
+        &fp.file,
+        &raw.source,
+        &raw.bare_name,
+        cands,
       );
       let cands = if on_object(
         raw.object_receiver,
