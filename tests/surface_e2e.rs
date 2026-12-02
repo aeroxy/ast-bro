@@ -340,3 +340,34 @@ fn a_file_reached_through_a_link_is_parsed_as_the_file_it_is() {
     "the export of the file with no extension is missing:\n{s}"
   );
 }
+
+#[test]
+fn a_named_re_export_is_chased_through_stars_no_deeper_than_max_depth() {
+  // The chase through `export *` files for a named re-export took no depth
+  // bound, unlike the other walks, and recursed once per file of a chain.
+  for (files, found) in [(5, true), (40, false)] {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(
+      root.join("package.json"),
+      r#"{ "name": "pkg", "main": "index.ts" }"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("index.ts"), "export { deep } from \"./a0\";\n").unwrap();
+    for i in 0..files - 1 {
+      std::fs::write(
+        root.join(format!("a{i}.ts")),
+        format!("export * from \"./a{}\";\n", i + 1),
+      )
+      .unwrap();
+    }
+    std::fs::write(
+      root.join(format!("a{}.ts", files - 1)),
+      "export const deep = 1;\n",
+    )
+    .unwrap();
+    let s = surface_within(root.to_str().unwrap(), Duration::from_secs(30));
+    assert_eq!(s.contains("pkg.deep"), found, "{files} files:\n{s}");
+  }
+}

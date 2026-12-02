@@ -256,6 +256,9 @@ impl Walker {
     depth: usize,
     chain: Vec<ReExportHop>,
   ) {
+    if depth > self.max_depth {
+      return;
+    }
     let key = (
       crate::file_filter::file_identity(from_file),
       source_name.to_string(),
