@@ -129,3 +129,114 @@ fn rust_module_paths_follow_a_renamed_module_file_and_its_children() {
   );
   assert_eq!(children(d.path(), "crate::api::Base"), ["Client"]);
 }
+
+#[test]
+fn rust_module_overrides_use_the_directory_of_the_declaring_module() {
+  let d = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    ("lib.rs", "pub mod flat;"),
+    (
+      "flat.rs",
+      r#"
+      #[path = "sibling.rs"] pub mod renamed;
+      pub mod inline { #[path = "api.rs"] pub mod renamed; }
+      #[path = "custom"] pub mod explicit_inline { pub mod api; }
+      pub struct Sibling; impl crate::flat::renamed::Contract for Sibling {}
+      pub struct Inline; impl crate::flat::inline::renamed::Contract for Inline {}
+      pub struct ExplicitInline; impl crate::flat::explicit_inline::api::Contract for ExplicitInline {}
+    "#,
+    ),
+    ("sibling.rs", "pub trait Contract {}"),
+    ("flat/inline/api.rs", "pub trait Contract {}"),
+    ("custom/api.rs", "pub trait Contract {}"),
+  ] {
+    write(d.path(), path, source);
+  }
+  assert_eq!(children(d.path(), "sibling.Contract"), ["Sibling"]);
+  assert_eq!(children(d.path(), "flat.inline.api.Contract"), ["Inline"]);
+  assert_eq!(
+    children(d.path(), "custom.api.Contract"),
+    ["ExplicitInline"]
+  );
+}
+
+#[test]
+fn rust_path_literals_resolve_to_the_walked_file_and_keep_its_child_modules() {
+  let d = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    (
+      "lib.rs",
+      r##"
+      //! Crate-level documentation.
+      /*! More crate documentation. */
+      /// Module-level documentation.
+      #[allow(dead_code)]
+      #[path = r#"raw  dir/api.rs"#] pub mod raw;
+      #[path = "esc\x61ped/api.rs"] pub mod escaped;
+      #[path = "raw  dir/../normalized/api.rs"] pub mod normalized;
+      pub struct Raw; impl crate::raw::child::Contract for Raw {}
+      pub struct Escaped; impl crate::escaped::child::Contract for Escaped {}
+      pub struct Normalized; impl crate::normalized::child::Contract for Normalized {}
+    "##,
+    ),
+    ("raw  dir/api.rs", "pub mod child;"),
+    ("raw  dir/child.rs", "pub trait Contract {}"),
+    ("escaped/api.rs", "pub mod child;"),
+    ("escaped/child.rs", "pub trait Contract {}"),
+    ("normalized/api.rs", "pub mod child;"),
+    ("normalized/child.rs", "pub trait Contract {}"),
+  ] {
+    write(d.path(), path, source);
+  }
+  assert_eq!(
+    children(d.path(), "Contract"),
+    ["Escaped", "Normalized", "Raw"]
+  );
+  assert_eq!(children(d.path(), "escaped.child.Contract"), ["Escaped"]);
+  assert_eq!(
+    children(d.path(), "normalized.child.Contract"),
+    ["Normalized"]
+  );
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_symlinked_modules_resolve_children_from_the_declared_module_directory() {
+  let d = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    (
+      "lib.rs",
+      r"
+      pub mod flat;
+      pub mod nested;
+      pub struct Flat; impl crate::flat::Base for Flat {}
+      pub struct Nested; impl crate::nested::Base for Nested {}
+      pub struct FlatChild; impl crate::flat::child::Contract for FlatChild {}
+      pub struct NestedChild; impl crate::nested::child::Contract for NestedChild {}
+    ",
+    ),
+    ("shared/flat_source.rs", "pub trait Base {} pub mod child;"),
+    (
+      "shared/nested_source.rs",
+      "pub trait Base {} pub mod child;",
+    ),
+    ("flat/child.rs", "pub trait Contract {}"),
+    ("nested/child.rs", "pub trait Contract {}"),
+  ] {
+    write(d.path(), path, source);
+  }
+  std::os::unix::fs::symlink("shared/flat_source.rs", d.path().join("flat.rs")).unwrap();
+  std::os::unix::fs::symlink("../shared/nested_source.rs", d.path().join("nested/mod.rs")).unwrap();
+  assert_eq!(children(d.path(), "Base"), ["Flat", "Nested"]);
+  assert_eq!(children(d.path(), "shared.flat_source.Base"), ["Flat"]);
+  assert_eq!(children(d.path(), "shared.nested_source.Base"), ["Nested"]);
+  assert_eq!(children(d.path(), "Contract"), ["FlatChild", "NestedChild"]);
+  assert_eq!(
+    children(d.path(), "crate::flat::child::Contract"),
+    ["FlatChild"]
+  );
+  assert_eq!(
+    children(d.path(), "crate::nested::child::Contract"),
+    ["NestedChild"]
+  );
+}

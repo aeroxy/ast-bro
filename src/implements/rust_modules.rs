@@ -1,7 +1,9 @@
 use crate::core::{Declaration, DeclarationKind, ParseResult};
+use crate::file_filter::file_identity;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use syn::parse::Parser;
 
 #[derive(Clone)]
 pub(super) struct Module {
@@ -73,11 +75,12 @@ pub(super) fn index(results: &[ParseResult]) -> Vec<Option<Rc<Module>>> {
     .iter()
     .enumerate()
     .filter(|(_, r)| r.language == "rust")
-    .map(|(i, r)| (r.path.as_path(), i))
+    .map(|(i, r)| (file_identity(&r.path), i))
     .collect();
   let mut modules = vec![None; results.len()];
   let mut visits = vec![0; results.len()];
-  for (&root, &i) in &files {
+  for (identity, &i) in &files {
+    let root = &results[i].path;
     let Some(dir) = root.parent() else { continue };
     if !matches!(
       root.file_name().and_then(|n| n.to_str()),
@@ -89,10 +92,10 @@ pub(super) fn index(results: &[ParseResult]) -> Vec<Option<Rc<Module>>> {
     let mut pending = vec![(
       i,
       Module {
-        root: Rc::from(root),
+        root: Rc::from(identity.as_path()),
         path: Vec::new(),
       },
-      dir.to_owned(),
+      ModuleDirectory::new(dir),
     )];
     while let Some((file, module, dir)) = pending.pop() {
       if visits[file] == 2 {
@@ -110,8 +113,9 @@ pub(super) fn index(results: &[ParseResult]) -> Vec<Option<Rc<Module>>> {
       );
     }
   }
-  for (path, file) in files {
+  for file in files.into_values() {
     if visits[file] == 0 {
+      let path = &results[file].path;
       // A partial walk may omit lib.rs and its mod statements. Preserve the
       // conventional file module relative to src, or to the fragment's directory.
       let Some(parent) = path.parent() else {
@@ -145,41 +149,95 @@ pub(super) fn index(results: &[ParseResult]) -> Vec<Option<Rc<Module>>> {
   modules
 }
 
+/// Rust searches a conventional `foo.rs`'s submodules under `foo/`, but
+/// a `#[path]` in that file is relative to the file's containing directory.
+struct ModuleDirectory {
+  containing: PathBuf,
+  conventional: PathBuf,
+}
+
+impl ModuleDirectory {
+  fn new(containing: &Path) -> Self {
+    Self {
+      containing: containing.to_owned(),
+      conventional: containing.to_owned(),
+    }
+  }
+}
+
+fn path_attribute(result: &ParseResult, d: &Declaration) -> Option<String> {
+  if d.attrs.is_empty() {
+    return None;
+  }
+  let source = std::str::from_utf8(&result.source[d.doc_start_byte..d.start_byte]).ok()?;
+  let outer_attrs = |input: syn::parse::ParseStream| {
+    // Inner doc comments before the first item belong to its containing module.
+    syn::Attribute::parse_inner(input)?;
+    syn::Attribute::parse_outer(input)
+  };
+  let attrs = outer_attrs.parse_str(source).ok()?;
+  attrs.into_iter().find_map(|attr| {
+    let meta = attr.meta.require_name_value().ok()?;
+    if !meta.path.is_ident("path") {
+      return None;
+    }
+    let syn::Expr::Lit(expr) = &meta.value else {
+      return None;
+    };
+    let syn::Lit::Str(path) = &expr.lit else {
+      return None;
+    };
+    Some(path.value())
+  })
+}
+
 fn children(
   result: &ParseResult,
   decls: &[Declaration],
   parent: &Module,
-  directory: &Path,
-  files: &HashMap<&Path, usize>,
-  pending: &mut Vec<(usize, Module, PathBuf)>,
+  directory: &ModuleDirectory,
+  files: &HashMap<PathBuf, usize>,
+  pending: &mut Vec<(usize, Module, ModuleDirectory)>,
 ) {
+  let walked_file = |path: &Path| files.get(&file_identity(path));
   for d in decls
     .iter()
     .filter(|d| d.kind == DeclarationKind::Namespace)
   {
     let mut module = parent.clone();
     module.path.push(d.name.clone());
-    let child_dir = directory.join(&d.name);
-    if result.source.get(d.end_byte.saturating_sub(1)) != Some(&b';') {
-      children(result, &d.children, &module, &child_dir, files, pending);
-      continue;
-    }
-    let override_path = d.attrs.iter().find_map(|attr| {
-      let (name, value) = attr.strip_prefix("#[")?.split_once('=')?;
-      (name.trim() == "path")
-        .then(|| value.trim().strip_prefix('"')?.split('"').next())
-        .flatten()
-    });
-    if let Some(path) = override_path {
-      let target = directory.join(path);
-      if let (Some(&file), Some(dir)) = (files.get(target.as_path()), target.parent()) {
-        pending.push((file, module, dir.to_owned()));
+    let path = path_attribute(result, d);
+    let inline = result.source.get(d.end_byte.saturating_sub(1)) != Some(&b';');
+    if inline {
+      let child_dir = match path {
+        Some(path) => directory.containing.join(path),
+        None => directory.conventional.join(&d.name),
+      };
+      children(
+        result,
+        &d.children,
+        &module,
+        &ModuleDirectory::new(&child_dir),
+        files,
+        pending,
+      );
+    } else if let Some(path) = path {
+      let target = directory.containing.join(path);
+      if let (Some(&file), Some(dir)) = (walked_file(&target), target.parent()) {
+        pending.push((file, module, ModuleDirectory::new(dir)));
       }
-    } else if let Some(&file) = files
-      .get(child_dir.with_extension("rs").as_path())
-      .or_else(|| files.get(child_dir.join("mod.rs").as_path()))
-    {
-      pending.push((file, module, child_dir));
+    } else {
+      let child_dir = directory.conventional.join(&d.name);
+      let flat = child_dir.with_extension("rs");
+      if let Some(&file) = walked_file(&flat) {
+        let dir = ModuleDirectory {
+          containing: directory.conventional.clone(),
+          conventional: child_dir,
+        };
+        pending.push((file, module, dir));
+      } else if let Some(&file) = walked_file(&child_dir.join("mod.rs")) {
+        pending.push((file, module, ModuleDirectory::new(&child_dir)));
+      }
     }
   }
 }
