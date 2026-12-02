@@ -88,6 +88,20 @@ fn _walk_mod<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declarati
       .iter_mut()
       .find(|d| d.name == target_name && _is_regroup_target(&d.kind))
     {
+      // A `#[cfg(test)] impl` builds its methods only under test. The impl
+      // is gone once they join the type, so each keeps that mark itself,
+      // and the type stays as it is (#186).
+      let test_marks: Vec<String> = impl_decl
+        .attrs
+        .iter()
+        .filter(|a| crate::changes::compare::attr_marks_test(a))
+        .cloned()
+        .collect();
+      for c in impl_decl.children.iter_mut() {
+        for (i, mark) in test_marks.iter().enumerate() {
+          c.attrs.insert(i, mark.clone());
+        }
+      }
       // Trait impl: lift the trait into the target's `bases` so
       // `find_implementations` traverses Foo, not impl_Foo.
       for b in impl_decl.bases {

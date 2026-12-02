@@ -275,7 +275,7 @@ pub(crate) fn marks_test(d: &Declaration) -> bool {
 /// test (`cfg(test)`, `cfg(all(test, …))`). A condition that also holds
 /// outside tests — `cfg(not(test))`, `cfg(any(test, …))`, `cfg_attr(test,
 /// …)` — does not, nor does the word in a string (`#[doc = "a test"]`).
-fn attr_marks_test(attr: &str) -> bool {
+pub(crate) fn attr_marks_test(attr: &str) -> bool {
   let a: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
   let a = a.trim_start_matches(['#', '!', '@']);
   let a = match a.strip_prefix('[') {

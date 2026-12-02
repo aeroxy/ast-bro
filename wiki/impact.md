@@ -131,12 +131,18 @@ So `impact`, `callers` and `review` judge a caller by
 - its file is a test file by path;
 - it is a test declaration: `#[test]`, an `@Test` method, or anything inside a
   `#[cfg(test)]` or `tests` module — the rule `diff` files rows under tests by
-  (`changes::compare::marks_test`);
-- a module enclosing it is named `tests` or `test` (a function itself named
-  `test` is not one);
-- or its file is a Rust module that its parent declares as a test module —
-  `lib.rs`, `main.rs` or `mod.rs` beside it, or `<dir>.rs` beside its
-  directory, holding `#[cfg(test)] mod <name>;` — or that a test file declares.
+  (`changes::compare::marks_test`). The methods of a `#[cfg(test)] impl` carry
+  the impl's mark once the Rust adapter merges them into their type, so `map`
+  shows it on each;
+- a module enclosing it, not a type, is named `tests` or `test` (a function
+  itself named `test` is not one);
+- or its file is a Rust module that only test code loads: every `mod`
+  declaring it is under test, named `tests` or `test`, or in a test file, and
+  there is one. A file the library loads as well is built outside tests too.
+  The declaration is looked for where Rust looks: `lib.rs`, `main.rs` or
+  `mod.rs` beside the file, `<dir>.rs` beside its directory, and inline modules
+  in the files above (`mod checks { mod fixtures; }` in `src/lib.rs` for
+  `src/checks/fixtures.rs`). A `#[path]` override is not followed.
 
 The call graph records the test declarations as it is built
 (`CallGraph::tests`), from the declarations it parses anyway, so a query reads
