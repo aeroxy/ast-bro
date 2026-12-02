@@ -220,7 +220,12 @@ pub fn load_with_delta(root: &Path) -> LoadOutcome {
       };
     }
   };
-  let cf: CacheFile = match decode_from_slice(&bytes, bincode::config::standard()) {
+  // A file whose bytes are not the ones written is rebuilt, as one that does
+  // not decode is: damage that still decodes was served as the graph (#202).
+  let Some(payload) = crate::search::cache::unseal(&bytes) else {
+    return LoadOutcome::Missing { stamp: Some(stamp) };
+  };
+  let cf: CacheFile = match decode_from_slice(payload, bincode::config::standard()) {
     Ok((cf, _)) => cf,
     Err(_) => return LoadOutcome::Missing { stamp: Some(stamp) },
   };
@@ -468,7 +473,9 @@ fn write_checked(
     graph: graph.clone(),
     files: files.to_vec(),
   };
-  let bytes = encode_to_vec(&cf, bincode::config::standard()).map_err(std::io::Error::other)?;
+  let bytes = crate::search::cache::seal(
+    encode_to_vec(&cf, bincode::config::standard()).map_err(std::io::Error::other)?,
+  );
 
   let tmp = final_path.with_extension("bin.tmp");
   // Stamped through the written file's handle, before the rename, which
@@ -701,7 +708,7 @@ mod tests {
       decode_from_slice(&bytes, bincode::config::standard()).unwrap();
     cf.version = "0.0.0".to_string();
     let bytes = encode_to_vec(&cf, bincode::config::standard()).unwrap();
-    fs::write(cache_path(tmp.path()), bytes).unwrap();
+    fs::write(cache_path(tmp.path()), crate::search::cache::seal(bytes)).unwrap();
     assert!(matches!(
       load_with_delta(tmp.path()),
       LoadOutcome::Missing { stamp: Some(_) }
@@ -727,7 +734,35 @@ mod tests {
       files: cf.files,
     };
     let bytes = encode_to_vec(&old, bincode::config::standard()).unwrap();
-    fs::write(cache_path(tmp.path()), bytes).unwrap();
+    fs::write(cache_path(tmp.path()), crate::search::cache::seal(bytes)).unwrap();
+    assert!(matches!(
+      load_with_delta(tmp.path()),
+      LoadOutcome::Missing { stamp: Some(_) }
+    ));
+  }
+
+  /// A byte changed where the file still decodes is caught by the checksum,
+  /// and the cache rebuilt, as a truncated one is (#202); a cache written
+  /// before the checksum is rebuilt the same way.
+  #[test]
+  fn a_cache_whose_bytes_changed_is_rebuilt() {
+    let tmp = cached_repo();
+    let mut bytes = fs::read(cache_path(tmp.path())).unwrap();
+    let at = bytes
+      .windows(b"src/lib.rs".len())
+      .position(|w| w == b"src/lib.rs")
+      .unwrap();
+    bytes[at] = b'S';
+    // The damaged payload still decodes: only the checksum tells.
+    assert!(decode_from_slice::<CacheFile, _>(&bytes, bincode::config::standard()).is_ok());
+    fs::write(cache_path(tmp.path()), &bytes).unwrap();
+    assert!(matches!(
+      load_with_delta(tmp.path()),
+      LoadOutcome::Missing { stamp: Some(_) }
+    ));
+
+    let unsealed = &bytes[..bytes.len() - 8];
+    fs::write(cache_path(tmp.path()), unsealed).unwrap();
     assert!(matches!(
       load_with_delta(tmp.path()),
       LoadOutcome::Missing { stamp: Some(_) }
@@ -873,7 +908,7 @@ mod tests {
     assert_eq!(imports.len(), 1);
     imports[0].spec = "c".to_string();
     let bytes = encode_to_vec(&cf, bincode::config::standard()).unwrap();
-    fs::write(cache_path(&root), bytes).unwrap();
+    fs::write(cache_path(&root), crate::search::cache::seal(bytes)).unwrap();
 
     // A change elsewhere, so the load takes the incremental path.
     write(&root.join("b.py"), "X = 22\n");
