@@ -22,7 +22,10 @@ impl Lookup<'_, '_> {
       return known.follow(self, spelling);
     }
     if segments.len() > 1 {
-      return self.absolute_type(spelling);
+      let absolute = self.absolute_type(spelling.clone());
+      if possible.is_empty() || !matches!(absolute, BaseRef::External(_)) {
+        return absolute;
+      }
     }
     if !possible.is_empty() {
       return possible.follow(self, spelling);
@@ -121,6 +124,12 @@ impl Lookup<'_, '_> {
         if !directive.java_static {
           let candidates = _candidates_for(self.types, self.index, self.from, head);
           result.local = self.java_package_heads(&prefix.join("."), &candidates);
+          if !result.local.is_empty() {
+            result
+              .local
+              .retain(|&member| self.java_import_can_see(member));
+            return result.into_base();
+          }
         }
         if result.local.is_empty() {
           result.outside.push(append_java_path(owner, [head]));
@@ -139,8 +148,14 @@ impl Lookup<'_, '_> {
     let owner = self.types[owner].identity;
     _candidates_for(self.types, self.index, self.from, head)
       .into_iter()
-      .filter(|&member| self.types[member].owner == Some(owner))
+      .filter(|&member| self.types[member].owner == Some(owner) && self.java_import_can_see(member))
       .collect()
+  }
+
+  fn java_import_can_see(&self, member: usize) -> bool {
+    let member = &self.types[member];
+    member.decl.visibility == "public"
+      || (member.decl.visibility != "private" && member.package == self.types[self.from].package)
   }
 
   fn java_static_members(&self, owner: usize, head: &str) -> Vec<usize> {
@@ -148,8 +163,9 @@ impl Lookup<'_, '_> {
       .into_iter()
       .filter(|&member| {
         let ty = &self.types[member];
-        matches!(&self.imports.results[ty.file].hierarchy_imports,
-          HierarchyImports::Java { static_member_types } if static_member_types.contains(&ty.decl.start_byte))
+        self.java_import_can_see(member)
+          && matches!(&self.imports.results[ty.file].hierarchy_imports,
+            HierarchyImports::Java { static_member_types } if static_member_types.contains(&ty.decl.start_byte))
       })
       .collect()
   }
@@ -243,7 +259,7 @@ fn append_java_path<'a>(
 }
 
 fn platform_type(name: &str) -> bool {
-  // Public top-level java.lang types from the Java SE 8 API that are still supported.
+  // Public non-preview top-level types in the Java SE 21 java.lang API.
   matches!(
     name,
     "AbstractMethodError"
@@ -280,6 +296,7 @@ fn platform_type(name: &str) -> bool {
       | "IllegalAccessError"
       | "IllegalAccessException"
       | "IllegalArgumentException"
+      | "IllegalCallerException"
       | "IllegalMonitorStateException"
       | "IllegalStateException"
       | "IllegalThreadStateException"
@@ -292,9 +309,13 @@ fn platform_type(name: &str) -> bool {
       | "InternalError"
       | "InterruptedException"
       | "Iterable"
+      | "LayerInstantiationException"
       | "LinkageError"
       | "Long"
+      | "MatchException"
       | "Math"
+      | "Module"
+      | "ModuleLayer"
       | "NegativeArraySizeException"
       | "NoClassDefFoundError"
       | "NoSuchFieldError"
@@ -310,7 +331,9 @@ fn platform_type(name: &str) -> bool {
       | "Package"
       | "Process"
       | "ProcessBuilder"
+      | "ProcessHandle"
       | "Readable"
+      | "Record"
       | "ReflectiveOperationException"
       | "Runnable"
       | "Runtime"
@@ -318,9 +341,11 @@ fn platform_type(name: &str) -> bool {
       | "RuntimePermission"
       | "SafeVarargs"
       | "SecurityException"
+      | "SecurityManager"
       | "Short"
       | "StackOverflowError"
       | "StackTraceElement"
+      | "StackWalker"
       | "StrictMath"
       | "String"
       | "StringBuffer"
@@ -340,5 +365,6 @@ fn platform_type(name: &str) -> bool {
       | "VerifyError"
       | "VirtualMachineError"
       | "Void"
+      | "WrongThreadException"
   )
 }

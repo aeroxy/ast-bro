@@ -201,3 +201,25 @@ namespace {
     &[("First", &["Base", "Child"]), ("Second", &["Base"])],
   );
 }
+
+#[test]
+fn a_cpp_qualified_base_can_start_at_an_inherited_enclosing_member_type() {
+  let root = tempfile::tempdir().unwrap();
+  std::fs::write(
+    root.path().join("Types.cpp"),
+    "struct Ancestor { struct X { struct Base {}; }; }; struct A : Ancestor { struct Child : X::Base {}; };",
+  )
+  .unwrap();
+  let output = std::process::Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+    .args(["implements", "Ancestor.X.Base", "--json"])
+    .arg(root.path())
+    .output()
+    .unwrap();
+  assert!(
+    output.status.success(),
+    "{}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+  let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+  assert_eq!(json["matches"][0]["name"], "Child", "{json}");
+}

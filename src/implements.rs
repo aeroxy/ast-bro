@@ -254,8 +254,7 @@ pub fn find_implementations(
   };
 
   let root_ids: HashSet<_> = roots.iter().map(|&r| types[r].identity).collect();
-  let applies_external =
-    |path: &Spelling| (root_ids.is_empty() || (qualified && exact_spelling(path))) && applies(path);
+  let applies_external = |path: &Spelling| root_ids.is_empty() && applies(path);
   let mut spellings = Vec::new();
   let mut direct = Vec::new();
   for &root in &root_ids {
@@ -1559,10 +1558,13 @@ impl Lookup<'_, '_> {
       let direct = self.index.get(name).into_iter().flatten().filter_map(|&i| {
         let t = &self.types[i];
         let accessible = owner == start
-          || t.lang != "java"
-          || match t.decl.visibility.as_str() {
-            "private" => false,
-            "internal" => same_package,
+          || match t.lang {
+            "java" => match t.decl.visibility.as_str() {
+              "private" => false,
+              "internal" => same_package,
+              _ => true,
+            },
+            "cpp" => t.decl.visibility != "private",
             _ => true,
           };
         (t.owner == Some(owner)

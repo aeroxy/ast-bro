@@ -335,3 +335,65 @@ fn a_name_outside_the_platform_catalog_is_not_assumed_to_be_an_implicit_import()
     String::from_utf8_lossy(&output.stderr)
   );
 }
+
+#[test]
+fn java_qualified_base_can_reach_an_on_demand_import_outside_the_walk() {
+  let dir = project(&[
+    (
+      "dep/Outer.java",
+      "package dep; public class Outer { public static class Nested {} }",
+    ),
+    (
+      "app/Child.java",
+      "package app; import dep.*; public class Child extends Outer.Nested {}",
+    ),
+  ]);
+  let child = dir.path().join("app/Child.java");
+  assert_matches(&child, "dep.Outer.Nested", &["Child"]);
+}
+
+#[test]
+fn a_walked_java_package_preserves_a_fully_qualified_base_beside_a_wildcard() {
+  let dir = project(&[
+    ("a/Base.java", "package a; public class Base {}"),
+    ("dep/Marker.java", "package dep; public class Marker {}"),
+    (
+      "app/Child.java",
+      "package app; import dep.*; public class Child extends a.Base {}",
+    ),
+  ]);
+  assert_matches(dir.path(), "a.Base", &["Child"]);
+}
+
+#[test]
+fn java_platform_type_from_the_module_system_beats_an_unresolved_wildcard() {
+  let dir = project(&[
+    ("dep/Marker.java", "package dep; public class Marker {}"),
+    (
+      "app/Child.java",
+      "package app; import dep.*; public class Child extends LayerInstantiationException {}",
+    ),
+  ]);
+  assert_matches(
+    dir.path(),
+    "java.lang.LayerInstantiationException",
+    &["Child"],
+  );
+}
+
+#[test]
+fn java_static_import_ignores_a_private_member_type_with_a_public_namesake() {
+  let dir = project(&[
+    (
+      "dep/Constants.java",
+      "package dep; public class Constants { private static class Base {} public static final int Base = 1; }",
+    ),
+    ("app/Base.java", "package app; public class Base {}"),
+    (
+      "app/Child.java",
+      "package app; import static dep.Constants.Base; public class Child extends Base {}",
+    ),
+  ]);
+  assert_matches(dir.path(), "app.Base", &["Child"]);
+  assert_matches(dir.path(), "dep.Constants.Base", &[]);
+}

@@ -46,6 +46,11 @@ impl Index {
     let mut spelling = spelling.clone();
     if !rooted {
       let head = &spelling.reference.segments[0];
+      if from.lang == "cpp" {
+        if let Some(members) = lookup.inherited_lexical_member(head, 0) {
+          return Some(lookup.nested_type(members, spelling));
+        }
+      }
       if let Some(scope) = self.enclosing_scope(lookup, from, head) {
         let mut absolute = TypeReference::parse(scope);
         absolute.segments.extend(spelling.reference.segments);
