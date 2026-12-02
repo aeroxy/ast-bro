@@ -297,6 +297,8 @@ pub fn should_skip_path(path: &Path, repo_root: &Path) -> bool {
 const TEST_DIR_TOKENS: &[&str] = &[
   "test",
   "tests",
+  // LLVM keeps its C++ tests under `unittests/` (#186).
+  "unittests",
   "__tests__",
   "e2e",
   "cypress",
@@ -314,8 +316,24 @@ const TEST_DIR_TOKENS: &[&str] = &[
 /// File-stem suffixes (before the final extension) that mark test files.
 /// Checked against the lowered stem.
 const TEST_FILE_SUFFIXES: &[&str] = &[
-  "_test", ".test", "_spec", ".spec", "_tests", ".tests", "_specs", ".specs",
+  "_test",
+  ".test",
+  "_spec",
+  ".spec",
+  "_tests",
+  ".tests",
+  "_specs",
+  ".specs",
+  // Chromium names a C++ test `foo_unittest.cc` (#186).
+  "_unittest",
+  "_unittests",
 ];
+
+/// C and C++ extensions, where a CamelCase `Test` or `Tests` ending a stem
+/// (`APIntTest.cpp`, LLVM's naming) marks a test file. Kept to these: in
+/// Java or Kotlin a production class may well be called `SpeedTest`, and a
+/// file read as a test hides its callers from `--exclude-tests`.
+const C_FAMILY_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx"];
 
 /// Suffixes that end a compound test-directory name, lowercased.
 ///
@@ -364,6 +382,20 @@ fn names_a_test_dir(component: &str) -> bool {
   false
 }
 
+/// Whether `stem` ends in `Test` or `Tests` starting a CamelCase word after a
+/// lowercase letter or digit: `ScaleTest`, `APIntTests`, not `Contest` or a
+/// bare `Test`.
+fn ends_in_camel_case_test(stem: &str) -> bool {
+  ["Tests", "Test"].iter().any(|suffix| {
+    stem.strip_suffix(suffix).is_some_and(|head| {
+      head
+        .bytes()
+        .next_back()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    })
+  })
+}
+
 /// Return `true` when `path` (relative to `repo_root`) looks like a test
 /// file by path heuristics — covers `tests/`, `__tests__`,
 /// `*.test.ts`, `*_test.go`, `*.spec.js`, `e2e/`, `cypress/`, etc.
@@ -384,6 +416,20 @@ pub fn is_test_file(path: &Path, repo_root: &Path) -> bool {
     .unwrap_or_default();
   if TEST_FILE_SUFFIXES.iter().any(|suf| stem.ends_with(suf)) {
     return true;
+  }
+  let c_family = rel.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+    C_FAMILY_EXTENSIONS
+      .iter()
+      .any(|c| e.eq_ignore_ascii_case(c))
+  });
+  if c_family {
+    let original = rel
+      .file_stem()
+      .map(|s| s.to_string_lossy().into_owned())
+      .unwrap_or_default();
+    if ends_in_camel_case_test(&original) {
+      return true;
+    }
   }
   // Python's pytest/unittest convention uses a `test_` *prefix*
   // (`test_foo.py`). Scope it to `.py` so Rust's `test_utils.rs` — a
@@ -772,6 +818,18 @@ mod tests {
   fn test_detection_file_suffixes() {
     let root = PathBuf::from("/r");
     assert!(is_test_file(&root.join("src/foo_test.go"), &root));
+    // C++ conventions (#186): Chromium's `_unittest`, LLVM's `unittests/`
+    // and CamelCase `Test` stems, the last for C-family files alone.
+    assert!(is_test_file(&root.join("cpp/scale_unittest.cc"), &root));
+    assert!(is_test_file(
+      &root.join("llvm/unittests/ADT/Foo.cpp"),
+      &root
+    ));
+    assert!(is_test_file(&root.join("lib/APIntTest.cpp"), &root));
+    assert!(is_test_file(&root.join("lib/ScaleTests.cc"), &root));
+    assert!(!is_test_file(&root.join("lib/Contest.cpp"), &root));
+    assert!(!is_test_file(&root.join("lib/Test.cpp"), &root));
+    assert!(!is_test_file(&root.join("src/SpeedTest.java"), &root));
     assert!(is_test_file(&root.join("src/utils.test.ts"), &root));
     assert!(is_test_file(&root.join("src/auth.spec.js"), &root));
     assert!(is_test_file(&root.join("src/bar_tests.py"), &root));
