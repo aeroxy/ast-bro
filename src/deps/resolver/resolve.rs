@@ -293,22 +293,48 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
   // Python `from a.b import c` arrives normalised to `a/b/c` already; see
   // `resolve_from_import` for a `c` that is not a module. The suffix index
   // holds every language's files, and a Python import names a Python
-  // module: `import requests` is not `web/requests.ts` (#127).
+  // module: `import requests` is not `web/requests.ts` (#127). Nor is it
+  // every file whose path ends in the name: `import time` is not
+  // `pkg/time.py`, which Python calls `pkg.time` (#173), so a candidate
+  // has to sit at an import root. A package is also looked up by its
+  // `__init__.py`, which the index holds at every depth, so `import a.b`
+  // finds `src/a/b/__init__.py` as well as `a/b/__init__.py`.
   let key = spec.replace('.', "/");
   if ctx.lang != Lang::Python {
     return pick_closest(idx.lookup(&key), ctx.from_file);
   }
-  let python = |key: &str| -> Option<PathBuf> {
-    let cands: Vec<PathBuf> = idx
-      .lookup(key)
-      .unwrap_or_default()
-      .iter()
-      .filter(|p| Lang::from_path(p) == Some(Lang::Python))
-      .cloned()
-      .collect();
-    pick_closest(Some(&cands), ctx.from_file)
+  let package = format!("{key}/__init__");
+  let mut cands: Vec<PathBuf> = [key.as_str(), package.as_str()]
+    .into_iter()
+    .flat_map(|k| idx.lookup(k).unwrap_or_default())
+    .filter(|p| Lang::from_path(p) == Some(Lang::Python) && at_import_root(p, &key, idx))
+    .cloned()
+    .collect();
+  cands.sort();
+  cands.dedup();
+  pick_closest(Some(&cands), ctx.from_file)
+}
+
+/// Whether `file`, found under the slash-joined Python module `key`, is
+/// that module as an absolute import names it: the folder above the key's
+/// first name is the root or holds no `__init__.py`, the way `src/` or a
+/// folder holding `pyproject.toml` does not. A package's own folder is no
+/// import root: under `pkg/__init__.py`, `pkg/time.py` is `pkg.time` and
+/// never `time`. A namespace package has no `__init__.py` to tell it from
+/// a root, so such a folder is taken for one, as before.
+fn at_import_root(file: &Path, key: &str, idx: &SuffixIndex) -> bool {
+  let mut module = file.with_extension("");
+  // `a/b/__init__.py` is the module `a/b`.
+  if module.file_name().is_some_and(|n| n == "__init__") && !key.ends_with("__init__") {
+    module.pop();
+  }
+  let Some(root) = module.ancestors().nth(key.split('/').count()) else {
+    return false;
   };
-  python(&key)
+  root == idx.root
+    || !["__init__.py", "__init__.pyi"]
+      .iter()
+      .any(|init| idx.by_file.contains_key(&root.join(init)))
 }
 
 /// Resolve a Python `from a.b import c`, whose spec is `a.b.c`: `c` may be
