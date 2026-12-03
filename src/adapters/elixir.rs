@@ -75,6 +75,7 @@ impl LanguageAdapter for ElixirAdapter {
         module: d.module,
         imported: None,
         line: d.line,
+        whole_module: false,
       })
       .collect();
     ParseResult {

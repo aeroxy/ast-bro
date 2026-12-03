@@ -1768,6 +1768,7 @@ fn _handle_require_decl<'a, D: Doc>(
         module,
         imported: None,
         line,
+        whole_module: false,
       }),
       "object_pattern" => {
         for prop in name.children() {
@@ -1790,6 +1791,7 @@ fn _handle_require_decl<'a, D: Doc>(
             module: module.clone(),
             imported: Some(imported),
             line,
+            whole_module: false,
           });
         }
       }
@@ -1833,6 +1835,7 @@ fn _handle_import_stmt<'a, D: Doc>(
               module: source.clone(),
               imported: None,
               line,
+              whole_module: false,
             });
           }
           "namespace_import" => {
@@ -1845,6 +1848,7 @@ fn _handle_import_stmt<'a, D: Doc>(
                   module: source.clone(),
                   imported: None,
                   line,
+                  whole_module: false,
                 });
               }
             }
@@ -1880,6 +1884,7 @@ fn _handle_import_stmt<'a, D: Doc>(
                     module: source.clone(),
                     imported,
                     line,
+                    whole_module: false,
                   });
                 }
               }
