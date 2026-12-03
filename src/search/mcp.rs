@@ -103,11 +103,27 @@ pub fn run_search(args: Value) -> CallResult {
   let out = if args.json {
     let alpha_used = resolve_alpha(&parsed.text, args.alpha);
     // MCP clients typically parse JSON, so default to compact form.
-    render_search_json(&args.query, alpha_used, &hits, /* pretty */ false)
+    render_search_json(
+      &args.query,
+      alpha_used,
+      &hits,
+      index.oversized(),
+      /* pretty */ false,
+    )
   } else {
-    render_search_text(&args.query, &hits)
+    with_oversized_note(&index, render_search_text(&args.query, &hits))
   };
   CallResult::Text(out)
+}
+
+/// `text` led by the note naming the files the index left out for their size:
+/// MCP has one channel, so the note the CLI prints on stderr goes in front.
+/// JSON carries the same list as its `oversized` field instead.
+fn with_oversized_note(index: &Index, text: String) -> String {
+  match index.oversized_note() {
+    Some(note) => format!("{note}\n{text}"),
+    None => text,
+  }
 }
 
 pub fn run_find_related(args: Value) -> CallResult {
@@ -154,16 +170,19 @@ pub fn run_find_related(args: Value) -> CallResult {
       // a `results: []` envelope would say "nothing is similar to
       // this chunk", a different and wrong claim (#33/#36). Same
       // rejection in both output modes, matching the CLI contract.
-      return CallResult::Error(format!(
-        "no indexed chunk at {}:{} (was the file indexed?)",
-        args.path, args.line
+      return CallResult::Error(with_oversized_note(
+        &index,
+        format!(
+          "no indexed chunk at {}:{} (was the file indexed?)",
+          args.path, args.line
+        ),
       ));
     }
   };
   let out = if args.json {
-    render_related_json(&args.path, args.line, &hits, false)
+    render_related_json(&args.path, args.line, &hits, index.oversized(), false)
   } else {
-    render_related_text(&args.path, args.line, &hits)
+    with_oversized_note(&index, render_related_text(&args.path, args.line, &hits))
   };
   CallResult::Text(out)
 }

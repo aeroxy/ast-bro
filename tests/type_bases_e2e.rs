@@ -153,3 +153,76 @@ fn projections_and_arrows_keep_the_base_they_name() {
   let base = ok(r.run(&["implements", "Base", "."]));
   assert!(base.contains("Sub"), "{base}");
 }
+
+/// A type meets its bases and implementors only in its language family, as
+/// a bare call meets its target (#176): a TypeScript class extending a
+/// package's `Base` does not meet a Python `Base`. Kotlin extending Java is
+/// one family.
+#[test]
+fn bases_stay_in_their_language_family() {
+  let r = Repo::new();
+  r.write(
+    "base.py",
+    "class Base:\n    def save(self):\n        pass\n",
+  );
+  r.write(
+    "child.ts",
+    "import { Base } from \"some-lib\";\nexport class Child extends Base {\n  run() { return 1; }\n}\n",
+  );
+  r.write("sub.py", "class Sub(Base):\n    pass\n");
+  r.write(
+    "Animal.java",
+    "public class Animal { public void eat() {} }\n",
+  );
+  r.write("Dog.kt", "class Dog : Animal()\n");
+
+  let child = ok(r.run(&["callees", "Child", "."]));
+  assert!(child.contains("[external] Base"), "{child}");
+  assert!(!child.contains("base.py"), "{child}");
+  let base = ok(r.run(&["callers", "Base", "."]));
+  assert!(base.contains("sub.py"), "{base}");
+  assert!(!base.contains("child.ts"), "{base}");
+  let animal = ok(r.run(&["callers", "Animal", "."]));
+  assert!(animal.contains("Dog.kt"), "{animal}");
+}
+
+#[test]
+fn a_comment_inside_a_python_base_list_is_no_base() {
+  // SQLAlchemy's `DeclarativeAttributeIntercept` carries a comment line
+  // between its bases, which was recorded as a base and printed inside the
+  // signature (#79).
+  let r = Repo::new();
+  r.write(
+    "c.py",
+    "class Base: ...\nclass Other: ...\n\n\nclass A(\n    Base,\n    # Inspectable is used only by the mypy plugin\n    Other,  # trailing note\n):\n    pass\n",
+  );
+  assert_eq!(bases(&r, "c.py", "A"), ["Base", "Other"]);
+  let map = ok(r.run(&["map", "c.py"]));
+  assert!(map.contains("class A(Base, Other)"), "{map}");
+  assert!(!map.contains("Inspectable"), "{map}");
+}
+
+#[test]
+fn direct_implements_does_not_claim_transitive_matches() {
+  // The CLI header said "(incl. transitive)" under --direct too (#80); MCP
+  // already said it only for a transitive walk.
+  let r = Repo::new();
+  r.write(
+    "A.java",
+    "interface Base {}\nclass Mid implements Base {}\nclass Leaf extends Mid {}\n",
+  );
+  let direct = ok(r.run(&["implements", "Base", ".", "--direct"]));
+  assert!(
+    direct.starts_with("# 1 match(es) for 'Base':\n"),
+    "{direct}"
+  );
+  assert!(
+    direct.contains("class Mid") && !direct.contains("Leaf"),
+    "{direct}"
+  );
+  let all = ok(r.run(&["implements", "Base", "."]));
+  assert!(
+    all.starts_with("# 2 match(es) for 'Base' (incl. transitive):\n"),
+    "{all}"
+  );
+}

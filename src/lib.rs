@@ -2,6 +2,46 @@ use clap::{Parser, Subcommand};
 use ignore::WalkBuilder;
 use std::path::{Path, PathBuf};
 
+// std's print macros panic when the write fails, so a pipe whose reader has
+// gone (`| head -1`, `2>&1 | head -1`) killed the process with exit 101,
+// outside the 0/1/2/3 contract, and `search` lost the index build it
+// interrupted (#114). These shadow std's macros for the whole crate, defined
+// before any module so every module sees them.
+//
+// A note on stderr nobody can read is dropped, whatever the error. On stdout
+// only a broken pipe is: the reader stopped reading, and the run still
+// finishes and cleans up (a `--rev` mirror, a cache write) rather than exiting
+// mid-way. Any other stdout error, such as a full disk under `> file`, still
+// panics as std does, so a truncated answer cannot pass for a whole one.
+macro_rules! eprintln {
+  ($($arg:tt)*) => {{
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), $($arg)*);
+  }};
+}
+
+macro_rules! println {
+  ($($arg:tt)*) => {{
+    use std::io::Write as _;
+    if let Err(e) = writeln!(std::io::stdout(), $($arg)*) {
+      if e.kind() != std::io::ErrorKind::BrokenPipe {
+        panic!("failed printing to stdout: {e}");
+      }
+    }
+  }};
+}
+
+macro_rules! print {
+  ($($arg:tt)*) => {{
+    use std::io::Write as _;
+    if let Err(e) = write!(std::io::stdout(), $($arg)*) {
+      if e.kind() != std::io::ErrorKind::BrokenPipe {
+        panic!("failed printing to stdout: {e}");
+      }
+    }
+  }};
+}
+
 mod adapters;
 mod calls;
 mod changes;
@@ -32,6 +72,7 @@ mod search;
 mod show;
 mod squeeze;
 mod surface;
+mod test_marks;
 mod type_reference;
 
 use crate::core::{DigestOptions, MapOptions, ParseResult};
@@ -470,10 +511,11 @@ enum Commands {
     /// the reported total is exact.
     #[arg(long, default_value_t = crate::defaults::LIMIT)]
     limit: usize,
-    /// Show only importers from test files (path heuristic: tests/, __tests__/, *_test.*, *.spec.*, …).
+    /// Show only importers from test files (path heuristic: tests/, __tests__/, *_test.*, *.spec.*, …;
+    /// or a Rust module loaded with `#[cfg(test)] mod name;`).
     #[arg(long)]
     tests: bool,
-    /// Exclude importers from test files (same path heuristic as --tests).
+    /// Exclude importers from test files (same rule as --tests).
     #[arg(long, conflicts_with = "tests")]
     exclude_tests: bool,
     /// Force a fresh dep-graph build.
@@ -548,6 +590,11 @@ enum Commands {
     /// Token budget. Rough estimate: 1 token ≈ 4 bytes.
     #[arg(long, default_value_t = crate::defaults::BUDGET)]
     budget: usize,
+    /// Report only matches of this kind: for a function and a type that
+    /// share the target's qualified name (Kotlin `fun Job()` beside
+    /// `interface Job`), which no suffix tells apart.
+    #[arg(long, value_enum)]
+    kind: Option<crate::context::TargetKind>,
     /// Force a fresh call-graph build.
     #[arg(long)]
     rebuild: bool,
@@ -592,10 +639,11 @@ enum Commands {
     /// (Deprecated — ambiguous matches are shown by default now.)
     #[arg(long, hide = true)]
     include_ambiguous: bool,
-    /// Show only callers in test files (path heuristic: tests/, __tests__/, *_test.*, *.spec.*, …).
+    /// Show only test callers: in a test file (path heuristic: tests/, __tests__/, *_test.*,
+    /// *.spec.*, …) or a test themselves (`#[test]`, inside a `#[cfg(test)]` module, `@Test`).
     #[arg(long)]
     tests: bool,
-    /// Exclude callers from test files (same path heuristic as --tests).
+    /// Exclude test callers (same rule as --tests).
     #[arg(long, conflicts_with = "tests")]
     exclude_tests: bool,
     /// Force a fresh call-graph build.
@@ -706,10 +754,11 @@ enum Commands {
     /// Shown by default (tagged red); set this flag to drop them.
     #[arg(long)]
     hide_ambiguous: bool,
-    /// Show only test files (path heuristic: tests/, __tests__/, *_test.*, *.spec.*, …).
+    /// Show only test code: test files (path heuristic: tests/, __tests__/, *_test.*, *.spec.*, …)
+    /// and tests in other files (`#[test]`, inside a `#[cfg(test)]` module, `@Test`).
     #[arg(long)]
     tests: bool,
-    /// Exclude test files from the output (same path heuristic as --tests).
+    /// Exclude test code from the output (same rule as --tests).
     #[arg(long, conflicts_with = "tests")]
     exclude_tests: bool,
     /// Force a fresh call-graph build.
@@ -2002,7 +2051,7 @@ fn run_show(
     .find_map(|(i, count)| {
       let name = count.symbol.as_str();
       let path = Path::new(name);
-      if count.total > 0 || !crate::show::looks_like_path(path) {
+      if count.has_exact_match || !crate::show::looks_like_path(path) {
         return None;
       }
       let missing = match &tree {
@@ -2341,10 +2390,17 @@ pub fn run() {
           crate::implements::render_json_implements(target, &report, transitive, !(*compact),)
         );
       } else {
+        // Same header as the MCP tool: "(incl. transitive)" only when the
+        // walk was transitive, which `--direct` turns off (#80).
         println!(
-          "# {} match(es) for '{}' (incl. transitive):",
+          "# {} match(es) for '{}'{}:",
           matches.len(),
-          target
+          target,
+          if transitive {
+            " (incl. transitive)"
+          } else {
+            ""
+          }
         );
         for m in matches {
           let via = if m.via.is_empty() {
@@ -2664,6 +2720,7 @@ pub fn run() {
       file,
       symbol,
       budget,
+      kind,
       rebuild,
       json,
       compact,
@@ -2676,6 +2733,7 @@ pub fn run() {
           budget: *budget,
           json: *json,
           pretty: !(*compact),
+          kind: *kind,
         },
         *rebuild,
       );

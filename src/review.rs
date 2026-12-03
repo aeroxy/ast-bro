@@ -232,68 +232,6 @@ fn after_file(q: &Qn) -> String {
   }
 }
 
-/// Which callers at the head are tests: a test file, a declaration inside
-/// a `tests` / `test` module, or one `diff` counts as a test (`#[test]`, a
-/// `#[cfg(test)]` module of any name, `@Test`), read off the head's files,
-/// each parsed once. The declaration's own name is not a module: a plain
-/// `fn test()` in the library is not a test.
-struct TestMarks<'r> {
-  root: &'r Path,
-  /// Per file, the call-graph names of its test declarations.
-  marked: HashMap<PathBuf, HashSet<String>>,
-}
-
-impl<'r> TestMarks<'r> {
-  fn new(root: &'r Path) -> Self {
-    TestMarks {
-      root,
-      marked: HashMap::new(),
-    }
-  }
-
-  fn is_test(&mut self, file: &Path, caller: &Qn) -> bool {
-    let segments: Vec<&str> = caller.as_str().split("::").collect();
-    let scopes = segments
-      .get(1..segments.len().saturating_sub(1))
-      .unwrap_or_default();
-    if crate::file_filter::is_test_file(&self.root.join(file), self.root)
-      || scopes.iter().any(|seg| *seg == "tests" || *seg == "test")
-    {
-      return true;
-    }
-    let root = self.root;
-    self
-      .marked
-      .entry(file.to_path_buf())
-      .or_insert_with(|| test_declarations(root, file))
-      .contains(caller.as_str())
-  }
-}
-
-/// The call-graph names of the declarations in `file` that `diff` counts as
-/// tests. A file that never says `test` holds none, and is not parsed.
-fn test_declarations(root: &Path, file: &Path) -> HashSet<String> {
-  let mut out = HashSet::new();
-  let Ok(bytes) = std::fs::read(root.join(file)) else {
-    return out;
-  };
-  if !bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"test")) {
-    return out;
-  }
-  let rel = file.to_string_lossy().replace('\\', "/");
-  let Some(v) = crate::changes::compare::Version::parse(&rel, bytes) else {
-    return out;
-  };
-  let mut stack = crate::changes::compare::top_level(&v);
-  while let Some(l) = stack.pop() {
-    if l.test {
-      out.insert(qn(&rel, &l.scope).as_str().to_string());
-    }
-    stack.extend(crate::changes::compare::members(&v, &l));
-  }
-  out
-}
-
 /// The name a file's module goes by at the start of a call path
 /// (`config::load()`): its stem, or its directory's name for a file that
 /// stands for its directory (`mod.rs`, `__init__.py`, `index.ts`).
@@ -379,7 +317,7 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
     .map(|(_, r)| r.name.clone())
     .collect();
   let roots = project_roots(calls, &head.root);
-  let mut marks = TestMarks::new(&head.root);
+  let marks = crate::test_marks::TestMarks::new(calls);
   let mut api = Vec::new();
   let mut still_named = Vec::new();
   let mut calls_delta = Vec::new();

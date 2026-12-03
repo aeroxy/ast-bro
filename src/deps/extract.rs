@@ -263,7 +263,7 @@ fn python_imports_from_tree<D: Doc>(root: &Node<'_, D>, src: &str) -> Vec<RawImp
   out
 }
 
-fn normalise_python(module: &str, dots: usize) -> String {
+pub(crate) fn normalise_python(module: &str, dots: usize) -> String {
   if dots == 0 {
     // Absolute: `a.b.c` → `a/b/c`.
     return module.replace('.', "/");
@@ -358,8 +358,51 @@ fn _walk_ts<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
     } else if kind == "expression_statement" {
       // Top-level CommonJS `require('x')` calls.
       consume_ts_require(&c, out);
+    } else if matches!(kind, "lexical_declaration" | "variable_declaration") {
+      // `const x = require('./m')`, the common CommonJS form (#153).
+      consume_ts_require_declaration(&c, out);
     }
   }
+}
+
+/// `const x = require('./m')` and `const { a } = require('./m')`: an import
+/// for each declarator whose value is a `require` of a string literal.
+fn consume_ts_require_declaration<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
+  let line = (node.start_pos().line() + 1) as u32;
+  for decl in node.children() {
+    if decl.kind() != "variable_declarator" {
+      continue;
+    }
+    let Some(spec) = decl.field("value").and_then(|v| ts_require_spec(&v)) else {
+      continue;
+    };
+    out.push(RawImport {
+      spec: spec.clone(),
+      kind: ImportKind::Bare,
+      line,
+      statement: node.text().into_owned(),
+      local_name: None,
+      raw_path: Some(spec),
+    });
+  }
+}
+
+/// The module a `require('<literal>')` call names, if `call` is one. Read
+/// from the syntax tree, so `myrequire('x')` or a string that mentions
+/// `require(` is not one.
+pub(crate) fn ts_require_spec<'a, D: Doc>(call: &Node<'a, D>) -> Option<String> {
+  if call.kind() != "call_expression" || call.field("function")?.text() != "require" {
+    return None;
+  }
+  let first = call
+    .field("arguments")?
+    .children()
+    .find(|c| c.is_named() && c.kind() != "comment")?;
+  if first.kind() != "string" {
+    return None;
+  }
+  let spec = strip_quotes(&first.text());
+  (!spec.is_empty()).then_some(spec)
 }
 
 fn consume_ts_import<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {

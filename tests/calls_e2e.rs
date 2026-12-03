@@ -3980,9 +3980,10 @@ end
 
 #[test]
 fn ruby_module_with_no_extracted_methods_is_a_scope() {
-  // `class << self` methods are not extracted, so `Config` encloses no
-  // callable. It is still a project scope, so the call stays unresolved
-  // instead of a wrong external.
+  // `Config` declares a constant and no method, so it encloses no callable.
+  // It is still a project scope, so the call stays unresolved instead of a
+  // wrong external. (A `class << self` block used to stand in for "no
+  // extracted method"; since #85 its methods are extracted.)
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path();
   write(&root.join("Gemfile"), "source 'https://rubygems.org'\n");
@@ -3990,9 +3991,7 @@ fn ruby_module_with_no_extracted_methods_is_a_scope() {
     &root.join("lib/config.rb"),
     r#"
 module Config
-  class << self
-    def load; end
-  end
+  VERSION = "1"
 end
 def boot
   Config.load
@@ -4180,7 +4179,7 @@ fn incremental_removed_scope_matches_a_cold_build() {
   write(&root.join("Gemfile"), "source 'https://rubygems.org'\n");
   write(
     &root.join("lib/config.rb"),
-    "module Config\n  class << self\n    def load; end\n  end\nend\n",
+    "module Config\n  VERSION = \"1\"\nend\n",
   );
   write(&root.join("lib/boot.rb"), "def boot\n  Config.load\nend\n");
   let before = callee_targets(root, "boot", true);
@@ -4221,7 +4220,7 @@ fn incremental_added_module_scope_matches_a_cold_build() {
 
   write(
     &root.join("lib/config.rb"),
-    "module Config\n  class << self\n    def load; end\n  end\nend\n",
+    "module Config\n  VERSION = \"1\"\nend\n",
   );
   let incremental = callee_targets(root, "boot", false);
   let cold = callee_targets(root, "boot", true);

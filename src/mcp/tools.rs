@@ -274,7 +274,7 @@ pub fn list() -> Value {
           },
           {
               "name": "callers",
-              "description": "Find callers of a symbol — AST-accurate, no grep noise. Suffix-matches the target like `show`/`implements`: `TakeDamage`, or `Type.method` when ambiguous. Ambiguous matches shown by default (tagged red). Returns text by default; set `json: true` for `ast-bro.callers.v1`.",
+              "description": "Find callers of a symbol — AST-accurate, no grep noise. Suffix-matches the target like `show`/`implements`: `TakeDamage`, or `Type.method` when ambiguous. A type target returns its implementations and constructions. Ambiguous matches shown by default (tagged red). Returns text by default; set `json: true` for `ast-bro.callers.v1`.",
               "inputSchema": {
                   "type": "object",
                   "properties": {
@@ -290,7 +290,7 @@ pub fn list() -> Value {
           },
           {
               "name": "callees",
-              "description": "What does this symbol call? — AST-accurate forward call traversal. Suffix-matches the target like `callers`. Unresolved/external callees shown by default (tagged cyan/red). Returns text by default; set `json: true` for `ast-bro.callees.v1`.",
+              "description": "What does this symbol call? — AST-accurate forward call traversal. Suffix-matches the target like `callers`; a type target walks its ancestors and the methods they declare. Unresolved/external callees shown by default (tagged cyan/red). Returns text by default; set `json: true` for `ast-bro.callees.v1`.",
               "inputSchema": {
                   "type": "object",
                   "properties": {
@@ -331,8 +331,8 @@ pub fn list() -> Value {
                       "limit":             { "type": "integer", "description": format!("Result cap per section (default {}).", crate::defaults::LIMIT), "minimum": 1 },
                       "mode":              { "type": "string",  "description": format!("Section: 'deps', 'dependents', 'tests', or '{}' (default).", crate::defaults::IMPACT_MODE), "enum": ["deps", "dependents", "tests", "all"] },
                       "hide_ambiguous":    { "type": "boolean", "description": "Drop ambiguous call-edge matches. Default: false (shown with Ambiguous tag)." },
-                      "tests":             { "type": "boolean", "description": "Show only test files." },
-                      "exclude_tests":     { "type": "boolean", "description": "Exclude test files from output." },
+                      "tests":             { "type": "boolean", "description": "Show only test code: test files, and tests in other files (`#[test]`, inside a `#[cfg(test)]` module, `@Test`)." },
+                      "exclude_tests":     { "type": "boolean", "description": "Exclude test code from output (same rule as `tests`)." },
                       "json":              { "type": "boolean", "description": "Return JSON (schema `ast-bro.impact.v1`) instead of text." }
                   },
                   "required": ["target"]
@@ -347,6 +347,7 @@ pub fn list() -> Value {
                       "target": { "type": "string",  "description": "Symbol to build context for (same form as callers)." },
                       "path":   { "type": "string",  "description": format!("Repo root (default \"{}\").", crate::defaults::ROOT) },
                       "budget": { "type": "integer", "description": format!("Token budget (default {}). ~4 bytes per token rough.", crate::defaults::BUDGET), "minimum": 100 },
+                      "kind":   { "type": "string",  "enum": ["callable", "type"], "description": "Report only matches of this kind: for a function and a type that share the target's qualified name (Kotlin `fun Job()` beside `interface Job`), which no suffix tells apart. The JSON `candidates` name each match's kind." },
                       "json":   { "type": "boolean", "description": "Return JSON (schema `ast-bro.context.v1`) instead of text." }
                   },
                   "required": ["target"]

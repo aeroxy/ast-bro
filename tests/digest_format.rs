@@ -1068,3 +1068,33 @@ fn digest_marks_a_python_property_deprecated_when_its_setter_is() {
         "[property] size [property] [deprecated]  run()"
     );
 }
+
+#[test]
+fn markdown_headings_past_the_depth_limit_are_flattened_not_dropped() {
+  // `digest` dropped every heading below the third level, and the code
+  // blocks under them, while `--json` kept them all (#78). They now render
+  // at the last indent level.
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("d.md");
+  std::fs::write(
+    &path,
+    "# A\n\n## B\n\n### C\n\n#### D\n\ntext\n\n```sh\necho d\n```\n\n##### E\n\nmore\n",
+  )
+  .unwrap();
+  let path = path.to_str().unwrap();
+  let text = run(&["digest", path]);
+  let indent = |heading: &str| {
+    let line = text
+      .lines()
+      .find(|l| l.trim_start().starts_with(heading))
+      .unwrap_or_else(|| panic!("no {heading} in:\n{text}"));
+    line.len() - line.trim_start().len()
+  };
+  assert!(indent("## B") > indent("# A"), "{text}");
+  assert!(indent("### C") > indent("## B"), "{text}");
+  // Past the third level, the deeper headings share the last indent.
+  assert_eq!(indent("#### D"), indent("### C"), "{text}");
+  assert_eq!(indent("##### E"), indent("### C"), "{text}");
+  let fields = run(&["digest", path, "--include-fields"]);
+  assert!(fields.contains("sh code block"), "{fields}");
+}

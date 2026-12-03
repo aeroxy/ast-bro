@@ -86,6 +86,10 @@ fn _module_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
       if !child.is_named() {
         continue;
       }
+      if child.kind() == "singleton_class" {
+        children.extend(_singleton_class_decls(&child, src));
+        continue;
+      }
       if let Some(decl) = _node_to_decl(&child, src) {
         children.push(decl);
       }
@@ -150,6 +154,12 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
       if !child.is_named() {
         continue;
       }
+      // A `class << self` block keeps its own visibility scope: the class
+      // body's `private` does not reach the methods inside it.
+      if child.kind() == "singleton_class" {
+        children.extend(_singleton_class_decls(&child, src));
+        continue;
+      }
       if child.kind() == "identifier" {
         let text = collapse_ws(&child.text()).trim().to_string();
         if matches!(text.as_str(), "private" | "protected" | "public") {
@@ -208,6 +218,66 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
     children,
     calls: Vec::new(),
   })
+}
+
+/// The declarations of a `class << self` block, as the enclosing class's or
+/// module's own (#85). A `def` inside it defines the same method as
+/// `def self.name`, so it reads the same in the outline and joins the call
+/// graph under the same qualified name; `attr_*` and the rest are read as in
+/// any body. `private` / `protected` / `public` set the visibility of the
+/// methods that follow, as in a class body. `class << other` opens another
+/// object's singleton class, and a `def self.x` inside the block defines a
+/// method on the singleton class itself: both are left out, as before.
+fn _singleton_class_decls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
+  let mut out = Vec::new();
+  if node.field("value").is_none_or(|v| v.kind() != "self") {
+    return out;
+  }
+  let Some(body) = node.field("body") else {
+    return out;
+  };
+  let mut current_vis = String::new();
+  for child in body.children() {
+    if !child.is_named() {
+      continue;
+    }
+    if child.kind() == "identifier" {
+      let text = collapse_ws(&child.text()).trim().to_string();
+      if matches!(text.as_str(), "private" | "protected" | "public") {
+        current_vis = if text == "public" {
+          String::new()
+        } else {
+          text
+        };
+        continue;
+      }
+    }
+    // `def self.x` or `def Other.x` inside the block defines a method on
+    // another object (the singleton class itself, `Other`), not on the
+    // enclosing class: left out, as before.
+    if child.kind() == "singleton_method" {
+      continue;
+    }
+    let decl = if child.kind() == "method" {
+      _method_to_decl(&child, src).map(|mut d| {
+        if let Some(rest) = d.signature.strip_prefix("def ") {
+          d.signature = format!("def self.{rest}");
+        }
+        d.native_kind = Some("singleton_method".to_string());
+        d
+      })
+    } else {
+      _node_to_decl(&child, src)
+    };
+    if let Some(mut decl) = decl {
+      if matches!(decl.kind, DeclarationKind::Method) && !current_vis.is_empty() {
+        decl.visibility = current_vis.clone();
+        decl.signature = format!("{} {}", current_vis, decl.signature);
+      }
+      out.push(decl);
+    }
+  }
+  out
 }
 
 fn _method_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
@@ -452,27 +522,84 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
   crate::adapters::base::walk_preorder(node, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
-    if matches!(
-      kind,
-      "method" | "singleton_method" | "class" | "module" | "lambda"
-    ) {
+    // A nested definition is its own scope. A `-> { }` lambda literal is
+    // not: like a `lambda { }` or `proc { }` block it is a closure over the
+    // enclosing method, so its calls count for that method (#88).
+    if matches!(kind, "method" | "singleton_method" | "class" | "module") {
       return false;
     }
 
     if kind == "call" {
-      if let Some(cs) = _call_site_from_call_ruby(node, src) {
-        out.push(cs);
+      // The setter a write runs: `Conf.level = 3` runs `level=`, not the
+      // getter (#87), and `Factory.new = x` runs `new=`, not a construction.
+      let setter = || {
+        _call_site_from_call_ruby(node, src, true).map(|cs| CallSite {
+          name: format!("{}=", cs.name),
+          ..cs
+        })
+      };
+      match _attribute_write(node) {
+        None => out.extend(_call_site_from_call_ruby(node, src, false)),
+        Some(AttributeWrite::Set) => out.extend(setter()),
+        // `Conf.level += 1` reads through the getter, then writes through
+        // the setter; the read keeps its own reading, so
+        // `Factory.new ||= x` still constructs a `Factory`.
+        Some(AttributeWrite::Update) => {
+          out.extend(_call_site_from_call_ruby(node, src, false));
+          out.extend(setter());
+        }
       }
     }
     true
   });
 }
 
-fn _call_site_from_call_ruby<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
-  let method_node = node.field("method")?;
+/// How an attribute call is written to, if it is the target of an
+/// assignment rather than a read.
+enum AttributeWrite {
+  /// `a.b = x`, or one target of a multiple assignment (`a.b, c.d = x, y`).
+  Set,
+  /// `a.b += x`, `a.b ||= x`: a read, then a write.
+  Update,
+}
+
+fn _attribute_write<'a, D: Doc>(node: &Node<'a, D>) -> Option<AttributeWrite> {
+  let parent = node.parent()?;
+  let is_left = || {
+    parent
+      .field("left")
+      .is_some_and(|left| left.range() == node.range())
+  };
+  match parent.kind().as_ref() {
+    "assignment" if is_left() => Some(AttributeWrite::Set),
+    "operator_assignment" if is_left() => Some(AttributeWrite::Update),
+    // One target of a multiple assignment, including a nested
+    // `(a.b, x), y = …` and a splat `*a.b = …`.
+    "left_assignment_list" | "destructured_left_assignment" | "rest_assignment" => {
+      Some(AttributeWrite::Set)
+    }
+    _ => None,
+  }
+}
+
+/// `write`: the call is an attribute write, so `Factory.new = x` names the
+/// setter `new=`, not a construction of `Factory`.
+fn _call_site_from_call_ruby<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  write: bool,
+) -> Option<CallSite> {
   let receiver_node = node.field("receiver");
-  let name_raw = String::from_utf8_lossy(&src[method_node.range()]).to_string();
-  let name = collapse_ws(&name_raw).trim().to_string();
+  let name = match node.field("method") {
+    Some(method_node) => {
+      let name_raw = String::from_utf8_lossy(&src[method_node.range()]).to_string();
+      collapse_ws(&name_raw).trim().to_string()
+    }
+    // `Job.(1)` is Ruby's shorthand for `Job.call(1)`: a call with a
+    // receiver and no method name (#89).
+    None if receiver_node.is_some() => "call".to_string(),
+    None => return None,
+  };
   if name.is_empty() {
     return None;
   }
@@ -490,7 +617,7 @@ fn _call_site_from_call_ruby<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Opti
   // Ruby idiom: `Foo.new(...)` is a constructor call. Classify as Construct
   // so callers/callees renderers can distinguish it from regular invocations
   // (mirrors the Construct edges produced by C++/C#/TS `new` expressions).
-  let kind = if name == "new" {
+  let kind = if name == "new" && !write {
     if let Some(rcv) = &receiver_text {
       if !rcv.is_empty() && _looks_like_constant_ruby(rcv) {
         CallKind::Construct

@@ -967,3 +967,521 @@ fn a_cache_written_by_a_newer_version_is_left_alone() {
     "a newer version's graph.bin was replaced"
   );
 }
+
+#[test]
+fn mcp_context_carries_the_ambiguity_note_in_the_response() {
+  // MCP has no stderr a client reads (#192): when the target matches more
+  // than one symbol, text mode leads with the note and JSON lists the
+  // candidates, the reported one first.
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::create_dir(tmp.path().join(".git")).unwrap();
+  std::fs::write(tmp.path().join("a.py"), "def run():\n    return 1\n").unwrap();
+  std::fs::write(tmp.path().join("b.py"), "def run():\n    return 2\n").unwrap();
+
+  let resp = call_tool(tmp.path(), "context", serde_json::json!({"target": "run"}));
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(
+    text.starts_with("# note: 'run' matched 2 symbols; showing '"),
+    "{text}"
+  );
+
+  let resp = call_tool(
+    tmp.path(),
+    "context",
+    serde_json::json!({"target": "run", "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  let candidates = doc["candidates"].as_array().expect("candidates listed");
+  assert_eq!(candidates.len(), 2, "{text}");
+  assert_eq!(
+    candidates[0]["qualified_name"], doc["report"]["symbol"],
+    "{text}"
+  );
+  assert_eq!(candidates[0]["kind"], "callable", "{text}");
+  assert_eq!(doc["candidates_total"], 2, "{text}");
+  assert_eq!(doc["candidates_truncated"], false, "{text}");
+}
+
+#[test]
+fn mcp_context_caps_the_candidate_list_and_keeps_the_count() {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::create_dir(tmp.path().join(".git")).unwrap();
+  for i in 0..30 {
+    std::fs::write(
+      tmp.path().join(format!("m{i}.py")),
+      "def run():\n    return 1\n",
+    )
+    .unwrap();
+  }
+  let resp = call_tool(
+    tmp.path(),
+    "context",
+    serde_json::json!({"target": "run", "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  assert_eq!(
+    doc["candidates"].as_array().map(Vec::len),
+    Some(25),
+    "{text}"
+  );
+  assert_eq!(doc["candidates_total"], 30, "{text}");
+  assert_eq!(doc["candidates_truncated"], true, "{text}");
+}
+
+#[test]
+fn mcp_context_of_a_unique_target_has_no_note() {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::create_dir(tmp.path().join(".git")).unwrap();
+  std::fs::write(tmp.path().join("a.py"), "def run():\n    return 1\n").unwrap();
+  let resp = call_tool(tmp.path(), "context", serde_json::json!({"target": "run"}));
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(text.contains("def run():"), "{text}");
+  assert!(!text.starts_with("# note"), "{text}");
+  let resp = call_tool(
+    tmp.path(),
+    "context",
+    serde_json::json!({"target": "run", "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  assert!(doc.get("candidates").is_none(), "{text}");
+}
+
+/// Two Rust functions named `parse`, each calling a helper of its own that
+/// calls a leaf, and a loader calling each.
+fn two_parsers_fixture() -> tempfile::TempDir {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::create_dir(dir.path().join("src")).unwrap();
+  std::fs::write(
+    dir.path().join("Cargo.toml"),
+    "[package]\nname = \"p\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("src/lib.rs"),
+    "pub mod json;\npub mod toml;\n\
+     pub fn load_json() -> i32 { json::parse() }\n\
+     pub fn load_toml() -> i32 { toml::parse() }\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("src/json.rs"),
+    "pub fn parse() -> i32 { j_helper() }\nfn j_helper() -> i32 { j_leaf() }\nfn j_leaf() -> i32 { 1 }\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("src/toml.rs"),
+    "pub fn parse() -> i32 { t_helper() }\nfn t_helper() -> i32 { t_leaf() }\nfn t_leaf() -> i32 { 2 }\n",
+  )
+  .unwrap();
+  dir
+}
+
+#[test]
+fn mcp_callees_and_callers_answer_a_shared_name_per_definition() {
+  // The MCP tools answer a name two functions share the way the CLI does
+  // (#192): a section per definition in text, `definitions` in JSON.
+  let dir = two_parsers_fixture();
+  let resp = call_tool(
+    dir.path(),
+    "callees",
+    serde_json::json!({"target": "parse"}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(
+    text.starts_with("# 2 callee(s) for 'parse' across 2 definitions:\n"),
+    "{text}"
+  );
+  let toml = &text[text
+    .find("## 1 callee(s) of src/toml.rs::parse:")
+    .expect("toml section")..];
+  assert!(
+    toml.contains("t_helper") && !toml.contains("j_helper"),
+    "{text}"
+  );
+
+  let resp = call_tool(
+    dir.path(),
+    "callers",
+    serde_json::json!({"target": "parse", "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  assert_eq!(
+    doc["definitions"],
+    serde_json::json!([
+      {"qn": "src/json.rs::parse", "kind": "callable", "total": 1},
+      {"qn": "src/toml.rs::parse", "kind": "callable", "total": 1},
+    ]),
+    "{text}"
+  );
+  let rows = doc["matches"].as_array().unwrap();
+  assert_eq!(rows.len(), 2, "{text}");
+  for m in rows {
+    assert_eq!(m["definition"], m["target"], "a depth-1 row: {text}");
+  }
+
+  // At depth 2 a callee row's `source` is the helper in between; its
+  // `definition` still names the `parse` it leads from.
+  let resp = call_tool(
+    dir.path(),
+    "callees",
+    serde_json::json!({"target": "parse", "depth": 2, "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  let rows = doc["matches"].as_array().unwrap();
+  assert_eq!(rows.len(), 4, "{text}");
+  for (helper, parse) in [
+    ("src/json.rs::j_helper", "src/json.rs::parse"),
+    ("src/toml.rs::t_helper", "src/toml.rs::parse"),
+  ] {
+    let row = rows
+      .iter()
+      .find(|m| m["source"] == helper)
+      .unwrap_or_else(|| panic!("no row from {helper}: {text}"));
+    assert_eq!(row["definition"], parse, "{text}");
+  }
+}
+
+#[test]
+fn mcp_callees_names_each_class_a_shared_name_matched() {
+  // Every definition the header counts is named, each class by its own
+  // type section now that MCP renders those (#97), as the CLI does.
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::write(
+    dir.path().join("a.ts"),
+    "export class Foo {\n  run(): number { return 1; }\n}\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("b.ts"),
+    "export class Foo {\n  stop(): number { return 2; }\n}\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("app.ts"),
+    "import { Foo } from './a';\nimport { Foo as Bar } from './b';\n\
+     export function make(): number { new Foo(); new Bar(); return 1; }\n",
+  )
+  .unwrap();
+  let resp = call_tool(dir.path(), "callees", serde_json::json!({"target": "Foo"}));
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(text.contains("across 2 definitions"), "{text}");
+  for class in [
+    "## class a.ts::Foo has no ancestors in this project.",
+    "## class b.ts::Foo has no ancestors in this project.",
+  ] {
+    assert!(text.contains(class), "{class}: {text}");
+  }
+  assert_eq!(text, cli_stdout(dir.path(), &["callees", "Foo", "."]));
+}
+
+/// The CLI's stdout for `args`, run in `dir`.
+fn cli_stdout(dir: &std::path::Path, args: &[&str]) -> String {
+  let out = Command::new(bin())
+    .args(args)
+    .current_dir(dir)
+    .env("NO_COLOR", "1")
+    .output()
+    .expect("run cli");
+  String::from_utf8(out.stdout).expect("utf8")
+}
+
+/// #97's fixture: an interface, a class implementing it, a construction.
+fn shapes_fixture() -> tempfile::TempDir {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::create_dir(dir.path().join("src")).unwrap();
+  std::fs::write(
+    dir.path().join("src/shapes.ts"),
+    "interface Shape { area(): number; }
+     export class Circle implements Shape {
+  area() { return 1; }
+}
+     export function mk() { return new Circle(); }
+",
+  )
+  .unwrap();
+  dir
+}
+
+#[test]
+fn mcp_callers_and_callees_answer_a_type_as_the_cli_does() {
+  // MCP used to walk every match as a function, so a type answered
+  // `# 0 caller(s)` (#97). It now goes through the CLI's own collection.
+  let dir = shapes_fixture();
+  for (tool, target, expect) in [
+    (
+      "callers",
+      "Shape",
+      "## 1 implementation(s) of interface Shape:",
+    ),
+    ("callers", "Circle", "## 1 construction(s) of class Circle:"),
+    ("callees", "Circle", "ancestor(s) of class Circle"),
+  ] {
+    let resp = call_tool(dir.path(), tool, serde_json::json!({"target": target}));
+    let (_, is_error, text) = result_of(&resp);
+    assert!(!is_error, "{tool} {target}: {resp}");
+    assert!(text.contains(expect), "{tool} {target}: {text}");
+    assert_eq!(
+      text,
+      cli_stdout(dir.path(), &[tool, target, "."]),
+      "{tool} {target}"
+    );
+  }
+  let resp = call_tool(
+    dir.path(),
+    "callers",
+    serde_json::json!({"target": "Shape", "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  assert_eq!(
+    doc["types"][0]["implementations"][0]["qn"], "src/shapes.ts::Circle",
+    "{text}"
+  );
+}
+
+#[test]
+fn mcp_callers_and_callees_reject_a_symbol_that_does_not_exist() {
+  // "0 callers" for a name nothing declares reads as authoritative; it is a
+  // rejected call, as on the CLI (exit 2) and MCP `impact` / `context`.
+  let dir = shapes_fixture();
+  for tool in ["callers", "callees"] {
+    let resp = call_tool(dir.path(), tool, serde_json::json!({"target": "zzz_nope"}));
+    let (_, is_error, text) = result_of(&resp);
+    assert!(is_error, "{tool}: {resp}");
+    assert!(
+      text.contains("no symbol matches 'zzz_nope'"),
+      "{tool}: {text}"
+    );
+  }
+}
+
+#[test]
+fn mcp_type_answers_honour_hide_ambiguous_and_hide_external() {
+  // The type groups MCP now returns take the same filters as the calls:
+  // an ambiguous construction under `hide_ambiguous`, a base outside the
+  // project under `hide_external`, on MCP and the CLI alike.
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  for (file, body) in [
+    (
+      "circle.ts",
+      "import { VendorBase } from 'vendor-lib';\nexport class Circle extends VendorBase {}\n",
+    ),
+    ("a.ts", "export class Cart { a = 1 }\n"),
+    ("b.ts", "export class Cart { b = 2 }\n"),
+    ("c.ts", "export function make() { return new Cart(); }\n"),
+  ] {
+    std::fs::write(dir.path().join(file), body).unwrap();
+  }
+
+  let resp = call_tool(
+    dir.path(),
+    "callers",
+    serde_json::json!({"target": "Cart", "hide_ambiguous": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(!text.contains("c.ts::make"), "{text}");
+  assert_eq!(
+    text,
+    cli_stdout(dir.path(), &["callers", "Cart", ".", "--hide-ambiguous"])
+  );
+
+  let bases = |args: serde_json::Value| {
+    let resp = call_tool(dir.path(), "callees", args);
+    let (_, is_error, text) = result_of(&resp);
+    assert!(!is_error, "{resp}");
+    let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+    doc["types"][0]["unresolved_bases"].clone()
+  };
+  assert_eq!(
+    bases(serde_json::json!({"target": "Circle", "json": true})),
+    serde_json::json!(["VendorBase"])
+  );
+  assert_eq!(
+    bases(serde_json::json!({"target": "Circle", "json": true, "hide_external": true})),
+    serde_json::json!([])
+  );
+}
+
+#[test]
+fn mcp_text_carries_no_colour_whatever_the_environment() {
+  // A host that launches the server with `CLICOLOR_FORCE=1` used to get
+  // ANSI escapes in every text answer.
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::write(
+    dir.path().join("a.py"),
+    "def helper():\n    return 1\n\ndef caller():\n    return helper()\n",
+  )
+  .unwrap();
+  let mut child = Command::new(bin())
+    .arg("mcp")
+    .current_dir(dir.path())
+    .env_remove("NO_COLOR")
+    .env("CLICOLOR_FORCE", "1")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
+    .expect("spawn mcp server");
+  {
+    let stdin = child.stdin.as_mut().expect("stdin");
+    writeln!(
+      stdin,
+      "{}",
+      serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    )
+    .unwrap();
+    writeln!(
+      stdin,
+      "{}",
+      serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "callers", "arguments": {"target": "helper"}}})
+    )
+    .unwrap();
+  }
+  let out = child.wait_with_output().expect("mcp output");
+  let stdout = String::from_utf8(out.stdout).expect("utf8");
+  let text = stdout
+    .lines()
+    .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+    .find(|v| v["id"] == 2)
+    .and_then(|v| {
+      v["result"]["content"][0]["text"]
+        .as_str()
+        .map(str::to_string)
+    })
+    .unwrap_or_else(|| panic!("no callers answer: {stdout}"));
+  assert!(text.contains("a.py::caller"), "{text}");
+  assert!(!text.contains('\u{1b}'), "{text:?}");
+}
+
+#[test]
+fn mcp_callees_text_says_when_depth_cut_the_walk() {
+  // MCP `callers` prepended the `--depth` note; `callees` never did, so a
+  // capped walk read as complete.
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::write(
+    dir.path().join("a.py"),
+    "def d():\n    return 1\n\ndef c():\n    return d()\n\ndef b():\n    return c()\n\ndef a():\n    return b()\n",
+  )
+  .unwrap();
+  let resp = call_tool(
+    dir.path(),
+    "callees",
+    serde_json::json!({"target": "a", "depth": 2}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(
+    text.starts_with("# note: --depth 2 reached with unexplored edges beyond it"),
+    "{text}"
+  );
+}
+
+#[test]
+fn a_capped_ancestor_walk_reports_its_frontier() {
+  // A type's ancestor walk never set `frontier_truncated`, so `callees A`
+  // at depth 1 read as complete with `C` still above `B`.
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::write(
+    dir.path().join("h.ts"),
+    "export class C {}\nexport class B extends C {}\nexport class A extends B {}\n",
+  )
+  .unwrap();
+  let flag = |depth: u64| {
+    let resp = call_tool(
+      dir.path(),
+      "callees",
+      serde_json::json!({"target": "A", "depth": depth, "json": true}),
+    );
+    let (_, is_error, text) = result_of(&resp);
+    assert!(!is_error, "{resp}");
+    let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+    doc["frontier_truncated"].clone()
+  };
+  assert_eq!(flag(1), true);
+  assert_eq!(flag(2), false);
+  let cli = Command::new(bin())
+    .args(["callees", "A", ".", "--json"])
+    .current_dir(dir.path())
+    .output()
+    .expect("run cli");
+  let doc: serde_json::Value = serde_json::from_slice(&cli.stdout).expect("cli json");
+  assert_eq!(doc["frontier_truncated"], true);
+}
+
+#[test]
+fn mcp_context_kind_picks_either_half_of_a_shared_qualified_name() {
+  // MCP spells `--kind` as the `kind` argument, and the note says so (#192).
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  std::fs::write(
+    dir.path().join("Job.kt"),
+    "package app\n\ninterface Job {\n    fun cancel()\n}\n\n\
+     fun Job(): Job = object : Job {\n    override fun cancel() {}\n}\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("Main.kt"),
+    "package app\n\nfun start(): Job = Job()\n",
+  )
+  .unwrap();
+
+  let resp = call_tool(dir.path(), "context", serde_json::json!({"target": "Job"}));
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  assert!(text.contains("pass kind: \"type\" to see it."), "{text}");
+
+  let resp = call_tool(
+    dir.path(),
+    "context",
+    serde_json::json!({"target": "Job", "kind": "type", "json": true}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(!is_error, "{resp}");
+  let doc: serde_json::Value = serde_json::from_str(text).expect("payload parses");
+  let target = doc["report"]["entries"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|e| e["label"] == "target")
+    .expect("target entry");
+  assert_eq!(target["kind"], "interface", "{text}");
+  assert!(
+    target["body"]
+      .as_str()
+      .is_some_and(|b| b.starts_with("interface Job")),
+    "{text}"
+  );
+
+  let resp = call_tool(
+    dir.path(),
+    "context",
+    serde_json::json!({"target": "Job", "kind": "banana"}),
+  );
+  let (_, is_error, text) = result_of(&resp);
+  assert!(is_error, "{resp}");
+  assert!(text.contains("callable"), "{text}");
+}

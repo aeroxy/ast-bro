@@ -34,12 +34,21 @@ pub fn render_search_text(query: &str, hits: &[SearchHit]) -> String {
   out
 }
 
-pub fn render_search_json(query: &str, alpha: f32, hits: &[SearchHit], pretty: bool) -> String {
+/// `oversized` names the files the index left out for their size (#112), so
+/// a JSON consumer, which reads no note, can tell an answer missing them.
+pub fn render_search_json(
+  query: &str,
+  alpha: f32,
+  hits: &[SearchHit],
+  oversized: &[String],
+  pretty: bool,
+) -> String {
   let v = json!({
       "schema": JSON_SCHEMA_SEARCH,
       "query": query,
       "alpha": alpha,
       "results": hits.iter().map(hit_to_json).collect::<Vec<_>>(),
+      "oversized": oversized,
   });
   to_json(&v, pretty)
 }
@@ -219,11 +228,18 @@ fn clip_line(line: &str, terms: &[String]) -> String {
   )
 }
 
-pub fn render_related_json(file_path: &str, line: u32, hits: &[SearchHit], pretty: bool) -> String {
+pub fn render_related_json(
+  file_path: &str,
+  line: u32,
+  hits: &[SearchHit],
+  oversized: &[String],
+  pretty: bool,
+) -> String {
   let v = json!({
       "schema": JSON_SCHEMA_RELATED,
       "source": { "path": file_path, "line": line },
       "results": hits.iter().map(hit_to_json).collect::<Vec<_>>(),
+      "oversized": oversized,
   });
   to_json(&v, pretty)
 }
@@ -248,6 +264,19 @@ pub fn render_index_stats_text(meta: &Meta, file_count: usize, home: &Path) -> S
       dim(format!("({} live · {} tombstoned)", live, tombs)),
     )
   };
+  let left_out = if meta.oversized.is_empty() {
+    String::new()
+  } else {
+    format!(
+      "{} {} {}\n",
+      label("Skipped:"),
+      meta.oversized.len().to_string().yellow().bold(),
+      dim(format!(
+        "file(s) over {} MB",
+        crate::search::cache::MAX_INDEX_FILE_BYTES / 1_000_000
+      )),
+    )
+  };
   format!(
     "# Index stats\n\
          {schema_l} {schema}\n\
@@ -256,6 +285,7 @@ pub fn render_index_stats_text(meta: &Meta, file_count: usize, home: &Path) -> S
          {model_l} {model_id} {dim_suffix}\n\
          {chunks_l} {chunks}\n\
          {files_l} {files}\n\
+         {left_out}\
          {built_l} {created} {unix_tag}\n",
     schema_l = label("Schema:"),
     home_l = label("Home:"),
@@ -296,6 +326,7 @@ pub fn render_index_stats_json(
       "live_chunk_count": live,
       "tombstone_count": tombs,
       "file_count": file_count,
+      "oversized": meta.oversized,
       "created_unix": meta.created_unix,
   });
   to_json(&v, pretty)
@@ -464,13 +495,14 @@ mod tests {
   #[test]
   fn search_json_has_schema_and_results() {
     let h = hit("a.rs", 0.5, "x");
-    let out = render_search_json("q", 0.3, &[h], true);
+    let out = render_search_json("q", 0.3, &[h], &["big.rs".to_string()], true);
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["schema"], JSON_SCHEMA_SEARCH);
     assert_eq!(v["query"], "q");
     assert!((v["alpha"].as_f64().unwrap() - 0.3).abs() < 1e-6);
     assert_eq!(v["results"].as_array().unwrap().len(), 1);
     assert_eq!(v["results"][0]["path"], "a.rs");
+    assert_eq!(v["oversized"], serde_json::json!(["big.rs"]));
   }
 
   #[test]
@@ -478,7 +510,7 @@ mod tests {
     let h = hit("b.rs", 0.7, "y");
     let txt = render_related_text("a.rs", 12, std::slice::from_ref(&h));
     assert!(txt.contains("a.rs:12"));
-    let v: Value = serde_json::from_str(&render_related_json("a.rs", 12, &[h], true)).unwrap();
+    let v: Value = serde_json::from_str(&render_related_json("a.rs", 12, &[h], &[], true)).unwrap();
     assert_eq!(v["schema"], JSON_SCHEMA_RELATED);
     assert_eq!(v["source"]["path"], "a.rs");
     assert_eq!(v["source"]["line"], 12);
@@ -487,7 +519,8 @@ mod tests {
   #[test]
   fn related_json_not_found_is_empty_results_envelope() {
     // The not-found path renders this exact document in JSON mode.
-    let v: Value = serde_json::from_str(&render_related_json("missing.rs", 7, &[], false)).unwrap();
+    let v: Value =
+      serde_json::from_str(&render_related_json("missing.rs", 7, &[], &[], false)).unwrap();
     assert_eq!(v["schema"], JSON_SCHEMA_RELATED);
     assert_eq!(v["source"]["path"], "missing.rs");
     assert_eq!(v["source"]["line"], 7);
@@ -508,6 +541,8 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: vec![],
       indexed_corpus: "packages".to_string(),
+      oversized: Vec::new(),
+      sums: None,
     };
     let home = Path::new("/r");
     let v: Value = serde_json::from_str(&render_index_stats_json(&meta, 3, home, true)).unwrap();
@@ -517,6 +552,47 @@ mod tests {
     assert_eq!(v["created_unix"], 42);
     assert_eq!(v["home"], "/r");
     assert_eq!(v["indexed_corpus"], "packages");
+    assert_eq!(v["oversized"], serde_json::json!([]));
+  }
+
+  /// `text` without its ANSI colour sequences.
+  fn strip_ansi(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+      if c == '\u{1b}' {
+        for c in chars.by_ref() {
+          if c.is_ascii_alphabetic() {
+            break;
+          }
+        }
+      } else {
+        out.push(c);
+      }
+    }
+    out
+  }
+
+  #[test]
+  fn index_stats_name_the_files_left_out_for_size() {
+    let meta = Meta {
+      schema: "ast-bro.search-index.v1".to_string(),
+      ast_bro_version: "0.0.0".to_string(),
+      model: ModelMeta::current(),
+      created_unix: 0,
+      chunk_count: 1,
+      embedding_dtype: "f32_le".to_string(),
+      tombstones: vec![],
+      indexed_corpus: String::new(),
+      oversized: vec!["big.rs".to_string(), "dist/app.js".to_string()],
+      sums: None,
+    };
+    let home = Path::new("/r");
+    let text = render_index_stats_text(&meta, 1, home);
+    let plain = strip_ansi(&text);
+    assert!(plain.contains("Skipped: 2 file(s) over 2 MB"), "{plain}");
+    let v: Value = serde_json::from_str(&render_index_stats_json(&meta, 1, home, false)).unwrap();
+    assert_eq!(v["oversized"], serde_json::json!(["big.rs", "dist/app.js"]));
   }
 
   #[test]
@@ -533,6 +609,8 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: vec![],
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
+      sums: None,
     };
     let out = render_index_stats_text(&meta, 0, Path::new("/r"));
     assert!(out.contains("Home:"));

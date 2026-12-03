@@ -49,13 +49,17 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// incremental update resolves the import again when its target goes;
 /// v13 adds `CallEdge::object_receiver` and `CallEdge::receiver_import`,
 /// so the update drops free-function candidates of a call on an object as
-/// a cold build does.
+/// a cold build does; v14 adds `CallGraph::tests`, the declarations that
+/// are test code by their own marks, and `CallGraph::external_modules`, so
+/// `--tests` can judge a caller its file's path does not give away (#186);
+/// v15 adds `CallableMeta::file_local`, so no other file's call binds to a
+/// C++ function with internal linkage (#172).
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
 /// extraction change reaches every file with the next release. Two builds
 /// of one version share a cache; `--rebuild` covers that during review.
-pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v13";
+pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v15";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy, Default)]
 pub enum DeclarationKind {
@@ -1747,6 +1751,8 @@ pub struct SymbolMatch {
   pub start_line: usize,
   pub end_line: usize,
   pub source: String,
+  #[serde(skip)]
+  pub(crate) exact: bool,
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub ancestor_signatures: Vec<String>,
 }
@@ -1801,14 +1807,17 @@ pub(crate) fn declaration_trail(
 }
 
 enum SymbolQuery<'a> {
-  Markdown(Vec<&'a str>),
+  Markdown { name: &'a str, parts: Vec<&'a str> },
   Code { name: &'a str, anchored: bool },
 }
 
 impl<'a> SymbolQuery<'a> {
   fn new(language: &str, name: &'a str) -> Self {
     if language == "markdown" {
-      return Self::Markdown(name.split('.').collect());
+      return Self::Markdown {
+        name,
+        parts: name.split('.').collect(),
+      };
     }
 
     let anchored = match language {
@@ -1824,41 +1833,93 @@ impl<'a> SymbolQuery<'a> {
 
   fn matches(&self, trail: &[String], kind: &DeclarationKind) -> bool {
     match self {
-      Self::Markdown(parts) => {
-        let Some(start) = trail.len().checked_sub(parts.len()) else {
-          return false;
-        };
-        trail[start..].iter().zip(parts).all(|(segment, part)| {
-          if *kind == DeclarationKind::Heading {
-            segment.to_lowercase().contains(&part.to_lowercase())
-          } else {
-            segment == part
-          }
-        })
+      Self::Markdown { parts, .. } => {
+        markdown_trail_matches(trail, parts, *kind == DeclarationKind::Heading)
       }
-      Self::Code { name, anchored } => {
-        // Consume separators only between declaration names, since C++
-        // conversion operators can contain them inside their names.
-        let mut remaining = *name;
-        for (index, segment) in trail.iter().enumerate().rev() {
-          let Some(prefix) = remaining.strip_suffix(segment) else {
-            return false;
-          };
-          if prefix.is_empty() {
-            return !anchored || index == 0;
-          }
-          let Some(prefix) = prefix
-            .strip_suffix("::")
-            .or_else(|| prefix.strip_suffix(['.', '\\']))
-          else {
-            return false;
-          };
-          remaining = prefix;
-        }
-        false
-      }
+      Self::Code { name, anchored } => exact_trail_suffix(trail, name, *anchored, true),
     }
   }
+
+  fn exact(&self, trail: &[String]) -> bool {
+    match self {
+      Self::Markdown { name, .. } => exact_trail_suffix(trail, name, false, false),
+      Self::Code { .. } => true,
+    }
+  }
+}
+
+fn exact_trail_suffix(trail: &[String], mut name: &str, anchored: bool, native: bool) -> bool {
+  for (index, segment) in trail.iter().enumerate().rev() {
+    let Some(prefix) = name.strip_suffix(segment) else {
+      return false;
+    };
+    if prefix.is_empty() {
+      return !anchored || index == 0;
+    }
+    let remaining = if native {
+      prefix
+        .strip_suffix("::")
+        .or_else(|| prefix.strip_suffix(['.', '\\']))
+    } else {
+      prefix.strip_suffix('.')
+    };
+    let Some(prefix) = remaining else {
+      return false;
+    };
+    name = prefix;
+  }
+  false
+}
+
+/// Match dotted query parts against the end of a Markdown declaration trail.
+fn markdown_trail_matches(trail: &[String], parts: &[&str], substring: bool) -> bool {
+  // `memo[i][j]`: do `parts[..j]` match the end of `trail[..i]`? Memoized
+  // because under substring matching a dotted segment can take several
+  // groupings of the parts, and retrying them blindly grows combinatorially.
+  fn go(
+    trail: &[String],
+    parts: &[&str],
+    i: usize,
+    j: usize,
+    substring: bool,
+    memo: &mut [Vec<Option<bool>>],
+  ) -> bool {
+    if j == 0 {
+      return true;
+    }
+    if i == 0 {
+      return false;
+    }
+    if let Some(known) = memo[i][j] {
+      return known;
+    }
+    let segment = &trail[i - 1];
+    let mut found = false;
+    for taken in 1..=j {
+      if taken > 1 && !segment.contains('.') {
+        break;
+      }
+      let joined = parts[j - taken..j].join(".");
+      let hit = if substring {
+        segment.to_lowercase().contains(&joined.to_lowercase())
+      } else {
+        *segment == joined
+      };
+      if hit && go(trail, parts, i - 1, j - taken, substring, memo) {
+        found = true;
+        break;
+      }
+    }
+    memo[i][j] = Some(found);
+    found
+  }
+  // The declaration itself (the trail's last segment) must take the last
+  // part, so the walk starts aligned at both ends.
+  if trail.is_empty() {
+    return parts.is_empty();
+  }
+  let mut memo = vec![vec![None; parts.len() + 1]; trail.len() + 1];
+  go(trail, parts, trail.len(), parts.len(), substring, &mut memo)
 }
 
 pub fn find_symbols(result: &ParseResult, symbol: &str) -> Vec<SymbolMatch> {
@@ -1902,6 +1963,7 @@ fn _search_walk(
         start_line: d.start_line,
         end_line: d.end_line,
         source,
+        exact: query.exact(&new_trail),
         ancestor_signatures: ancestors.iter().map(|a| a.signature.clone()).collect(),
       });
     }
@@ -1929,14 +1991,20 @@ fn _digest_markdown(
   depth: usize,
 ) -> Vec<String> {
   let mut out = Vec::new();
-  if depth > opts.max_heading_depth {
-    return out;
-  }
   let pad = " ".repeat(indent);
+  // Past `max_heading_depth` levels the headings stop nesting: they are
+  // flattened at the last indent, not dropped. Dropping them left text and
+  // `--json` disagreeing on which headings the file has, with no `+N more`
+  // to say so (#78).
+  let child_indent = if depth < opts.max_heading_depth {
+    indent + 2
+  } else {
+    indent
+  };
   for d in decls {
     if matches!(d.kind, DeclarationKind::Heading) {
       out.push(format!("{}{}{}", pad, d.signature, d.lines_suffix()));
-      out.extend(_digest_markdown(&d.children, opts, indent + 2, depth + 1));
+      out.extend(_digest_markdown(&d.children, opts, child_indent, depth + 1));
     } else if matches!(d.kind, DeclarationKind::CodeBlock)
       && _member_visible(d, opts.include_fields, opts.include_private)
     {

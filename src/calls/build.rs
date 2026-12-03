@@ -41,8 +41,12 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   let mut type_by_name: HashMap<String, Vec<Qn>> = HashMap::new();
   let mut implementors: HashMap<String, Vec<Qn>> = HashMap::new();
   let mut namespaces: HashSet<Qn> = HashSet::new();
+  let mut tests: HashSet<Qn> = HashSet::new();
+  let mut external_modules: HashSet<Qn> = HashSet::new();
   for fp in &passes {
     namespaces.extend(fp.namespaces.iter().cloned());
+    tests.extend(fp.tests.iter().cloned());
+    external_modules.extend(fp.external_modules.iter().cloned());
     for (qn, meta) in fp.defined.iter().zip(fp.callable_locations.iter()) {
       add_callable(&mut callable_meta, qn, meta);
     }
@@ -70,13 +74,18 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
     v.dedup();
   }
 
-  let resolved = resolve::run(root, deps, passes, &type_by_name, &callable_meta);
+  // Callers and candidates are judged as test code the way `--tests` judges
+  // them, from the marks gathered above (#177).
+  let marks = crate::test_marks::TestMarks::of(root, &tests, &namespaces, &external_modules);
+  let resolved = resolve::run(root, deps, passes, &type_by_name, &callable_meta, &marks);
   let mut graph = CallGraph::empty(root.to_path_buf());
   graph.symbol_table = resolved.symbol_table;
   graph.forward = resolved.forward;
   graph.callable_meta = callable_meta;
   graph.types = types;
   graph.namespaces = namespaces;
+  graph.tests = tests;
+  graph.external_modules = external_modules;
   graph.type_by_name = type_by_name;
   graph.implementors = implementors;
   graph.rebuild_reverse();
@@ -114,6 +123,11 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
   let mut raw_edges = Vec::new();
   let mut types = Vec::new();
   let mut namespaces = Vec::new();
+  let mut marks = Marks {
+    source: &parse.source,
+    rust: parse.language == "rust",
+    ..Marks::default()
+  };
   walk(
     &parse.declarations,
     &rel,
@@ -125,7 +139,20 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     &mut raw_edges,
     &mut types,
     &mut namespaces,
+    &mut marks,
   );
+  // Two definitions can share a qn (`#[cfg(test)] fn now()` beside
+  // `#[cfg(not(test))] fn now()`), and the graph holds them as one node; it
+  // is test code only when every one of them is. A qn names its file, so
+  // the file's own definitions settle it.
+  let production: HashSet<&Qn> = marks.production.iter().collect();
+  let tests: Vec<Qn> = marks
+    .tests
+    .iter()
+    .filter(|q| !production.contains(q))
+    .cloned()
+    .collect();
+  let external_modules = marks.external_modules;
 
   Some(FilePass {
     file: file.to_path_buf(),
@@ -136,6 +163,8 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     raw_edges,
     types,
     namespaces,
+    tests,
+    external_modules,
   })
 }
 
@@ -147,6 +176,21 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
 struct Nesting {
   scopes: Vec<String>,
   renamed: bool,
+  /// Inside a test: a `#[cfg(test)]` or `tests` module, a `#[test]`.
+  test: bool,
+}
+
+/// What `walk` records about tests in one file.
+#[derive(Default)]
+struct Marks<'s> {
+  source: &'s [u8],
+  rust: bool,
+  /// Callables, types and namespaces that are test code.
+  tests: Vec<Qn>,
+  /// The ones that are not.
+  production: Vec<Qn>,
+  /// Rust `mod x;` declarations, which load their module from a file.
+  external_modules: Vec<Qn>,
 }
 
 /// Recursive walker collecting:
@@ -154,6 +198,8 @@ struct Nesting {
 /// - one `RawEdge` per `CallSite` attached to a callable declaration.
 /// - one `(Qn, TypeMeta)` per type declaration (class / struct / interface
 ///   / enum / record — Rust traits land here as `Interface` via the adapter).
+/// - the qn of each of those, and of each namespace, as test code or not,
+///   and of each Rust `mod x;`.
 #[allow(clippy::too_many_arguments)]
 fn walk(
   decls: &[Declaration],
@@ -166,8 +212,10 @@ fn walk(
   raw_edges: &mut Vec<RawEdge>,
   types: &mut Vec<(Qn, TypeMeta)>,
   namespaces: &mut Vec<Qn>,
+  marks: &mut Marks,
 ) {
   for d in decls {
+    let test = nesting.test || crate::changes::compare::marks_test(d);
     let qualified = crate::core::qualified_path(language, &parents, d);
     let renamed = nesting.renamed || qualified.is_some();
     let next_parents = qualified.unwrap_or_else(|| {
@@ -178,6 +226,22 @@ fn walk(
       path
     });
 
+    let named =
+      (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace) && !d.name.is_empty();
+    if named {
+      let qn = qn_from(rel_file, &next_parents);
+      if marks.rust
+        && d.kind == DeclarationKind::Namespace
+        && marks.source.get(d.end_byte.wrapping_sub(1)) == Some(&b';')
+      {
+        marks.external_modules.push(qn.clone());
+      }
+      if test {
+        marks.tests.push(qn);
+      } else {
+        marks.production.push(qn);
+      }
+    }
     if is_callable(d) && !d.name.is_empty() {
       let qn = qn_from(rel_file, &next_parents);
       defined.push(qn.clone());
@@ -186,6 +250,12 @@ fn walk(
         line: d.start_line as u32,
         kind: d.kind.to_string(),
         arities: crate::calls::elixir::arities(rel_file, d),
+        // A C++ free function has no access level, so `private` on one is
+        // the adapter's mark for internal linkage. A private method is
+        // still callable from the class's other files.
+        file_local: language == "cpp"
+          && d.kind == DeclarationKind::Function
+          && d.visibility == "private",
       });
       for cs in &d.calls {
         raw_edges.push(call_to_raw(qn.clone(), cs, nesting));
@@ -213,12 +283,17 @@ fn walk(
         rel_file,
         language,
         next_parents,
-        &Nesting { scopes, renamed },
+        &Nesting {
+          scopes,
+          renamed,
+          test,
+        },
         defined,
         callable_locations,
         raw_edges,
         types,
         namespaces,
+        marks,
       );
     }
   }

@@ -45,9 +45,15 @@ pub fn run_search(
     name_contains: parsed.names,
   };
   let hits = index.search(&parsed.text, &opts);
+  if let Some(note) = index.oversized_note() {
+    eprintln!("{note}");
+  }
   if json {
     let alpha_used = resolve_alpha(&parsed.text, alpha);
-    println!("{}", render_search_json(query, alpha_used, &hits, pretty));
+    println!(
+      "{}",
+      render_search_json(query, alpha_used, &hits, index.oversized(), pretty)
+    );
   } else {
     print!("{}", render_search_text(query, &hits));
   }
@@ -108,6 +114,9 @@ pub fn run_find_related(
   // Normalize the file path against the index home so it matches stored
   // chunk paths (which are home-relative).
   let key = normalize_chunk_key(file_path, &index.paths.root, &cwd);
+  if let Some(note) = index.oversized_note() {
+    eprintln!("{note}");
+  }
   let hits = match index.find_related(&key, line, top_k) {
     Some(h) => h,
     None => {
@@ -126,7 +135,10 @@ pub fn run_find_related(
     }
   };
   if json {
-    println!("{}", render_related_json(file_path, line, &hits, pretty));
+    println!(
+      "{}",
+      render_related_json(file_path, line, &hits, index.oversized(), pretty)
+    );
   } else {
     print!("{}", render_related_text(file_path, line, &hits));
   }
@@ -147,15 +159,9 @@ pub fn run_index(path: &Path, rebuild: bool, stats: bool, json: bool, pretty: bo
         return 2;
       }
     };
-    let file_count = std::fs::read(&index.paths.files_bin)
-      .ok()
-      .and_then(|b| {
-        let cfg = bincode::config::standard();
-        bincode::serde::decode_from_slice::<Vec<crate::search::cache::FileRecord>, _>(&b, cfg)
-          .ok()
-          .map(|(v, _)| v.len())
-      })
-      .unwrap_or(0);
+    // The count of the index just loaded, whose files passed their checksum;
+    // reading `files.bin` again would count whatever is there now.
+    let file_count = index.file_count();
     if json {
       println!(
         "{}",

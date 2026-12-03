@@ -387,7 +387,7 @@ insertion order and demanding bit-identical scores.
 .ast-bro/
 ├── .gitignore               # auto-written: "*"
 └── index/
-    ├── meta.json            # ~2 KB — schema, model (id, dim, token window, pooling), chunk_count, tombstones
+    ├── meta.json            # ~2 KB — schema, model (id, dim, token window, pooling), chunk_count, tombstones, oversized, sums
     ├── chunks.bin           # bincode Vec<Chunk> (~1.5 KB/chunk × N)
     ├── embeddings.f32       # N × 256 × 4 bytes, header-less, little-endian
     ├── bm25.bin             # bincode Bm25Index (vocab + idf + postings)
@@ -395,7 +395,7 @@ insertion order and demanding bit-identical scores.
     └── lock                 # advisory exclusive lock during writes
 ```
 
-Loader refuses if `meta.json.schema != "ast-bro.search-index.v4"`, the model id, token window or pooling mismatches, `ast_bro_version` differs from the binary, `meta.json.chunk_count != chunks.len()`, or `chunks.len() × 256 × 4 != len(embeddings.f32)`. Each binary is read via bincode with `serde::Deserialize`. Embeddings are read into memory (mmap is a later swap that won't change the format).
+Each binary ends in an xxh3-64 of the bytes before it (`search::cache::seal`), and the loader refuses one that does not match, as it refuses one that does not decode: a damaged stretch that still decoded was loaded as the index (#202). Loader refuses if `meta.json.schema != "ast-bro.search-index.v4"`, the model id, token window or pooling mismatches, `ast_bro_version` differs from the binary, `meta.json.chunk_count != chunks.len()`, or `chunks.len() × 256 × 4` differs from the length of `embeddings.f32` without its 8-byte checksum, or the four binaries' checksums differ from the ones `meta.json.sums` records (#119). Each binary is read via bincode with `serde::Deserialize`. Embeddings are read into memory (mmap is a later swap that won't change the format).
 
 Schema v2 adds `breadcrumb` and `kind` to `Chunk`, which changes the bincode
 layout of `chunks.bin`. A v1 index cannot be decoded, so the loader rejects it
@@ -449,11 +449,19 @@ The format carries the fields incremental updates need:
 - `meta.json.tombstones: Vec<u32>` — chunk ids logically deleted (a removed or modified file's old chunks) but not yet compacted away.
 - `FileRecord.chunk_start` / `chunk_end` — per-file `[start, end)` into `chunks.bin` so a delta can drop one file's chunks without rewriting the rest.
 
+A file over `MAX_INDEX_FILE_BYTES` (2 MB) is left out of the index, and the index says so (#112). Before, a query for a symbol defined in one came back at exit 0 with unrelated hits and nothing to say part of the tree was never read.
+- The build prints `ast-bro: left out N file(s) over 2 MB (…)`, naming the first five.
+- `meta.json.oversized` records them all, home-relative and sorted.
+- `index --stats` counts them, and its `--json` lists them as `oversized`.
+- Every `search` over the index prints `# note: left out of the index: …` on stderr. On MCP the note leads the text.
+
+A refresh walks the corpus anyway, so it keeps the list current. A file that grows past the cap leaves the index as a removal. One that arrives over it changes nothing indexed, but the open still rewrites `meta.json`. `Index::is_fresh` compares the list too, so the MCP registry reloads a cached index when it changes.
+
 On `Index::open`, a non-empty delta is applied incrementally (`apply_delta`): the changed files' old chunks are tombstoned, the added/modified files are re-chunked, re-embedded, and appended, and BM25 is rebuilt over the live set — the untouched corpus is never re-embedded. A full rebuild happens only as a fallback when `apply_delta` errors, or as compaction once tombstones exceed `AST_BRO_COMPACTION_RATIO` (default 30%) of all chunk slots. The cheap detection path (mtime + size, only hashing on mismatch) keeps the per-open check affordable.
 
 ## Concurrency
 
-`fs2` advisory lock at `.ast-bro/index/lock` — exclusive during writes. Two `search` calls at the same instant during a rebuild serialize; the loser sees the winner's update on its next read. Each file is written to `.tmp` and renamed into place, so no file is ever half-written, but the five are not replaced together. `meta.json` goes last, so a SIGKILL or a failed write between two renames leaves the previous meta beside newer files; the loader rejects that mix when the encoder settings or the chunk count changed, and the next open rebuilds. A mix that keeps both still loads, for instance new chunks beside the previous build's vectors (issue #119).
+`fs2` advisory lock at `.ast-bro/index/lock` — exclusive during writes. Two `search` calls at the same instant during a rebuild serialize; the loser sees the winner's update on its next read. A build that `Index::open` falls back to, because there is no index yet or none it can read, decided to build before it held the lock. So once it holds the lock it looks again, and loads an index another process finished meanwhile when that index matches the tree. Searches started together on a fresh tree used to build the whole index once each, in turn (#200). An explicit `index --rebuild` always rebuilds. Each file is written to `.tmp` and renamed into place, so no file is ever half-written, but the five are not replaced together. `meta.json` goes last and records the checksum each binary ends in (`IndexSums`), so a SIGKILL or a failed write between two renames leaves the previous meta beside newer files whose checksums it does not list. The loader compares them before it loads the model and rejects the mix, and the next open rebuilds with the recorded corpus. The counts alone let through a mix that kept them, such as new chunks beside the previous build's vectors (#119). A meta written before the checksums were recorded is rebuilt once. A search that loads while another process is persisting can see the same mismatch; its rebuild waits for the lock and then loads the finished index (#200).
 
 ## Adding a new model
 

@@ -66,6 +66,7 @@ pub fn run(
   passes: Vec<FilePass>,
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
+  marks: &crate::test_marks::TestMarks,
 ) -> Resolved {
   let symbol_table = build_symbol_table(&passes);
   let scopes = scope_paths(
@@ -82,6 +83,7 @@ pub fn run(
     &scopes,
     type_by_name,
     callable_meta,
+    marks,
   )
 }
 
@@ -92,6 +94,7 @@ pub fn run(
 /// files still resolve to qns defined elsewhere in the project.
 /// `type_by_name` and `callable_meta` are the project's, which an Elixir
 /// struct literal and an Elixir call's arity are resolved against.
+#[allow(clippy::too_many_arguments)]
 pub fn run_with_table(
   root: &Path,
   deps: &DepGraph,
@@ -100,6 +103,7 @@ pub fn run_with_table(
   scopes: &Scopes,
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
+  marks: &crate::test_marks::TestMarks,
 ) -> Resolved {
   // ---------- Suffix index for import resolution (reused from deps). ----------
   let aliases = detect_aliases(root);
@@ -110,12 +114,23 @@ pub fn run_with_table(
   let mut ambiguous_buffer: Vec<(RawEdge, PathBuf, Vec<Qn>)> = Vec::new();
 
   for fp in passes {
-    let file_qns: HashSet<String> = fp.defined.iter().map(|q| q.name().to_string()).collect();
-    let local_qn_by_name: HashMap<String, Qn> = fp
-      .defined
-      .iter()
-      .map(|q| (q.name().to_string(), q.clone()))
-      .collect();
+    // Pass A's lookups, built once per file rather than searched per call:
+    // a scan of the file's definitions for every call made a large file's
+    // graph quadratic (#197).
+    let defined_qns: HashSet<&str> = fp.defined.iter().map(|q| q.0.as_str()).collect();
+    let mut defined_by_name: HashMap<&str, Vec<&Qn>> = HashMap::new();
+    // The file's last definition of each name, and its last that is no
+    // method, for the fallback below: one lookup per call (#197).
+    let mut last_by_name: HashMap<&str, &Qn> = HashMap::new();
+    let mut last_non_method_by_name: HashMap<&str, &Qn> = HashMap::new();
+    for q in &fp.defined {
+      defined_by_name.entry(q.name()).or_default().push(q);
+      last_by_name.insert(q.name(), q);
+      if callable_meta.get(q).is_none_or(|m| m.kind != "method") {
+        last_non_method_by_name.insert(q.name(), q);
+      }
+    }
+    let local = |want: String| defined_qns.contains(want.as_str()).then(|| Qn::new(want));
 
     // Build a quick `local_name -> binding` lookup for pass A.
     let import_lookup: HashMap<String, ImportBinding> = fp
@@ -125,6 +140,10 @@ pub fn run_with_table(
       .collect();
 
     let lang = Lang::from_path(&fp.file);
+    // For pass B's builtin rule (`drop_builtin_namesakes`); the star
+    // imports are read only for a call the rule applies to.
+    let caller_file = file_rel(root, &fp.file);
+    let star_import = std::cell::OnceCell::new();
     // The flag reads only the file's import bindings, which no other file
     // changes. An import name without a binding (Go's `import x "…/util"`,
     // `pkg` in Python's `import pkg.sub`) is checked against the dep graph
@@ -239,6 +258,29 @@ pub fn run_with_table(
         continue;
       }
 
+      // A Go call without a receiver takes Go's scope; see `calls::go`.
+      if crate::calls::go::is_bare_call(lang, raw.receiver.as_deref(), raw.kind) {
+        let (target, confidence, candidates) = crate::calls::go::resolve_bare(
+          root,
+          deps,
+          &fp.file,
+          &raw.source,
+          &raw.bare_name,
+          &symbol_table,
+          callable_meta,
+          marks,
+        );
+        let edge = raw_to_edge(
+          raw,
+          target,
+          confidence,
+          rel_path(root, &fp.file),
+          candidates,
+        );
+        forward.entry(edge.source.clone()).or_default().push(edge);
+        continue;
+      }
+
       // An explicit receiver disqualifies same-file binding: a local
       // homonym must not shadow `connection.getCtx()` — the receiver
       // says the target lives on another object (issue #31). Self-like
@@ -260,19 +302,29 @@ pub fn run_with_table(
       // -------- Pass A: same-file -------- //
       // A held import is no call on this file's own declarations, whatever
       // the object is called (`cls.get()` in TypeScript).
-      if held.is_none() && file_qns.contains(&raw.bare_name) {
+      if held.is_none() && defined_by_name.contains_key(raw.bare_name.as_str()) {
         let local_target = if self_like && !scope_shifting {
+          // A call without a receiver reaches no method where the language
+          // calls a method only through one; see `bare_call_reaches_methods`.
+          let no_method = raw.receiver.is_none() && !bare_call_reaches_methods(lang);
           // Prefer the sibling under the caller's own scope:
           // `self.shared()` inside `Greeter::caller` is
           // `Greeter::shared`, not a same-file homonym from
-          // another class.
+          // another class. Otherwise the file's last definition of the
+          // name.
+          let fallback = if no_method {
+            &last_non_method_by_name
+          } else {
+            &last_by_name
+          };
           raw
             .source
             .0
             .rfind("::")
             .map(|i| format!("{}::{}", &raw.source.0[..i], raw.bare_name))
-            .and_then(|want| fp.defined.iter().find(|q| q.0 == want).cloned())
-            .or_else(|| local_qn_by_name.get(&raw.bare_name).cloned())
+            .and_then(local)
+            .filter(|q| admits_by_method_rule(lang, raw.receiver.as_deref(), q, callable_meta))
+            .or_else(|| fallback.get(raw.bare_name.as_str()).map(|q| (*q).clone()))
         } else {
           raw.receiver.as_deref().and_then(|recv| {
             // Receivers can arrive namespace-qualified
@@ -367,8 +419,7 @@ pub fn run_with_table(
                   if !is_crate_root(file) {
                     return None;
                   }
-                  let want = format!("{}{}", file, want_tail);
-                  fp.defined.iter().find(|q| q.0 == want).cloned()
+                  local(format!("{}{}", file, want_tail))
                 }
                 // `self::P` starts at the caller's
                 // enclosing scope; each `super::` skips one
@@ -391,10 +442,7 @@ pub fn run_with_table(
                     Some(cur)
                   })
                   .skip(skip)
-                  .find_map(|base| {
-                    let want = format!("{}{}", base, want_tail);
-                    fp.defined.iter().find(|q| q.0 == want).cloned()
-                  })
+                  .find_map(|base| local(format!("{}{}", base, want_tail)))
                 }
               };
             }
@@ -410,8 +458,12 @@ pub fn run_with_table(
             // rule keeps the edge honestly Ambiguous instead of
             // taking whichever match came first.
             let caller = raw.source.0.as_str();
-            fp.defined
-              .iter()
+            // A qn that ends in `::path::name` is named `name`.
+            defined_by_name
+              .get(raw.bare_name.as_str())
+              .into_iter()
+              .flatten()
+              .copied()
               .filter(|q| q.0.ends_with(&full))
               .filter(|q| {
                 let scope = &q.0[..q.0.len() - full.len()];
@@ -510,6 +562,28 @@ pub fn run_with_table(
           .get(&raw.bare_name)
           .map_or(&[][..], Vec::as_slice),
       );
+      // A Go name in lower case is its own package's alone.
+      let cands = crate::calls::go::drop_unexported(
+        lang,
+        root,
+        deps,
+        &fp.file,
+        &raw.source,
+        &raw.bare_name,
+        cands,
+      );
+      let cands = drop_methods(lang, raw.receiver.as_deref(), cands, callable_meta);
+      // A C++ function with internal linkage is its own file's alone.
+      let cands = drop_file_local(Path::new(&caller_file), cands, callable_meta);
+      let cands = drop_builtin_namesakes(
+        lang,
+        raw.receiver.as_deref(),
+        raw.import.is_some(),
+        &raw.bare_name,
+        &caller_file,
+        || *star_import.get_or_init(|| has_star_import(deps, &fp.file)),
+        cands,
+      );
       let cands = if on_object(
         raw.object_receiver,
         raw.receiver_import.as_ref(),
@@ -526,6 +600,7 @@ pub fn run_with_table(
       } else {
         cands
       };
+      let cands = drop_test_only(marks, &fp.file, &raw.source, cands);
       if cands.len() == 1 && !has_receiver {
         let edge = raw_to_edge(
           raw.clone(),
@@ -581,6 +656,30 @@ pub fn run_with_table(
     forward,
     symbol_table,
   }
+}
+
+/// Pass B's test rule: a production caller does not reach a candidate that
+/// is test code (#177). Test code is not part of the program the production
+/// code runs in, so the match is a coincidence of names, and it read as a
+/// production dependency on a test helper. Both sides are judged as
+/// `--tests` judges them, per declaration: a Rust test inside `src/lib.rs`
+/// is a test, and a `#[cfg(test)]` helper is test code wherever it sits. A
+/// test keeps every candidate, and an import names its target through pass
+/// A instead. `delta.rs` applies it too, so an update and a cold build
+/// agree.
+pub(crate) fn drop_test_only(
+  marks: &crate::test_marks::TestMarks,
+  caller_file: &Path,
+  caller: &Qn,
+  cands: Vec<Qn>,
+) -> Vec<Qn> {
+  if cands.is_empty() || marks.is_test(caller_file, caller) {
+    return cands;
+  }
+  cands
+    .into_iter()
+    .filter(|q| !marks.is_test(Path::new(q.file()), q))
+    .collect()
 }
 
 /// Is this repo-relative file a Rust crate root — the module `crate::`
@@ -731,6 +830,197 @@ fn receiver_head(recv: &str) -> &str {
   recv.split(|c: char| !is_name(c)).next().unwrap_or("")
 }
 
+/// Whether a call without a receiver can reach a method in `lang`. In
+/// Python, TypeScript, JavaScript and Rust it cannot, since a method is
+/// called through `self`, `this` or `Self::`: a bare `serialize()` inside
+/// the method `Record.serialize` is the module's function `serialize`,
+/// never the method itself (#167, #109). Go resolves its bare calls by
+/// package instead (`calls::go`). Java, C#, Kotlin, Scala, C++ and Ruby
+/// reach the enclosing type's methods with a bare call, and the PHP adapter
+/// writes `self::`, `static::` and `parent::` as no receiver (#168), so
+/// they keep every candidate.
+pub(crate) fn bare_call_reaches_methods(lang: Option<Lang>) -> bool {
+  !matches!(
+    lang,
+    Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust)
+  )
+}
+
+/// Whether a call with the receiver `recv`, written in `lang`, can reach
+/// `qn` by the method rule: anything through a receiver, and no method
+/// without one where a bare call reaches none ([`bare_call_reaches_methods`]).
+pub(crate) fn admits_by_method_rule(
+  lang: Option<Lang>,
+  recv: Option<&str>,
+  qn: &Qn,
+  callable_meta: &HashMap<Qn, CallableMeta>,
+) -> bool {
+  recv.is_some()
+    || bare_call_reaches_methods(lang)
+    || callable_meta.get(qn).is_none_or(|m| m.kind != "method")
+}
+
+/// `cands` without the methods a call with no receiver (`recv`) cannot reach
+/// in `lang`; see [`admits_by_method_rule`].
+pub(crate) fn drop_methods(
+  lang: Option<Lang>,
+  recv: Option<&str>,
+  cands: Vec<Qn>,
+  callable_meta: &HashMap<Qn, CallableMeta>,
+) -> Vec<Qn> {
+  cands
+    .into_iter()
+    .filter(|qn| admits_by_method_rule(lang, recv, qn, callable_meta))
+    .collect()
+}
+
+/// Whether a call in `caller_file` can reach `qn` by its linkage: a
+/// file-local callable (a C++ `static` function, or one in an unnamed
+/// namespace) takes calls from its own file alone (#172). A call elsewhere
+/// that names it is to a function of that name that file declares and
+/// another translation unit, or a library, defines.
+pub(crate) fn admits_by_linkage(
+  caller_file: &Path,
+  qn: &Qn,
+  callable_meta: &HashMap<Qn, CallableMeta>,
+) -> bool {
+  callable_meta
+    .get(qn)
+    .is_none_or(|m| !m.file_local || m.file == caller_file)
+}
+
+/// `cands` without the file-local callables of other files than
+/// `caller_file`; see [`admits_by_linkage`].
+pub(crate) fn drop_file_local(
+  caller_file: &Path,
+  cands: Vec<Qn>,
+  callable_meta: &HashMap<Qn, CallableMeta>,
+) -> Vec<Qn> {
+  cands
+    .into_iter()
+    .filter(|qn| admits_by_linkage(caller_file, qn, callable_meta))
+    .collect()
+}
+
+/// The names Python's builtins module gives every module.
+const PYTHON_BUILTINS: &[&str] = &[
+  "__import__",
+  "abs",
+  "aiter",
+  "all",
+  "anext",
+  "any",
+  "ascii",
+  "bin",
+  "bool",
+  "breakpoint",
+  "bytearray",
+  "bytes",
+  "callable",
+  "chr",
+  "classmethod",
+  "compile",
+  "complex",
+  "delattr",
+  "dict",
+  "dir",
+  "divmod",
+  "enumerate",
+  "eval",
+  "exec",
+  "exit",
+  "filter",
+  "float",
+  "format",
+  "frozenset",
+  "getattr",
+  "globals",
+  "hasattr",
+  "hash",
+  "help",
+  "hex",
+  "id",
+  "input",
+  "int",
+  "isinstance",
+  "issubclass",
+  "iter",
+  "len",
+  "list",
+  "locals",
+  "map",
+  "max",
+  "memoryview",
+  "min",
+  "next",
+  "object",
+  "oct",
+  "open",
+  "ord",
+  "pow",
+  "print",
+  "property",
+  "quit",
+  "range",
+  "repr",
+  "reversed",
+  "round",
+  "set",
+  "setattr",
+  "slice",
+  "sorted",
+  "staticmethod",
+  "str",
+  "sum",
+  "super",
+  "tuple",
+  "type",
+  "vars",
+  "zip",
+];
+
+/// Pass B's rule for a Python call of a builtin's name (`open()`,
+/// `format()`) without a receiver (#166). Python looks a bare name up in
+/// the module, its imports and then the builtins, and pass A has tried the
+/// module's definitions and its module-level imports, so the call is the
+/// builtin, not another module's function of that name. A star import
+/// (`from m import *`) can bring the name in without a binding, so a file
+/// that has one keeps every candidate; `star_import` is asked only when the
+/// rule applies. Only builtins: an import inside a function or a `try`
+/// block records no binding, so for other names a missing binding proves
+/// nothing. `caller_file` is the caller's file as a qn names it.
+pub(crate) fn drop_builtin_namesakes(
+  lang: Option<Lang>,
+  recv: Option<&str>,
+  imported: bool,
+  name: &str,
+  caller_file: &str,
+  star_import: impl FnOnce() -> bool,
+  cands: Vec<Qn>,
+) -> Vec<Qn> {
+  if lang != Some(Lang::Python)
+    || recv.is_some()
+    || imported
+    || !PYTHON_BUILTINS.contains(&name)
+    || star_import()
+  {
+    return cands;
+  }
+  cands
+    .into_iter()
+    .filter(|qn| qn.file() == caller_file)
+    .collect()
+}
+
+/// Whether `file` star-imports a module (`from m import *`), which brings
+/// names in without a binding.
+pub(crate) fn has_star_import(deps: &DepGraph, file: &Path) -> bool {
+  deps
+    .imports
+    .get(file)
+    .is_some_and(|imports| imports.iter().any(|i| i.kind == ImportKind::StarFrom))
+}
+
 /// `cands` without the free functions a call on the object `recv` cannot
 /// reach: `groupsToKeep.add(id)` is not a call to a project function
 /// `add`. A free function stays when the receiver's head names its module:
@@ -855,7 +1145,7 @@ pub(crate) fn qn_lang(qn: &Qn) -> Option<Lang> {
 /// The languages whose bare calls reach one another's functions: TypeScript,
 /// TSX and JavaScript are one family, Java, Kotlin and Scala another, and
 /// every other language is on its own.
-fn lang_family(lang: Lang) -> Lang {
+pub(crate) fn lang_family(lang: Lang) -> Lang {
   match lang {
     Lang::Tsx | Lang::JavaScript => Lang::TypeScript,
     Lang::Kotlin | Lang::Scala => Lang::Java,
@@ -1042,55 +1332,98 @@ pub(crate) fn resolve_via_imports(
     base_url: aliases.ts_base_url.as_deref(),
     php_psr4: &aliases.php_psr4,
   };
-  // A binding of one declaration (`from a import real`) may name it in
-  // the module's spec; see `resolve_from_import`.
-  let target_file = if binding.imported.is_some() {
-    resolve_from_import(&binding.module, &ctx, idx)
-  } else {
-    resolve_spec(&binding.module, &ctx, idx)
+  // A Python relative binding keeps its leading dots (`.globals.helper`),
+  // while the resolver reads the `./` form the dep graph builds from the
+  // same import (#150): one conversion for both.
+  let module = match binding.module.strip_prefix('.') {
+    Some(_) if lang == Lang::Python => {
+      let dots = binding.module.len() - binding.module.trim_start_matches('.').len();
+      crate::deps::extract::normalise_python(&binding.module, dots)
+    }
+    _ => binding.module.clone(),
   };
-  let Some(target_file) = target_file else {
-    return Imported::Outside;
-  };
-  let rel = file_rel(root, &target_file);
   // The name the module declares: `real` in `real as alias`. A binding of
   // a whole module or a default export has none, and goes by its local name.
   let name = binding.imported.as_deref().unwrap_or(&binding.local);
 
-  // A function in the resolved file, or a type there: a construction
-  // targets its type's qn. A method is not something a module exports, so
-  // `A::real` is not the `real` it exports.
-  let declared = symbol_table
-    .get(name)
-    .into_iter()
-    .flatten()
-    .filter(|qn| callable_meta.get(*qn).is_some_and(|m| m.kind == "function"))
-    .chain(
-      type_by_name
-        .get(&crate::calls::graph::type_key(
-          Lang::from_path(&target_file),
-          name,
-        ))
-        .into_iter()
-        .flatten()
-        .filter(|qn| qn.name() == name),
-    )
-    .filter(|cand| cand.file() == rel)
-    .filter_map(|cand| Some((import_scope(cand, &rel, name, binding, lang)?, cand)))
-    // The deepest match, and the first of equals: `max_by_key` would take
-    // the last.
-    .fold(
-      None,
-      |best: Option<(usize, &Qn)>, (depth, cand)| match best {
-        Some((d, _)) if d >= depth => best,
-        _ => Some((depth, cand)),
-      },
-    )
-    .map(|(_, cand)| cand);
-  match declared {
-    Some(qn) => Imported::Declared(qn.clone()),
+  // A function in `file`, or a type there: a construction targets its
+  // type's qn. A method is not something a module exports, so `A::real`
+  // is not the `real` it exports.
+  let declared_in = |file: &Path| -> Option<Qn> {
+    let rel = file_rel(root, file);
+    symbol_table
+      .get(name)
+      .into_iter()
+      .flatten()
+      .filter(|qn| callable_meta.get(*qn).is_some_and(|m| m.kind == "function"))
+      .chain(
+        type_by_name
+          .get(&crate::calls::graph::type_key(Lang::from_path(file), name))
+          .into_iter()
+          .flatten()
+          .filter(|qn| qn.name() == name),
+      )
+      .filter(|cand| cand.file() == rel)
+      .filter_map(|cand| Some((import_scope(cand, &rel, name, binding, lang)?, cand)))
+      // The deepest match, and the first of equals: `max_by_key` would take
+      // the last.
+      .fold(
+        None,
+        |best: Option<(usize, &Qn)>, (depth, cand)| match best {
+          Some((d, _)) if d >= depth => best,
+          _ => Some((depth, cand)),
+        },
+      )
+      .map(|(_, cand)| cand.clone())
+  };
+
+  // Python reads `from X import name` as an attribute of `X` first and
+  // imports a submodule `X.name` only when `X` has none, so a package whose
+  // `__init__.py` defines `helper` gives that `helper` even beside a
+  // `helper.py`. The binding's module is `X.name` either way (see
+  // `joined_module` in the adapter), and `resolve_from_import` tries the
+  // submodule first.
+  if lang == Lang::Python {
+    if let Some(imported) = binding.imported.as_deref() {
+      let parent =
+        python_import_parent(&module, imported).and_then(|p| resolve_spec(&p, &ctx, idx));
+      if let Some(qn) = parent.and_then(|parent| declared_in(&parent)) {
+        return Imported::Declared(qn);
+      }
+    }
+  }
+
+  // A binding of one declaration (`from a import real`) may name it in
+  // the module's spec; see `resolve_from_import`.
+  let target_file = if binding.imported.is_some() {
+    resolve_from_import(&module, &ctx, idx)
+  } else {
+    resolve_spec(&module, &ctx, idx)
+  };
+  let Some(target_file) = target_file else {
+    return Imported::Outside;
+  };
+  match declared_in(&target_file) {
+    Some(qn) => Imported::Declared(qn),
     None => Imported::Undeclared(name.to_string()),
   }
+}
+
+/// The module `from X import name` imports `name` from, given the binding's
+/// spec `X.name` (or `./name`, `../name` for a relative one): `X`, or the
+/// importer's own package (`./`) for `from . import name`.
+fn python_import_parent(module: &str, name: &str) -> Option<String> {
+  let with_separator = module.strip_suffix(name)?;
+  let parent = with_separator.strip_suffix(['/', '.'])?;
+  // `./` and `../` name a package by its dots alone and keep the separator;
+  // `./tools/` is the module `./tools`, which a trailing slash would read
+  // as a directory.
+  let parent = if parent.chars().all(|c| c == '.' || c == '/') {
+    with_separator
+  } else {
+    parent
+  };
+  (!parent.is_empty()).then(|| parent.to_string())
 }
 
 /// Whether an import binding names `cand`, a declaration of `name` in the

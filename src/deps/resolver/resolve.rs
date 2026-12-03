@@ -23,7 +23,7 @@ pub struct ResolveCtx<'a> {
   /// Manifest path-alias mappings (TS `tsconfig.json` `paths` field).
   /// Keys are bare prefixes (`@app/`); values are the substitution paths
   /// (`src/app/`), relative to the root, that the prefix expands to.
-  pub path_aliases: &'a [(String, String)],
+  pub path_aliases: &'a [crate::deps::manifest::PathAlias],
   /// TS `tsconfig.json` `compilerOptions.baseUrl`, relative to the root: a
   /// bare specifier no `paths` entry maps resolves under it.
   pub base_url: Option<&'a str>,
@@ -258,22 +258,51 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
   // Python `from a.b import c` arrives normalised to `a/b/c` already; see
   // `resolve_from_import` for a `c` that is not a module. The suffix index
   // holds every language's files, and a Python import names a Python
-  // module: `import requests` is not `web/requests.ts` (#127).
+  // module: `import requests` is not `web/requests.ts` (#127). Nor is it
+  // every file whose path ends in the name: `import time` is not
+  // `pkg/time.py`, which Python calls `pkg.time` (#173), so a candidate
+  // has to sit at an import root. A package is also looked up by its
+  // `__init__.py`, which the index holds at every depth, so `import a.b`
+  // finds `src/a/b/__init__.py` as well as `a/b/__init__.py`.
   let key = spec.replace('.', "/");
   if ctx.lang != Lang::Python {
     return pick_closest(idx.lookup(&key), ctx.from_file);
   }
-  let python = |key: &str| -> Option<PathBuf> {
-    let cands: Vec<PathBuf> = idx
-      .lookup(key)
-      .unwrap_or_default()
-      .iter()
-      .filter(|p| Lang::from_path(p) == Some(Lang::Python))
-      .cloned()
-      .collect();
-    pick_closest(Some(&cands), ctx.from_file)
+  let package = format!("{key}/__init__");
+  let mut cands: Vec<PathBuf> = [key.as_str(), package.as_str()]
+    .into_iter()
+    .flat_map(|k| idx.lookup(k).unwrap_or_default())
+    .filter(|p| Lang::from_path(p) == Some(Lang::Python) && at_import_root(p, &key, idx))
+    .cloned()
+    .collect();
+  cands.sort();
+  cands.dedup();
+  pick_closest(Some(&cands), ctx.from_file)
+}
+
+/// Whether `file`, found under the slash-joined Python module `key`, is
+/// that module as an absolute import names it: the folder above the key's
+/// first name is the root or holds no `__init__.py`, the way `src/` or a
+/// folder holding `pyproject.toml` does not. A package's own folder is no
+/// import root: under `pkg/__init__.py`, `pkg/time.py` is `pkg.time` and
+/// never `time`. A namespace package has no `__init__.py` to tell it from
+/// a root, so such a folder is taken for one, as before.
+fn at_import_root(file: &Path, key: &str, idx: &SuffixIndex) -> bool {
+  let mut module = file.with_extension("");
+  // `a/b/__init__.py` is the module `a/b`, unless the key names the
+  // `__init__` module itself.
+  if module.file_name().is_some_and(|n| n == "__init__")
+    && key.rsplit('/').next() != Some("__init__")
+  {
+    module.pop();
+  }
+  let Some(root) = module.ancestors().nth(key.split('/').count()) else {
+    return false;
   };
-  python(&key)
+  root == idx.root
+    || !["__init__.py", "__init__.pyi"]
+      .iter()
+      .any(|init| idx.by_file.contains_key(&root.join(init)))
 }
 
 /// Resolve a Python `from a.b import c`, whose spec is `a.b.c`: `c` may be
@@ -378,7 +407,7 @@ pub(crate) fn resolve_typescript_module(
   }
   if matches!(spec, "." | "..") || spec.starts_with("./") || spec.starts_with("../") {
     let candidate = ctx.from_file.parent()?.join(spec);
-    let path = probe_typescript_path(&candidate, Path::is_file)?;
+    let path = probe_typescript_path(&candidate, ctx.lang, Path::is_file)?;
     if path
       .components()
       .any(|c| c == std::path::Component::ParentDir)
@@ -392,13 +421,19 @@ pub(crate) fn resolve_typescript_module(
     if index.is_some_and(|idx| !may_name_an_indexed_file(idx, &target)) {
       return None;
     }
-    probe_typescript_path(&root.join(target), |path| {
+    probe_typescript_path(&root.join(target), ctx.lang, |path| {
       index.map_or_else(|| path.is_file(), |idx| idx.by_file.contains_key(path))
     })
   };
-  for (prefix, replacement) in ctx.path_aliases {
-    if let Some(rest) = spec.strip_prefix(prefix.as_str()) {
-      if let Some(path) = join_in_root("", &format!("{replacement}{rest}")).and_then(under_root) {
+  if let Some((alias, star)) = crate::deps::manifest::best_path_alias(ctx.path_aliases, spec) {
+    for (before, after) in &alias.targets {
+      // An exact key provides no wildcard value for the target to substitute.
+      let target = match after {
+        Some(_) if alias.suffix.is_none() => continue,
+        Some(after) => format!("{before}{star}{after}"),
+        None => before.clone(),
+      };
+      if let Some(path) = join_in_root(&alias.base, &target).and_then(under_root) {
         return Some(path);
       }
     }
@@ -406,24 +441,30 @@ pub(crate) fn resolve_typescript_module(
   under_root(join_in_root(ctx.base_url?, spec)?)
 }
 
-fn probe_typescript_path(target: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-  if exists(target) {
-    return Some(target.to_path_buf());
+fn probe_typescript_path(
+  target: &Path,
+  lang: Lang,
+  exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+  if matches!(lang, Lang::TypeScript | Lang::Tsx) {
+    // TypeScript tries source files before the runtime file named by the specifier.
+    let substitutions: &[&str] = match target.extension().and_then(|ext| ext.to_str()) {
+      Some("js") => &["ts", "tsx", "d.ts"],
+      Some("jsx") => &["tsx", "d.ts"],
+      Some("mjs") => &["mts", "d.mts"],
+      Some("cjs") => &["cts", "d.cts"],
+      _ => &[],
+    };
+    for extension in substitutions {
+      let path = target.with_extension(extension);
+      if exists(&path) {
+        return Some(path);
+      }
+    }
   }
 
-  // NodeNext imports can spell the runtime extension before the file has been emitted.
-  let substitutions: &[&str] = match target.extension().and_then(|ext| ext.to_str()) {
-    Some("js") => &["ts", "tsx", "d.ts"],
-    Some("jsx") => &["tsx", "d.ts"],
-    Some("mjs") => &["mts", "d.mts"],
-    Some("cjs") => &["cts", "d.cts"],
-    _ => &[],
-  };
-  for extension in substitutions {
-    let path = target.with_extension(extension);
-    if exists(&path) {
-      return Some(path);
-    }
+  if exists(target) {
+    return Some(target.to_path_buf());
   }
 
   let extensions = [

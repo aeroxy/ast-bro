@@ -234,6 +234,10 @@ pub struct CallableMeta {
   /// tells functions apart by it (Elixir). Empty elsewhere.
   #[serde(default)]
   pub arities: Vec<Arity>,
+  /// Only its own file can call it: a C++ free function declared `static`
+  /// or in an unnamed namespace, which has internal linkage (#172).
+  #[serde(default)]
+  pub file_local: bool,
 }
 
 /// The argument counts one definition accepts, `min..=max`, and whether an
@@ -266,7 +270,8 @@ impl CallableMeta {
 }
 
 /// Record `meta` for `qn`. Elixir's `f/1` and `f/2` share a qn, so the
-/// arities of each definition add up.
+/// arities of each definition add up, and so do C++ overloads: a qn is
+/// file-local only when every definition under it is.
 pub(crate) fn add_callable(
   callable_meta: &mut HashMap<Qn, CallableMeta>,
   qn: &Qn,
@@ -275,6 +280,7 @@ pub(crate) fn add_callable(
   let mut meta = meta.clone();
   if let Some(old) = callable_meta.get(qn) {
     meta.arities.extend(&old.arities);
+    meta.file_local &= old.file_local;
   }
   callable_meta.insert(qn.clone(), meta);
 }
@@ -327,6 +333,17 @@ pub struct CallGraph {
   /// receiver can name (`resolve::scope_paths`).
   #[serde(default)]
   pub namespaces: HashSet<Qn>,
+  /// Callables, types and namespaces that are test code by their own marks
+  /// rather than their file's path: a `#[test]` function, an `@Test`
+  /// method, anything inside a `#[cfg(test)]` or `tests` module
+  /// (`changes::compare::marks_test`, the rule `diff` sorts by). Read
+  /// through `test_marks::TestMarks`.
+  #[serde(default)]
+  pub tests: HashSet<Qn>,
+  /// Rust `mod x;` declarations: the namespaces that load their module from
+  /// another file, as an inline `mod x { … }` does not.
+  #[serde(default)]
+  pub external_modules: HashSet<Qn>,
   /// Bare type-name → list of type qns. Lets `resolve_target_qns` find
   /// `LanguageAdapter` even though traits aren't in `symbol_table`.
   #[serde(default)]
@@ -350,6 +367,8 @@ impl CallGraph {
       callable_meta: HashMap::new(),
       types: HashMap::new(),
       namespaces: HashSet::new(),
+      tests: HashSet::new(),
+      external_modules: HashSet::new(),
       type_by_name: HashMap::new(),
       implementors: HashMap::new(),
       root,
@@ -383,12 +402,20 @@ impl CallGraph {
   }
 }
 
-/// Whether a type of one qn may implement or extend the other's. Elixir
-/// keys a module by its full name and the other languages by the last
-/// segment, so a one-segment Elixir `Service` and a Rust `Service` share a
-/// key without naming each other.
+/// Whether a type of one qn may implement or extend the other's: the two are
+/// in one language family, as a bare call and its target must be (#96). A
+/// TypeScript class extending `Base` from a package met a Python `Base`
+/// that shares its key, and each listed the other (#176). Elixir keys a
+/// module by its full name and the rest by the last segment, and is a
+/// family of its own. A language not known on either side rules nothing
+/// out.
 pub(crate) fn same_type_space(a: &Qn, b: &Qn) -> bool {
-  (qn_lang(a) == Some(Lang::Elixir)) == (qn_lang(b) == Some(Lang::Elixir))
+  match (qn_lang(a), qn_lang(b)) {
+    (Some(x), Some(y)) => {
+      crate::calls::resolve::lang_family(x) == crate::calls::resolve::lang_family(y)
+    }
+    _ => true,
+  }
 }
 
 /// The key the type `type_qn`, of kind `kind`, is indexed by. An Elixir

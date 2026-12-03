@@ -266,3 +266,60 @@ fn deps_follows_a_parent_relative_import_to_a_declaration_file() {
     .collect();
   assert_eq!(files, ["library/base.ts", "library/detail.d.ts"]);
 }
+
+#[test]
+fn typescript_source_takes_precedence_over_the_emitted_file() {
+  let repo = Repo::new();
+  repo.write(
+    "base.ts",
+    "export class SourceBase {} export { SourceBase as Base };",
+  );
+  repo.write(
+    "base.js",
+    "export class RuntimeBase {} export { RuntimeBase as Base };",
+  );
+  for (file, name) in [("typed.ts", "TypedChild"), ("runtime.js", "RuntimeChild")] {
+    repo.write(
+      file,
+      &format!("import {{ Base }} from './base.js'; export class {name} extends Base {{}}"),
+    );
+  }
+  assert_eq!(
+    (
+      children(&repo, "SourceBase", &["."]),
+      children(&repo, "RuntimeBase", &["."])
+    ),
+    (
+      vec![String::from("TypedChild")],
+      vec![String::from("RuntimeChild")]
+    ),
+  );
+}
+
+#[test]
+fn an_exact_paths_key_tries_its_targets_before_a_wildcard_key() {
+  let repo = Repo::new();
+  repo.write(
+    "tsconfig.json",
+    r#"{ "compilerOptions": { "paths": { "@scope/exact": ["./missing.ts", "./real/base.ts"], "@scope/*": ["./fallback/*"] } } }"#,
+  );
+  repo.write(
+    "real/base.ts",
+    "export class ExactBase {} export { ExactBase as Base };",
+  );
+  repo.write(
+    "fallback/exact.ts",
+    "export class WildcardBase {} export { WildcardBase as Base };",
+  );
+  repo.write(
+    "child.ts",
+    "import { Base } from '@scope/exact'; export class Child extends Base {}",
+  );
+  assert_eq!(
+    (
+      children(&repo, "ExactBase", &["."]),
+      children(&repo, "WildcardBase", &["."])
+    ),
+    (vec![String::from("Child")], vec![]),
+  );
+}

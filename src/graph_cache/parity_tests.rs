@@ -78,6 +78,8 @@ fn normalize(v: Value) -> Value {
     }
   }
   sort_list(&mut obj["namespaces"]);
+  sort_list(&mut obj["tests"]);
+  sort_list(&mut obj["external_modules"]);
   v
 }
 
@@ -204,6 +206,200 @@ fn a_go_package_added_after_its_importer() {
       &|r| write(r, "util/u.go", "package util\n\nfunc Helper() {}\n"),
       &|r| remove(r, "util/u.go"),
     ],
+  );
+}
+
+#[test]
+fn a_go_bare_call_whose_package_gains_and_loses_its_target() {
+  // `Helper()` names the caller's own package, whose `Helper` arrives in a
+  // sibling file, then gets a build-tag twin, then leaves. The imported
+  // package's `Helper` never counts (#171).
+  let setup = |root: &Path| {
+    write(root, "go.mod", "module example.com/m\n\ngo 1.21\n");
+    write(root, "util/u.go", "package util\n\nfunc Helper() {}\n");
+    write(
+      root,
+      "app/a.go",
+      "package app\n\nimport \"example.com/m/util\"\n\nfunc Run() { Helper(); util.Helper() }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "app/b.go",
+          "//go:build linux\n\npackage app\n\nfunc Helper() {}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "app/c.go",
+          "//go:build !linux\n\npackage app\n\nfunc Helper() {}\n",
+        )
+      },
+      &|r| {
+        remove(r, "app/b.go");
+        remove(r, "app/c.go");
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_cpp_function_that_gains_and_loses_internal_linkage() {
+  // `b.cpp` calls the `log_it` it declares, which `a.cpp` defines, then
+  // makes `static`, then moves into an unnamed namespace, then exposes
+  // again: only the first and the last take the call (#172).
+  let exposed = "int log_it(int x) { return x; }\nint use_a() { return log_it(1); }\n";
+  let setup = move |root: &Path| {
+    write(root, "a.cpp", exposed);
+    write(
+      root,
+      "b.cpp",
+      "int log_it(int x);\nint use_b() { return log_it(3); }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "a.cpp",
+          "static int log_it(int x) { return x; }\nint use_a() { return log_it(1); }\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "a.cpp",
+          "namespace {\nint log_it(int x) { return x; }\n}\nint use_a() { return log_it(1); }\n",
+        )
+      },
+      &move |r| write(r, "a.cpp", exposed),
+    ],
+  );
+}
+
+#[test]
+fn a_cpp_homonym_that_loses_and_regains_internal_linkage() {
+  // `c.cpp` calls `f`: `a.cpp`'s is the one candidate while `b.cpp`'s is
+  // `static`, and the two are ambiguous once `b.cpp`'s is not (#172).
+  let setup = |root: &Path| {
+    write(root, "a.cpp", "int f(int x) { return x; }\n");
+    write(root, "b.cpp", "static int f(int x) { return x; }\n");
+    write(
+      root,
+      "c.cpp",
+      "int f(int x);\nint use_c() { return f(1); }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "b.cpp", "int f(int x) { return x; }\n"),
+      &|r| write(r, "b.cpp", "static int f(int x) { return x; }\n"),
+    ],
+  );
+}
+
+#[test]
+fn a_python_bare_call_whose_only_function_arrives_and_leaves() {
+  // A method of the name stays throughout; a bare call never reaches it,
+  // so the call binds only while the function exists (#167, #109).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "store.py",
+      "class Store:\n    def add(self, x):\n        return x\n",
+    );
+    write(root, "calc.py", "def total(a, b):\n    return add(a, b)\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "ops.py", "def add(a, b):\n    return a + b\n"),
+      &|r| remove(r, "ops.py"),
+    ],
+  );
+}
+
+#[test]
+fn a_python_builtin_call_beside_a_module_that_gains_the_name() {
+  // No import binds `open`, so it is the builtin, and a module that comes
+  // to define an `open` is no target; a star import of it then is (#166).
+  let setup = |root: &Path| {
+    write(root, "app.py", "def go():\n    return open(\"x\")\n");
+    write(root, "other.py", "def unrelated():\n    return 1\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "tools.py", "def open(path):\n    return path\n"),
+      &|r| {
+        write(
+          r,
+          "app.py",
+          "from tools import *\n\n\ndef go():\n    return open(\"x\")\n",
+        )
+      },
+      &|r| remove(r, "tools.py"),
+    ],
+  );
+}
+
+#[test]
+fn a_homonym_appears_beside_a_single_match() {
+  // `shared()` binds the one `shared` there is; a second one in a new file
+  // leaves a cold build ambiguous, and the update has to agree (#239).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(root, "src/a.rs", "pub fn shared() -> i32 { 1 }\n");
+    write(root, "src/b.rs", "pub fn run() -> i32 { shared() }\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(r, "src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+        write(r, "src/c.rs", "pub fn shared() -> i32 { 2 }\n");
+      },
+      &|r| remove(r, "src/c.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_homonym_arrives_as_another_language_s_leaves() {
+  // A Python `shared` goes and a Rust one arrives in the same update: the
+  // count of `shared`s is unchanged, and the Rust caller still gains a
+  // candidate (#239).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(root, "src/a.rs", "pub fn shared() -> i32 { 1 }\n");
+    write(root, "src/b.rs", "pub fn run() -> i32 { shared() }\n");
+    write(root, "tool.py", "def shared():\n    return 3\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| {
+      remove(r, "tool.py");
+      write(r, "src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+      write(r, "src/c.rs", "pub fn shared() -> i32 { 2 }\n");
+    }],
   );
 }
 

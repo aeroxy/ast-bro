@@ -182,6 +182,28 @@ pub struct Meta {
   /// Added in schema v2; defaults to `""` when reading a v1 meta.
   #[serde(default)]
   pub indexed_corpus: String,
+  /// Indexable files left out for being over [`MAX_INDEX_FILE_BYTES`],
+  /// home-relative and sorted. A search names them, so a query for a symbol
+  /// one of them defines does not read as answered (#112).
+  #[serde(default)]
+  pub oversized: Vec<String>,
+  /// The checksum each binary file ends in, as the write that produced this
+  /// meta sealed it. `meta.json` is written last, so a write that stopped
+  /// partway leaves the previous sums beside some newer files, and the load
+  /// rejects that mix, which the counts alone let through (#119). `None` in
+  /// a meta written before the field, which is rebuilt once.
+  #[serde(default)]
+  pub sums: Option<IndexSums>,
+}
+
+/// The checksums [`seal`](crate::search::cache::seal) gave the four binary
+/// files of one write, recorded in its `meta.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexSums {
+  pub chunks: u64,
+  pub files: u64,
+  pub bm25: u64,
+  pub embeddings: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,6 +331,22 @@ impl Index {
           let corpus_dir = corpus_walk_dir(&paths.root, &loaded.meta.indexed_corpus);
           let delta = compute_delta(&corpus_dir, &paths.root, &loaded.files);
           if !delta.requires_rebuild() && delta.mtime_only.is_empty() {
+            // A file that grows past the cap leaves the index as a removal,
+            // but one that arrives already over it changes nothing indexed.
+            if delta.oversized != loaded.meta.oversized {
+              loaded.meta.oversized = delta.oversized;
+              // Recorded under the lock, into the meta as it is then: another
+              // process may have rewritten it since it was read. A cache that
+              // cannot take the write still answers this search.
+              let recorded = acquire_lock(&paths).and_then(|_lock| {
+                let mut current = read_meta(&paths.meta_json)?;
+                current.oversized = loaded.meta.oversized.clone();
+                write_meta(&paths.meta_json, &current)
+              });
+              if let Err(e) = recorded {
+                eprintln!("ast-bro: could not record the files left out of the index ({e})");
+              }
+            }
             return Ok(loaded);
           }
 
@@ -337,13 +375,14 @@ impl Index {
           if let Ok(old) = read_meta(&paths.meta_json) {
             let requested = relative_posix(path_arg, &home).unwrap_or_default();
             let corpus = rebuild_corpus(&old.indexed_corpus, &requested);
-            return Self::build_with_corpus(path_arg, cwd, &corpus);
+            return Self::build_unless_built(path_arg, cwd, &corpus);
           }
         }
       }
     }
 
-    Self::build(path_arg, cwd)
+    let corpus = relative_posix(path_arg, &home).unwrap_or_default();
+    Self::build_unless_built(path_arg, cwd, &corpus)
   }
 
   /// Force a full rebuild from scratch. Corpus = `path_arg` relative to
@@ -358,6 +397,19 @@ impl Index {
   /// reconciliation logic in `run_index` and by `Index::open` when
   /// rebuilding a stale index (preserves the recorded corpus).
   pub fn build_with_corpus(path_arg: &Path, cwd: &Path, corpus: &str) -> io::Result<Self> {
+    Self::build_locked(path_arg, cwd, corpus, false)
+  }
+
+  /// The build `open` falls back to when it finds no index it can use. It
+  /// decided to build before it held the lock, so once it holds it, an index
+  /// another process finished in the meantime is loaded instead of built
+  /// again: several first searches started together built the index once
+  /// each, in turn (#200).
+  fn build_unless_built(path_arg: &Path, cwd: &Path, corpus: &str) -> io::Result<Self> {
+    Self::build_locked(path_arg, cwd, corpus, true)
+  }
+
+  fn build_locked(path_arg: &Path, cwd: &Path, requested: &str, reuse: bool) -> io::Result<Self> {
     let (home, _) = resolve_home(path_arg, cwd, Marker::SearchIndex);
     let paths = IndexPaths::from_repo(&home);
     fs::create_dir_all(&paths.index_dir)?;
@@ -366,6 +418,40 @@ impl Index {
     ensure_gitignore(&paths)?;
 
     let lock_file = acquire_lock(&paths)?;
+    let mut corpus = requested.to_string();
+    if reuse {
+      if let Ok(mut built) = Self::load_unlocked(&paths) {
+        let recorded = built.meta.indexed_corpus.clone();
+        if path_starts_with(&corpus, &recorded) {
+          // Reused where `open` would reuse it: it needs no compaction and
+          // matches the tree, with only touched files to refresh.
+          let total = built.meta.chunk_count as usize;
+          let dead = built.meta.tombstones.len();
+          let compact = total > 0 && (dead as f32) / (total as f32) > compaction_ratio();
+          let delta = compute_delta(
+            &corpus_walk_dir(&paths.root, &recorded),
+            &paths.root,
+            &built.files,
+          );
+          if !compact && !delta.requires_rebuild() {
+            eprintln!("ast-bro: loaded the index another process just built");
+            // Refreshed under the lock this already holds: released first,
+            // a search for another directory could widen the index in
+            // between, and the refresh would write this narrower one over it.
+            if !delta.mtime_only.is_empty() {
+              built.apply_delta_holding_lock(&delta)?;
+            }
+            drop(lock_file);
+            return Ok(built);
+          }
+        } else {
+          // Built for another directory: widened to hold both, rather than
+          // replaced by this request alone.
+          corpus = rebuild_corpus(&recorded, &corpus);
+        }
+      }
+    }
+    let corpus = corpus.as_str();
 
     let started = std::time::Instant::now();
     let walk_dir = corpus_walk_dir(&paths.root, corpus);
@@ -382,7 +468,7 @@ impl Index {
     // 1. Walk + chunk every indexable file under `walk_dir`. Chunk
     //    file_paths are stored relative to `home` (paths.root) so search
     //    can post-filter by query_scope without remapping.
-    let (file_paths, chunks_per_file): (Vec<PathBuf>, Vec<Vec<Chunk>>) =
+    let (file_paths, chunks_per_file, oversized) =
       walk_and_chunk(&walk_dir, &paths.root, &paths.root);
 
     // 2. Build flat chunks vec + per-file chunk_range.
@@ -419,6 +505,9 @@ impl Index {
       chunk_count,
       started.elapsed().as_secs_f64()
     );
+    if let Some(line) = oversized_list(&oversized) {
+      eprintln!("ast-bro: left out {line}");
+    }
 
     // 3. Load model + embed all chunks (parallel via rayon).
     let model_dir = ensure_model(&ModelInfo::potion_code_16m())?;
@@ -458,15 +547,13 @@ impl Index {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: corpus.to_string(),
+      oversized,
+      sums: None,
     };
-    write_bincode(&paths.chunks_bin, &chunks)?;
-    write_bincode(&paths.files_bin, &files)?;
-    write_bincode(&paths.bm25_bin, &bm25)?;
-    write_embeddings(&paths.embeddings_f32, &embeddings)?;
+    let mut meta = meta;
+    meta.sums = Some(write_binaries(&paths, &chunks, &files, &bm25, &embeddings)?);
     // meta.json last, as `apply_delta` does, so a write that stops partway
-    // leaves the previous meta. Loading rejects that mix only when the
-    // encoder settings or the chunk count changed: the five files are not
-    // replaced together, and a mix that keeps both still loads (#119).
+    // leaves the previous meta, whose sums the newer files do not match.
     write_meta(&paths.meta_json, &meta)?;
 
     eprintln!(
@@ -499,6 +586,12 @@ impl Index {
   /// partially updated; the caller (Index::open) treats this as a hard
   /// failure and falls back to a full rebuild.
   fn apply_delta(&mut self, delta: &crate::search::cache::Delta) -> io::Result<()> {
+    let _lock = acquire_lock(&self.paths)?;
+    self.apply_delta_holding_lock(delta)
+  }
+
+  /// [`Index::apply_delta`] for a caller that already holds the index lock.
+  fn apply_delta_holding_lock(&mut self, delta: &crate::search::cache::Delta) -> io::Result<()> {
     use std::collections::HashSet;
 
     let started = std::time::Instant::now();
@@ -625,16 +718,18 @@ impl Index {
       .collect();
     self.bm25 = Bm25Index::build(bm25_docs);
 
-    // --- 5. Persist atomically (best-effort: each file via write_atomic;
-    //         meta.json is renamed last so partial-write recovery on
-    //         next open will see either the old or new consistent state
-    //         once we add directory-rename atomicity). ---
+    // --- 5. Persist: each file through write_atomic, then meta.json, which
+    //         records the files' sums, so a write that stops partway leaves
+    //         a meta the next load rejects (#119). ---
     ensure_gitignore(&self.paths)?;
-    let _lock = acquire_lock(&self.paths)?;
-    write_bincode(&self.paths.chunks_bin, &self.chunks)?;
-    write_bincode(&self.paths.files_bin, &self.files)?;
-    write_bincode(&self.paths.bm25_bin, &self.bm25)?;
-    write_embeddings(&self.paths.embeddings_f32, &self.embeddings)?;
+    self.meta.sums = Some(write_binaries(
+      &self.paths,
+      &self.chunks,
+      &self.files,
+      &self.bm25,
+      &self.embeddings,
+    )?);
+    self.meta.oversized = delta.oversized.clone();
     write_meta(&self.paths.meta_json, &self.meta)?;
 
     eprintln!(
@@ -705,35 +800,12 @@ impl Index {
       ));
     }
 
-    let chunks: Vec<Chunk> = read_bincode(&paths.chunks_bin)?;
-    // meta.json is written last, so a write that stopped partway leaves the
-    // previous meta beside some newer files. The checks above catch that
-    // when the encoder settings changed, and this one when the chunk count
-    // did; a mix that keeps both still loads (#119).
-    if meta.chunk_count as usize != chunks.len() {
-      return Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-          "meta.json counts {} chunks but chunks.bin holds {}; a write was interrupted",
-          meta.chunk_count,
-          chunks.len()
-        ),
-      ));
-    }
-    let files: Vec<FileRecord> = read_bincode(&paths.files_bin)?;
-    let bm25: Bm25Index = read_bincode(&paths.bm25_bin)?;
-    let embeddings = read_embeddings(&paths.embeddings_f32)?;
-
-    if embeddings.len() != chunks.len() * DIM {
-      return Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-          "embeddings.f32 length {} != chunks ({}) × DIM ({DIM})",
-          embeddings.len(),
-          chunks.len()
-        ),
-      ));
-    }
+    let Binaries {
+      chunks,
+      files,
+      bm25,
+      embeddings,
+    } = read_binaries(paths, &meta)?;
 
     let model_dir = ensure_model(&ModelInfo::potion_code_16m())?;
     let embedder = Arc::new(Embedder::open(&model_dir)?);
@@ -785,7 +857,21 @@ impl Index {
   pub fn is_fresh(&self) -> bool {
     let corpus_dir = corpus_walk_dir(&self.paths.root, &self.meta.indexed_corpus);
     let delta = compute_delta(&corpus_dir, &self.paths.root, &self.files);
-    !delta.requires_rebuild() && delta.mtime_only.is_empty()
+    !delta.requires_rebuild()
+      && delta.mtime_only.is_empty()
+      && delta.oversized == self.meta.oversized
+  }
+
+  /// The files this index left out for their size, home-relative.
+  pub fn oversized(&self) -> &[String] {
+    &self.meta.oversized
+  }
+
+  /// A `# note:` naming the files this index left out for their size, for a
+  /// search to print beside its hits; `None` when it left none out.
+  pub fn oversized_note(&self) -> Option<String> {
+    oversized_list(&self.meta.oversized)
+      .map(|line| format!("# note: left out of the index: {line}"))
   }
 
   /// Phase one of two-phase search: rank *files* using only their outline
@@ -955,18 +1041,10 @@ impl Index {
     dep_depth: usize,
     query_scope: Option<&str>,
   ) -> Option<Vec<SearchHit>> {
-    let source_id = resolve_chunk(&self.chunks, file_path, line)?;
-    let source = &self.chunks[source_id as usize];
-
-    // Build language-restricted + self-excluding (+ scope-filtered + live) mask.
     let live = self.live_mask.as_deref();
-    let mut mask = vec![false; self.chunks.len()];
-    for (i, c) in self.chunks.iter().enumerate() {
-      mask[i] = i as u32 != source_id
-        && c.language == source.language
-        && scope_matches(query_scope, &c.file_path)
-        && live.is_none_or(|m| m[i]);
-    }
+    let source_id = resolve_chunk(&self.chunks, file_path, line, live)?;
+    let source = &self.chunks[source_id as usize];
+    let mask = related_mask(&self.chunks, source_id, live, query_scope);
 
     // Pull a wider candidate window when boosting so the boost can
     // promote items that wouldn't be in the top-k by raw similarity.
@@ -1164,12 +1242,30 @@ fn top_k_indices(scores: &[f32], k: usize) -> Vec<(u32, f32)> {
     .collect()
 }
 
-/// Find the chunk that best contains `file_path:line`.
-fn resolve_chunk(chunks: &[Chunk], file_path: &str, line: u32) -> Option<u32> {
+/// Find the live chunk that best contains `file_path:line`. An update
+/// keeps a modified file's old chunks in place, as tombstones, ahead of the
+/// new ones until the next rebuild, so a dead chunk is skipped: its text is
+/// the file before the edit (#118).
+fn resolve_chunk(
+  chunks: &[Chunk],
+  file_path: &str,
+  line: u32,
+  live: Option<&[bool]>,
+) -> Option<u32> {
   let normalised = file_path.replace('\\', "/");
   let mut fallback: Option<u32> = None;
+  // The file's outline spans every member, so it is the source only for a
+  // line no other chunk holds: as the source it would leave every sibling
+  // out of the related hits, a member's closing line included.
+  let mut outline: Option<u32> = None;
   for (i, c) in chunks.iter().enumerate() {
-    if c.file_path != normalised {
+    if c.file_path != normalised || live.is_some_and(|m| !m[i]) {
+      continue;
+    }
+    if c.kind == ChunkKind::Outline {
+      if outline.is_none() && c.start_line <= line && line <= c.end_line {
+        outline = Some(i as u32);
+      }
       continue;
     }
     if c.start_line <= line && line < c.end_line {
@@ -1179,7 +1275,36 @@ fn resolve_chunk(chunks: &[Chunk], file_path: &str, line: u32) -> Option<u32> {
       fallback = Some(i as u32);
     }
   }
-  fallback
+  fallback.or(outline)
+}
+
+/// Which chunks `find-related` may return for the source chunk `source_id`:
+/// live ones, in the source's language and the query scope, other than the
+/// source's own code. Chunks overlap (a file's `(file outline)` beside one
+/// chunk per member, a long member's parts), so every chunk of the source's
+/// file that shares a line with it is the source too, and ranked first as
+/// the same code (#118). A chunk of the same file that shares no line with
+/// it, such as a sibling function, can still be related.
+fn related_mask(
+  chunks: &[Chunk],
+  source_id: u32,
+  live: Option<&[bool]>,
+  query_scope: Option<&str>,
+) -> Vec<bool> {
+  let source = &chunks[source_id as usize];
+  chunks
+    .iter()
+    .enumerate()
+    .map(|(i, c)| {
+      let overlaps_source = c.file_path == source.file_path
+        && c.start_line <= source.end_line
+        && source.start_line <= c.end_line;
+      !overlaps_source
+        && c.language == source.language
+        && scope_matches(query_scope, &c.file_path)
+        && live.is_none_or(|m| m[i])
+    })
+    .collect()
 }
 
 /// Above this, a chunk is indexed lexically but not embedded. The count is
@@ -1277,13 +1402,17 @@ fn enrich_for_bm25(chunk: &Chunk) -> String {
 /// Chunk `file_path` strings are stored relative to `strip_root` so that a
 /// corpus-narrowed walk still produces stable paths relative to the index
 /// home (used by `query_scope` filtering at search time).
+/// Walk and chunk every indexable file, returning the files with their
+/// chunks, and the home-relative paths of the files left out for being over
+/// [`MAX_INDEX_FILE_BYTES`].
 fn walk_and_chunk(
   walk_root: &Path,
   strip_root: &Path,
   repo_root: &Path,
-) -> (Vec<PathBuf>, Vec<Vec<Chunk>>) {
+) -> (Vec<PathBuf>, Vec<Vec<Chunk>>, Vec<String>) {
   // Collect indexable paths first so chunking can run in parallel.
   let mut paths: Vec<PathBuf> = Vec::new();
+  let mut oversized: Vec<String> = Vec::new();
   let mut builder = WalkBuilder::new(walk_root);
   add_filters(&mut builder, repo_root);
   let walker = builder.build();
@@ -1311,11 +1440,17 @@ fn walk_and_chunk(
       Err(_) => continue,
     };
     if meta.len() > MAX_INDEX_FILE_BYTES {
+      oversized.push(
+        p.strip_prefix(strip_root)
+          .map(normalise_path)
+          .unwrap_or_else(|_| p.display().to_string()),
+      );
       continue;
     }
     paths.push(p.to_path_buf());
   }
   paths.sort(); // deterministic order
+  oversized.sort();
 
   let chunks_per_file: Vec<Vec<Chunk>> = paths
     .par_iter()
@@ -1328,7 +1463,41 @@ fn walk_and_chunk(
     })
     .collect();
 
-  (paths, chunks_per_file)
+  (paths, chunks_per_file, oversized)
+}
+
+/// `N file(s) over 2 MB (a, b, c)`, naming the first five; `None` for none.
+fn oversized_list(oversized: &[String]) -> Option<String> {
+  const SHOWN: usize = 5;
+  if oversized.is_empty() {
+    return None;
+  }
+  // A file name can hold a newline or an escape sequence; printed raw, it
+  // would forge lines of output or drive the terminal.
+  let mut names = oversized[..oversized.len().min(SHOWN)]
+    .iter()
+    .map(|name| {
+      name
+        .chars()
+        .map(|c| {
+          if c.is_control() {
+            c.escape_default().to_string()
+          } else {
+            c.to_string()
+          }
+        })
+        .collect::<String>()
+    })
+    .collect::<Vec<_>>()
+    .join(", ");
+  if oversized.len() > SHOWN {
+    names.push_str(&format!(", +{} more", oversized.len() - SHOWN));
+  }
+  Some(format!(
+    "{} file(s) over {} MB ({names})",
+    oversized.len(),
+    MAX_INDEX_FILE_BYTES / 1_000_000
+  ))
 }
 
 fn ensure_gitignore(paths: &IndexPaths) -> io::Result<()> {
@@ -1365,31 +1534,145 @@ fn read_meta(path: &Path) -> io::Result<Meta> {
   serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn write_bincode<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+/// The four binary files of an index, as one write produced them.
+struct Binaries {
+  chunks: Vec<Chunk>,
+  files: Vec<FileRecord>,
+  bm25: Bm25Index,
+  embeddings: Vec<f32>,
+}
+
+/// Read the binary files `meta` describes, and check they are the ones its
+/// write produced: the chunk count and vector length it implies, and the
+/// checksums it records. Kept apart from the model load, so a test can tell
+/// an index from a mix without the model.
+fn read_binaries(paths: &IndexPaths, meta: &Meta) -> io::Result<Binaries> {
+  let (chunks, chunks_sum): (Vec<Chunk>, u64) = read_bincode(&paths.chunks_bin)?;
+  // meta.json is written last, so a write that stopped partway leaves the
+  // previous meta beside some newer files (#119). The count is the cheap
+  // check; the checksums below catch a mix that keeps it.
+  if meta.chunk_count as usize != chunks.len() {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidData,
+      format!(
+        "meta.json counts {} chunks but chunks.bin holds {}; a write was interrupted",
+        meta.chunk_count,
+        chunks.len()
+      ),
+    ));
+  }
+  let (files, files_sum): (Vec<FileRecord>, u64) = read_bincode(&paths.files_bin)?;
+  let (bm25, bm25_sum): (Bm25Index, u64) = read_bincode(&paths.bm25_bin)?;
+  let (embeddings, embeddings_sum) = read_embeddings(&paths.embeddings_f32)?;
+
+  if embeddings.len() != chunks.len() * DIM {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidData,
+      format!(
+        "embeddings.f32 length {} != chunks ({}) × DIM ({DIM})",
+        embeddings.len(),
+        chunks.len()
+      ),
+    ));
+  }
+
+  // The files have to be the ones this meta's write produced: the counts
+  // above let through a mix that keeps them, new chunks beside the old
+  // vectors (#119). Checked before the model loads.
+  let found = IndexSums {
+    chunks: chunks_sum,
+    files: files_sum,
+    bm25: bm25_sum,
+    embeddings: embeddings_sum,
+  };
+  if meta.sums != Some(found) {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidData,
+      "the index files are not the ones meta.json records; a write was interrupted",
+    ));
+  }
+
+  Ok(Binaries {
+    chunks,
+    files,
+    bm25,
+    embeddings,
+  })
+}
+
+/// Write the four binary files of an index, and return their sums for its
+/// `meta.json`.
+fn write_binaries(
+  paths: &IndexPaths,
+  chunks: &[Chunk],
+  files: &[FileRecord],
+  bm25: &Bm25Index,
+  embeddings: &[f32],
+) -> io::Result<IndexSums> {
+  Ok(IndexSums {
+    chunks: write_bincode(&paths.chunks_bin, &chunks)?,
+    files: write_bincode(&paths.files_bin, &files)?,
+    bm25: write_bincode(&paths.bm25_bin, bm25)?,
+    embeddings: write_embeddings(&paths.embeddings_f32, embeddings)?,
+  })
+}
+
+/// Write `value` sealed, and return the sum the seal ends in.
+fn write_bincode<T: Serialize>(path: &Path, value: &T) -> io::Result<u64> {
   let bytes =
     bincode::serde::encode_to_vec(value, bincode::config::standard()).map_err(io::Error::other)?;
-  write_atomic(path, &bytes)
+  write_sealed(path, bytes)
 }
 
-fn read_bincode<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+/// Read a value [`write_bincode`] wrote, with the sum its seal ends in.
+fn read_bincode<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<(T, u64)> {
   let bytes = fs::read(path)?;
-  let (value, _): (T, _) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-  Ok(value)
+  let (value, _): (T, _) =
+    bincode::serde::decode_from_slice(unsealed(path, &bytes)?, bincode::config::standard())
+      .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+  Ok((value, seal_sum(&bytes)))
 }
 
-fn write_embeddings(path: &Path, values: &[f32]) -> io::Result<()> {
+/// Write `bytes` sealed, and return the sum the seal ends in.
+fn write_sealed(path: &Path, bytes: Vec<u8>) -> io::Result<u64> {
+  let sealed = crate::search::cache::seal(bytes);
+  write_atomic(path, &sealed)?;
+  Ok(seal_sum(&sealed))
+}
+
+/// The sum a sealed file ends in.
+fn seal_sum(sealed: &[u8]) -> u64 {
+  sealed
+    .last_chunk::<8>()
+    .map_or(0, |sum| u64::from_le_bytes(*sum))
+}
+
+/// The bytes a write sealed, or the error that sends the open to a rebuild:
+/// a damaged stretch that still decodes was loaded as the index (#202).
+fn unsealed<'b>(path: &Path, bytes: &'b [u8]) -> io::Result<&'b [u8]> {
+  crate::search::cache::unseal(bytes).ok_or_else(|| {
+    io::Error::new(
+      io::ErrorKind::InvalidData,
+      format!("{} does not match its checksum", path.display()),
+    )
+  })
+}
+
+/// Write the vectors sealed, and return the sum the seal ends in.
+fn write_embeddings(path: &Path, values: &[f32]) -> io::Result<u64> {
   // Header-less, contiguous little-endian f32. Length is known from
   // chunk_count × DIM in meta.json.
-  let mut bytes = Vec::with_capacity(values.len() * 4);
+  let mut bytes = Vec::with_capacity(values.len() * 4 + 8);
   for v in values {
     bytes.extend_from_slice(&v.to_le_bytes());
   }
-  write_atomic(path, &bytes)
+  write_sealed(path, bytes)
 }
 
-fn read_embeddings(path: &Path) -> io::Result<Vec<f32>> {
-  let bytes = fs::read(path)?;
+/// Read the vectors [`write_embeddings`] wrote, with the sum its seal ends in.
+fn read_embeddings(path: &Path) -> io::Result<(Vec<f32>, u64)> {
+  let sealed = fs::read(path)?;
+  let bytes = unsealed(path, &sealed)?;
   if bytes.len() % 4 != 0 {
     return Err(io::Error::new(
       io::ErrorKind::InvalidData,
@@ -1402,7 +1685,7 @@ fn read_embeddings(path: &Path) -> io::Result<Vec<f32>> {
     let arr: [u8; 4] = bytes[i * 4..i * 4 + 4].try_into().unwrap();
     out.push(f32::from_le_bytes(arr));
   }
-  Ok(out)
+  Ok((out, seal_sum(&sealed)))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1469,6 +1752,32 @@ mod tests {
     }
     let mut f = File::create(&path).unwrap();
     f.write_all(body.as_bytes()).unwrap();
+  }
+
+  /// The build walk names the files it leaves out for their size, as the
+  /// delta walk does, and the note lists the first five (#112).
+  #[test]
+  fn files_over_the_cap_are_named_not_dropped_silently() {
+    let dir = tmp_repo();
+    write_file(dir.path(), "src/small.rs", "pub fn small() {}\n");
+    let big = "x".repeat((MAX_INDEX_FILE_BYTES as usize) + 1);
+    write_file(dir.path(), "src/big.rs", &big);
+    write_file(dir.path(), "web/app.js", &big);
+    let (paths, _, oversized) = walk_and_chunk(dir.path(), dir.path(), dir.path());
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_eq!(oversized, ["src/big.rs", "web/app.js"]);
+
+    let many: Vec<String> = (0..7).map(|i| format!("f{i}.rs")).collect();
+    assert_eq!(
+      oversized_list(&many).unwrap(),
+      "7 file(s) over 2 MB (f0.rs, f1.rs, f2.rs, f3.rs, f4.rs, +2 more)"
+    );
+    assert_eq!(oversized_list(&[]), None);
+    // A control character in a name is printed escaped.
+    assert_eq!(
+      oversized_list(&["a\nb\u{1b}[2J.rs".to_string()]).unwrap(),
+      "1 file(s) over 2 MB (a\\nb\\u{1b}[2J.rs)"
+    );
   }
 
   #[test]
@@ -1548,15 +1857,99 @@ mod tests {
       kind: ChunkKind::Source,
     };
     let chunks = vec![mk(1, 10), mk(20, 30), mk(40, 50)];
-    assert_eq!(resolve_chunk(&chunks, "f.rs", 5), Some(0));
-    assert_eq!(resolve_chunk(&chunks, "f.rs", 25), Some(1));
-    assert_eq!(resolve_chunk(&chunks, "f.rs", 9), Some(0));
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 5, None), Some(0));
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 25, None), Some(1));
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 9, None), Some(0));
     // line == end_line: fallback path.
-    assert_eq!(resolve_chunk(&chunks, "f.rs", 50), Some(2));
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 50, None), Some(2));
     // No matching file.
-    assert_eq!(resolve_chunk(&chunks, "other.rs", 5), None);
+    assert_eq!(resolve_chunk(&chunks, "other.rs", 5, None), None);
     // Out-of-range line.
-    assert_eq!(resolve_chunk(&chunks, "f.rs", 60), None);
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 60, None), None);
+  }
+
+  fn chunk(file: &str, sl: u32, el: u32, language: &str) -> Chunk {
+    Chunk {
+      content: String::new(),
+      file_path: file.to_string(),
+      start_line: sl,
+      end_line: el,
+      start_byte: 0,
+      end_byte: 0,
+      language: language.to_string(),
+      breadcrumb: String::new(),
+      kind: ChunkKind::Source,
+    }
+  }
+
+  #[test]
+  fn resolve_chunk_skips_a_tombstoned_chunk() {
+    // An update tombstones the old chunk in place and appends the new one.
+    let chunks = vec![
+      chunk("f.rs", 1, 10, "rust"),
+      chunk("g.rs", 1, 10, "rust"),
+      chunk("f.rs", 1, 10, "rust"),
+    ];
+    let live = [false, true, true];
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 5, Some(&live)), Some(2));
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 10, Some(&live)), Some(2));
+    assert_eq!(resolve_chunk(&chunks, "f.rs", 5, None), Some(0));
+  }
+
+  #[test]
+  fn a_member_s_closing_line_is_the_member_not_the_outline() {
+    // Two functions too long to share a chunk, and the file's outline,
+    // which spans both and ends where the second one does.
+    let body = |name: &str| {
+      let mut f = format!("pub fn {name}(values: &[u32]) -> u32 {{\n");
+      for i in 0..30 {
+        f.push_str(&format!(
+          "    let step_{i} = values.iter().map(|v| v * {i}).sum::<u32>();\n"
+        ));
+      }
+      f.push_str("    0\n}\n");
+      f
+    };
+    let src = format!("{}\n{}", body("first"), body("second"));
+    let chunks = crate::search::chunker::chunk_source(
+      &src,
+      "f.rs",
+      crate::search::chunker::ChunkerKind::AstGrep(ast_grep_language::SupportLang::Rust),
+    );
+    let last_line = src.lines().count() as u32;
+    let id = resolve_chunk(&chunks, "f.rs", last_line, None).expect("a chunk holds the line");
+    assert_ne!(chunks[id as usize].kind, ChunkKind::Outline, "{chunks:#?}");
+    // So the first function stays a candidate.
+    let mask = related_mask(&chunks, id, None, None);
+    let first = chunks
+      .iter()
+      .position(|c| c.kind != ChunkKind::Outline && c.content.contains("pub fn first"))
+      .expect("a chunk for `first`");
+    assert!(mask[first], "{chunks:#?}");
+    // A line no member holds still resolves, to the outline.
+    let outline = chunks.iter().position(|c| c.kind == ChunkKind::Outline);
+    if let Some(outline) = outline {
+      let lone = vec![chunks[outline].clone()];
+      assert_eq!(resolve_chunk(&lone, "f.rs", last_line, None), Some(0));
+    }
+  }
+
+  #[test]
+  fn related_mask_leaves_out_the_source_s_own_code() {
+    let chunks = vec![
+      chunk("a.rs", 1, 12, "rust"),  // the file outline
+      chunk("a.rs", 2, 4, "rust"),   // the source
+      chunk("a.rs", 6, 8, "rust"),   // a sibling function
+      chunk("a.rs", 4, 5, "rust"),   // a part sharing the source's last line
+      chunk("b.rs", 2, 4, "rust"),   // another file, same lines
+      chunk("c.py", 1, 3, "python"), // another language
+      chunk("d.rs", 1, 3, "rust"),   // tombstoned
+    ];
+    let live = [true, true, true, true, true, true, false];
+    let mask = related_mask(&chunks, 1, Some(&live), None);
+    assert_eq!(mask, vec![false, false, true, false, true, false, false]);
+    let mask = related_mask(&chunks, 1, None, Some("b.rs"));
+    assert_eq!(mask, vec![false, false, false, false, true, false, false]);
   }
 
   #[test]
@@ -1630,24 +2023,127 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
+      sums: None,
     };
 
     write_meta(&paths.meta_json, &meta).unwrap();
-    write_bincode(&paths.chunks_bin, &chunks).unwrap();
-    write_bincode(&paths.files_bin, &files).unwrap();
-    write_bincode(&paths.bm25_bin, &bm25).unwrap();
-    write_embeddings(&paths.embeddings_f32, &embeddings).unwrap();
+    let written = write_binaries(&paths, &chunks, &files, &bm25, &embeddings).unwrap();
 
     let meta2: Meta = read_meta(&paths.meta_json).unwrap();
-    let chunks2: Vec<Chunk> = read_bincode(&paths.chunks_bin).unwrap();
-    let files2: Vec<FileRecord> = read_bincode(&paths.files_bin).unwrap();
-    let _bm25_2: Bm25Index = read_bincode(&paths.bm25_bin).unwrap();
-    let emb2 = read_embeddings(&paths.embeddings_f32).unwrap();
+    let (chunks2, chunks_sum): (Vec<Chunk>, u64) = read_bincode(&paths.chunks_bin).unwrap();
+    let (files2, files_sum): (Vec<FileRecord>, u64) = read_bincode(&paths.files_bin).unwrap();
+    let (_bm25_2, bm25_sum): (Bm25Index, u64) = read_bincode(&paths.bm25_bin).unwrap();
+    let (emb2, embeddings_sum) = read_embeddings(&paths.embeddings_f32).unwrap();
 
     assert_eq!(meta2.chunk_count, 1);
     assert_eq!(chunks2, chunks);
     assert_eq!(files2, files);
     assert_eq!(emb2, embeddings);
+    // Each reader returns the sum its writer recorded.
+    let read = IndexSums {
+      chunks: chunks_sum,
+      files: files_sum,
+      bm25: bm25_sum,
+      embeddings: embeddings_sum,
+    };
+    assert_eq!(read, written);
+  }
+
+  /// A write that stopped partway leaves the previous meta.json beside some
+  /// newer files. With the counts unchanged only the sums meta.json records
+  /// tell that mix from an index, and the load rejects it before the model
+  /// loads, which sends the open to a rebuild (#119).
+  #[test]
+  fn a_write_that_stopped_partway_does_not_load() {
+    let dir = tmp_repo();
+    let paths = IndexPaths::from_repo(dir.path());
+    fs::create_dir_all(&paths.index_dir).unwrap();
+    let chunk = |content: &str| Chunk {
+      content: content.to_string(),
+      file_path: "a.rs".to_string(),
+      start_line: 1,
+      end_line: 1,
+      start_byte: 0,
+      end_byte: 3,
+      language: "rust".to_string(),
+      breadcrumb: String::new(),
+      kind: ChunkKind::Source,
+    };
+    let files = vec![FileRecord {
+      path: "a.rs".to_string(),
+      mtime_ns: 0,
+      size: 3,
+      content_hash: 0,
+      chunk_start: 0,
+      chunk_end: 1,
+    }];
+    let bm25 = Bm25Index::build(vec![vec!["old".to_string()]]);
+    let sums = write_binaries(&paths, &[chunk("old")], &files, &bm25, &[0.0; DIM]).unwrap();
+    let mut meta = Meta {
+      schema: SCHEMA.to_string(),
+      ast_bro_version: env!("CARGO_PKG_VERSION").to_string(),
+      model: ModelMeta::current(),
+      created_unix: 0,
+      chunk_count: 1,
+      embedding_dtype: "f32_le".to_string(),
+      tombstones: Vec::new(),
+      indexed_corpus: String::new(),
+      oversized: Vec::new(),
+      sums: Some(sums),
+    };
+    write_meta(&paths.meta_json, &meta).unwrap();
+    // The files of one write pass every check.
+    let read = read_binaries(&paths, &meta).expect("an index reads");
+    assert_eq!(read.chunks, vec![chunk("old")]);
+    let rejected = |paths: &IndexPaths| match Index::load_unlocked(paths) {
+      Ok(_) => panic!("a mix loaded as an index"),
+      Err(e) => e.to_string(),
+    };
+
+    // The next write renames the chunks into place and stops: same count,
+    // new text, beside the old vectors and the old meta.
+    write_bincode(&paths.chunks_bin, &vec![chunk("new")]).unwrap();
+    let err = rejected(&paths);
+    assert!(err.contains("a write was interrupted"), "{err}");
+
+    // A meta from before the sums were recorded is rebuilt once.
+    write_binaries(&paths, &[chunk("old")], &files, &bm25, &[0.0; DIM]).unwrap();
+    meta.sums = None;
+    write_meta(&paths.meta_json, &meta).unwrap();
+    let err = rejected(&paths);
+    assert!(err.contains("a write was interrupted"), "{err}");
+  }
+
+  /// An index file damaged where it still decodes fails to load, which
+  /// sends the open to a rebuild, as a truncated one does (#202).
+  #[test]
+  fn a_damaged_index_file_does_not_load() {
+    let dir = tmp_repo();
+    let path = dir.path().join("files.bin");
+    let files = vec![FileRecord {
+      path: "a.rs".to_string(),
+      mtime_ns: 0,
+      size: 5,
+      content_hash: 0,
+      chunk_start: 0,
+      chunk_end: 1,
+    }];
+    write_bincode(&path, &files).unwrap();
+    assert_eq!(read_bincode::<Vec<FileRecord>>(&path).unwrap().0, files);
+    let mut bytes = fs::read(&path).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"a.rs").unwrap();
+    bytes[at] = b'b';
+    fs::write(&path, &bytes).unwrap();
+    assert!(read_bincode::<Vec<FileRecord>>(&path).is_err());
+
+    let emb = dir.path().join("embeddings.f32");
+    write_embeddings(&emb, &[1.0, 2.0]).unwrap();
+    assert_eq!(read_embeddings(&emb).unwrap().0, [1.0, 2.0]);
+    let mut bytes = fs::read(&emb).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&emb, &bytes).unwrap();
+    assert!(read_embeddings(&emb).is_err());
   }
 
   /// A meta whose model id differs from the active model must be rejected
@@ -1670,6 +2166,8 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
+      sums: None,
     };
     write_meta(&paths.meta_json, &meta).unwrap();
 
@@ -1698,6 +2196,8 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
+      sums: None,
     };
     write_meta(&paths.meta_json, &meta).unwrap();
     let err = match Index::load_unlocked(&paths) {
@@ -1725,6 +2225,8 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
+      sums: None,
     };
     write_meta(&paths.meta_json, &meta).unwrap();
     let err = match Index::load_unlocked(&paths) {
@@ -1768,6 +2270,8 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
+      sums: None,
     };
     write_meta(&paths.meta_json, &meta).unwrap();
 
@@ -1797,6 +2301,8 @@ mod tests {
       embedding_dtype: "f32_le".to_string(),
       tombstones: Vec::new(),
       indexed_corpus: String::new(),
+      oversized: Vec::new(),
+      sums: None,
     };
     write_meta(&paths.meta_json, &meta).unwrap();
     write_bincode(&paths.chunks_bin, &Vec::<Chunk>::new()).unwrap();
@@ -1863,6 +2369,43 @@ mod tests {
     // Re-open from cache: should detect no changes and skip rebuild.
     let reopened = Index::open(dir.path(), dir.path()).expect("re-open failed");
     assert_eq!(reopened.chunk_count(), index.chunk_count());
+  }
+
+  /// The files left out for their size stay named as the tree changes: one
+  /// removed, and one that arrives over the cap, which changes nothing the
+  /// index holds. Network-gated, like the build it rides on.
+  #[test]
+  #[ignore]
+  fn network_the_files_left_out_follow_the_tree() {
+    let dir = tmp_repo();
+    write_file(
+      dir.path(),
+      "small.rs",
+      "pub fn small_helper() -> u32 { 1 }\n",
+    );
+    let big = format!("// {}\n", "x".repeat(MAX_INDEX_FILE_BYTES as usize));
+    write_file(dir.path(), "big.rs", &big);
+    let index = Index::build(dir.path(), dir.path()).expect("build failed");
+    assert_eq!(index.meta.oversized, ["big.rs"]);
+    assert_eq!(
+      index.oversized_note().unwrap(),
+      "# note: left out of the index: 1 file(s) over 2 MB (big.rs)"
+    );
+
+    fs::remove_file(dir.path().join("big.rs")).unwrap();
+    assert!(!index.is_fresh(), "a cached index must notice");
+    let reopened = Index::open(dir.path(), dir.path()).expect("re-open failed");
+    assert!(reopened.meta.oversized.is_empty());
+    assert_eq!(reopened.oversized_note(), None);
+
+    write_file(dir.path(), "huge.ts", &big);
+    let reopened = Index::open(dir.path(), dir.path()).expect("re-open failed");
+    assert_eq!(reopened.meta.oversized, ["huge.ts"]);
+    // And it is on disk, for the next process.
+    assert_eq!(
+      read_meta(&reopened.paths.meta_json).unwrap().oversized,
+      ["huge.ts"]
+    );
   }
 
   #[test]

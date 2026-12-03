@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::calls::cli_helpers::{resolve_target_full, SymbolKind};
+use crate::calls::cli_helpers::{resolve_target_full, stands_for_type, ResolvedTarget, SymbolKind};
 use crate::calls::graph::{
   same_type_space, type_key, type_key_of, CallEdge, CallGraph, CallKindCompat, CallTarget,
   Confidence, Qn,
@@ -35,7 +35,7 @@ pub fn run_callers(
   json: bool,
   pretty: bool,
 ) -> i32 {
-  let (root, graph) = match graph_cache::load_for_symbol_query("callers", path, rebuild, json) {
+  let (_, graph) = match graph_cache::load_for_symbol_query("callers", path, rebuild, json) {
     Ok(pair) => pair,
     Err(code) => return code,
   };
@@ -45,59 +45,167 @@ pub fn run_callers(
   if candidates.is_empty() {
     return crate::cli_error::symbol_not_found("callers", target, json);
   }
+  let answer = collect_callers(
+    calls,
+    &candidates,
+    &CallersQuery {
+      depth,
+      limit,
+      include_ambiguous,
+      tests,
+      exclude_tests,
+    },
+  );
+  if let Some(note) = render::frontier_note(depth, answer.trunc.frontier_truncated) {
+    eprintln!("{}", note);
+  }
+  if let Some(note) = answer.unattributed.hidden_note(target, "--hide-ambiguous") {
+    eprintln!("{note}");
+  }
+  let unattributed = answer.unattributed.view();
+  if json {
+    println!(
+      "{}",
+      render::render_callers_json(
+        target,
+        depth.max(1),
+        &answer.groups,
+        &answer.type_groups,
+        &unattributed,
+        &answer.trunc,
+        pretty,
+      )
+    );
+  } else {
+    print!(
+      "{}",
+      render::render_callers_text(
+        target,
+        &answer.groups,
+        &answer.type_groups,
+        &unattributed,
+        &answer.trunc
+      )
+    );
+  }
+  0
+}
 
-  let mut hits = Vec::new();
+/// What `callers` asks beyond the target, on either surface.
+pub(crate) struct CallersQuery {
+  pub depth: usize,
+  pub limit: usize,
+  pub include_ambiguous: bool,
+  /// `--tests` / `--exclude-tests`, which only the CLI takes so far (#58).
+  pub tests: bool,
+  pub exclude_tests: bool,
+}
+
+/// `callers` answered, before rendering: a section per matched callable
+/// definition, a group per matched type, the unresolved call sites naming
+/// the target, and the truncation facts. One collection for the CLI and MCP,
+/// so a type target cannot answer differently on the two (#97); each surface
+/// only decides how to deliver the notes.
+pub(crate) struct CallersAnswer {
+  pub groups: Vec<render::DefinitionRows<traverse::CallHit>>,
+  pub type_groups: Vec<TypeCallersGroup>,
+  pub unattributed: render::UnattributedFacts,
+  pub trunc: render::Truncation,
+}
+
+pub(crate) fn collect_callers(
+  calls: &CallGraph,
+  candidates: &[ResolvedTarget],
+  q: &CallersQuery,
+) -> CallersAnswer {
+  // Test code is decided per caller, not per file: a Rust test module sits
+  // in the file it tests (#186).
+  let marks = crate::test_marks::TestMarks::new(calls);
+  let wanted = |is_test: bool| is_test != q.exclude_tests;
+
+  // One section per matched callable definition, so a name two functions
+  // share never files a caller under the wrong one (#192).
+  let mut groups: Vec<render::DefinitionRows<traverse::CallHit>> = Vec::new();
   let mut frontier_truncated = false;
   let mut type_groups: Vec<TypeCallersGroup> = Vec::new();
-  for c in &candidates {
+  for c in candidates {
     match c.kind {
       SymbolKind::Callable => {
         // Walk unbounded so the header can report the true total;
         // `--limit` trims the *display* below (issue #32).
-        let info = traverse::callers_info(calls, &c.qn, depth.max(1), UNLIMITED, |edge| {
-          if !include_ambiguous && matches!(edge.confidence, Confidence::Ambiguous) {
+        let info = traverse::callers_info(calls, &c.qn, q.depth.max(1), UNLIMITED, |edge| {
+          if !q.include_ambiguous && matches!(edge.confidence, Confidence::Ambiguous) {
             return false;
           }
-          if tests || exclude_tests {
-            let is_test = crate::file_filter::is_test_file(&root.join(&edge.file), &root);
-            if exclude_tests {
-              if is_test {
-                return false;
-              }
-            } else if !is_test {
-              return false;
-            }
-          }
-          true
+          !(q.tests || q.exclude_tests) || wanted(marks.is_test(&edge.file, &edge.source))
         });
         frontier_truncated |= info.frontier_truncated;
-        hits.extend(info.hits);
+        let mut rows = info.hits;
+        traverse::production_first(&mut rows, &marks);
+        groups.push(render::DefinitionRows {
+          qn: c.qn.clone(),
+          of_type: stands_for_type(calls, &c.qn),
+          total: rows.len(),
+          rows,
+        });
       }
       SymbolKind::Type => {
         let mut group = collect_type_callers(calls, &c.qn);
+        // `--hide-ambiguous` drops an ambiguous construction as it drops
+        // an ambiguous call above: both are call edges.
+        if !q.include_ambiguous {
+          group
+            .constructions
+            .retain(|e| !matches!(e.confidence, Confidence::Ambiguous));
+        }
         // Same --tests / --exclude-tests semantics as the callable
         // hits above — implementations and constructions both
         // carry repo-relative file paths.
-        if tests || exclude_tests {
-          let keep = |file: &Path| {
-            let is_test = crate::file_filter::is_test_file(&root.join(file), &root);
-            if exclude_tests {
-              !is_test
-            } else {
-              is_test
-            }
-          };
-          group.implementations.retain(|i| keep(&i.file));
-          group.constructions.retain(|e| keep(&e.file));
-          // The filter narrows the query itself; totals report
-          // the post-filter truth (display truncation below
-          // leaves them untouched).
-          group.implementations_total = group.implementations.len();
-          group.constructions_total = group.constructions.len();
+        if q.tests || q.exclude_tests {
+          group
+            .implementations
+            .retain(|i| wanted(marks.is_test(&i.file, &i.qn)));
+          group
+            .constructions
+            .retain(|e| wanted(marks.is_test(&e.file, &e.source)));
         }
+        // The filters narrow the query itself; totals report the
+        // post-filter truth (display truncation below leaves them
+        // untouched).
+        group.implementations_total = group.implementations.len();
+        group.constructions_total = group.constructions.len();
         type_groups.push(group);
       }
     }
+  }
+
+  // A type constructed where it is called reaches the answer twice: through
+  // its function side, which the construction targets, and among its
+  // constructions. A depth-1 row that is one of the type's constructions is
+  // left to the constructions; the deeper rows, the callers of the
+  // constructing functions, stay, which is what the function side is for
+  // (#252).
+  for g in groups.iter_mut().filter(|g| g.of_type) {
+    let Some(t) = type_groups.iter().find(|t| t.target_qn == g.qn) else {
+      continue;
+    };
+    // The same edge, not merely the same line: `Foo.ping(); return Foo()`
+    // is a receiver use of the type among its constructions and a call of
+    // its function side, two uses on one line.
+    let key = |e: &'_ crate::calls::graph::CallEdge| {
+      (
+        e.source.clone(),
+        e.file.clone(),
+        e.line,
+        e.kind.as_str(),
+        e.receiver.clone(),
+        e.target.display(),
+      )
+    };
+    let built: std::collections::HashSet<_> = t.constructions.iter().map(key).collect();
+    g.rows
+      .retain(|h| h.depth != 1 || !built.contains(&key(&h.edge)));
+    g.total = g.rows.len();
   }
 
   // Combined true total across every section — callable hits plus type
@@ -107,36 +215,34 @@ pub fn run_callers(
     .iter()
     .map(|g| g.implementations.len() + g.constructions.len())
     .sum();
-  let total = hits.len() + group_total;
-  // Every section shares the --limit display budget; their true totals stay
-  // on the group (implementations_total / constructions_total). The budget
-  // goes to production rows first, across all the sections in their order,
-  // and to test rows only with what is left, so a test implementation cannot
-  // take the slot of a production construction listed after it (#191).
-  let is_test =
-    |file: &std::path::Path| crate::file_filter::is_test_file(&calls.root.join(file), &calls.root);
-  traverse::production_first(&mut hits, &calls.root);
+  let total = groups.iter().map(|g| g.total).sum::<usize>() + group_total;
+  // Every section shares the --limit display budget — each callable
+  // definition's hits, then each type's implementations and constructions;
+  // their true totals stay on the section. The budget goes to production
+  // rows first, across all the sections in their order, and to test rows
+  // only with what is left, so a test implementation cannot take the slot of
+  // a production construction listed after it (#191).
   for g in &mut type_groups {
-    g.implementations.sort_by_cached_key(|h| is_test(&h.file));
-    g.constructions.sort_by_cached_key(|e| is_test(&e.file));
+    g.implementations
+      .sort_by_cached_key(|h| marks.is_test(&h.file, &h.qn));
+    g.constructions
+      .sort_by_cached_key(|e| marks.is_test(&e.file, &e.source));
   }
   // Each list is sorted production first, so (production, test) counts
   // describe it whole, and keeping `p + t` of it keeps exactly those rows.
-  let sections: Vec<(usize, usize)> = std::iter::once(&hits)
-    .map(|h| {
-      let production = h.iter().take_while(|h| !is_test(&h.edge.file)).count();
-      (production, h.len() - production)
-    })
+  let sections: Vec<(usize, usize)> = groups
+    .iter()
+    .map(|g| traverse::production_split(&g.rows, &marks))
     .chain(type_groups.iter().flat_map(|g| {
       let implementations = g
         .implementations
         .iter()
-        .take_while(|h| !is_test(&h.file))
+        .take_while(|h| !marks.is_test(&h.file, &h.qn))
         .count();
       let constructions = g
         .constructions
         .iter()
-        .take_while(|e| !is_test(&e.file))
+        .take_while(|e| !marks.is_test(&e.file, &e.source))
         .count();
       [
         (implementations, g.implementations.len() - implementations),
@@ -144,25 +250,15 @@ pub fn run_callers(
       ]
     }))
     .collect();
-  let mut remaining = limit;
-  let mut keep = vec![0usize; sections.len()];
-  for pass in 0..2 {
-    for (i, (production, test)) in sections.iter().enumerate() {
-      let available = if pass == 0 { *production } else { *test };
-      let take = available.min(remaining);
-      keep[i] += take;
-      remaining -= take;
-    }
+  let keep = traverse::share_budget(&sections, q.limit);
+  let (callable_keep, type_keep) = keep.split_at(groups.len());
+  for (g, kept) in groups.iter_mut().zip(callable_keep) {
+    g.rows.truncate(*kept);
   }
-  hits.truncate(keep[0]);
-  for (g, kept) in type_groups.iter_mut().zip(keep[1..].chunks(2)) {
+  for (g, kept) in type_groups.iter_mut().zip(type_keep.chunks(2)) {
     g.implementations.truncate(kept[0]);
     g.constructions.truncate(kept[1]);
   }
-  if let Some(note) = render::frontier_note(depth, frontier_truncated) {
-    eprintln!("{}", note);
-  }
-
   // Bare edges naming the target never enter the reverse index, so the
   // BFS above cannot count them. Surface them (or say they were hidden)
   // so the caller count is never silently low — issue #31.
@@ -171,47 +267,20 @@ pub fn run_callers(
     .filter(|c| matches!(c.kind, SymbolKind::Callable))
     .map(|c| c.qn.clone())
     .collect();
-  let facts =
-    render::UnattributedFacts::collect(calls, &callable_qns, include_ambiguous, limit, &|e| {
-      if !(tests || exclude_tests) {
-        return true;
-      }
-      let is_test = crate::file_filter::is_test_file(&root.join(&e.file), &root);
-      if exclude_tests {
-        !is_test
-      } else {
-        is_test
-      }
+  let unattributed =
+    render::UnattributedFacts::collect(calls, &callable_qns, q.include_ambiguous, q.limit, &|e| {
+      !(q.tests || q.exclude_tests) || wanted(marks.is_test(&e.file, &e.source))
     });
-  if let Some(note) = facts.hidden_note(target, "--hide-ambiguous") {
-    eprintln!("{note}");
-  }
-  let unattributed = facts.view();
 
-  let trunc = render::Truncation {
-    total,
-    frontier_truncated,
-  };
-  if json {
-    println!(
-      "{}",
-      render::render_callers_json_extended(
-        target,
-        depth.max(1),
-        &hits,
-        &type_groups,
-        &unattributed,
-        &trunc,
-        pretty,
-      )
-    );
-  } else {
-    print!(
-      "{}",
-      render::render_callers_text_extended(target, &hits, &type_groups, &unattributed, &trunc,)
-    );
+  CallersAnswer {
+    groups,
+    type_groups,
+    unattributed,
+    trunc: render::Truncation {
+      total,
+      frontier_truncated,
+    },
   }
-  0
 }
 
 /// Display cap for the unresolved-call-site section. Small on purpose: the
@@ -241,59 +310,13 @@ pub fn run_callees(
     return crate::cli_error::symbol_not_found("callees", target, json);
   }
 
-  // Split the candidates: callables go through normal call-edge traversal;
-  // types expand into their member methods (each method becomes its own
-  // callable target, grouped under the type in the output).
-  let mut all_edges = Vec::new();
-  let mut frontier_truncated = false;
-  let mut type_groups: Vec<TypeCalleesGroup> = Vec::new();
-  for c in &candidates {
-    match c.kind {
-      SymbolKind::Callable => {
-        if depth <= 1 {
-          let edges = traverse::callees_one_hop(calls, &c.qn);
-          // The one-hop fast path must still report the frontier:
-          // a resolved direct callee with outgoing calls of its
-          // own means --depth 1 stopped a walk that had edges
-          // left. JSON consumers read this flag at any depth, and
-          // under --hide-external only visible continuations count.
-          frontier_truncated |= traverse::one_hop_frontier(calls, &edges, external);
-          all_edges.extend(edges);
-        } else {
-          let info = traverse::callees_info(calls, &c.qn, depth.max(1), external);
-          frontier_truncated |= info.frontier_truncated;
-          for h in info.hits {
-            all_edges.push(h.edge);
-          }
-        }
-      }
-      SymbolKind::Type => {
-        type_groups.push(collect_type_callees(calls, &c.qn, depth));
-      }
-    }
-  }
-  // `--hide-external` narrows the *query*, so drop those edges before any
-  // counting: otherwise the text header, the stderr note and the JSON
-  // `total` each describe a slightly different population (PR #38 review).
-  if !external {
-    all_edges.retain(|e| matches!(e.target, CallTarget::Resolved(_)));
-  }
-  // Ancestor groups are part of the answer, so they count toward the total
-  // and share the display budget — the same rule `callers <Type>` follows,
-  // otherwise `truncated` in `ast-bro.callees.v1` describes only `matches`.
-  let group_total: usize = type_groups.iter().map(|g| g.ancestors.len()).sum();
-  let total = all_edges.len() + group_total;
-  if all_edges.len() > limit {
-    all_edges.truncate(limit);
-  }
-  let mut remaining = limit.saturating_sub(all_edges.len());
-  for g in &mut type_groups {
-    if g.ancestors.len() > remaining {
-      g.ancestors.truncate(remaining);
-    }
-    remaining -= g.ancestors.len();
-  }
-  let shown = all_edges.len() + type_groups.iter().map(|g| g.ancestors.len()).sum::<usize>();
+  let CalleesAnswer {
+    groups,
+    type_groups,
+    total,
+    shown,
+    frontier_truncated,
+  } = collect_callees(calls, &candidates, depth, limit, external);
   if let Some(note) = render::frontier_note(depth, frontier_truncated) {
     eprintln!("{}", note);
   }
@@ -311,13 +334,12 @@ pub fn run_callees(
   if json {
     println!(
       "{}",
-      render::render_callees_json_extended(
+      render::render_callees_json(
         &first,
         depth.max(1),
-        &all_edges,
+        &groups,
         &type_groups,
         total,
-        shown,
         frontier_truncated,
         pretty,
       )
@@ -325,18 +347,87 @@ pub fn run_callees(
   } else {
     print!(
       "{}",
-      render::render_callees_text_extended(
-        calls,
-        &first,
-        &all_edges,
-        &type_groups,
-        total,
-        shown,
-        external,
-      )
+      render::render_callees_text(target, &groups, &type_groups, total, external)
     );
   }
   0
+}
+
+/// `callees` answered, before rendering: a section per matched callable
+/// definition, a group per matched type, and the counts. Shared by the CLI
+/// and MCP (#97).
+pub(crate) struct CalleesAnswer {
+  pub groups: Vec<render::DefinitionRows<CallEdge>>,
+  pub type_groups: Vec<TypeCalleesGroup>,
+  pub total: usize,
+  pub shown: usize,
+  pub frontier_truncated: bool,
+}
+
+pub(crate) fn collect_callees(
+  calls: &CallGraph,
+  candidates: &[ResolvedTarget],
+  depth: usize,
+  limit: usize,
+  external: bool,
+) -> CalleesAnswer {
+  // Split the candidates: callables go through normal call-edge traversal,
+  // one section per definition so a callee is never filed under a function
+  // that does not call it (#192); types expand into their ancestors.
+  let mut groups: Vec<render::DefinitionRows<CallEdge>> = Vec::new();
+  let mut frontier_truncated = false;
+  let mut type_groups: Vec<TypeCalleesGroup> = Vec::new();
+  for c in candidates {
+    match c.kind {
+      SymbolKind::Callable => {
+        let (rows, frontier) = traverse::callee_rows(calls, &c.qn, depth, external);
+        frontier_truncated |= frontier;
+        groups.push(render::DefinitionRows {
+          qn: c.qn.clone(),
+          of_type: stands_for_type(calls, &c.qn),
+          total: rows.len(),
+          rows,
+        });
+      }
+      SymbolKind::Type => {
+        let mut group = collect_type_callees(calls, &c.qn, depth);
+        frontier_truncated |= group.frontier_truncated;
+        // `--hide-external` narrows the query, so a base outside the
+        // project goes in JSON as it already did in text.
+        if !external {
+          group.unresolved_bases.clear();
+        }
+        type_groups.push(group);
+      }
+    }
+  }
+  // Ancestor groups are part of the answer, so they count toward the total
+  // and share the display budget — the same rule `callers <Type>` follows,
+  // otherwise `truncated` in `ast-bro.callees.v1` describes only `matches`.
+  // The budget fills the sections in order: each definition's callees, then
+  // each type's ancestors.
+  let sections: Vec<(usize, usize)> = groups
+    .iter()
+    .map(|g| (g.rows.len(), 0))
+    .chain(type_groups.iter().map(|g| (g.ancestors.len(), 0)))
+    .collect();
+  let total: usize = sections.iter().map(|(n, _)| n).sum();
+  let keep = traverse::share_budget(&sections, limit);
+  let (callable_keep, type_keep) = keep.split_at(groups.len());
+  for (g, kept) in groups.iter_mut().zip(callable_keep) {
+    g.rows.truncate(*kept);
+  }
+  for (g, kept) in type_groups.iter_mut().zip(type_keep) {
+    g.ancestors.truncate(*kept);
+  }
+  let shown: usize = keep.iter().sum();
+  CalleesAnswer {
+    groups,
+    type_groups,
+    total,
+    shown,
+    frontier_truncated,
+  }
 }
 
 /// Aggregate "callers" of a type: implementations + constructions. Designed
@@ -363,6 +454,10 @@ pub struct TypeCalleesGroup {
   pub target_qn: Qn,
   pub kind: String,
   pub ancestors: Vec<Ancestor>,
+  /// `--depth` stopped the ancestor walk while a type at its edge still had
+  /// a project ancestor not visited, so `frontier_truncated` covers type
+  /// targets too.
+  pub frontier_truncated: bool,
   /// True ancestor count before `--limit` trimmed the display — so a group
   /// capped to zero still says "3 ancestor(s)" rather than claiming the
   /// type has none.
@@ -536,15 +631,17 @@ fn collect_type_callees(calls: &CallGraph, type_qn: &Qn, max_depth: usize) -> Ty
 
   let mut frontier: Vec<Qn> = vec![type_qn.clone()];
   let depth_cap = max_depth.max(1);
-
-  for d in 1..=depth_cap {
-    let mut next_frontier: Vec<Qn> = Vec::new();
-    for cur_qn in &frontier {
-      let cur_meta = match calls.types.get(cur_qn) {
-        Some(m) => m,
-        None => continue,
-      };
-      for base in &cur_meta.bases {
+  let mut frontier_truncated = false;
+  // A type's bases, each as the project types it names (`None` when it
+  // names none).
+  let bases_of = |cur_qn: &Qn| -> Vec<(String, Option<Vec<&Qn>>)> {
+    let Some(cur_meta) = calls.types.get(cur_qn) else {
+      return Vec::new();
+    };
+    cur_meta
+      .bases
+      .iter()
+      .map(|base| {
         let normalised = type_key(qn_lang(cur_qn), base);
         let resolved = calls
           .type_by_name
@@ -556,6 +653,15 @@ fn collect_type_callees(calls: &CallGraph, type_qn: &Qn, max_depth: usize) -> Ty
               .collect::<Vec<_>>()
           })
           .filter(|qns| !qns.is_empty());
+        (normalised, resolved)
+      })
+      .collect()
+  };
+
+  for d in 1..=depth_cap {
+    let mut next_frontier: Vec<Qn> = Vec::new();
+    for cur_qn in &frontier {
+      for (normalised, resolved) in bases_of(cur_qn) {
         match resolved {
           Some(qns) => {
             for parent_qn in qns {
@@ -590,6 +696,16 @@ fn collect_type_callees(calls: &CallGraph, type_qn: &Qn, max_depth: usize) -> Ty
       break;
     }
     frontier = next_frontier;
+    if d == depth_cap {
+      // The walk stops here: it was cut short only if a type at its edge
+      // has a project ancestor not visited yet.
+      frontier_truncated = frontier.iter().any(|q| {
+        bases_of(q)
+          .into_iter()
+          .flat_map(|(_, resolved)| resolved.unwrap_or_default())
+          .any(|p| !visited.contains(p))
+      });
+    }
   }
 
   ancestors.sort_by(|a, b| a.depth.cmp(&b.depth).then(a.qn.0.cmp(&b.qn.0)));
@@ -600,6 +716,7 @@ fn collect_type_callees(calls: &CallGraph, type_qn: &Qn, max_depth: usize) -> Ty
     kind,
     ancestors_total: ancestors.len(),
     ancestors,
+    frontier_truncated,
     unresolved_bases,
   }
 }

@@ -24,14 +24,75 @@ pub struct TraversalInfo {
   pub frontier_truncated: bool,
 }
 
-/// Puts the callers outside test files ahead of those in them, each group in
-/// the order it came in. A display cut by `--limit` then keeps the production
+/// Puts the production callers ahead of the test ones, each group in the
+/// order it came in. A display cut by `--limit` then keeps the production
 /// callers rather than whichever files sort first: with `__tests__/` before
 /// `src/`, a capped answer showed tests alone and read as if nothing else
 /// called the symbol (#191). Totals are taken before the cut, so they are
 /// unaffected.
-pub fn production_first(hits: &mut [CallHit], root: &std::path::Path) {
-  hits.sort_by_cached_key(|h| crate::file_filter::is_test_file(&root.join(&h.edge.file), root));
+pub fn production_first(hits: &mut [CallHit], marks: &crate::test_marks::TestMarks) {
+  hits.sort_by_cached_key(|h| marks.is_test(&h.edge.file, &h.edge.source));
+}
+
+/// How many rows of a list sorted by `production_first` are production and
+/// how many are test, the input `share_budget` takes.
+pub fn production_split(hits: &[CallHit], marks: &crate::test_marks::TestMarks) -> (usize, usize) {
+  let production = hits
+    .iter()
+    .take_while(|h| !marks.is_test(&h.edge.file, &h.edge.source))
+    .count();
+  (production, hits.len() - production)
+}
+
+/// Splits a `--limit` display budget across the sections of one answer, each
+/// given as its (production, test) row counts. Production rows of every
+/// section go first, in section order, then test rows with what is left, so
+/// a test row in one section cannot take the slot of a production row in a
+/// later one (#191). Returns how many rows each section keeps; a section
+/// with no test rows, `(n, 0)`, simply fills in order.
+pub fn share_budget(sections: &[(usize, usize)], limit: usize) -> Vec<usize> {
+  let mut remaining = limit;
+  let mut keep = vec![0usize; sections.len()];
+  for pass in 0..2 {
+    for (i, (production, test)) in sections.iter().enumerate() {
+      let available = if pass == 0 { *production } else { *test };
+      let take = available.min(remaining);
+      keep[i] += take;
+      remaining -= take;
+    }
+  }
+  keep
+}
+
+/// One definition's rows for `callees`: its direct callees at `--depth 1`, a
+/// walk deeper, and whether `--depth` stopped a walk that had edges left.
+/// Shared by the CLI and MCP so the two can't drift.
+pub fn callee_rows(
+  graph: &CallGraph,
+  start: &Qn,
+  depth: usize,
+  include_external: bool,
+) -> (Vec<CallEdge>, bool) {
+  let (mut edges, frontier_truncated) = if depth <= 1 {
+    // The one-hop fast path must still report the frontier: a resolved
+    // direct callee with outgoing calls of its own means --depth 1 stopped
+    // a walk that had edges left. JSON consumers read this flag at any
+    // depth, and under --hide-external only visible continuations count.
+    let edges = callees_one_hop(graph, start);
+    let frontier = one_hop_frontier(graph, &edges, include_external);
+    (edges, frontier)
+  } else {
+    let info = callees_info(graph, start, depth, include_external);
+    let edges = info.hits.into_iter().map(|h| h.edge).collect();
+    (edges, info.frontier_truncated)
+  };
+  // `--hide-external` narrows the *query*, so it applies before any
+  // counting: otherwise the text header, the stderr note and the JSON
+  // `total` each describe a slightly different population (PR #38 review).
+  if !include_external {
+    edges.retain(|e| matches!(e.target, CallTarget::Resolved(_)));
+  }
+  (edges, frontier_truncated)
 }
 
 /// Forward — what does `start` call (transitively, deduped by target qn).
@@ -51,7 +112,7 @@ pub fn callees_info(
   max_depth: usize,
   include_external: bool,
 ) -> TraversalInfo {
-  let edges_at = |qn: &Qn| graph.forward.get(qn).cloned().unwrap_or_default();
+  let edges_at = |qn: &Qn| out_edges(graph, qn);
   bfs(
     start,
     max_depth,
@@ -300,11 +361,21 @@ pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> 
         continue;
       }
       let hit = if e.candidates.is_empty() {
-        // Only a target the call's language can reach (issue #96).
+        // Only a target the call's language can reach (issue #96), no
+        // method for a call that reaches none without a receiver (#167),
+        // and no other file's function with internal linkage (#172).
         names.contains(name.as_str()) && {
-          targets
-            .iter()
-            .any(|t| t.name() == name && crate::calls::resolve::can_reach(lang, t))
+          targets.iter().any(|t| {
+            t.name() == name
+              && crate::calls::resolve::can_reach(lang, t)
+              && crate::calls::resolve::admits_by_method_rule(
+                lang,
+                e.receiver.as_deref(),
+                t,
+                &graph.callable_meta,
+              )
+              && crate::calls::resolve::admits_by_linkage(&e.file, t, &graph.callable_meta)
+          })
         }
       } else {
         e.candidates.iter().any(|c| target_set.contains(c))
@@ -391,7 +462,19 @@ fn ambiguity_breadth(graph: &CallGraph, e: &CallEdge) -> usize {
 /// the `callees` text renderer where we want to surface unresolved targets
 /// even when traversal can't recurse into them.
 pub fn callees_one_hop(graph: &CallGraph, start: &Qn) -> Vec<CallEdge> {
-  graph.forward.get(start).cloned().unwrap_or_default()
+  out_edges(graph, start)
+}
+
+/// A function's calls in source order. The graph stores them in resolution
+/// order: a cold build writes a call that needed pass C after the others,
+/// and an incremental update re-resolves it in place, so stored order put
+/// `callees` rows out of line order and let the two builds disagree (#90).
+/// The graph keeps no column, so calls on one line are ordered by the name
+/// they call, then by target: the same order whichever build stored them.
+fn out_edges(graph: &CallGraph, qn: &Qn) -> Vec<CallEdge> {
+  let mut edges = graph.forward.get(qn).cloned().unwrap_or_default();
+  edges.sort_by_cached_key(|e| (e.line, e.target.name_or_raw(), e.target.display()));
+  edges
 }
 
 fn bfs<F, P>(start: &Qn, max_depth: usize, limit: usize, edges_at: F, predicate: P) -> TraversalInfo

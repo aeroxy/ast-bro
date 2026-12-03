@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
+use super::base::{collapse_ws, count_parse_errors, field_text, walk_back, LanguageAdapter};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, JavaImport, ParseResult, ReceiverScope,
 };
@@ -512,35 +512,36 @@ fn _visibility<'a, D: Doc>(
 
 fn _javadocs<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
   let mut docs = Vec::new();
-  let mut sib = node.prev();
-  while let Some(s) = sib {
-    if s.kind() == "block_comment" {
+  walk_back(
+    node,
+    |k| k == "block_comment",
+    |s| {
       let text = s.text().into_owned();
-      if !text.starts_with("/**") {
-        break;
+      let doc = text.starts_with("/**");
+      if doc {
+        docs.push(text);
       }
-      docs.push(text);
-      sib = s.prev();
-    } else {
-      break;
-    }
-  }
+      doc
+    },
+  );
   docs.reverse();
   docs
 }
 
 fn _leading_doc_start_byte<'a, D: Doc>(node: &Node<'a, D>) -> Option<usize> {
   let mut first = None;
-  let mut sib = node.prev();
-  while let Some(s) = sib {
-    if s.kind() == "block_comment" && s.text().starts_with("/**") {
-      first = Some(s.clone());
-      sib = s.prev();
-    } else {
-      break;
-    }
-  }
-  first.map(|f| f.range().start)
+  walk_back(
+    node,
+    |k| k == "block_comment",
+    |s| {
+      let doc = s.text().starts_with("/**");
+      if doc {
+        first = Some(s.range().start);
+      }
+      doc
+    },
+  );
+  first
 }
 
 fn _resolved_doc_start<'a, D: Doc>(node: &Node<'a, D>) -> usize {

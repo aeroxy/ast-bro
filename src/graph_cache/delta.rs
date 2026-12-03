@@ -121,12 +121,28 @@ pub fn apply_delta_to_calls(
   //    `Exact` confidence tag for edges whose target wasn't renamed.
   calls.forward.retain(|qn, _| !changed.contains(qn.file()));
 
+  // The definitions of each name the changed files held before the update,
+  // for step 8's homonym check. Only one another file can call: a C++
+  // function with internal linkage is a candidate for no other file's call,
+  // so it counts once it loses its `static` (#172).
+  let names_before = names_of(
+    calls
+      .callable_meta
+      .iter()
+      .filter(|(qn, meta)| changed.contains(qn.file()) && !meta.file_local)
+      .map(|(qn, _)| qn),
+  );
+
   // 3. Drop changed-file qns from per-callable + per-type metadata.
   calls
     .callable_meta
     .retain(|qn, _| !changed.contains(qn.file()));
   calls.types.retain(|qn, _| !changed.contains(qn.file()));
   calls.namespaces.retain(|qn| !changed.contains(qn.file()));
+  calls.tests.retain(|qn| !changed.contains(qn.file()));
+  calls
+    .external_modules
+    .retain(|qn| !changed.contains(qn.file()));
 
   // 4. Drop changed-file entries from the inverted indices and prune
   //    empty buckets so subsequent callers don't see ghost keys.
@@ -158,11 +174,30 @@ pub fn apply_delta_to_calls(
     .filter_map(|file| extract_file(root, file))
     .collect();
 
+  // The names the changed files define a new function of, for step 8: a
+  // call elsewhere that pass B bound to the one function of such a name may
+  // have just gained a homonym. An edit that leaves a file's definitions as
+  // they were gains none.
+  let gained = gained_names(
+    &names_before,
+    names_of(new_passes.iter().flat_map(|fp| {
+      fp.defined
+        .iter()
+        .zip(&fp.callable_locations)
+        .filter(|(_, meta)| !meta.file_local)
+        .map(|(qn, _)| qn)
+    })),
+  );
+
   // 6. Splice new qns into the live indices before resolving — so when
   //    pass A/B looks up the global symbol_table for a new edge, the
   //    targets newly defined in this same delta are visible.
   for fp in &new_passes {
     calls.namespaces.extend(fp.namespaces.iter().cloned());
+    calls.tests.extend(fp.tests.iter().cloned());
+    calls
+      .external_modules
+      .extend(fp.external_modules.iter().cloned());
     for (qn, meta) in fp.defined.iter().zip(fp.callable_locations.iter()) {
       add_callable(&mut calls.callable_meta, qn, meta);
       calls
@@ -200,6 +235,12 @@ pub fn apply_delta_to_calls(
     calls.callable_meta.keys(),
     calls.types.keys().chain(&calls.namespaces),
   );
+  let marks = crate::test_marks::TestMarks::of(
+    root,
+    &calls.tests,
+    &calls.namespaces,
+    &calls.external_modules,
+  );
   let resolved = resolve::run_with_table(
     root,
     deps,
@@ -208,6 +249,7 @@ pub fn apply_delta_to_calls(
     &scopes,
     &calls.type_by_name,
     &calls.callable_meta,
+    &marks,
   );
   for (qn, edges) in resolved.forward {
     calls.forward.entry(qn).or_default().extend(edges);
@@ -232,6 +274,14 @@ pub fn apply_delta_to_calls(
   //    it is gone the call is to the name the file wrote (`alias`), not
   //    to another file's `real`. Its target can outlive the module, so the
   //    target alone cannot say when.
+  // Test marks as this update leaves them: a module a parent now loads under
+  // `#[cfg(test)]` makes its functions test code without any edit to them.
+  let step8_marks = crate::test_marks::TestMarks::of(
+    root,
+    &calls.tests,
+    &calls.namespaces,
+    &calls.external_modules,
+  );
   for edges in calls.forward.values_mut() {
     for e in edges.iter_mut() {
       // Step 9 re-resolves every Elixir edge from its whole target,
@@ -277,6 +327,31 @@ pub fn apply_delta_to_calls(
       let demote = match &e.target {
         CallTarget::Resolved(qn) => {
           !known_targets.contains(qn)
+            // A homonym of the target that this update adds: pass B bound
+            // the call to the one function of its name, and a cold build
+            // sees two candidates now (#239). Step 9 resolves it again by
+            // the cold rules. Only a name the changed files define more
+            // often than before, and one with another candidate, so an edit
+            // to a file many call stays cheap; a same-file match is pass
+            // A's, and an import was handled above.
+            || (Path::new(qn.file()) != e.file
+              && gained.contains(qn.name())
+              && calls
+                .symbol_table
+                .get(qn.name())
+                .is_some_and(|cands| cands.iter().any(|c| c != qn)))
+            // A call from another file to what only its own file can now
+            // call (#172): a C++ function made `static`, or moved into an
+            // unnamed namespace, with no edit to the caller. Step 9
+            // resolves it by the cold rules.
+            || !resolve::admits_by_linkage(&e.file, qn, &calls.callable_meta)
+            // A production call matched by name to what is now test code
+            // (#177): its module may have become test-only with no edit to
+            // either file. Step 9 resolves it by the cold rules. An import
+            // was handled above, and a same-file match is pass A's.
+            || (Path::new(qn.file()) != e.file
+              && !step8_marks.is_test(&e.file, &e.source)
+              && step8_marks.is_test(Path::new(qn.file()), qn))
             // A call whose receiver names an import binding: whether the
             // binding's module is external can change with this update
             // (`vendor.py` added or removed), and so can the candidates a
@@ -329,6 +404,12 @@ pub fn apply_delta_to_calls(
   //    the project candidates the dep filter had ruled out, so one
   //    unrelated file edit changed answers everywhere.
   let mut closures = crate::calls::resolve::ClosureCache::default();
+  let marks = crate::test_marks::TestMarks::of(
+    root,
+    &calls.tests,
+    &calls.namespaces,
+    &calls.external_modules,
+  );
   for edges in calls.forward.values_mut() {
     for e in edges.iter_mut() {
       // A scope receiver resolves by the cold build's scope rule, on
@@ -390,6 +471,23 @@ pub fn apply_delta_to_calls(
         );
         continue;
       }
+      // A Go call without a receiver re-resolves by package, as a delta
+      // can add, move or remove a function of the package; see
+      // `calls::go`.
+      if crate::calls::go::is_bare_call(lang, e.receiver.as_deref(), e.kind) {
+        let name = e.target.name_or_raw();
+        (e.target, e.confidence, e.candidates) = crate::calls::go::resolve_bare(
+          root,
+          deps,
+          &root.join(&e.file),
+          &e.source,
+          &name,
+          &calls.symbol_table,
+          &calls.callable_meta,
+          &marks,
+        );
+        continue;
+      }
       let CallTarget::Bare(name) = &e.target else {
         continue;
       };
@@ -399,6 +497,36 @@ pub fn apply_delta_to_calls(
       let cands = crate::calls::resolve::reachable_from(
         lang,
         calls.symbol_table.get(name).map_or(&[][..], Vec::as_slice),
+      );
+      // A Go name in lower case is its own package's alone.
+      let cands = crate::calls::go::drop_unexported(
+        lang,
+        root,
+        deps,
+        &root.join(&e.file),
+        &e.source,
+        name,
+        cands,
+      );
+      // Pass B's method rule for a call without a receiver.
+      let cands = crate::calls::resolve::drop_methods(
+        lang,
+        e.receiver.as_deref(),
+        cands,
+        &calls.callable_meta,
+      );
+      // Pass B's linkage rule for a C++ function only its file can call.
+      let cands = crate::calls::resolve::drop_file_local(&e.file, cands, &calls.callable_meta);
+      // Pass B's builtin rule for a Python call.
+      let src_abs = root.join(&e.file);
+      let cands = crate::calls::resolve::drop_builtin_namesakes(
+        lang,
+        e.receiver.as_deref(),
+        e.import.is_some(),
+        name,
+        &file_rel(root, &src_abs),
+        || crate::calls::resolve::has_star_import(deps, &src_abs),
+        cands,
       );
       // Pass B's object-receiver rule, from the flag the cold build set.
       let held_import =
@@ -419,6 +547,7 @@ pub fn apply_delta_to_calls(
       } else {
         cands
       };
+      let cands = crate::calls::resolve::drop_test_only(&marks, &e.file, &e.source, cands);
       if cands.is_empty() {
         // What a cold build leaves: bare, with no candidates. Leaving
         // the edge as it was would keep candidates that may since
@@ -456,6 +585,39 @@ pub fn apply_delta_to_calls(
   // 10. Reverse adjacency + stats are derived; rebuild fresh.
   calls.rebuild_reverse();
   recompute_call_stats(calls);
+}
+
+/// The definitions in `qns` by name.
+fn names_of<'a>(
+  qns: impl IntoIterator<Item = &'a crate::calls::graph::Qn>,
+) -> HashMap<String, HashSet<crate::calls::graph::Qn>> {
+  let mut out: HashMap<String, HashSet<crate::calls::graph::Qn>> = HashMap::new();
+  for qn in qns {
+    out
+      .entry(qn.name().to_string())
+      .or_default()
+      .insert(qn.clone());
+  }
+  out
+}
+
+/// The names `after` holds a definition of that `before` did not: the ones
+/// an update added a function of, rather than every name an edited file
+/// defines. Definitions, not counts: removing one `shared` while adding
+/// another in the same update leaves the count as it was, and the new one
+/// is still a new candidate.
+fn gained_names(
+  before: &HashMap<String, HashSet<crate::calls::graph::Qn>>,
+  after: HashMap<String, HashSet<crate::calls::graph::Qn>>,
+) -> HashSet<String> {
+  after
+    .into_iter()
+    .filter(|(name, qns)| {
+      let old = before.get(name);
+      qns.iter().any(|qn| old.is_none_or(|old| !old.contains(qn)))
+    })
+    .map(|(name, _)| name)
+    .collect()
 }
 
 /// Update the on-disk fingerprint table to reflect the new state of disk
@@ -562,4 +724,58 @@ fn recompute_call_stats(calls: &mut CallGraph) {
     }
   }
   calls.stats = stats;
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::calls::graph::Qn;
+
+  fn names(qns: &[&str]) -> HashMap<String, HashSet<Qn>> {
+    let qns: Vec<Qn> = qns.iter().map(|q| Qn::new(q.to_string())).collect();
+    names_of(qns.iter())
+  }
+
+  #[test]
+  fn only_a_name_with_a_new_definition_is_gained() {
+    let before = names(&[
+      "src/a.rs::shared",
+      "src/a.rs::helper",
+      "src/a.rs::Foo::shared",
+    ]);
+    // A comment-only edit leaves every definition as it was: nothing gained.
+    let same = names(&[
+      "src/a.rs::shared",
+      "src/a.rs::helper",
+      "src/a.rs::Foo::shared",
+    ]);
+    assert!(gained_names(&before, same).is_empty());
+    // A second `helper` is gained; a removed `shared` is not.
+    let more = names(&[
+      "src/a.rs::shared",
+      "src/a.rs::helper",
+      "src/a.rs::helper2::helper",
+    ]);
+    assert_eq!(
+      gained_names(&before, more),
+      HashSet::from(["helper".to_string()])
+    );
+    // One `shared` goes and another arrives: the count is unchanged, and the
+    // new one is still a new candidate.
+    let swapped = names(&[
+      "src/c.rs::shared",
+      "src/a.rs::helper",
+      "src/a.rs::Foo::shared",
+    ]);
+    assert_eq!(
+      gained_names(&before, swapped),
+      HashSet::from(["shared".to_string()])
+    );
+    // A new file's names are all gained, since it defined none before.
+    let fresh = names(&["src/c.rs::shared"]);
+    assert_eq!(
+      gained_names(&HashMap::new(), fresh),
+      HashSet::from(["shared".to_string()])
+    );
+  }
 }

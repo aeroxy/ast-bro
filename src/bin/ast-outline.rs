@@ -1,3 +1,12 @@
+// std's `eprintln!` panics when stderr is closed, which turned these
+// diagnostics into exit 101 instead of the exit they report (#114).
+macro_rules! eprintln {
+  ($($arg:tt)*) => {{
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), $($arg)*);
+  }};
+}
+
 fn main() {
   use std::env::args;
   use std::io::ErrorKind;

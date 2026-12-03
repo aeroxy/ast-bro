@@ -225,7 +225,7 @@ ast-bro graph . --json              # same, as JSON (ast-bro.graph.v1)
 
 # Call graph: who calls X, what does X call (AST-accurate, 13 langs, not SQL or Markdown)
 ast-bro callers TakeDamage              # function/method: in-edges
-ast-bro callers --tests TakeDamage      # same, only test files
+ast-bro callers --tests TakeDamage      # same, only test callers (test files, #[test], #[cfg(test)] modules)
 ast-bro callers --hide-ambiguous TakeDamage  # drop ambiguous call edges
 ast-bro callers Player                  # type: implementors + constructions
 ast-bro callees Player.TakeDamage       # function/method: out-edges
@@ -239,12 +239,13 @@ ast-bro impact TakeDamage               # default --mode all (every section)
 ast-bro impact Player --depth 3         # deeper transitive window
 ast-bro impact TakeDamage --mode tests  # only the affected tests section
 ast-bro impact TakeDamage --tests       # apply tests filter to every section
-ast-bro impact TakeDamage --exclude-tests  # drop test files from every section
+ast-bro impact TakeDamage --exclude-tests  # drop test code from every section
 
 # Token-budgeted context pack for a symbol (target + callees + callers + transitive)
 ast-bro context TakeDamage              # default budget 8000 tokens
 ast-bro context TakeDamage --budget 2000  # tight pack for smaller LLM windows
 ast-bro context Player --json           # schema: ast-bro.context.v1
+ast-bro context Job --kind type         # a function and a type share the name: pick the type
 
 # Hybrid BM25 + dense semantic search (builds an index on first call)
 ast-bro search "how does login work"
@@ -753,6 +754,20 @@ Both commands are **kind-aware**:
 | class / struct / trait / interface / enum / record | implementors + constructions (covers `Foo()`, `new Foo()`, `Foo {}`, `Foo::new()`) | ancestor types and the methods they declare (transitive via `--depth N`) |
 
 Symbol forms accepted by both: bare suffix (`TakeDamage`), dotted (`Player.TakeDamage`), file-scoped (`src/Player.cs:TakeDamage`), or flag form (`--file src/Player.cs --symbol TakeDamage`).
+
+**A name several definitions share** is answered one section per definition, each under its own qualified name with its own count, and the header says so:
+
+```console
+$ ast-bro callees parse
+# 2 callee(s) for 'parse' across 2 definitions:
+## 1 callee(s) of src/json.rs::parse:
+src/json.rs:1     src/json.rs::j_helper  (Exact)
+
+## 1 callee(s) of src/toml.rs::parse:
+src/toml.rs:1     src/toml.rs::t_helper  (Exact)
+```
+
+`--limit` stays one budget across the sections. In `--json`, each row of such an answer names its `definition`, and `definitions` lists each matched symbol with its `kind` and `total`. An answer for a name one symbol declares carries neither field and reads as before.
 
 **Three-pass resolver.** Bare names are disambiguated in three increasing-cost passes:
 

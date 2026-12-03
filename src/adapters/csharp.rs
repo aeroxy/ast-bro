@@ -1,5 +1,6 @@
 use super::base::{
-  children_through_conditionals, collapse_ws, count_parse_errors, field_text, LanguageAdapter,
+  children_through_conditionals, collapse_ws, count_parse_errors, field_text, walk_back,
+  LanguageAdapter,
 };
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
@@ -418,36 +419,36 @@ fn _attrs<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
 
 fn _xml_docs<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
   let mut docs = Vec::new();
-  let mut sib = node.prev();
-  while let Some(s) = sib {
-    if s.kind() == "comment" {
+  walk_back(
+    node,
+    |k| k == "comment",
+    |s| {
       let t = s.text().into_owned();
-      if t.starts_with("///") {
+      let doc = t.starts_with("///");
+      if doc {
         docs.push(t);
-      } else {
-        break;
       }
-      sib = s.prev();
-    } else {
-      break;
-    }
-  }
+      doc
+    },
+  );
   docs.reverse();
   docs
 }
 
 fn _leading_doc_start_byte<'a, D: Doc>(node: &Node<'a, D>) -> Option<usize> {
   let mut first = None;
-  let mut sib = node.prev();
-  while let Some(s) = sib {
-    if s.kind() == "comment" && s.text().starts_with("///") {
-      first = Some(s.clone());
-      sib = s.prev();
-    } else {
-      break;
-    }
-  }
-  first.map(|f| f.range().start)
+  walk_back(
+    node,
+    |k| k == "comment",
+    |s| {
+      let doc = s.text().starts_with("///");
+      if doc {
+        first = Some(s.range().start);
+      }
+      doc
+    },
+  );
+  first
 }
 
 fn _visibility<'a, D: Doc>(

@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
+use super::base::{collapse_ws, count_parse_errors, field_text, walk_back, LanguageAdapter};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, ObjectProperty, ParseResult,
   ReceiverScope,
@@ -725,15 +725,14 @@ fn _decorators<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
   let mut out = Vec::new();
   let mut preceding = Vec::new();
 
-  let mut sib = node.prev();
-  while let Some(s) = sib {
-    if s.kind() == "decorator" {
+  walk_back(
+    node,
+    |k| k == "decorator",
+    |s| {
       preceding.push(collapse_ws(&s.text()));
-      sib = s.prev();
-    } else {
-      break;
-    }
-  }
+      true
+    },
+  );
   preceding.reverse();
 
   for c in node.children() {
@@ -787,31 +786,29 @@ fn _visibility_for_name(name: &str) -> String {
 
 fn _collect_docs<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
   let mut docs = Vec::new();
-  let mut sib = node.prev();
-  while let Some(s) = sib {
-    if s.kind() == "comment" {
+  walk_back(
+    node,
+    |k| k == "comment",
+    |s| {
       docs.push(s.text().into_owned());
-      sib = s.prev();
-    } else {
-      break;
-    }
-  }
+      true
+    },
+  );
   docs.reverse();
   docs
 }
 
 fn _leading_doc_start_byte<'a, D: Doc>(node: &Node<'a, D>) -> Option<usize> {
   let mut first = None;
-  let mut sib = node.prev();
-  while let Some(s) = sib {
-    if s.kind() == "comment" {
-      first = Some(s.clone());
-      sib = s.prev();
-    } else {
-      break;
-    }
-  }
-  first.map(|f| f.range().start)
+  walk_back(
+    node,
+    |k| k == "comment",
+    |s| {
+      first = Some(s.range().start);
+      true
+    },
+  );
+  first
 }
 
 // ---------------------------------------------------------------------------
@@ -933,6 +930,69 @@ fn _walk_imports<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Impor
     let line = child.start_pos().line() as u32 + 1;
     if kind == "import_statement" {
       _handle_import_stmt(&child, src, line, out);
+    } else if matches!(kind, "lexical_declaration" | "variable_declaration") {
+      _handle_require_decl(&child, src, line, out);
+    }
+  }
+}
+
+/// `const x = require('./m')` binds `x` to the whole module, as
+/// `import * as x` does; `const { a, b: c } = require('./m')` binds each
+/// name, as `import { a, b as c }` does (#153).
+fn _handle_require_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  line: u32,
+  out: &mut Vec<ImportBinding>,
+) {
+  let text = |n: &Node<'a, D>| String::from_utf8_lossy(&src[n.range()]).to_string();
+  for decl in node.children() {
+    if decl.kind() != "variable_declarator" {
+      continue;
+    }
+    let Some(module) = decl
+      .field("value")
+      .and_then(|v| crate::deps::extract::ts_require_spec(&v))
+    else {
+      continue;
+    };
+    let Some(name) = decl.field("name") else {
+      continue;
+    };
+    match name.kind().as_ref() {
+      "identifier" => out.push(ImportBinding {
+        local: text(&name),
+        module,
+        imported: None,
+        line,
+        is_default: false,
+      }),
+      "object_pattern" => {
+        for prop in name.children() {
+          let (local, imported) = match prop.kind().as_ref() {
+            "shorthand_property_identifier_pattern" => (text(&prop), text(&prop)),
+            // A quoted key (`{ "parse": p }`) names what it quotes, and a
+            // computed one (`{ [k]: v }`) names nothing we can read.
+            "pair_pattern" => match (prop.field("key"), prop.field("value")) {
+              (Some(k), Some(v)) if v.kind() == "identifier" => match k.kind().as_ref() {
+                "property_identifier" => (text(&v), text(&k)),
+                "string" => (text(&v), _unquote(&text(&k))),
+                _ => continue,
+              },
+              _ => continue,
+            },
+            _ => continue,
+          };
+          out.push(ImportBinding {
+            local,
+            module: module.clone(),
+            is_default: imported == "default",
+            imported: Some(imported),
+            line,
+          });
+        }
+      }
+      _ => {}
     }
   }
 }

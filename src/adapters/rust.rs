@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
+use super::base::{collapse_ws, count_parse_errors, field_text, walk_back, LanguageAdapter};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, ParseResult, ReceiverScope,
 };
@@ -81,18 +81,17 @@ fn _walk_mod<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declarati
       }
     }
     // `_impl_to_decl` synthesises a name like `impl_Foo`; the real
-    // target is the suffix, without the generic arguments the impl
-    // spells out. `impl<T> Root for Hard<T>` names the type `Hard`, and
-    // comparing `Hard<T>` against it found nothing — so every generic
-    // impl kept its synthetic declaration and its traits never reached
-    // the type they belong to.
-    let target_name = impl_decl
+    // target is the suffix, without its generic arguments: `impl<T>
+    // Foo<T>` and `impl Shape for Foo<u8>` are impls of `struct Foo<T>`,
+    // which is declared under the name `Foo` (#98).
+    let impl_type = impl_decl
       .name
       .strip_prefix("impl_")
       .unwrap_or(&impl_decl.name);
-    let target_name = target_name
-      .split_once('<')
-      .map_or(target_name, |(head, _)| head)
+    let target_name = impl_type
+      .split('<')
+      .next()
+      .unwrap_or(impl_type)
       .trim()
       .to_string();
 
@@ -100,6 +99,20 @@ fn _walk_mod<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declarati
       .iter_mut()
       .find(|d| d.name == target_name && _is_regroup_target(&d.kind))
     {
+      // A `#[cfg(test)] impl` builds its methods only under test. The impl
+      // is gone once they join the type, so each keeps that mark itself,
+      // and the type stays as it is (#186).
+      let test_marks: Vec<String> = impl_decl
+        .attrs
+        .iter()
+        .filter(|a| crate::changes::compare::attr_marks_test(a))
+        .cloned()
+        .collect();
+      for c in impl_decl.children.iter_mut() {
+        for (i, mark) in test_marks.iter().enumerate() {
+          c.attrs.insert(i, mark.clone());
+        }
+      }
       // Trait impl: lift the trait into the target's `bases` so
       // `find_implementations` traverses Foo, not impl_Foo.
       for b in impl_decl.bases {
@@ -967,21 +980,20 @@ fn _expand_use_tree<'a, D: Doc>(
         line,
       });
     }
-    "use_list" | "scoped_use_list" => {
-      let mut new_prefix = prefix.clone();
-      if let Some(path) = node.field("path") {
-        _collect_scope_segments(&path, src, &mut new_prefix);
-      }
+    "use_list" => {
       for child in node.children() {
         let ck = child.kind();
         let ck: &str = ck.as_ref();
         if matches!(ck, "{" | "}" | ",") {
           continue;
         }
-        _expand_use_tree(&child, src, &new_prefix, line, out);
+        _expand_use_tree(&child, src, prefix, line, out);
       }
     }
-    "scoped_use_tree" => {
+    // `a::b::{x}`: the path is a prefix, not a name the list imports, so
+    // only the list is expanded. Expanding every child also bound `b`, to
+    // `a::b::a::b`, which replaced a real import of `b` (#136).
+    "scoped_use_list" | "scoped_use_tree" => {
       let mut new_prefix = prefix.clone();
       if let Some(path) = node.field("path") {
         _collect_scope_segments(&path, src, &mut new_prefix);
@@ -1341,19 +1353,11 @@ fn _extract_attrs_and_docs<'a, D: Doc>(
   attrs: &mut Vec<String>,
   docs: &mut Vec<String>,
 ) {
-  let mut current = node.prev();
   let mut nodes = Vec::new();
-  while let Some(prev) = current {
-    if prev.kind() == "line_comment"
-      || prev.kind() == "block_comment"
-      || prev.kind() == "attribute_item"
-    {
-      nodes.push(prev.clone());
-      current = prev.prev();
-    } else {
-      break;
-    }
-  }
+  walk_back(node, _is_comment_or_attribute, |prev| {
+    nodes.push(prev.clone());
+    true
+  });
   nodes.reverse();
   for n in nodes {
     if n.kind() == "attribute_item" {
@@ -1369,19 +1373,16 @@ fn _extract_attrs_and_docs<'a, D: Doc>(
 
 fn _doc_start<'a, D: Doc>(node: &Node<'a, D>) -> usize {
   let mut start = node.range().start;
-  let mut current = node.prev();
-  while let Some(prev) = current {
-    if prev.kind() == "line_comment"
-      || prev.kind() == "block_comment"
-      || prev.kind() == "attribute_item"
-    {
-      start = prev.range().start;
-      current = prev.prev();
-    } else {
-      break;
-    }
-  }
+  walk_back(node, _is_comment_or_attribute, |prev| {
+    start = prev.range().start;
+    true
+  });
   start
+}
+
+/// What may stand between a Rust item and its doc comment, or be one.
+fn _is_comment_or_attribute(kind: &str) -> bool {
+  matches!(kind, "line_comment" | "block_comment" | "attribute_item")
 }
 
 /// The explicit modifier text (`pub`, `pub(crate)`, …) or `""` when the

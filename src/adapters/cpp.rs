@@ -3,7 +3,184 @@ use super::base::{
 };
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
+use std::collections::HashSet;
 use std::path::Path;
+
+/// The source with each export or visibility macro between `class`,
+/// `struct` or `union` and the type's name (`class MYLIB_API Env {`)
+/// blanked to spaces of its own length, or `None` when it holds none.
+/// tree-sitter reads such a declaration as a function, so the type, its
+/// members and its bases were lost (#184). Blanked, it parses as written,
+/// and every offset and line stays where it was, so the adapter still reads
+/// the file's own bytes.
+///
+/// A macro is an upper-case word with the type's name after it and then
+/// `:`, `final`, `<`, or a `{` opening a body that declares something (a
+/// `;` at its top level), a place only a macro can hold. Neither `class FOO
+/// final {` (no macro, `FOO` is the name) nor the field `struct STAT st{};`
+/// counts, and neither does a `;` after the name, since in C `struct FOO
+/// bar;` declares a variable. Comments and string literals are left alone.
+pub(crate) fn blank_export_macros(source: &str) -> Option<String> {
+  static TYPE_WITH_MACROS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+      r"\b(?:class|struct|union)\s+((?:[A-Z][A-Z0-9_]*\s+)+)([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\s*(final\b|\{|<|:[^:])",
+    )
+    .unwrap()
+  });
+  if !TYPE_WITH_MACROS.is_match(source) {
+    return None;
+  }
+  let code = code_mask(source.as_bytes());
+  let mut out: Option<Vec<u8>> = None;
+  for caps in TYPE_WITH_MACROS.captures_iter(source) {
+    let (Some(whole), Some(macros), Some(name), Some(after)) =
+      (caps.get(0), caps.get(1), caps.get(2), caps.get(3))
+    else {
+      continue;
+    };
+    if !code[whole.start()]
+      || name.as_str() == "final"
+      || (after.as_str() == "{" && !declares_members(source.as_bytes(), &code, after.start()))
+    {
+      continue;
+    }
+    let bytes = out.get_or_insert_with(|| source.as_bytes().to_vec());
+    for b in &mut bytes[macros.range()] {
+      if !b.is_ascii_whitespace() {
+        *b = b' ';
+      }
+    }
+  }
+  // Only ASCII letters, digits and `_` were replaced, by spaces.
+  out.map(|b| String::from_utf8(b).expect("ASCII replaced by ASCII"))
+}
+
+/// Whether the braces opening at `open` declare something, as a class body
+/// does and a braced initializer (`st{}`, `v{1, f(2)}`) does not: a `;` at
+/// their own top level, an access label (`public:`), or a member function
+/// defined inline, a `{` that follows a parameter list. Empty braces cannot
+/// be told from `st{}`, and do not count.
+fn declares_members(src: &[u8], code: &[bool], open: usize) -> bool {
+  let mut depth = 0usize;
+  // A parameter list since the last top-level `;` or `,`, and how many of
+  // its parentheses are open: a `,` inside them separates parameters.
+  let mut params = false;
+  let mut parens = 0usize;
+  for (i, &b) in src.iter().enumerate().skip(open) {
+    if !code[i] {
+      continue;
+    }
+    match b {
+      b'{' => {
+        if depth == 1 && params {
+          return true;
+        }
+        depth += 1;
+      }
+      b'}' => {
+        if depth <= 1 {
+          return false;
+        }
+        depth -= 1;
+      }
+      _ if depth != 1 => {}
+      b';' => return true,
+      b',' if parens == 0 => params = false,
+      b'(' => {
+        params = true;
+        parens += 1;
+      }
+      b')' => parens = parens.saturating_sub(1),
+      b':' if ends_with_access_label(&src[open..i]) => return true,
+      _ => {}
+    }
+  }
+  false
+}
+
+/// Whether `text` ends in `public`, `private` or `protected`, as a word.
+fn ends_with_access_label(text: &[u8]) -> bool {
+  let text = text.trim_ascii_end();
+  ["public", "private", "protected"].iter().any(|label| {
+    text.ends_with(label.as_bytes())
+      && text[..text.len() - label.len()]
+        .last()
+        .is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
+  })
+}
+
+/// Whether the token `before` ends in starts with a digit: a number.
+fn starts_with_digit(before: &[u8]) -> bool {
+  let token = before
+    .iter()
+    .rev()
+    .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'\'' || c == b'.')
+    .count();
+  before[before.len() - token..]
+    .first()
+    .is_some_and(u8::is_ascii_digit)
+}
+
+/// Per byte of C++ source, whether it is code: not inside a comment, a
+/// string or character literal, or a raw string.
+fn code_mask(src: &[u8]) -> Vec<bool> {
+  let mut code = vec![true; src.len()];
+  let mut i = 0;
+  while i < src.len() {
+    let start = i;
+    let end = match src[i] {
+      b'/' if src.get(i + 1) == Some(&b'/') => src[i..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(src.len(), |n| i + n),
+      b'/' if src.get(i + 1) == Some(&b'*') => src[i + 2..]
+        .windows(2)
+        .position(|w| w == b"*/")
+        .map_or(src.len(), |n| i + 2 + n + 2),
+      b'"' if i > 0 && src[i - 1] == b'R' => {
+        // A raw string, `R"delim( … )delim"`.
+        let open = src[i + 1..].iter().position(|&b| b == b'(');
+        match open {
+          Some(n) => {
+            let delim = &src[i + 1..i + 1 + n];
+            let mut close = Vec::with_capacity(delim.len() + 2);
+            close.push(b')');
+            close.extend_from_slice(delim);
+            close.push(b'"');
+            let body = i + 2 + n;
+            src[body..]
+              .windows(close.len())
+              .position(|w| w == close.as_slice())
+              .map_or(src.len(), |m| body + m + close.len())
+          }
+          None => src.len(),
+        }
+      }
+      // A digit separator (`1'000`, `0xFF'FF`) is no quote: the token it
+      // sits in starts with a digit.
+      b'\'' if starts_with_digit(&src[..i]) => {
+        i += 1;
+        continue;
+      }
+      quote @ (b'"' | b'\'') => {
+        let mut j = i + 1;
+        while j < src.len() && src[j] != quote && src[j] != b'\n' {
+          j += if src[j] == b'\\' { 2 } else { 1 };
+        }
+        (j + 1).min(src.len())
+      }
+      _ => {
+        i += 1;
+        continue;
+      }
+    };
+    for c in &mut code[start..end] {
+      *c = false;
+    }
+    i = end.max(start + 1);
+  }
+  code
+}
 
 pub struct CppAdapter;
 
@@ -14,7 +191,13 @@ impl LanguageAdapter for CppAdapter {
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
-    _walk_namespace(&root, source, &mut decls);
+    _walk_namespace(&root, source, &mut Prototypes::default(), &mut decls);
+    // What has internal linkage in a header is copied into every file that
+    // includes it and is callable from each, so the walk's `private` on it
+    // stands only in a translation unit (#172).
+    if !_is_translation_unit(path) {
+      _clear_internal(&mut decls);
+    }
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -32,18 +215,180 @@ impl LanguageAdapter for CppAdapter {
   }
 }
 
+/// The `static` function prototypes a translation unit has declared so far,
+/// and the namespaces the walk is in. A function's linkage is its first
+/// declaration's: after `static int f(int);`, the definition
+/// `int f(int x) { … }` is internal too (#172), in a reopened namespace or
+/// as `int N::f(int x)` outside it, and an overload `int f(double)` is not.
+#[derive(Default)]
+struct Prototypes {
+  /// The namespaces the walk is in, outermost first; an unnamed one is `?`.
+  path: Vec<String>,
+  /// Each `static` prototype's key; see [`_function_key`].
+  statics: HashSet<(Vec<String>, Vec<String>)>,
+}
+
 /// The declarations among the items of a translation unit or a namespace
 /// body, preprocessor conditionals looked through.
-fn _walk_namespace<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
-  for child in children_through_conditionals(node) {
-    _namespace_item(&child, src, out);
+fn _walk_namespace<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  protos: &mut Prototypes,
+  out: &mut Vec<Declaration>,
+) {
+  let children = children_through_conditionals(node);
+  for child in &children {
+    let item = _templated(child);
+    if item.kind() == "declaration" && _is_static(&item) {
+      // `static int f(int), g(int);` declares both.
+      for declarator in item.field_children("declarator") {
+        protos
+          .statics
+          .extend(_function_key(&declarator, &protos.path));
+      }
+    }
+  }
+  for child in children {
+    let start = out.len();
+    _namespace_item(&child, src, protos, out);
+    let item = _templated(&child);
+    if item.kind() == "function_definition"
+      && item
+        .field("declarator")
+        .and_then(|d| _function_key(&d, &protos.path))
+        .is_some_and(|key| protos.statics.contains(&key))
+    {
+      for d in &mut out[start..] {
+        d.visibility = "private".to_string();
+      }
+    }
   }
 }
 
+/// What a template declaration declares or defines, or `item` itself.
+fn _templated<'a, D: Doc>(item: &Node<'a, D>) -> Node<'a, D> {
+  if item.kind() != "template_declaration" {
+    return item.clone();
+  }
+  item
+    .children()
+    .find(|c| matches!(c.kind().as_ref(), "declaration" | "function_definition"))
+    .unwrap_or_else(|| item.clone())
+}
+
+/// What tells the function `declarator` declares or defines, in the
+/// namespaces `path`, from every other: its full name, as segments
+/// (`int N::f(int)` adds `N`), and its parameters' types. `None` for a
+/// declarator of no function.
+fn _function_key<'a, D: Doc>(
+  declarator: &Node<'a, D>,
+  path: &[String],
+) -> Option<(Vec<String>, Vec<String>)> {
+  let (func, _) = _function_declarator(declarator)?;
+  // `int (f)(int)` keeps a macro `f` from expanding and names `f`.
+  let name: String = func
+    .field("declarator")?
+    .text()
+    .chars()
+    .filter(|c| !c.is_whitespace() && *c != '(' && *c != ')')
+    .collect();
+  let mut segments = path.to_vec();
+  segments.extend(name.split("::").filter(|s| !s.is_empty()).map(String::from));
+  let types = func
+    .field("parameters")?
+    .children()
+    .filter_map(|p| match p.kind().as_ref() {
+      "..." => Some("...".to_string()),
+      "parameter_declaration"
+      | "optional_parameter_declaration"
+      | "variadic_parameter_declaration" => Some(_param_type(&p)),
+      _ => None,
+    })
+    .collect::<Vec<_>>();
+  // `f(void)` is `f()`.
+  let types = if types == ["void"] { Vec::new() } else { types };
+  Some((segments, types))
+}
+
+/// A parameter's type as written, without its name, its default value or
+/// whitespace (`const char *s = nullptr` is `constchar*`): a prototype and
+/// a definition of one function seldom name a parameter alike. A `const`
+/// or `volatile` on the parameter itself is left out too, since it does
+/// not change the function's type (`int` and `const int x` are one
+/// function, `const char*` and `char*` are not), and an array parameter
+/// is the pointer it decays to (`int a[]` is `int*`). Two spellings of one
+/// type through a typedef stay apart: telling them apart needs the types.
+fn _param_type<'a, D: Doc>(param: &Node<'a, D>) -> String {
+  let start = param.range().start;
+  let end = param
+    .children()
+    .find(|c| c.kind() == "=")
+    .map_or(param.range().end, |eq| eq.range().start);
+  let top = param.field("declarator");
+  let mut left_out: Vec<std::ops::Range<usize>> = Vec::new();
+  let mut suffix = "";
+  let qualifiers = |n: &Node<'a, D>| {
+    n.children()
+      .filter(|c| c.kind() == "type_qualifier")
+      .map(|c| c.range())
+      .collect::<Vec<_>>()
+  };
+  // The declarator next to the name gives the parameter its own type, the
+  // one a `const` is left out of: in `int * const * p`, `p` is a plain
+  // pointer to a `const` one, and in `int * const & r` a reference, which
+  // takes no `const`.
+  let is_declarator = |n: &Node<'a, D>| n.kind().ends_with("declarator");
+  let mut own = top.clone().filter(is_declarator);
+  while let Some(inner) = own
+    .as_ref()
+    .and_then(|d| {
+      d.field("declarator")
+        .or_else(|| d.children().find(is_declarator))
+    })
+    .filter(is_declarator)
+  {
+    own = Some(inner);
+  }
+  match own.as_ref() {
+    None => left_out.extend(qualifiers(param)),
+    Some(o) => match o.kind().as_ref() {
+      "pointer_declarator" | "abstract_pointer_declarator" => left_out.extend(qualifiers(o)),
+      "array_declarator" | "abstract_array_declarator" => {
+        let brackets = o
+          .field("declarator")
+          .map_or(o.range().start, |d| d.range().end);
+        left_out.push(brackets..o.range().end);
+        suffix = "*";
+      }
+      _ => {}
+    },
+  }
+  // The identifier a declarator ends at, past `*`, `&` and `[]`.
+  let mut name = top;
+  while let Some(d) = name.clone().filter(|d| d.kind() != "identifier") {
+    name = d
+      .field("declarator")
+      .or_else(|| d.children().find(|c| c.is_named()));
+  }
+  left_out.extend(name.map(|n| n.range()));
+  let mut ty: String = param.text()[..end - start]
+    .char_indices()
+    .filter(|(i, c)| !c.is_whitespace() && !left_out.iter().any(|r| r.contains(&(start + i))))
+    .map(|(_, c)| c)
+    .collect();
+  ty.push_str(suffix);
+  ty
+}
+
 /// The declarations one item of a translation unit or a namespace body makes.
-fn _namespace_item<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
+fn _namespace_item<'a, D: Doc>(
+  child: &Node<'a, D>,
+  src: &[u8],
+  protos: &mut Prototypes,
+  out: &mut Vec<Declaration>,
+) {
   match child.kind().as_ref() {
-    "namespace_definition" => out.extend(_namespace_to_decl(child, src)),
+    "namespace_definition" => out.extend(_namespace_to_decl(child, src, protos)),
     "class_specifier" | "struct_specifier" | "union_specifier" => {
       out.extend(_class_to_decl(child, src))
     }
@@ -66,8 +411,8 @@ fn _namespace_item<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<De
         body = inner;
       }
       match body {
-        Some(body) if body.kind() == "declaration_list" => _walk_namespace(&body, src, out),
-        Some(body) => _namespace_item(&body, src, out),
+        Some(body) if body.kind() == "declaration_list" => _walk_namespace(&body, src, protos, out),
+        Some(body) => _namespace_item(&body, src, protos, out),
         None => {}
       }
     }
@@ -75,13 +420,26 @@ fn _namespace_item<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<De
   }
 }
 
-fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
+fn _namespace_to_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  protos: &mut Prototypes,
+) -> Option<Declaration> {
+  let unnamed = node.field("name").is_none();
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
   let body = node.field("body")?;
   // The same walk as the file's top level, so a namespace nested in braces
-  // inside another is read too (#76).
+  // inside another is read too (#76). `namespace a::b` is in `b` in `a`.
+  let depth = protos.path.len();
+  protos
+    .path
+    .extend(name.split("::").filter(|s| !s.is_empty()).map(String::from));
   let mut children = Vec::new();
-  _walk_namespace(&body, src, &mut children);
+  _walk_namespace(&body, src, protos, &mut children);
+  protos.path.truncate(depth);
+  if unnamed {
+    _mark_internal(&mut children);
+  }
 
   let sig = format!("namespace {}", name);
   let range = node.range();
@@ -94,7 +452,7 @@ fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Decl
     docs: Vec::new(),
     docs_inside: false,
     group: None,
-    visibility: String::new(),
+    visibility: if unnamed { "private" } else { "" }.to_string(),
     start_line: node.start_pos().line() + 1,
     end_line: node.end_pos().line() + 1,
     start_byte: range.start,
@@ -106,6 +464,51 @@ fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Decl
     children,
     calls: Vec::new(),
   })
+}
+
+/// What an unnamed namespace declares has internal linkage: only its own
+/// translation unit can name it, its nested namespaces' members included
+/// (#172). Each is `private`, as a `static` function is, so `--no-private`
+/// leaves it out and the call graph keeps other files' calls off it. A
+/// class's members keep their access.
+fn _mark_internal(decls: &mut [Declaration]) {
+  for d in decls {
+    d.visibility = "private".to_string();
+    if d.kind == DeclarationKind::Namespace {
+      _mark_internal(&mut d.children);
+    }
+  }
+}
+
+/// Whether `path` is compiled on its own, as a translation unit, rather
+/// than included: not a header (`.hpp`, `.hh`), nor an Arduino sketch
+/// file, which the build joins with the sketch's others.
+fn _is_translation_unit(path: &Path) -> bool {
+  path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+    ["cpp", "cc", "cxx", "c++", "cu"]
+      .iter()
+      .any(|unit| e.eq_ignore_ascii_case(unit))
+  })
+}
+
+/// Takes the walk's internal-linkage marks back off: they are on
+/// namespace-scope declarations, where nothing else is `private`. A
+/// class's members keep their access.
+fn _clear_internal(decls: &mut [Declaration]) {
+  for d in decls {
+    d.visibility.clear();
+    if d.kind == DeclarationKind::Namespace {
+      _clear_internal(&mut d.children);
+    }
+  }
+}
+
+/// Whether a definition is declared `static`. At namespace scope that is
+/// internal linkage: only its own translation unit can call it (#172).
+fn _is_static<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  node
+    .children()
+    .any(|c| c.kind() == "storage_class_specifier" && c.text() == "static")
 }
 
 fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
@@ -582,6 +985,14 @@ fn _function_to_decl<'a, D: Doc>(
     sig.push_str(&trailing);
   }
 
+  // A `static` free function is its translation unit's alone; in a class,
+  // `static` means no `this`, not linkage.
+  let visibility = if !inside_class && _is_static(node) {
+    "private"
+  } else {
+    ""
+  };
+
   let calls = _extract_calls(node, src);
   let range = node.range();
   Some(Declaration {
@@ -593,7 +1004,7 @@ fn _function_to_decl<'a, D: Doc>(
     docs: Vec::new(),
     docs_inside: false,
     group: None,
-    visibility: String::new(),
+    visibility: visibility.to_string(),
     start_line: node.start_pos().line() + 1,
     end_line: node.end_pos().line() + 1,
     start_byte: range.start,
@@ -766,7 +1177,20 @@ fn _function_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> 
   };
   if let Some(pl) = param_list {
     for child in pl.children() {
-      if child.is_named() && child.kind() == "parameter_declaration" {
+      // A parameter with a default (`int n = 0`) and a variadic one
+      // (`Args... args`, `...`) are parameters too; reading the first kind
+      // alone dropped them from the signature.
+      if child.kind() == "..." {
+        params.push("...".to_string());
+      } else if child.is_named()
+        && matches!(
+          child.kind().as_ref(),
+          "parameter_declaration"
+            | "optional_parameter_declaration"
+            | "variadic_parameter_declaration"
+            | "variadic_parameter"
+        )
+      {
         let text = collapse_ws(&child.text());
         if !text.is_empty() {
           params.push(text);

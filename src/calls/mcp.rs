@@ -23,6 +23,16 @@ fn load_calls_graph(
   }
 }
 
+/// A target that matches nothing is a rejected call, not "0 callers": MCP's
+/// one error channel is `isError`, worded as `impact` and `context` word it
+/// (#97).
+fn no_symbol(target: &str) -> String {
+  format!(
+    "# note: no symbol matches '{}' (try a more specific suffix like 'Type.method').",
+    target
+  )
+}
+
 pub fn run_callers_text(
   target: &str,
   root: &Path,
@@ -31,66 +41,69 @@ pub fn run_callers_text(
   include_ambiguous: bool,
   json: bool,
 ) -> Result<String, String> {
-  use crate::calls::{render, traverse};
+  use crate::calls::render;
 
   let promoted = load_calls_graph(root)?;
   let calls = promoted
     .calls
     .as_ref()
     .ok_or_else(|| "call graph unavailable".to_string())?;
-  let qns = crate::calls::cli_helpers::resolve_target_qns(calls, target);
-  let mut hits = Vec::new();
-  let mut frontier_truncated = false;
-  for qn in &qns {
-    // Walk unbounded so the header carries the true total; `--limit`
-    // trims the display (issue #32). Filter inside the traversal so
-    // dropped ambiguous edges don't consume the limit.
-    let info = traverse::callers_info(calls, qn, depth.max(1), crate::UNLIMITED, |e| {
-      include_ambiguous || !matches!(e.confidence, crate::calls::graph::Confidence::Ambiguous)
-    });
-    frontier_truncated |= info.frontier_truncated;
-    hits.extend(info.hits);
+  let candidates = crate::calls::cli_helpers::resolve_target_full(calls, target);
+  if candidates.is_empty() {
+    return Err(no_symbol(target));
   }
-  let total = hits.len();
-  traverse::production_first(&mut hits, &calls.root);
-  if hits.len() > limit {
-    hits.truncate(limit);
-  }
+  // The CLI's own collection, so a type target gets its implementation and
+  // construction groups here too (#97). `tests` / `exclude_tests` are not
+  // MCP arguments yet (#58).
+  let answer = crate::calls::cli::collect_callers(
+    calls,
+    &candidates,
+    &crate::calls::cli::CallersQuery {
+      depth,
+      limit,
+      include_ambiguous,
+      tests: false,
+      exclude_tests: false,
+    },
+  );
   // Same unattributed-edge policy as the CLI path (issue #31), through
   // the one shared constructor so the two surfaces cannot drift. MCP has
   // no stderr channel, so when `include_ambiguous` is off the hidden
   // count is prepended to the response text instead of printed as a note
   // — silently dropping it would make "0 callers" read as authoritative.
-  let facts = render::UnattributedFacts::collect(calls, &qns, include_ambiguous, limit, &|_| true);
-  let hidden_note = facts
+  let hidden_note = answer
+    .unattributed
     .hidden_note(target, "include_ambiguous: false")
     .map(|n| format!("{n}\n"))
     .unwrap_or_default();
-  let unattributed = facts.view();
-  let trunc = render::Truncation {
-    total,
-    frontier_truncated,
-  };
+  let unattributed = answer.unattributed.view();
   if json {
     Ok(render::render_callers_json(
       target,
       depth.max(1),
-      &hits,
+      &answer.groups,
+      &answer.type_groups,
       &unattributed,
-      &trunc,
+      &answer.trunc,
       true,
     ))
   } else {
     // Same note as the CLI's stderr line, through the same helper so the
     // two can't drift. MCP's one channel is the response text.
-    let frontier_note = render::frontier_note(depth, frontier_truncated)
+    let frontier_note = render::frontier_note(depth, answer.trunc.frontier_truncated)
       .map(|n| format!("{n}\n"))
       .unwrap_or_default();
     Ok(format!(
       "{}{}{}",
       frontier_note,
       hidden_note,
-      render::render_callers_text(target, &hits, &unattributed, &trunc)
+      render::render_callers_text(
+        target,
+        &answer.groups,
+        &answer.type_groups,
+        &unattributed,
+        &answer.trunc
+      )
     ))
   }
 }
@@ -130,68 +143,51 @@ pub fn run_callees_text(
   external: bool,
   json: bool,
 ) -> Result<String, String> {
-  use crate::calls::graph::Qn;
-  use crate::calls::{render, traverse};
+  use crate::calls::render;
 
   let promoted = load_calls_graph(root)?;
   let calls = promoted
     .calls
     .as_ref()
     .ok_or_else(|| "call graph unavailable".to_string())?;
-  let qns = crate::calls::cli_helpers::resolve_target_qns(calls, target);
-  let mut all_edges = Vec::new();
-  // Same frontier accounting as `cli::run_callees`: the one-hop fast path
-  // reports a frontier when a resolved direct callee has outgoing calls of
-  // its own, deeper walks read it off the traversal. `ast-bro.callees.v1`
-  // promises the flag at any depth, on this surface too.
-  let mut frontier_truncated = false;
-  for qn in &qns {
-    if depth <= 1 {
-      let edges = traverse::callees_one_hop(calls, qn);
-      frontier_truncated |= traverse::one_hop_frontier(calls, &edges, external);
-      all_edges.extend(edges);
-    } else {
-      let info = traverse::callees_info(calls, qn, depth.max(1), external);
-      frontier_truncated |= info.frontier_truncated;
-      for h in info.hits {
-        all_edges.push(h.edge);
-      }
-    }
+  let candidates = crate::calls::cli_helpers::resolve_target_full(calls, target);
+  if candidates.is_empty() {
+    return Err(no_symbol(target));
   }
-  // `hide_external` narrows the query, so apply it once, before counting,
-  // and in both output modes — the JSON branch used to ignore the flag the
-  // tool schema advertises (matches the CLI fix in `cli::run_callees`).
-  if !external {
-    all_edges.retain(|e| matches!(e.target, crate::calls::graph::CallTarget::Resolved(_)));
-  }
-  let first = qns
-    .first()
-    .cloned()
-    .unwrap_or_else(|| Qn::new(target.to_string()));
+  // The CLI's own collection, so a type target gets its ancestors here too
+  // (#97), with the same frontier accounting and `hide_external` filter.
   // `limit` bounds the payload, not the walk: the total stays exact so a
   // consumer can tell a capped answer from a complete one (issue #32).
-  let total = all_edges.len();
-  if all_edges.len() > limit {
-    all_edges.truncate(limit);
-  }
+  let crate::calls::cli::CalleesAnswer {
+    groups,
+    type_groups,
+    total,
+    frontier_truncated,
+    ..
+  } = crate::calls::cli::collect_callees(calls, &candidates, depth, limit, external);
+  let first = candidates[0].qn.clone();
   if json {
-    // Same renderer as the CLI, with no type groups: a consumer reading
-    // `ast-bro.callees.v1` can't tell a missing key from a complete
-    // answer, so `total` / `truncated` / `frontier_truncated` are always
-    // present here too.
-    Ok(render::render_callees_json_extended(
+    // Same renderer as the CLI: a consumer reading `ast-bro.callees.v1`
+    // can't tell a missing key from a complete answer, so `total` /
+    // `truncated` / `frontier_truncated` are always present here too.
+    Ok(render::render_callees_json(
       &first,
       depth.max(1),
-      &all_edges,
-      &[],
+      &groups,
+      &type_groups,
       total,
-      all_edges.len(),
       frontier_truncated,
       true,
     ))
   } else {
-    Ok(render::render_callees_text(
-      calls, &first, &all_edges, total, external,
+    // Same note as the CLI's stderr line; MCP's one channel is the text.
+    let frontier_note = render::frontier_note(depth, frontier_truncated)
+      .map(|n| format!("{n}\n"))
+      .unwrap_or_default();
+    Ok(format!(
+      "{}{}",
+      frontier_note,
+      render::render_callees_text(target, &groups, &type_groups, total, external)
     ))
   }
 }

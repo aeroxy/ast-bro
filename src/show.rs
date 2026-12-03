@@ -34,6 +34,8 @@ pub struct SymbolCount {
   pub symbol: String,
   pub total: usize,
   pub shown: usize,
+  #[serde(skip)]
+  pub(crate) has_exact_match: bool,
 }
 
 /// The result of a `show` query, rendered by [`render_text`] / [`render_json`].
@@ -212,6 +214,7 @@ pub fn resolve(
 ) -> Outcome {
   let files_scanned = results.len();
   let mut matched_symbols: Vec<bool> = vec![false; symbols.len()];
+  let mut exact_symbols = vec![false; symbols.len()];
   let mut files: Vec<FileMatches> = Vec::new();
   let mut total = 0usize;
 
@@ -230,6 +233,7 @@ pub fn resolve(
       if !found.is_empty() {
         matched_symbols[i] = true;
       }
+      exact_symbols[i] |= found.iter().any(|symbol| symbol.exact);
       for m in found {
         let key = (m.start_line, m.end_line, m.qualified_name.clone());
         match seen.get(&key) {
@@ -300,10 +304,12 @@ pub fn resolve(
   }
   let mut per_symbol: Vec<SymbolCount> = symbols
     .iter()
-    .map(|s| SymbolCount {
+    .zip(exact_symbols)
+    .map(|(s, has_exact_match)| SymbolCount {
       symbol: s.clone(),
       total: 0,
       shown: 0,
+      has_exact_match,
     })
     .collect();
   for (owner, kept) in owners.iter().zip(&keep) {

@@ -306,7 +306,9 @@ fn _class_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
       if !c.is_named() {
         continue;
       }
-      if c.kind() == "keyword_argument" {
+      // A metaclass keyword is no base, and a comment between the bases
+      // is a named node too: SQLAlchemy writes one inside a base list (#79).
+      if matches!(c.kind().as_ref(), "keyword_argument" | "comment") {
         continue;
       }
       let t = collapse_ws(&c.text());
@@ -479,6 +481,20 @@ fn _handle_import_statement<'a, D: Doc>(
   }
 }
 
+/// The module a `from <prefix> import <name>` binding names. A prefix of dots
+/// alone (`from . import util`, `from .. import x`) takes the name with no
+/// dot between: `from . import util` is `.util`, a sibling, where joining
+/// with a dot made `..util`, the parent package's.
+fn joined_module(prefix: &str, name: &str) -> String {
+  if prefix.is_empty() {
+    name.to_string()
+  } else if prefix.ends_with('.') {
+    format!("{prefix}{name}")
+  } else {
+    format!("{prefix}.{name}")
+  }
+}
+
 fn _handle_import_from<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
@@ -507,11 +523,7 @@ fn _handle_import_from<'a, D: Doc>(
     match k {
       "dotted_name" => {
         let bare = String::from_utf8_lossy(&src[child.range()]).to_string();
-        let module = if module_prefix.is_empty() {
-          bare.clone()
-        } else {
-          format!("{}.{}", module_prefix, bare)
-        };
+        let module = joined_module(&module_prefix, &bare);
         out.push(ImportBinding {
           is_default: false,
           imported: Some(bare.clone()),
@@ -525,11 +537,7 @@ fn _handle_import_from<'a, D: Doc>(
         let alias = child.field("alias");
         if let (Some(n), Some(a)) = (name, alias) {
           let bare = String::from_utf8_lossy(&src[n.range()]).to_string();
-          let module = if module_prefix.is_empty() {
-            bare.clone()
-          } else {
-            format!("{}.{}", module_prefix, bare)
-          };
+          let module = joined_module(&module_prefix, &bare);
           let local = String::from_utf8_lossy(&src[a.range()]).to_string();
           out.push(ImportBinding {
             is_default: false,
