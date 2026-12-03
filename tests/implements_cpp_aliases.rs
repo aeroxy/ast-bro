@@ -528,3 +528,38 @@ fn assert_conditional_include_uses_source_root(include: &str) {
     "include directive {include:?}"
   );
 }
+
+#[test]
+fn an_included_record_under_ifndef_does_not_displace_cpp_source_root_lookup() {
+  assert_conditional_definition_uses_source_root("#ifndef SKIP_OTHER");
+}
+
+#[test]
+fn an_included_record_under_if_defined_does_not_displace_cpp_source_root_lookup() {
+  assert_conditional_definition_uses_source_root("#if defined(BUILD_OTHER)");
+}
+
+fn assert_conditional_definition_uses_source_root(condition: &str) {
+  let repo = Repo::new();
+  repo.write(
+    "real/real.hpp",
+    "struct RealTag {}; struct Root : RealTag {};\n",
+  );
+  repo.write(
+    "other/other.hpp",
+    &format!("{condition}\nstruct OtherTag {{}}; struct Root : OtherTag {{}};\n#endif\n"),
+  );
+  repo.write(
+    "real/use.cpp",
+    "#include <real.hpp>\n#define SKIP_OTHER\n#include \"../other/other.hpp\"\n\
+     struct Child : Root {};\n",
+  );
+  assert_eq!(
+    (children(&repo, "RealTag"), children(&repo, "OtherTag")),
+    (
+      vec![String::from("Child"), String::from("Root")],
+      vec![String::from("Root")],
+    ),
+    "record directive {condition:?}"
+  );
+}

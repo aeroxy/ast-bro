@@ -7,6 +7,7 @@ use std::collections::HashSet;
 pub(crate) struct ScopeBindings {
   pub(crate) aliases: Vec<Alias>,
   pub(crate) forward_declarations: HashSet<usize>,
+  pub(crate) unconditional_declarations: HashSet<usize>,
   pub(crate) local_includes: Vec<LocalInclude>,
 }
 
@@ -58,6 +59,11 @@ fn collect<'a, D: Doc>(node: &Node<'a, D>, scope: &mut Vec<String>, bindings: &m
     | "struct_specifier"
     | "union_specifier"
     | "enum_specifier" => {
+      if node.kind() != "namespace_definition" && unconditional(node) {
+        bindings
+          .unconditional_declarations
+          .insert(node.range().start);
+      }
       let Some(body) = node.field("body") else {
         if node.field("name").is_some() {
           bindings.forward_declarations.insert(node.range().start);
@@ -100,6 +106,15 @@ fn collect<'a, D: Doc>(node: &Node<'a, D>, scope: &mut Vec<String>, bindings: &m
     }
     _ => {}
   }
+}
+
+fn unconditional<D: Doc>(node: &Node<'_, D>) -> bool {
+  !std::iter::successors(node.parent(), |parent| parent.parent()).any(|parent| {
+    matches!(
+      parent.kind().as_ref(),
+      "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef" | "preproc_else"
+    )
+  })
 }
 
 fn read_alias<'a, D: Doc>(node: &Node<'a, D>, scope: &[String]) -> Option<Alias> {

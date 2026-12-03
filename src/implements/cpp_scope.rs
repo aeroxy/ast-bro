@@ -217,12 +217,7 @@ impl<'q, 'r> Resolver<'q, 'r> {
     _narrow(&mut types, |&index| {
       self.lookup.types[index].file == at.file
     });
-    _narrow(&mut types, |&index| {
-      self
-        .namespaces
-        .cpp_includes
-        .contains(at, self.lookup.types[index].file)
-    });
+    _narrow(&mut types, |&index| self.visible_from_include(index, at));
     _nearest_source_root(self.lookup.types, self.lookup.from, &[], &mut types);
     if !types.is_empty() {
       return types
@@ -314,17 +309,26 @@ impl<'q, 'r> Resolver<'q, 'r> {
     {
       return *definition;
     }
-    let includes = &self.namespaces.cpp_includes;
-    if !includes.contains(at, ty.file) {
+    if !self.visible_from_include(index, at) {
       return index;
     }
     let mut visible = definitions
       .into_iter()
-      .filter(|&i| includes.contains(at, self.lookup.types[i].file));
+      .filter(|&i| self.visible_from_include(i, at));
     match (visible.next(), visible.next()) {
       (Some(definition), None) => definition,
       _ => index,
     }
+  }
+
+  fn visible_from_include(&self, index: usize, at: Site) -> bool {
+    let ty = &self.lookup.types[index];
+    self.scope_bindings(ty.file).is_some_and(|scope| {
+      scope
+        .unconditional_declarations
+        .contains(&ty.decl.start_byte)
+        && self.namespaces.cpp_includes.contains(at, ty.file)
+    })
   }
 
   fn scope_bindings(&self, file: usize) -> Option<&'r ScopeBindings> {
