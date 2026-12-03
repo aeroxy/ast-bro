@@ -125,6 +125,45 @@ fn a_conditional_type_alias_uses_its_enclosing_namespace() {
 }
 
 #[test]
+fn mutually_exclusive_branches_bind_their_own_csharp_declarations() {
+  let d = project(&[
+    ("Bases.cs", BASES),
+    (
+      "Child.cs",
+      "#if FEATURE\nusing Alias = A.N.Base;\nclass First : Alias {}\n#else\nusing Alias = B.N.Base;\nclass Second : Alias {}\n#endif",
+    ),
+  ]);
+  assert_matches(d.path(), "A.N.Base", &["First"]);
+  assert_matches(d.path(), "B.N.Base", &["Second"]);
+}
+
+#[test]
+fn a_true_csharp_branch_excludes_its_else_using() {
+  let d = project(&[
+    ("Bases.cs", BASES),
+    (
+      "Child.cs",
+      "using A.N;\n#if (true)\n#else\nusing B.N;\n#endif\nclass Child : Base {}",
+    ),
+  ]);
+  assert_matches(d.path(), "A.N.Base", &["Child"]);
+  assert_matches(d.path(), "B.N.Base", &[]);
+}
+
+#[test]
+fn a_true_csharp_elif_excludes_the_remaining_else_using() {
+  let d = project(&[
+    ("Bases.cs", BASES),
+    (
+      "Child.cs",
+      "using A.N;\n#if false\n#elif true\n#else\nusing B.N;\n#endif\nclass Child : Base {}",
+    ),
+  ]);
+  assert_matches(d.path(), "A.N.Base", &["Child"]);
+  assert_matches(d.path(), "B.N.Base", &[]);
+}
+
+#[test]
 fn a_conditional_namespace_using_works_in_a_file_scoped_namespace() {
   let d = project(&[
     ("Bases.cs", BASES),

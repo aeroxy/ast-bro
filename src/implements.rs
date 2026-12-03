@@ -625,6 +625,8 @@ enum ImportScope {
   CSharp {
     namespace: String,
     bytes: std::ops::Range<usize>,
+    file: usize,
+    exclusive_branches: Vec<std::ops::Range<usize>>,
   },
 }
 
@@ -701,7 +703,7 @@ impl<'a> ImportIndex<'a> {
       })
       .collect();
     let mut csharp_globals: HashMap<_, Vec<_>> = HashMap::new();
-    for (result, &project) in results.iter().zip(&csharp_projects) {
+    for (file, (result, &project)) in results.iter().zip(&csharp_projects).enumerate() {
       if let (HierarchyImports::CSharp { directives, .. }, CSharpProject::One(_)) =
         (&result.hierarchy_imports, project)
       {
@@ -710,6 +712,8 @@ impl<'a> ImportIndex<'a> {
           binding.scope = ImportScope::CSharp {
             namespace: String::new(),
             bytes: 0..usize::MAX,
+            file,
+            exclusive_branches: directive.exclusive_branches.clone(),
           };
           csharp_globals.entry(project).or_default().push(binding);
         }
@@ -775,8 +779,17 @@ impl<'a> ImportIndex<'a> {
         let span = match &i.scope {
           ImportScope::Php(bytes) => bytes.contains(&decl.start_byte).then_some(0),
           ImportScope::Rust(scope) => (scope == package).then_some(0),
-          ImportScope::CSharp { bytes, .. } => {
-            bytes.contains(&decl.start_byte).then_some(bytes.len())
+          ImportScope::CSharp {
+            bytes,
+            file: originating_file,
+            exclusive_branches,
+            ..
+          } => {
+            let exclusive = *originating_file == file
+              && exclusive_branches
+                .iter()
+                .any(|branch| branch.contains(&decl.start_byte));
+            (bytes.contains(&decl.start_byte) && !exclusive).then_some(bytes.len())
           }
           ImportScope::Line(line) => {
             match _innermost_namespace(&self.results[file].declarations, *line as usize) {
@@ -884,7 +897,12 @@ impl<'a> ImportIndex<'a> {
             .map(|directive| {
               let (namespace, bytes) = _namespace_at_byte(&result.declarations, directive.byte);
               let mut binding = FileImport::from_raw(&directive.raw, path, Some(Lang::CSharp));
-              binding.scope = ImportScope::CSharp { namespace, bytes };
+              binding.scope = ImportScope::CSharp {
+                namespace,
+                bytes,
+                file,
+                exclusive_branches: directive.exclusive_branches.clone(),
+              };
               binding
             })
             .collect();

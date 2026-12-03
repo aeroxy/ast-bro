@@ -89,6 +89,23 @@ fn csharp_conditional_global_alias_is_visible_only_in_its_project() {
 }
 
 #[test]
+fn csharp_global_aliases_do_not_cross_exclusive_branches_in_their_file() {
+  let dir = project(&[
+    ("P/P.csproj", "<Project />"),
+    (
+      "P/Bases.cs",
+      "namespace N1 { class Base {} } namespace N2 { class Base {} }",
+    ),
+    (
+      "P/Child.cs",
+      "#if FEATURE\nglobal using Alias = N1.Base;\nclass First : Alias {}\n#else\nglobal using Alias = N2.Base;\nclass Second : Alias {}\n#endif",
+    ),
+  ]);
+  assert_matches(dir.path(), "N1.Base", &["First"]);
+  assert_matches(dir.path(), "N2.Base", &["Second"]);
+}
+
+#[test]
 fn csharp_global_alias_is_local_to_the_project_that_declares_it() {
   let dir = project(&[
     ("A/A.csproj", "<Project />"),

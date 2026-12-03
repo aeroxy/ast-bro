@@ -87,6 +87,22 @@ pub fn is_switched_off<'r, D: Doc>(node: &Node<'r, D>) -> bool {
   digits.starts_with('0') && digits.chars().all(|c| c == '0' || c == '\'')
 }
 
+fn has_literal_true_condition<D: Doc>(node: &Node<'_, D>) -> bool {
+  let Some(mut condition) = node.field("condition") else {
+    return false;
+  };
+  while condition.kind() == "parenthesized_expression" {
+    let Some(inner) = condition
+      .children()
+      .find(|c| c.is_named() && c.kind() != "comment")
+    else {
+      return false;
+    };
+    condition = inner;
+  }
+  condition.kind() == "boolean_literal" && condition.text() == "true"
+}
+
 /// The named children of `node`, with the contents of each preprocessor
 /// conditional (`#if`, `#ifdef`, `#elif`, `#else`) in its place (#182).
 ///
@@ -95,8 +111,9 @@ pub fn is_switched_off<'r, D: Doc>(node: &Node<'r, D>) -> bool {
 /// whole, every `#ifdef _WIN32` branch and a C# member under `#if DEBUG`.
 /// Every branch is read, since which one is built is not known, except one
 /// switched off with `#if 0` (`#if false` in C#), the idiom for code that is
-/// not built at all ([`is_switched_off`]). The directive's own condition or
-/// macro name is not returned. An `#elif` chain nests each branch inside the one before, so
+/// not built at all ([`is_switched_off`]). A literal C# `true` also excludes
+/// the following alternatives. The directive's own condition or macro name
+/// is not returned. An `#elif` chain nests each branch inside the one before, so
 /// they are unwrapped on a stack of their own rather than by recursion
 /// (#161).
 pub fn children_through_conditionals<'r, D: Doc>(node: &Node<'r, D>) -> Vec<Node<'r, D>> {
@@ -122,6 +139,10 @@ pub fn children_through_conditionals<'r, D: Doc>(node: &Node<'r, D>) -> Vec<Node
         .field("condition")
         .into_iter()
         .chain(n.field("name"))
+        .chain(
+          n.field("alternative")
+            .filter(|_| has_literal_true_condition(&n)),
+        )
         .map(|c| c.range())
         .collect();
       stack.extend(n.children().filter(|c| !own.contains(&c.range())));

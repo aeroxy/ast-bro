@@ -36,6 +36,19 @@ fn run_ok(args: &[&str]) -> String {
 
 #[test]
 fn csharp_deps_follows_the_using_in_the_live_else_branch() {
+  assert_csharp_branch_dependency(
+    "#if false\nusing Alias = Other.Base;\n#else\nusing Alias = Api.Base;\n#endif\npublic class Child : Alias {}",
+  );
+}
+
+#[test]
+fn csharp_deps_omits_using_directives_after_a_literal_true_branch() {
+  assert_csharp_branch_dependency(
+    "#if true\nusing Alias = Api.Base;\n#else\nusing Alias = Other.Base;\n#endif\npublic class Child : Alias {}",
+  );
+}
+
+fn assert_csharp_branch_dependency(source: &str) {
   let d = tempfile::tempdir().unwrap();
   write_in(
     d.path(),
@@ -47,11 +60,7 @@ fn csharp_deps_follows_the_using_in_the_live_else_branch() {
     "Other/Base.cs",
     "namespace Other { public class Base {} }",
   );
-  write_in(
-    d.path(),
-    "Child.cs",
-    "#if false\nusing Alias = Other.Base;\n#else\nusing Alias = Api.Base;\n#endif\npublic class Child : Alias {}",
-  );
+  write_in(d.path(), "Child.cs", source);
   let (code, out, err) = run_in(d.path(), &["deps", "Child.cs", "--json", "--rebuild"]);
   assert_eq!(code, 0, "{out}\n{err}");
   let report: serde_json::Value = serde_json::from_str(&out).unwrap();

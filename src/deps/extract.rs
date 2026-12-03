@@ -765,6 +765,7 @@ fn _walk_kotlin<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
 pub(crate) struct CSharpImport {
   pub(crate) byte: usize,
   pub(crate) global: bool,
+  pub(crate) exclusive_branches: Vec<std::ops::Range<usize>>,
   pub(crate) raw: RawImport,
 }
 
@@ -830,6 +831,7 @@ fn csharp_using<D: Doc>(node: &Node<'_, D>) -> Option<CSharpImport> {
   Some(CSharpImport {
     byte: node.range().start,
     global: node.children().any(|child| child.kind() == "global"),
+    exclusive_branches: csharp_exclusive_branches(node),
     raw: RawImport {
       spec: dotted.replace('.', "/"),
       kind: if alias.is_some() {
@@ -845,6 +847,25 @@ fn csharp_using<D: Doc>(node: &Node<'_, D>) -> Option<CSharpImport> {
       raw_path: Some(dotted),
     },
   })
+}
+
+fn csharp_exclusive_branches<D: Doc>(node: &Node<'_, D>) -> Vec<std::ops::Range<usize>> {
+  let mut ranges = Vec::new();
+  let mut child = node.clone();
+  while let Some(parent) = child.parent() {
+    if matches!(parent.kind().as_ref(), "preproc_if" | "preproc_elif") {
+      if let Some(alternative) = parent.field("alternative") {
+        let alternative = alternative.range();
+        ranges.push(if child.range() == alternative {
+          parent.range().start..alternative.start
+        } else {
+          alternative
+        });
+      }
+    }
+    child = parent;
+  }
+  ranges
 }
 
 // ---- Go ----
