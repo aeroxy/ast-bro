@@ -912,3 +912,88 @@ fn a_type_from_outside_the_project_leaves_no_possible_caller() {
   let out = callers(&r, "Thing.close_it");
   assert!(!out.contains("src/user.rs"), "{out}");
 }
+
+// ---------- A project type and methods of other project types ----------
+
+#[test]
+fn a_project_receiver_type_reaches_no_method_of_an_unrelated_type() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "mod a;\nmod b;\nmod c;\npub fn top() {}\n");
+  r.write(
+    "src/a.rs",
+    "use crate::b;\nuse crate::top;\nuse serde::Serialize;\n\n#[derive(Serialize)]\npub struct Thing;\n\n\
+     pub fn go<S: serde::Serializer>(t: &Thing, s: S) {\n    b::helper();\n    top();\n    let _ = t.serialize(s);\n}\n",
+  );
+  r.write("src/b.rs", "pub fn helper() {}\n");
+  r.write(
+    "src/c.rs",
+    "pub fn helper() {}\npub struct C;\nimpl C {\n    pub fn serialize(&self) -> String {\n        String::new()\n    }\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(!out.contains("src/c.rs::C::serialize"), "{out}");
+  let out = callers(&r, "C.serialize");
+  assert!(!out.contains("src/a.rs"), "{out}");
+}
+
+#[test]
+fn a_project_receiver_type_keeps_the_trait_methods_it_may_have() {
+  // A trait implemented in another file than the type.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod foo;\npub mod ext;\npub mod user;\n");
+  r.write(
+    "src/foo.rs",
+    "pub trait A {\n    fn a(&self) {}\n}\npub struct Foo;\nimpl A for Foo {}\n",
+  );
+  r.write(
+    "src/ext.rs",
+    "use crate::foo::Foo;\npub trait B {\n    fn b_default(&self) {}\n}\nimpl B for Foo {}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::ext::B;\nuse crate::foo::{Foo, A};\npub fn go(f: &Foo) {\n    f.a();\n}\npub fn go_b(f: &Foo) {\n    f.b_default();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "src/foo.rs::A::a"), Some("Exact"), "{out}");
+  let out = callees(&r, "go_b");
+  assert_eq!(
+    edge(&out, "src/ext.rs::B::b_default"),
+    Some("Exact"),
+    "{out}"
+  );
+
+  // A trait that no base of the type names, and a `Deref` target's method.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod inner;\npub mod other;\nuse inner::Inner;\nuse std::ops::Deref;\n\
+     pub trait Shape {\n    fn area(&self) -> u8 {\n        0\n    }\n}\n\
+     pub struct Wrapper(Inner);\nimpl Deref for Wrapper {\n    type Target = Inner;\n    fn deref(&self) -> &Inner {\n        &self.0\n    }\n}\n\
+     pub fn through_deref(w: Wrapper) {\n    w.poke();\n}\n\
+     pub struct Plain;\n\
+     pub fn unnamed_trait(p: Plain) -> u8 {\n    p.area()\n}\n",
+  );
+  r.write(
+    "src/inner.rs",
+    "pub struct Inner;\nimpl Inner {\n    pub fn poke(&self) {}\n}\n",
+  );
+  r.write(
+    "src/other.rs",
+    "pub struct Other;\nimpl Other {\n    pub fn area(&self) -> u8 {\n        1\n    }\n}\n",
+  );
+  let out = callees(&r, "through_deref");
+  assert_eq!(
+    edge(&out, "src/inner.rs::Inner::poke"),
+    Some("Inferred"),
+    "{out}"
+  );
+  let out = callees(&r, "unnamed_trait");
+  assert_eq!(
+    edge(&out, "src/lib.rs::Shape::area"),
+    Some("Inferred"),
+    "{out}"
+  );
+  assert!(!out.contains("src/other.rs::Other::area"), "{out}");
+}

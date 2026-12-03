@@ -983,6 +983,70 @@ fn a_rust_receiver_type_imported_under_another_name_that_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_receiver_type_s_trait_impl_and_another_type_s_method() {
+  // `f.b_default()` with `f: &Foo` reaches the default method of a trait
+  // that an `impl` in another file gives `Foo`, and `f.go()` reaches no
+  // method of another struct but one of a trait (#277). Each changes with
+  // no edit to the caller.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod c;\npub mod ext;\npub mod foo;\npub mod u;\n",
+    );
+    write(root, "src/foo.rs", "pub struct Foo;\n");
+    write(
+      root,
+      "src/ext.rs",
+      "pub trait B {\n    fn b_default(&self) {}\n}\n",
+    );
+    write(
+      root,
+      "src/c.rs",
+      "pub struct C;\nimpl C {\n    pub fn go(&self) {}\n}\n",
+    );
+    write(
+      root,
+      "src/u.rs",
+      "use crate::ext::B;\nuse crate::foo::Foo;\n\
+       pub fn f(f: &Foo) {\n    f.b_default();\n    f.go();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/ext.rs",
+          "use crate::foo::Foo;\npub trait B {\n    fn b_default(&self) {}\n}\nimpl B for Foo {}\n",
+        )
+      },
+      &|r| write(r, "src/c.rs", "pub trait C {\n    fn go(&self) {}\n}\n"),
+      &|r| {
+        write(
+          r,
+          "src/ext.rs",
+          "pub trait B {\n    fn b_default(&self) {}\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/c.rs",
+          "pub struct C;\nimpl C {\n    pub fn go(&self) {}\n}\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
 fn a_receiver_type_s_base_that_arrives_and_leaves() {
   // `s.size()` with `s: Sub` reaches the `size` of `Sub`'s base, and
   // nothing once `Sub` loses the base or the base loses `size` (#277).

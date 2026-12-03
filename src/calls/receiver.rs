@@ -151,17 +151,26 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
             break;
           }
         }
-        // A type with no base the call graph knows of may still inherit the
-        // method: PHP records no bases, and no language records a mixin or
-        // a derived trait. Only a type whose bases are known rules the
-        // other candidates out.
-        let bases_known = type_qns
-          .iter()
-          .any(|qn| tables.types.get(qn).is_some_and(|m| !m.bases.is_empty()));
-        if !kept.is_empty() || !exempt.is_empty() || bases_known {
+        if !kept.is_empty() {
           let exact = type_qns.len() == 1 && kept.len() == 1 && exempt.is_empty();
           kept.extend(exempt);
           return Narrowed::Typed { cands: kept, exact };
+        }
+        // No method of the type or of an ancestor has the name. A trait or
+        // interface the call graph does not list among its bases may still
+        // give it one (a derived trait, a trait implemented in a file the
+        // type's bases do not reach, a blanket `impl`), but another class
+        // does not, unless the type passes calls on to one.
+        if !passes_calls_on(lang, &type_qns, tables) {
+          let mut kept: Vec<Qn> = typed
+            .into_iter()
+            .filter(|qn| !of_another_class(lang, qn, tables))
+            .collect();
+          kept.extend(exempt);
+          return Narrowed::Typed {
+            cands: kept,
+            exact: false,
+          };
         }
       }
       Kind::Outside(key) => {
@@ -433,6 +442,72 @@ fn impl_owner(qn: &Qn) -> Option<&str> {
   Some(owner.split('<').next().unwrap_or(owner))
 }
 
+/// Whether a method sits in a concrete project type: a class or struct,
+/// not a trait, interface or module, which any type may take its methods
+/// from. A Rust `impl` for a type outside the project, or a blanket one
+/// (`impl<T: Shape> Describe for T`), names no project type and stays.
+fn of_another_class(lang: Option<Lang>, qn: &Qn, tables: &TypeTables) -> bool {
+  let Some(owner) = owner_type(qn) else {
+    return false;
+  };
+  let types: Vec<&Qn> = tables
+    .type_by_name
+    .get(&type_key(lang, owner))
+    .into_iter()
+    .flatten()
+    .filter(|t| same_family(lang, t))
+    .collect();
+  !types.is_empty()
+    && types.iter().all(|t| {
+      tables.types.get(*t).is_none_or(|m| {
+        !matches!(
+          m.kind.as_str(),
+          "trait" | "interface" | "protocol" | "module" | "mixin"
+        )
+      })
+    })
+}
+
+/// Whether a value of the project type may reach a method of a class that
+/// is not its ancestor. A Rust type that implements `Deref` takes the
+/// methods of its target too, which rustc reaches by autoderef
+/// (`w.poke()` on a wrapper of `Inner`). PHP records no bases, so a PHP
+/// class with none may still inherit the method.
+fn passes_calls_on(lang: Option<Lang>, type_qns: &[Qn], tables: &TypeTables) -> bool {
+  match lang {
+    Some(Lang::Rust) => type_qns.iter().any(|qn| {
+      own_bases(lang, qn, tables)
+        .any(|b| matches!(type_key(lang, b).as_str(), "Deref" | "DerefMut"))
+    }),
+    Some(Lang::Php) => type_qns
+      .iter()
+      .all(|qn| tables.types.get(qn).is_none_or(|m| m.bases.is_empty())),
+    _ => false,
+  }
+}
+
+/// The bases of a type as written, and in Rust those of the `impl` blocks
+/// for it that sit apart from its declaration (`impl B for Foo {}` in
+/// another file, `impl_Foo`).
+fn own_bases<'t>(
+  lang: Option<Lang>,
+  qn: &'t Qn,
+  tables: &'t TypeTables,
+) -> impl Iterator<Item = &'t String> + 't {
+  let apart: &[Qn] = if qn_lang(qn) == Some(Lang::Rust) {
+    tables
+      .type_by_name
+      .get(&type_key(lang, &format!("impl_{}", qn.name())))
+      .map_or(&[], Vec::as_slice)
+  } else {
+    &[]
+  };
+  std::iter::once(qn)
+    .chain(apart)
+    .filter_map(|t| tables.types.get(t))
+    .flat_map(|m| m.bases.iter())
+}
+
 fn same_family(lang: Option<Lang>, qn: &Qn) -> bool {
   match (lang, qn_lang(qn)) {
     (Some(a), Some(b)) => lang_family(a) == lang_family(b),
@@ -440,8 +515,8 @@ fn same_family(lang: Option<Lang>, qn: &Qn) -> bool {
   }
 }
 
-/// The type names of `types` and then of their ancestors, one level at a
-/// time, nearest first, each name once.
+/// The type names of `types` and then of their ancestors, through
+/// [`own_bases`], one level at a time, nearest first, each name once.
 fn ancestry(lang: Option<Lang>, types: &[Qn], tables: &TypeTables) -> Vec<HashSet<String>> {
   let mut seen: HashSet<String> = HashSet::new();
   let mut levels = Vec::new();
@@ -458,7 +533,7 @@ fn ancestry(lang: Option<Lang>, types: &[Qn], tables: &TypeTables) -> Vec<HashSe
     }
     let mut next = Vec::new();
     for qn in &frontier {
-      for base in tables.types.get(qn).map_or(&[][..], |m| m.bases.as_slice()) {
+      for base in own_bases(lang, qn, tables) {
         for b in tables
           .type_by_name
           .get(&type_key(lang, base))
