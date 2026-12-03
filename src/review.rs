@@ -235,9 +235,11 @@ fn after_file(q: &Qn) -> String {
 /// The first segments a call path into the project can start with; see
 /// `resolve::path_roots`.
 fn project_roots(calls: &CallGraph, root: &Path) -> HashSet<String> {
-  crate::calls::resolve::path_roots(
-    crate::deps::manifest::detect_aliases(root).rust_crate_name,
-    calls.forward.keys().chain(calls.types.keys()),
+  use crate::calls::resolve::{path_roots, rust_crate_names};
+  let qns = || calls.forward.keys().chain(calls.types.keys());
+  path_roots(
+    rust_crate_names(root, qns().chain(&calls.namespaces)),
+    qns(),
     calls.namespaces.iter(),
   )
 }

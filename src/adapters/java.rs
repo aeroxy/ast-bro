@@ -629,6 +629,7 @@ fn _call_site_from_method_invocation<'a, D: Doc>(
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
   })
 }
 
@@ -648,6 +649,7 @@ fn _call_site_from_object_creation<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
   })
 }
 

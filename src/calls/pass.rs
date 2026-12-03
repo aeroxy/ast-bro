@@ -47,6 +47,8 @@ pub struct FilePass {
   /// the source of those calls' edges, and found by name as one, but they are
   /// not in `defined`: no call binds to a field.
   pub members: Vec<(Qn, CallableMeta)>,
+  /// The Rust `type X = …;` declarations; see `CallGraph::type_aliases`.
+  pub type_aliases: Vec<Qn>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +73,10 @@ pub struct RawEdge {
   pub object_receiver: bool,
   /// See `CallEdge::receiver_import`; the resolver sets it.
   pub receiver_import: Option<ImportBinding>,
+  /// `CallSite::path_root`, which the resolver replaces with the first
+  /// segment of the module a `use` binding of it names; see
+  /// `CallEdge::path_root`.
+  pub path_root: Option<String>,
 }
 
 pub fn qn_from(rel_file: &str, parents: &[String]) -> Qn {
@@ -115,5 +121,6 @@ pub(crate) fn raw_to_edge(
     import: raw.import,
     object_receiver: raw.object_receiver,
     receiver_import: raw.receiver_import,
+    path_root: raw.path_root,
   }
 }

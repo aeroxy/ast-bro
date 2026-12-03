@@ -53,13 +53,16 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// are test code by their own marks, and `CallGraph::external_modules`, so
 /// `--tests` can judge a caller its file's path does not give away (#186);
 /// v15 adds `CallableMeta::file_local`, so no other file's call binds to a
-/// C++ function with internal linkage (#172).
+/// C++ function with internal linkage (#172); v16 adds
+/// `CallEdge::path_root` and `CallGraph::type_aliases`, so an update
+/// decides whether a Rust path starts in the project as a cold build does
+/// (#145).
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
 /// extraction change reaches every file with the next release. Two builds
 /// of one version share a cache; `--rebuild` covers that during review.
-pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v15";
+pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v16";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy, Default)]
 pub enum DeclarationKind {
@@ -276,6 +279,14 @@ pub struct CallSite {
   /// (Elixir). Resolver input only.
   #[serde(skip)]
   pub arity: Option<usize>,
+  /// The first segment of a Rust path the call goes through, as written:
+  /// `std` in `std::fs::read()`, `Vec` in `Vec::<u8>::new()`. `None` when
+  /// the callee is no path, when the path starts at a keyword (`crate`,
+  /// `self`, `super`, `Self`), at a generic parameter (`T::default()`), or
+  /// at a qualified type (`<T as Trait>::f()`). A path that starts outside
+  /// the project reaches no project function (#145). Resolver input only.
+  #[serde(skip)]
+  pub path_root: Option<String>,
 }
 
 /// A module named by an `import` in scope at a call site (Elixir).
