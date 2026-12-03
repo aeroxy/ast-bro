@@ -1892,11 +1892,11 @@ fn paths_keys_match_as_tsc_matches_them() {
   }
 }
 
-// ---- Rust module paths (#135, #133) ----
+// ---- Rust module paths (#135, #133, #154) ----
 //
 // A Rust path names a module in the module tree, as rustc walks it: from
-// the crate root for `crate::`, from the file's own module for `self::`
-// and `mod x;`, one module up for each `super::`.
+// the crate root for `crate::` and the package name, from the file's own
+// module for `self::` and `mod x;`, one module up for each `super::`.
 
 /// Write `files` into a new crate, then return the edges and external
 /// imports of a cold build.
@@ -2023,6 +2023,29 @@ fn rust_use_path_into_a_mod_rs_folder_resolves() {
 }
 
 #[test]
+fn rust_use_through_the_package_name_reaches_the_library() {
+  // Cargo turns `-` into `_` in the crate name.
+  for (name, path) in [("mycli", "mycli::run"), ("my-cli", "my_cli::run")] {
+    let (_tmp, edges, external) = rust_crate(&[
+      ("Cargo.toml", &format!("[package]\nname = \"{name}\"\n")),
+      ("src/lib.rs", "pub fn run() {}\n"),
+      (
+        "src/main.rs",
+        &format!("use {path};\nfn main() {{ run(); }}\n"),
+      ),
+    ]);
+    assert!(
+      has_edge(&edges, "src/main.rs", "src/lib.rs"),
+      "{name}: {edges}"
+    );
+    assert!(
+      externals_of(&external, "src/main.rs").is_empty(),
+      "{external}"
+    );
+  }
+}
+
+#[test]
 fn rust_each_super_goes_up_one_module() {
   let (_tmp, edges, _) = rust_crate(&[
     ("Cargo.toml", "[package]\nname = \"x\"\n"),
@@ -2098,4 +2121,21 @@ fn incremental_update_moves_a_rust_path_to_a_new_module_file() {
     std::fs::remove_file(root.join("src/m/sub.rs")).unwrap();
   });
   assert!(has_edge(&edges, "src/c.rs", "src/m/mod.rs"), "{edges}");
+}
+
+#[test]
+fn incremental_update_follows_an_edit_to_the_package_name() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "Cargo.toml", "[package]\nname = \"other\"\n");
+  write_in(root, "src/lib.rs", "pub fn run() {}\n");
+  write_in(
+    root,
+    "src/main.rs",
+    "use mycli::run;\nfn main() { run(); }\n",
+  );
+  let edges = incremental_matches_cold(root, |root| {
+    write_in(root, "Cargo.toml", "[package]\nname = \"mycli\"\n");
+  });
+  assert!(has_edge(&edges, "src/main.rs", "src/lib.rs"), "{edges}");
 }

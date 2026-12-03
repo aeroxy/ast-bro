@@ -1,9 +1,9 @@
 //! Resolve a Rust module path (`crate::a::b`, `super::x`, `mod x;`) by a
-//! walk of the module tree, as rustc walks it (#135, #133).
+//! walk of the module tree, as rustc walks it (#135, #133, #154).
 //!
-//! A path starts at a module: the crate root for `crate::`, the file's
-//! own module for `self::` and `mod x;`, and one module up for each
-//! `super::`. Each next segment is a
+//! A path starts at a module: the crate root for `crate::` and for the
+//! package's own crate name, the file's own module for `self::` and
+//! `mod x;`, and one module up for each `super::`. Each next segment is a
 //! child module, `<dir>/<seg>.rs` or `<dir>/<seg>/mod.rs`, and the rest of
 //! the path names an item in the last module file found.
 //!
@@ -49,6 +49,13 @@ pub(super) fn resolve_rust(
         module = parent_module(&module, idx)?;
       }
       (module, &segs[ups..])
+    }
+    name if Some(name) == ctx.rust_crate_name => {
+      let lib = idx.root.join("src").join("lib.rs");
+      if !idx.by_file.contains_key(&lib) {
+        return suffix_lookup(&segs.join("/"), ctx, idx);
+      }
+      (module_of(lib, idx), &segs[1..])
     }
     _ => return suffix_lookup(&segs.join("/"), ctx, idx),
   };
