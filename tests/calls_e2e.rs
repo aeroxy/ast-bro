@@ -7531,9 +7531,10 @@ fn typescript_a_call_on_an_object_is_not_a_call_to_a_free_function() {
     call_targets_on_line(root, 7),
     vec![pair("src/math.ts::add", "Inferred")]
   );
+  // `scene: Scene` names the type, so the call is `Exact` (#277).
   assert_eq!(
     call_targets_on_line(root, 8),
-    vec![pair("src/scene.ts::Scene::mutate", "Inferred")]
+    vec![pair("src/scene.ts::Scene::mutate", "Exact")]
   );
 }
 

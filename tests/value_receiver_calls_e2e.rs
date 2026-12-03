@@ -52,6 +52,21 @@ fn a_rust_vec_receiver_does_not_reach_a_project_method() {
   assert!(!out.contains("depth=1"), "{out}");
 }
 
+#[test]
+fn a_typescript_array_receiver_does_not_reach_a_project_method() {
+  let r = Repo::new();
+  r.write(
+    "tags.ts",
+    "export class Tags {\n  includes(tag: string): boolean {\n    return false;\n  }\n}\n",
+  );
+  r.write(
+    "main.ts",
+    "import { Tags } from \"./tags\";\n\nexport function has(names: string[], name: string, _t: Tags): boolean {\n  return names.includes(name);\n}\n",
+  );
+  let out = callees(&r, "has");
+  assert!(!out.contains("Tags::includes"), "{out}");
+}
+
 // ---------- Rust ----------
 
 /// Two project types with a `size` method, and a `get` helper on one.
@@ -183,11 +198,132 @@ fn rust_paths_and_import_bindings_keep_resolving() {
   assert!(out.contains("src/opts.rs::InstallOpts::default"), "{out}");
 }
 
+// ---------- Python ----------
+
+fn py_project(r: &Repo, user: &str) {
+  r.write(
+    "boxx.py",
+    "class Boxx:\n    def size(self):\n        return 0\n\n    def get(self):\n        return 0\n\n    def weigh(self):\n        return 0\n",
+  );
+  r.write(
+    "other.py",
+    "class Other:\n    def size(self):\n        return 1\n",
+  );
+  r.write(
+    "user.py",
+    &format!("from boxx import Boxx\nfrom other import Other\n\n\n{user}"),
+  );
+}
+
+#[test]
+fn a_python_typed_receiver_reaches_its_type_s_method() {
+  let r = Repo::new();
+  py_project(
+    &r,
+    "def on_param(b: Boxx):\n    return b.size()\n\n\n\
+     def on_ctor():\n    o = Other()\n    return o.size()\n\n\n\
+     def on_list(xs: list):\n    return xs.weigh()\n\n\n\
+     def on_helper(b: Boxx):\n    return b.get()\n",
+  );
+  let out = callees(&r, "on_param");
+  assert_eq!(edge(&out, "boxx.py::Boxx::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "on_ctor");
+  assert_eq!(edge(&out, "other.py::Other::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "on_list");
+  assert!(!out.contains("::weigh"), "{out}");
+  let out = callees(&r, "on_helper");
+  assert_eq!(edge(&out, "boxx.py::Boxx::get"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn python_self_reaches_an_inherited_method() {
+  let r = Repo::new();
+  py_project(
+    &r,
+    "class Sub(Other):\n    def run(self):\n        return self.size()\n",
+  );
+  let out = callees(&r, "run");
+  assert_eq!(edge(&out, "other.py::Other::size"), Some("Exact"), "{out}");
+}
+
+// ---------- TypeScript ----------
+
+fn ts_project(r: &Repo, user: &str) {
+  r.write(
+    "boxx.ts",
+    "export class Boxx {\n  size(): number { return 0; }\n  get(): number { return 0; }\n}\n",
+  );
+  r.write(
+    "other.ts",
+    "export class Other {\n  size(): number { return 1; }\n}\n",
+  );
+  r.write(
+    "user.ts",
+    &format!("import {{ Boxx }} from \"./boxx\";\nimport {{ Other }} from \"./other\";\n{user}"),
+  );
+}
+
+#[test]
+fn a_typescript_typed_receiver_reaches_its_type_s_method() {
+  let r = Repo::new();
+  ts_project(
+    &r,
+    "export function onParam(b: Boxx): number { return b.size(); }\n\
+     export function onNew(): number { const o = new Other(); return o.size(); }\n\
+     export function onHelper(b: Boxx): number { return b.get(); }\n\
+     export class Holder {\n  b: Boxx = new Boxx();\n  viaField(): number { return this.b.size(); }\n}\n",
+  );
+  let out = callees(&r, "onParam");
+  assert_eq!(edge(&out, "boxx.ts::Boxx::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "onNew");
+  assert_eq!(edge(&out, "other.ts::Other::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "onHelper");
+  assert_eq!(edge(&out, "boxx.ts::Boxx::get"), Some("Exact"), "{out}");
+  let out = callees(&r, "viaField");
+  assert_eq!(edge(&out, "boxx.ts::Boxx::size"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_typescript_static_call_through_a_class_keeps_its_target() {
+  let r = Repo::new();
+  r.write(
+    "store.ts",
+    "export class Store {\n  static get(k: string): string { return k; }\n}\n",
+  );
+  r.write(
+    "other.ts",
+    "export class Other {\n  get(k: string): string { return k; }\n}\n",
+  );
+  r.write(
+    "main.ts",
+    "import { Store } from \"./store\";\nexport function read(): string { return Store.get(\"a\"); }\n",
+  );
+  let out = callees(&r, "read");
+  assert!(out.contains("store.ts::Store::get"), "{out}");
+}
+
 // ---------- Java, Kotlin, C# ----------
 
 // ---------- C++, Go, PHP, Ruby ----------
 
 // ---------- Guards: what the receiver's type does not rule out ----------
+
+#[test]
+fn a_python_class_declared_in_the_function_is_of_unknown_type() {
+  // The call graph does not hold a class written inside a test, so its
+  // instance is of unknown type and keeps the inherited method.
+  let r = Repo::new();
+  r.write(
+    "app.py",
+    "class Flask:\n    def test_client(self):\n        return 0\n",
+  );
+  r.write(
+    "test_app.py",
+    "from app import Flask\n\n\ndef test_sub():\n    class MyFlask(Flask):\n        pass\n\n    app = MyFlask()\n    return app.test_client()\n",
+  );
+  let out = callees(&r, "test_sub");
+  assert!(out.contains("app.py::Flask::test_client"), "{out}");
+}
 
 #[test]
 fn a_rust_from_call_gives_its_type() {
