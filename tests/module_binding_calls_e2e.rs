@@ -218,3 +218,105 @@ fn a_re_export_is_not_bound_to_the_barrel() {
   );
   assert_eq!(rows(&out, "main.ts", 6), ["b.ts::helper  (Exact)"], "{out}");
 }
+
+/// Every row of the callees of `symbol`, for the calls on `line`.
+fn rows_of(r: &Repo, symbol: &str, file: &str, line: u32) -> Vec<String> {
+  rows(&callees(r, symbol), file, line)
+}
+
+#[test]
+fn a_python_local_named_like_a_module_is_no_module_call() {
+  // A parameter, a local, a loop, `with` or `except` target named `a` is a
+  // value that shadows `import a` in the function: `a.helper()` calls its
+  // method, not the module's function.
+  let r = Repo::new();
+  r.write("a.py", "def helper():\n    pass\n");
+  r.write(
+    "foo.py",
+    "class Foo:\n    def helper(self):\n        pass\n",
+  );
+  r.write(
+    "main.py",
+    "import a\nfrom foo import Foo\n\n\
+     def mod_call():\n    a.helper()\n\n\
+     def typed(a: Foo):\n    a.helper()\n\n\
+     def local():\n    a = Foo()\n    a.helper()\n\n\
+     def untyped(a):\n    a.helper()\n\n\
+     def looped(xs):\n    for a in xs:\n        a.helper()\n\n\
+     def withed(cm):\n    with cm as a:\n        a.helper()\n\n\
+     def caught():\n    try:\n        pass\n    except Exception as a:\n        a.helper()\n",
+  );
+  assert_eq!(
+    rows_of(&r, "mod_call", "main.py", 5),
+    ["a.py::helper  (Exact)"]
+  );
+  for (symbol, line) in [("typed", 8), ("local", 12)] {
+    assert_eq!(
+      rows_of(&r, symbol, "main.py", line),
+      ["foo.py::Foo::helper  (Exact)"],
+      "{symbol}"
+    );
+  }
+  for (symbol, line) in [
+    ("untyped", 15),
+    ("looped", 19),
+    ("withed", 23),
+    ("caught", 29),
+  ] {
+    let got = rows_of(&r, symbol, "main.py", line);
+    assert!(
+      !got.contains(&"a.py::helper  (Exact)".to_string()),
+      "{symbol}: {got:?}"
+    );
+  }
+}
+
+#[test]
+fn a_typescript_local_named_like_a_module_is_no_module_call() {
+  // The same for a namespace import: a parameter, a `const`, a loop or
+  // `catch` variable, or a callback's parameter named `a` shadows it.
+  let r = Repo::new();
+  r.write("a.ts", "export function helper() {}\n");
+  r.write("foo.ts", "export class Foo {\n  helper(): void {}\n}\n");
+  r.write(
+    "main.ts",
+    "import * as a from \"./a\";\nimport { Foo } from \"./foo\";\n\n\
+     export function modCall() {\n  a.helper();\n}\n\
+     export function typed(a: Foo) {\n  a.helper();\n}\n\
+     export function local() {\n  const a = new Foo();\n  a.helper();\n}\n\
+     export function untyped(a) {\n  a.helper();\n}\n\
+     export function looped(xs) {\n  for (const a of xs) {\n    a.helper();\n  }\n}\n\
+     export function caught() {\n  try {\n  } catch (a) {\n    a.helper();\n  }\n}\n\
+     export function callback(xs) {\n  xs.forEach((a) => a.helper());\n  a.helper();\n}\n",
+  );
+  assert_eq!(
+    rows_of(&r, "modCall", "main.ts", 5),
+    ["a.ts::helper  (Exact)"]
+  );
+  for (symbol, line) in [("typed", 8), ("local", 12)] {
+    assert_eq!(
+      rows_of(&r, symbol, "main.ts", line),
+      ["foo.ts::Foo::helper  (Exact)"],
+      "{symbol}"
+    );
+  }
+  for (symbol, line) in [("untyped", 15), ("looped", 19), ("caught", 25)] {
+    let got = rows_of(&r, symbol, "main.ts", line);
+    assert!(
+      !got.contains(&"a.ts::helper  (Exact)".to_string()),
+      "{symbol}: {got:?}"
+    );
+  }
+  // The callback's `a` covers its own line only: the next line is the
+  // module.
+  let out = callees(&r, "callback");
+  assert!(
+    !rows(&out, "main.ts", 29).contains(&"a.ts::helper  (Exact)".to_string()),
+    "{out}"
+  );
+  assert_eq!(
+    rows(&out, "main.ts", 30),
+    ["a.ts::helper  (Exact)"],
+    "{out}"
+  );
+}
