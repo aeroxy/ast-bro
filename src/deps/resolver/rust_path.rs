@@ -2,7 +2,8 @@
 //! walk of the module tree, as rustc walks it (#135, #133, #154).
 //!
 //! A path starts at a module: the crate root for `crate::` and for the
-//! package's own crate name, the file's own module for `self::` and
+//! package's own crate name (unless, inside the library, a child module of
+//! the file's module has that name), the file's own module for `self::` and
 //! `mod x;`, and one module up for each `super::`. Each next segment is a
 //! child module, `<dir>/<seg>.rs` or `<dir>/<seg>/mod.rs`, and the rest of
 //! the path names an item in the last module file found.
@@ -55,7 +56,16 @@ pub(super) fn resolve_rust(
       if !idx.by_file.contains_key(&lib) {
         return suffix_lookup(&segs.join("/"), ctx, idx);
       }
-      (module_of(lib, idx), &segs[1..])
+      // Inside the library a first segment names an item in scope, a
+      // child module of the current module, before an extern crate: the
+      // crate's own name is an extern crate only to the package's other
+      // crates (`main.rs`, `src/bin/`, `tests/`).
+      let here = module_of(from.to_path_buf(), idx);
+      if child_module(&here, name, idx).is_some() && crate_root(from, idx).as_ref() == Some(&lib) {
+        (here, &segs[..])
+      } else {
+        (module_of(lib, idx), &segs[1..])
+      }
     }
     _ => return suffix_lookup(&segs.join("/"), ctx, idx),
   };
@@ -70,19 +80,32 @@ fn walk(start: Module, segs: &[&str], idx: &SuffixIndex) -> Option<(PathBuf, boo
   let Module { mut file, mut dir } = start;
   let mut last_is_file = false;
   for seg in segs {
-    let as_file = dir.join(format!("{seg}.rs"));
-    let as_folder = dir.join(seg).join("mod.rs");
+    let child = child_module(
+      &Module {
+        file: None,
+        dir: dir.clone(),
+      },
+      seg,
+      idx,
+    );
     dir = dir.join(seg);
-    last_is_file = true;
-    if idx.by_file.contains_key(&as_file) {
-      file = Some(as_file);
-    } else if idx.by_file.contains_key(&as_folder) {
-      file = Some(as_folder);
-    } else {
-      last_is_file = false;
+    last_is_file = child.is_some();
+    if child.is_some() {
+      file = child;
     }
   }
   file.map(|f| (f, last_is_file))
+}
+
+/// The file of `module`'s child module `seg`, `<dir>/<seg>.rs` or
+/// `<dir>/<seg>/mod.rs`, when the index holds one.
+fn child_module(module: &Module, seg: &str, idx: &SuffixIndex) -> Option<PathBuf> {
+  [
+    module.dir.join(format!("{seg}.rs")),
+    module.dir.join(seg).join("mod.rs"),
+  ]
+  .into_iter()
+  .find(|c| idx.by_file.contains_key(c))
 }
 
 /// The module `file` defines, and the folder of its child modules.
