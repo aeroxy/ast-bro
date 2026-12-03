@@ -7531,7 +7531,7 @@ fn typescript_a_call_on_an_object_is_not_a_call_to_a_free_function() {
   );
   assert_eq!(
     call_targets_on_line(root, 7),
-    vec![pair("src/math.ts::add", "Inferred")]
+    vec![pair("src/math.ts::add", "Exact")]
   );
   // `scene: Scene` names the type, so the call is `Exact` (#277).
   assert_eq!(
@@ -7558,7 +7558,7 @@ fn python_a_call_on_an_object_is_not_a_call_to_a_free_function() {
   for line in [6, 7] {
     assert_eq!(
       call_targets_on_line(root, line),
-      vec![pair("utils.py::helper", "Inferred")],
+      vec![pair("utils.py::helper", "Exact")],
       "line {line}"
     );
   }
@@ -7618,7 +7618,7 @@ fn rust_a_method_call_is_not_a_call_to_a_free_function() {
   );
   assert_eq!(
     call_targets_on_line(root, 6),
-    vec![pair("src/walk.rs::reverse", "Inferred")]
+    vec![pair("src/walk.rs::reverse", "Exact")]
   );
 }
 
@@ -7869,7 +7869,7 @@ fn python_a_value_from_an_external_module_is_an_object() {
   );
   assert_eq!(
     call_targets_on_line(root, 6),
-    vec![pair("helpers.py::get", "Inferred")]
+    vec![pair("helpers.py::get", "Exact")]
   );
 }
 
@@ -7996,7 +7996,7 @@ fn python_one_line_importing_an_external_and_a_project_module() {
   );
   assert_eq!(
     call_targets_on_line(root, 5),
-    vec![pair("helpers.py::get", "Inferred")]
+    vec![pair("helpers.py::get", "Exact")]
   );
 }
 

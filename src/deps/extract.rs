@@ -142,7 +142,7 @@ fn names_inline_module(mods: &[surface_imports::ModRef], inline: &[String], name
 /// as a path from the file's own module: `self::x` in `mod a` is
 /// `self::a::x`, and each `super` first leaves one inline module, so
 /// `super::f` in `mod tests` is `self::f`. Other paths are unchanged.
-fn rust_path_from_file(path: &str, inline: &[String]) -> String {
+pub(crate) fn rust_path_from_file(path: &str, inline: &[String]) -> String {
   if inline.is_empty() {
     return path.to_string();
   }

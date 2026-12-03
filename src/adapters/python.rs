@@ -1212,13 +1212,16 @@ fn _handle_import_statement<'a, D: Doc>(
     match k {
       "dotted_name" => {
         let module = String::from_utf8_lossy(&src[child.range()]).to_string();
+        // `import pkg.utils` binds `pkg`, not `utils`: only `import utils`
+        // binds the module under the name the binding records.
+        let whole_module = !module.contains('.');
         let local = module.split('.').next_back().unwrap_or(&module).to_string();
         out.push(ImportBinding {
           local,
           module,
           imported: None,
           line,
-          whole_module: false,
+          whole_module,
         });
       }
       "aliased_import" => {
@@ -1232,7 +1235,7 @@ fn _handle_import_statement<'a, D: Doc>(
             module,
             imported: None,
             line,
-            whole_module: false,
+            whole_module: true,
           });
         }
       }
