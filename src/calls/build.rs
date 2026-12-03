@@ -233,7 +233,16 @@ fn walk(
       path
     });
 
-    if marks.rust && d.kind == DeclarationKind::Delegate && !d.name.is_empty() {
+    // A TypeScript `type X = …` is a field in the IR; its signature says so.
+    let ts_alias = language == "typescript"
+      && d.kind == DeclarationKind::Field
+      && parents.is_empty()
+      && d
+        .signature
+        .trim_start_matches("export ")
+        .trim_start_matches("declare ")
+        .starts_with("type ");
+    if (d.kind == DeclarationKind::Delegate || ts_alias) && !d.name.is_empty() {
       marks.type_aliases.push(qn_from(rel_file, &next_parents));
     }
     let named =
@@ -355,5 +364,6 @@ fn call_to_raw(source: Qn, cs: &CallSite, nesting: &Nesting) -> RawEdge {
     receiver_import: None,
     path_root: cs.path_root.clone(),
     expected_type: cs.expected_type.clone(),
+    receiver_type: cs.receiver_type.clone(),
   }
 }

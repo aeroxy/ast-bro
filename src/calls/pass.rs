@@ -42,7 +42,7 @@ pub struct FilePass {
   /// The Rust `mod x;` declarations among the namespaces; see
   /// `CallGraph::external_modules`.
   pub external_modules: Vec<Qn>,
-  /// The Rust `type X = …;` declarations; see `CallGraph::type_aliases`.
+  /// The type aliases; see `CallGraph::type_aliases`.
   pub type_aliases: Vec<Qn>,
 }
 
@@ -74,6 +74,8 @@ pub struct RawEdge {
   pub path_root: Option<String>,
   /// `CallSite::expected_type`; see `CallEdge::expected_type`.
   pub expected_type: Option<String>,
+  /// `CallSite::receiver_type`; see `CallEdge::receiver_type`.
+  pub receiver_type: Option<String>,
 }
 
 pub fn qn_from(rel_file: &str, parents: &[String]) -> Qn {
@@ -120,5 +122,6 @@ pub(crate) fn raw_to_edge(
     receiver_import: raw.receiver_import,
     path_root: raw.path_root,
     expected_type: raw.expected_type,
+    receiver_type: raw.receiver_type,
   }
 }

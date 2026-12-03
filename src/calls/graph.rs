@@ -187,6 +187,15 @@ pub struct CallEdge {
   /// rule as `receiver`.
   #[serde(default)]
   pub expected_type: Option<String>,
+  /// `CallSite::receiver_type`: the type the syntax gives the receiver
+  /// (`Vec` for `names.is_empty()` with `names: Vec<String>`). A call on a
+  /// value or on `self` reaches a method of that type or of its ancestors
+  /// only, and a type the project does not declare reaches no project
+  /// method (`calls::receiver`, #277). The update decides it again, as the
+  /// type, its bases and its methods can come and go. Same no-skip rule as
+  /// `receiver`.
+  #[serde(default)]
+  pub receiver_type: Option<String>,
 }
 
 // `CallEdge::target.name_or_raw()` is the only consumer surface — kept on
@@ -364,9 +373,12 @@ pub struct CallGraph {
   /// another file, as an inline `mod x { … }` does not.
   #[serde(default)]
   pub external_modules: HashSet<Qn>,
-  /// Rust `type X = …;` declarations. A Rust path that starts at one starts
-  /// in the project (`resolve::path_outside`), as one that starts at a type
-  /// or a module does.
+  /// Type aliases and the other declarations that name a type by another:
+  /// Rust's `type X = …;`, TypeScript's `type X = …`, Kotlin's and Scala's
+  /// `typealias`/`type`, Go's `type X Y`, C#'s `delegate`. A Rust path that
+  /// starts at one starts in the project (`resolve::path_outside`), as one
+  /// that starts at a type or a module does. A receiver of such a type has
+  /// no type whose methods are known (`calls::receiver`).
   #[serde(default)]
   pub type_aliases: HashSet<Qn>,
   /// Bare type-name → list of type qns. Lets `resolve_target_qns` find

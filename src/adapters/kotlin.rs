@@ -894,6 +894,7 @@ fn _call_site_from_call_kt<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option
     arity: None,
     path_root: None,
     expected_type: None,
+    receiver_type: None,
   })
 }
 

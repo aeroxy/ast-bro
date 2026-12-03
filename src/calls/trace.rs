@@ -574,6 +574,7 @@ mod tests {
       receiver_import: None,
       path_root: None,
       expected_type: None,
+      receiver_type: None,
     }
   }
 

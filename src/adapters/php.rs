@@ -489,6 +489,7 @@ fn _call_site_from_function_call_php<'a, D: Doc>(
     arity: None,
     path_root: None,
     expected_type: None,
+    receiver_type: None,
   })
 }
 
@@ -511,6 +512,7 @@ fn _call_site_from_member_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     arity: None,
     path_root: None,
     expected_type: None,
+    receiver_type: None,
   })
 }
 
@@ -553,6 +555,7 @@ fn _call_site_from_scoped_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     arity: None,
     path_root: None,
     expected_type: None,
+    receiver_type: None,
   })
 }
 
@@ -605,6 +608,7 @@ fn _call_site_from_object_creation_php<'a, D: Doc>(
     arity: None,
     path_root: None,
     expected_type: None,
+    receiver_type: None,
   })
 }
 

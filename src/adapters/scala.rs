@@ -1013,6 +1013,7 @@ fn _call_site_from_call_scala<'a, D: Doc>(
     arity: None,
     path_root: None,
     expected_type: None,
+    receiver_type: None,
   })
 }
 
@@ -1042,6 +1043,7 @@ fn _call_site_from_instance<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Optio
           arity: None,
           path_root: None,
           expected_type: None,
+          receiver_type: None,
         });
       }
     }

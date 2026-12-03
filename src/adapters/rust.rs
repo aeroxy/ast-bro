@@ -828,6 +828,7 @@ fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Ca
     expected_type: _path_names_type(&func)
       .then(|| _expected_type(node, src))
       .flatten(),
+    receiver_type: None,
   })
 }
 
@@ -844,6 +845,7 @@ fn _call_site_from_struct<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<
     arity: None,
     path_root: None,
     expected_type: None,
+    receiver_type: None,
   })
 }
 
@@ -860,6 +862,7 @@ fn _call_site_from_macro<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<C
     arity: None,
     path_root: _path_root(&macro_name, src),
     expected_type: None,
+    receiver_type: None,
   })
 }
 

@@ -57,7 +57,10 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// `CallEdge::path_root`, `CallEdge::expected_type` and
 /// `CallGraph::type_aliases`, so an update
 /// decides whether a Rust path starts in the project as a cold build does
-/// (#145).
+/// (#145), and `CallEdge::receiver_type`, with `CallGraph::type_aliases`
+/// holding every language's aliases, so an update decides a call on a
+/// value by its receiver's type as a cold build does (#277). No release
+/// wrote v16 before these fields, so they share its number.
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
@@ -299,6 +302,19 @@ pub struct CallSite {
   /// project declares one (#145). Resolver input only.
   #[serde(skip)]
   pub expected_type: Option<String>,
+  /// The type the syntax gives the receiver of a method call, by name:
+  /// the declared type of a parameter or a local (`names: Vec<String>`,
+  /// `Foo x`), the type a constructor call assigned to a local
+  /// (`x = Foo()`, `new Foo()`, `Foo::new()`), the enclosing type for
+  /// `self` and `this`, and the declared type of a field that a class body
+  /// in the same file gives (`self.b` with `b: Boxx`). `None` where the
+  /// syntax states no type, and where the type is no plain name: a generic
+  /// parameter, a wrapper that passes method calls on (`Box<Foo>`,
+  /// `unique_ptr<Foo>`, `Foo?`), a name bound twice in the function. A
+  /// value call reaches a method of that type or of its ancestors only
+  /// (#277). Resolver input only.
+  #[serde(skip)]
+  pub receiver_type: Option<String>,
 }
 
 /// A module named by an `import` in scope at a call site (Elixir).

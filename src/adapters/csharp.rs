@@ -614,6 +614,7 @@ fn _call_site_from_invocation<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Opt
     arity: None,
     path_root: None,
     expected_type: None,
+    receiver_type: None,
   })
 }
 
@@ -635,6 +636,7 @@ fn _call_site_from_object_creation<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     arity: None,
     path_root: None,
     expected_type: None,
+    receiver_type: None,
   })
 }
 

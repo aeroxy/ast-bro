@@ -982,6 +982,7 @@ impl<'s> Walker<'s> {
           arity: Some(arity),
           path_root: None,
           expected_type: None,
+          receiver_type: None,
         });
       }
       return out;
@@ -1282,6 +1283,7 @@ impl<'s> Walker<'s> {
       arity,
       path_root: None,
       expected_type: None,
+      receiver_type: None,
     }
   }
 

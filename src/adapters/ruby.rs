@@ -658,6 +658,7 @@ fn _call_site_from_call_ruby<'a, D: Doc>(
     arity: None,
     path_root: None,
     expected_type: None,
+    receiver_type: None,
   })
 }
 
