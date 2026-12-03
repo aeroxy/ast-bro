@@ -507,9 +507,10 @@ fn write_gitignore(dir: &Path) -> std::io::Result<()> {
 /// reads its contents, or with `None` when only its existence counts.
 ///
 /// - Contents: every deps input (`deps_walk` + `is_deps_input`, the walk
-///   and rule `build_suffix_index` uses) and every file `detect_aliases`
+///   and rule `build_suffix_index` uses), every file `detect_aliases`
 ///   reads (`alias_sources`: the root manifests and the configs a root
-///   `tsconfig.json` extends), whatever the ignore files say.
+///   `tsconfig.json` extends), whatever the ignore files say, and every
+///   walked `Cargo.toml`, whose package name the call graph reads.
 /// - Existence: every other walked file. A relative import may name any
 ///   file, and the resolver checks that it exists (`./data.json`,
 ///   `./logo.svg`), so adding or deleting one can move an edge, while
@@ -550,10 +551,16 @@ fn graph_inputs(root: &Path) -> Vec<(PathBuf, Option<fs::Metadata>)> {
 }
 
 /// Whether the graph reads the contents of `path`, not only whether it
-/// exists: a deps input or one of `sources`, the files `alias_sources`
-/// lists.
+/// exists: a deps input, one of `sources`, the files `alias_sources`
+/// lists, or a `Cargo.toml` anywhere, whose package name a Rust path can
+/// start with (`resolve::rust_crate_names`: a workspace member in
+/// `crates/core` named `foo-core`). Every `Cargo.toml` counts, not only
+/// the ones beside a `src/lib.rs`, so a file keeps one kind of record when
+/// a library root comes or goes; manifests are few and small.
 pub(crate) fn tracks_contents(path: &Path, root: &Path, sources: &[PathBuf]) -> bool {
-  is_deps_input(path, root) || sources.iter().any(|s| s == path)
+  is_deps_input(path, root)
+    || sources.iter().any(|s| s == path)
+    || path.file_name().is_some_and(|n| n == "Cargo.toml")
 }
 
 /// The delta of the files the graph depends on, against `cached`.
@@ -920,7 +927,8 @@ mod tests {
 
   /// A tree with every kind of file the graph and the search corpus disagree
   /// on: a hidden source file, one over the search size cap, a `go.mod`,
-  /// the root manifests, and Markdown the graph never reads.
+  /// the root manifests, a member `Cargo.toml`, and Markdown the graph
+  /// never reads.
   fn mixed_inputs() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -934,6 +942,11 @@ mod tests {
     write(&root.join("svc/go.mod"), "module example.com/svc\n");
     write(&root.join("svc/main.go"), "package main\n");
     write(&root.join("Cargo.toml"), "[package]\nname = \"x\"\n");
+    write(
+      &root.join("crates/core/Cargo.toml"),
+      "[package]\nname = \"x-core\"\n",
+    );
+    write(&root.join("crates/core/src/lib.rs"), "pub fn read() {}\n");
     write(&root.join("tsconfig.json"), "{}\n");
     write(&root.join("composer.json"), "{}\n");
     write(&root.join("README.md"), "# Title\n");
@@ -941,7 +954,8 @@ mod tests {
   }
 
   /// The records cover what the graph depends on (#123): the contents of
-  /// every file the index reads, each `go.mod`, and the root manifests; and
+  /// every file the index reads, each `go.mod`, the root manifests and each
+  /// member `Cargo.toml` (#145); and
   /// the existence of every other file, which a relative import may name.
   /// Only the first set is fingerprinted.
   #[test]
@@ -968,7 +982,16 @@ mod tests {
           .to_string_lossy()
           .replace('\\', "/")
       })
-      .chain(["svc/go.mod", "Cargo.toml", "tsconfig.json", "composer.json"].map(String::from))
+      .chain(
+        [
+          "svc/go.mod",
+          "Cargo.toml",
+          "crates/core/Cargo.toml",
+          "tsconfig.json",
+          "composer.json",
+        ]
+        .map(String::from),
+      )
       .collect();
     want.sort();
     assert_eq!(contents, want);
