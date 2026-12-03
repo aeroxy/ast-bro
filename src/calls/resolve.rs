@@ -195,6 +195,13 @@ pub fn run_with_table(
         }
         _ => None,
       };
+      // The binding of the receiver type's first name: a type imported
+      // from outside the project is no project type (#277).
+      raw.receiver_type_import = raw
+        .receiver_type
+        .as_deref()
+        .and_then(|t| import_lookup.get(receiver::type_head(t)))
+        .cloned();
       // -------- Scope receiver -------- //
       // The receiver says where the callee lives: the scope it names,
       // in this file or another, decides the target. The name-based
@@ -649,6 +656,14 @@ pub fn run_with_table(
         on_value: raw.object_receiver && raw.receiver_import.is_none() && !held_import,
         on_self: self_like && !scope_shifting && raw.receiver.is_some(),
         path: raw.path_root.is_some(),
+        type_origin: receiver::type_origin(
+          lang,
+          raw.receiver_type.as_deref(),
+          raw.receiver_type_import.as_ref(),
+          deps,
+          &fp.file,
+          scopes,
+        ),
       };
       let (cands, hold) = match receiver::narrow(&call, cands, types) {
         Narrowed::Typed {
@@ -1544,7 +1559,11 @@ pub(crate) fn on_object(
 /// the binding does (`vendor.client`, `vendor`), so the module tells apart
 /// the imports of one line (`import os, helpers`). A module the dep graph
 /// does not list is not external.
-fn names_an_external_import(deps: &DepGraph, file: &Path, binding: &ImportBinding) -> bool {
+pub(crate) fn names_an_external_import(
+  deps: &DepGraph,
+  file: &Path,
+  binding: &ImportBinding,
+) -> bool {
   deps
     .external
     .get(file)

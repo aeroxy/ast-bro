@@ -641,3 +641,100 @@ fn a_rust_from_call_gives_its_type() {
     "{out}"
   );
 }
+
+// ---------- A type imported from outside the project ----------
+
+#[test]
+fn a_rust_std_type_named_like_a_project_type_reaches_no_project_method() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod err;\npub mod u;\npub mod v;\n");
+  r.write(
+    "src/err.rs",
+    "pub struct Error;\nimpl Error {\n    pub fn kind(&self) -> u8 { 0 }\n}\n",
+  );
+  r.write(
+    "src/u.rs",
+    "use std::io::Error;\n\
+     pub fn used(e: Error) -> u8 { let _ = e.kind(); 0 }\n\
+     pub fn written(e: std::io::Error) { e.kind(); }\n",
+  );
+  r.write(
+    "src/v.rs",
+    "use crate::err::Error;\npub fn project(e: Error) -> u8 { e.kind() }\n",
+  );
+  for f in ["used", "written"] {
+    let out = callees(&r, f);
+    assert!(!out.contains("src/err.rs::Error::kind"), "{f}: {out}");
+  }
+  let out = callees(&r, "project");
+  assert_eq!(
+    edge(&out, "src/err.rs::Error::kind"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_typescript_type_imported_from_a_package_reaches_no_project_method() {
+  let r = Repo::new();
+  r.write(
+    "node.ts",
+    "export class Node {\n  getKey(): string { return \"\"; }\n}\n",
+  );
+  r.write(
+    "main.ts",
+    "import { Node } from \"lexical\";\nexport function key(n: Node): string { return n.getKey(); }\n",
+  );
+  let out = callees(&r, "key");
+  assert!(!out.contains("node.ts::Node::getKey"), "{out}");
+}
+
+#[test]
+fn a_go_type_of_another_package_reaches_no_project_method() {
+  let r = Repo::new();
+  r.write("go.mod", "module example.com/fx\n\ngo 1.21\n");
+  r.write(
+    "buf/buf.go",
+    "package buf\n\ntype Buffer struct{}\n\nfunc (b *Buffer) Len() int { return 0 }\n",
+  );
+  r.write(
+    "user.go",
+    "package main\n\nimport (\n\t\"bytes\"\n\t\"example.com/fx/buf\"\n)\n\n\
+     func OnStd(b *bytes.Buffer) int { return b.Len() }\n\n\
+     func OnProject(b *buf.Buffer) int { return b.Len() }\n",
+  );
+  let out = callees(&r, "OnStd");
+  assert!(!out.contains("Buffer::Len"), "{out}");
+  let out = callees(&r, "OnProject");
+  assert_eq!(
+    edge(&out, "buf/buf.go::buf::Buffer::Len"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_java_type_imported_from_the_jdk_reaches_no_project_method() {
+  let r = Repo::new();
+  r.write(
+    "model/Date.java",
+    "package model;\npublic class Date { public int getTime() { return 0; } }\n",
+  );
+  r.write(
+    "app/Use.java",
+    "package app;\nimport java.util.Date;\npublic class Use { int jdk(Date d) { return d.getTime(); } }\n",
+  );
+  r.write(
+    "app/Use2.java",
+    "package app;\nimport model.Date;\npublic class Use2 { int project(Date d) { return d.getTime(); } }\n",
+  );
+  let out = callees(&r, "jdk");
+  assert!(!out.contains("Date::getTime"), "{out}");
+  let out = callees(&r, "project");
+  assert_eq!(
+    edge(&out, "model/Date.java::model::Date::getTime"),
+    Some("Exact"),
+    "{out}"
+  );
+}

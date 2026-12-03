@@ -196,6 +196,14 @@ pub struct CallEdge {
   /// `receiver`.
   #[serde(default)]
   pub receiver_type: Option<String>,
+  /// The import binding of the receiver type's first name (`Error` after
+  /// `use std::io::Error;`, `Node` after `import { Node } from "lexical"`).
+  /// A type imported from outside the project is no project type of its
+  /// name, and whether the module is outside can change with the project,
+  /// so the update decides it again from the binding
+  /// (`receiver::type_origin`). Same no-skip rule as `receiver`.
+  #[serde(default)]
+  pub receiver_type_import: Option<crate::core::ImportBinding>,
 }
 
 // `CallEdge::target.name_or_raw()` is the only consumer surface — kept on

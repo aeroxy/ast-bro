@@ -1193,8 +1193,8 @@ const RUST_WRAPPERS: &[&str] = &[
 ];
 
 /// A receiver's type as a name, for `CallSite::receiver_type`: `Foo` for
-/// `Foo`, `&Foo`, `&mut Foo`, `crate::a::Foo`, `Foo<u8>`, `dyn Foo` and
-/// `impl Foo`; `str` and `u8` for a primitive; `[]` for an array or a
+/// `Foo`, `&Foo`, `&mut Foo`, `Foo<u8>`, `dyn Foo` and `impl Foo`, and the
+/// path as written for `crate::a::Foo` and `std::io::Error`; `str` and `u8` for a primitive; `[]` for an array or a
 /// slice. `None` for a generic parameter of the function (`local`), a
 /// wrapper (`Box<Foo>`), and any other form.
 fn _receiver_type_name<'a, D: Doc>(
@@ -1217,14 +1217,17 @@ fn _receiver_type_name<'a, D: Doc>(
     "array_type" | "slice_type" => Some("[]".to_string()),
     "generic_type" => {
       let name = _receiver_type_name(&ty.field("type")?, src, local)?;
-      (!RUST_WRAPPERS.contains(&name.as_str())).then_some(name)
+      let last = name.rsplit("::").next().unwrap_or(&name);
+      (!RUST_WRAPPERS.contains(&last)).then_some(name)
     }
     "type_identifier" if local.iter().any(|l| *l == ty.text()) => None,
-    "type_identifier" | "scoped_type_identifier" => _type_name(ty, src, true),
-    // A path in a constructor (`a::Foo::new`).
+    "type_identifier" => _type_name(ty, src, true),
+    // A path keeps its first name, which says whether the type is the
+    // project's (`std::io::Error`, `crate::a::Foo`); also in a constructor
+    // (`a::Foo::new`).
+    "scoped_type_identifier" | "scoped_identifier" => Some(ty.text().to_string()),
     "identifier" if local.iter().any(|l| *l == ty.text()) => None,
     "identifier" => Some(ty.text().to_string()),
-    "scoped_identifier" => Some(ty.field("name")?.text().to_string()),
     _ => None,
   }
 }

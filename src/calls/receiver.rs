@@ -23,10 +23,14 @@
 
 use crate::calls::graph::{type_key, CallEdge, Qn, TypeMeta};
 use crate::calls::resolve::{
-  lang_family, qn_lang, receiver_head, receiver_is_scope_shifting, receiver_is_self_like,
+  lang_family, names_an_external_import, path_outside, path_root_through, qn_lang, receiver_head,
+  receiver_is_scope_shifting, receiver_is_self_like, Scopes,
 };
+use crate::core::ImportBinding;
 use crate::deps::resolver::Lang;
+use crate::deps::DepGraph;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// The project's types, for the receiver rule.
 pub struct TypeTables<'a> {
@@ -87,6 +91,22 @@ pub(crate) struct Call<'a> {
   /// (`CallEdge::path_root`, `json::parse()`): no call on a value, though
   /// its one-segment receiver reads as one.
   pub path: bool,
+  /// Where the import of the receiver's type leads; see [`type_origin`].
+  pub type_origin: Origin,
+}
+
+/// Where the import of a receiver's type leads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+  /// No import outside the project names the type.
+  Project,
+  /// The type comes from outside the project: a Rust path or `use` that
+  /// starts outside it (`std::io::Error`), a Go package outside the module
+  /// (`bytes.Buffer`).
+  Outside,
+  /// The dep graph lists the import as external, which a package of the
+  /// project's own workspace can be too (`@excalidraw/element`): no type.
+  Unsure,
 }
 
 /// Narrow the candidates of `call` by its receiver; see the module docs.
@@ -96,7 +116,12 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
   }
   let lang = call.lang;
   if let Some(ty) = call.receiver_type {
-    match project_types(lang, ty, tables) {
+    let kind = match (call.type_origin, project_types(lang, ty, tables)) {
+      (Origin::Outside, _) => Kind::Outside,
+      (Origin::Unsure, Kind::Project(_)) => Kind::Unknown,
+      (_, kind) => kind,
+    };
+    match kind {
       Kind::Project(type_qns) => {
         let (exempt, typed): (Vec<Qn>, Vec<Qn>) = cands
           .iter()
@@ -166,6 +191,87 @@ pub(crate) fn decided_by_type(e: &CallEdge, tables: &TypeTables) -> bool {
   (on_value || on_self)
     && e.path_root.is_none()
     && !matches!(project_types(lang, ty, tables), Kind::Unknown)
+}
+
+/// The first name of a receiver type as written: `std` in
+/// `std::io::Error`, `pkg` in Go's `pkg.T`, `Node` in `Node`.
+pub(crate) fn type_head(ty: &str) -> &str {
+  ty.split("::")
+    .next()
+    .unwrap_or(ty)
+    .split('.')
+    .next()
+    .unwrap_or(ty)
+}
+
+/// Where the import of a receiver's type leads, by the import of its first
+/// name (`binding`, `CallEdge::receiver_type_import`). `std::io::Error`, or
+/// `Error` after `use std::io::Error;`, is no project `Error`, and a Rust
+/// path starts outside the project as `resolve::path_outside` decides; a Go
+/// package outside the module is outside too. In the other languages the
+/// dep graph lists an import of the project's own workspace package as
+/// external as well (`import { Scene } from "@excalidraw/element"`), so an
+/// external import there leaves the type unknown (`Origin::Unsure`) where a
+/// project type shares its name (`Node` after `import { Node } from
+/// "lexical"`).
+pub(crate) fn type_origin(
+  lang: Option<Lang>,
+  ty: Option<&str>,
+  binding: Option<&ImportBinding>,
+  deps: &DepGraph,
+  file: &Path,
+  scopes: &Scopes,
+) -> Origin {
+  let Some(ty) = ty else {
+    return Origin::Project;
+  };
+  if lang == Some(Lang::Rust) {
+    if binding.is_none() && !ty.contains("::") {
+      // A plain name with no `use`: a project type or not, by its name.
+      return Origin::Project;
+    }
+    let head = type_head(ty);
+    if matches!(head, "crate" | "self" | "super" | "Self") {
+      return Origin::Project;
+    }
+    let root = path_root_through(Some(head.to_string()), |n| binding.filter(|b| b.local == n));
+    return if path_outside(root.as_deref(), scopes) {
+      Origin::Outside
+    } else {
+      Origin::Project
+    };
+  }
+  // Go names a type through its package (`pkg.T`), and Java, Kotlin,
+  // Scala and PHP import a type by its full name (`import java.util.Date`,
+  // `use Psr\Http\Message\ServerRequestInterface`). Their adapters record
+  // no binding, so the import is found in the dep graph by its alias or the
+  // last segment of its path.
+  let name = match lang {
+    Some(Lang::Go) if ty.contains('.') => Some(type_head(ty)),
+    Some(Lang::Java | Lang::Kotlin | Lang::Scala | Lang::Php) => Some(ty),
+    _ => None,
+  };
+  let external = match name {
+    Some(name) => {
+      let external = deps.external.get(file);
+      deps.imports.get(file).is_some_and(|imports| {
+        imports.iter().any(|i| {
+          let spec = i.raw_path.as_deref().unwrap_or(&i.spec);
+          let named = match i.local_name.as_deref() {
+            Some(alias) => alias == name,
+            None => spec.rsplit(['/', '.', '\\']).next() == Some(name),
+          };
+          named && external.is_some_and(|ext| ext.iter().any(|x| x == spec))
+        })
+      })
+    }
+    None => binding.is_some_and(|b| names_an_external_import(deps, file, b)),
+  };
+  match (external, lang) {
+    (false, _) => Origin::Project,
+    (true, Some(Lang::Go)) => Origin::Outside,
+    (true, _) => Origin::Unsure,
+  }
 }
 
 enum Kind {

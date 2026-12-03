@@ -1090,14 +1090,20 @@ fn _go_generics<'a, D: Doc>(func: &Node<'a, D>) -> Vec<String> {
   out
 }
 
-/// A declared type as a name: `T` for `T`, `*T`, `pkg.T` and `T[int]`;
+/// A declared type as a name: `T` for `T`, `*T` and `T[int]`, `pkg.T` for
+/// `pkg.T` and `*pkg.T`;
 /// `[]` for a slice or an array, `map` for a map. `None` for a type
 /// parameter (`generics`), an interface or struct literal type, a function
 /// type.
 fn _go_type_name<'a, D: Doc>(ty: &Node<'a, D>, generics: &[String]) -> Option<String> {
   let name = match ty.kind().as_ref() {
     "type_identifier" => ty.text().to_string(),
-    "qualified_type" => return _go_type_name(&ty.field("name")?, generics),
+    // `pkg.T`: the package says whether the type is the project's.
+    "qualified_type" => {
+      let name = _go_type_name(&ty.field("name")?, generics)?;
+      let pkg = ty.field("package")?;
+      return Some(format!("{}.{name}", pkg.text()));
+    }
     "pointer_type" | "parenthesized_type" => {
       return _go_type_name(&ty.children().find(|c| c.is_named())?, generics)
     }

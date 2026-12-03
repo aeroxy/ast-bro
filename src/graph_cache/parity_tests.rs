@@ -999,3 +999,76 @@ fn a_receiver_type_s_base_that_arrives_and_leaves() {
     ],
   );
 }
+
+#[test]
+fn a_rust_receiver_type_whose_crate_becomes_a_project_module_and_goes() {
+  // `e.kind()` with `e: Error` after `use ext::Error;` reaches no project
+  // method while `ext` is another crate, and `ext::Error::kind` once
+  // `src/ext.rs` declares it (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod err;\npub mod u;\n");
+    write(
+      root,
+      "src/err.rs",
+      "pub struct Error;\nimpl Error {\n    pub fn kind(&self) -> u8 { 0 }\n}\n",
+    );
+    write(
+      root,
+      "src/u.rs",
+      "use ext::Error;\npub fn f(e: Error) -> u8 {\n    e.kind()\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(r, "src/lib.rs", "pub mod err;\npub mod ext;\npub mod u;\n");
+        write(
+          r,
+          "src/ext.rs",
+          "pub struct Error;\nimpl Error {\n    pub fn kind(&self) -> u8 { 1 }\n}\n",
+        );
+      },
+      &|r| {
+        write(r, "src/lib.rs", "pub mod err;\npub mod u;\n");
+        remove(r, "src/ext.rs");
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_java_receiver_type_whose_import_becomes_a_project_class_and_goes() {
+  // `d.getTime()` with `d: Date` after `import java.util.Date;` reaches no
+  // project method while the import is external (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "model/Date.java",
+      "package model;\npublic class Date { public int getTime() { return 0; } }\n",
+    );
+    write(
+      root,
+      "app/Use.java",
+      "package app;\nimport java.util.Date;\npublic class Use { int t(Date d) { return d.getTime(); } }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "java/util/Date.java",
+          "package java.util;\npublic class Date { public int getTime() { return 1; } }\n",
+        )
+      },
+      &|r| remove(r, "java/util/Date.java"),
+    ],
+  );
+}

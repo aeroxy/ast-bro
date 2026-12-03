@@ -630,6 +630,14 @@ pub fn apply_delta_to_calls(
           && crate::calls::resolve::receiver_is_self_like(recv)
           && !crate::calls::resolve::receiver_is_scope_shifting(recv),
         path: e.path_root.is_some(),
+        type_origin: crate::calls::receiver::type_origin(
+          lang,
+          e.receiver_type.as_deref(),
+          e.receiver_type_import.as_ref(),
+          deps,
+          &root.join(&e.file),
+          &scopes,
+        ),
       };
       let (cands, hold) = match crate::calls::receiver::narrow(&call, cands, &receiver_tables) {
         Narrowed::Typed { cands, exact: true } => {

@@ -369,6 +369,7 @@ fn compute_impact(
             path_root: None,
             expected_type: None,
             receiver_type: None,
+            receiver_type_import: None,
           },
         });
       }
@@ -487,6 +488,7 @@ fn compute_impact(
               path_root: None,
               expected_type: None,
               receiver_type: None,
+              receiver_type_import: None,
             },
           });
         }
@@ -784,6 +786,7 @@ fn build_callers_section(
               path_root: None,
               expected_type: None,
               receiver_type: None,
+              receiver_type_import: None,
             },
           });
         }
