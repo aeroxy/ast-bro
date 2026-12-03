@@ -976,6 +976,32 @@ fn a_rust_bare_module_path_whose_module_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_child_module_named_like_the_package_arrives_and_leaves() {
+  // In package `engine`, `engine::run()` and `r()` after
+  // `use engine::run as r;` in `src/lib.rs` name the child module once
+  // `src/engine.rs` arrives, and the library again when it leaves or the
+  // package is renamed.
+  let setup = |root: &Path| {
+    write(root, "Cargo.toml", "[package]\nname = \"engine\"\n");
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod engine;\nuse engine::run as r;\npub fn run() {}\n\
+       pub fn go() {\n    engine::run();\n    r();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "src/engine.rs", "pub fn run() {}\n"),
+      &|r| write(r, "Cargo.toml", CARGO_X),
+      &|r| write(r, "Cargo.toml", "[package]\nname = \"engine\"\n"),
+      &|r| remove(r, "src/engine.rs"),
+    ],
+  );
+}
+
+#[test]
 fn a_python_module_binding_whose_module_comes_and_goes() {
   // `utils.run()` after `import utils` names `utils.py`, which arrives,
   // gets a homonym in another imported module, stops declaring `run`, and
