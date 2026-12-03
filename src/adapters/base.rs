@@ -39,9 +39,10 @@ pub fn walk_preorder<'r, D: Doc>(root: &Node<'r, D>, mut visit: impl FnMut(&Node
   }
 }
 
-/// [`walk_preorder`] for a C-family body, skipping unreachable preprocessor
-/// arms. A constant-false branch leaves its alternatives reachable, and a
-/// literal C# `true` excludes its following alternatives.
+/// Visits a C-family body in preorder, applying literal preprocessor rules.
+///
+/// An arm with a literal zero or `false` condition is skipped. A literal C#
+/// `true` condition excludes the following alternatives.
 pub fn walk_preorder_built<'r, D: Doc>(
   root: &Node<'r, D>,
   mut visit: impl FnMut(&Node<'r, D>) -> bool,
