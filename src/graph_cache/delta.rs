@@ -470,12 +470,31 @@ pub fn apply_delta_to_calls(
             .to_string(),
         };
         if resolve::path_outside(e.path_root.as_deref(), &scopes) {
-          e.target = resolve::outside_target(e.receiver.as_deref(), &name);
-          e.confidence = crate::calls::graph::Confidence::Exact;
-          e.candidates.clear();
+          let src_file = root.join(&e.file);
+          (e.target, e.confidence, e.candidates) = match resolve::resolve_outside(
+            e.receiver.as_deref(),
+            &name,
+            e.expected_type.as_deref(),
+            &calls.symbol_table,
+          ) {
+            resolve::Scoped::Done(target, confidence) => (target, confidence, Vec::new()),
+            resolve::Scoped::Ambiguous(cands) => {
+              resolve::disambiguate(deps, root, &src_file, &name, &cands, &mut closures)
+            }
+          };
           continue;
         }
-        if matches!(e.target, CallTarget::External(_)) {
+        // Back in the project: passes B and C decide, as on a cold build.
+        // A target the expected type gave goes too. Pass A's target, in
+        // the caller's own file, ends in the path itself and stays: pass A
+        // is not repeated here.
+        let pass_a = |qn: &crate::calls::graph::Qn| {
+          let path = receiver.replace(['\\', '.'], "::");
+          qn.as_str().ends_with(&format!("::{path}::{name}"))
+        };
+        let typed =
+          e.expected_type.is_some() && matches!(&e.target, CallTarget::Resolved(qn) if !pass_a(qn));
+        if typed || matches!(e.target, CallTarget::External(_)) {
           e.target = CallTarget::Bare(name);
           e.confidence = crate::calls::graph::Confidence::Ambiguous;
           e.candidates.clear();

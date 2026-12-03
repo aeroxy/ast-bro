@@ -248,3 +248,117 @@ fn a_std_type_is_not_a_use_of_a_project_type_of_its_name() {
   let out = callers(&r, "Error");
   assert!(!out.contains("fail"), "{out}");
 }
+
+/// Two project types with a `Default` impl each, and `From<u8>` for `Opts`.
+fn trait_project(r: &Repo, user: &str) {
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod opts;\npub mod other;\npub mod user;\n",
+  );
+  r.write(
+    "src/opts.rs",
+    "pub struct Opts {\n    pub a: u8,\n    pub b: u8,\n}\n\
+     impl Default for Opts {\n    fn default() -> Self {\n        Opts { a: 1, b: 2 }\n    }\n}\n\
+     impl From<u8> for Opts {\n    fn from(a: u8) -> Self {\n        Opts { a, b: 0 }\n    }\n}\n\
+     impl Opts {\n    pub fn with_a(a: u8) -> Self {\n        Self { a, ..Default::default() }\n    }\n}\n",
+  );
+  r.write(
+    "src/other.rs",
+    "pub struct Other;\n\
+     impl Default for Other {\n    fn default() -> Self {\n        Other\n    }\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    &format!("use crate::opts::Opts;\nuse crate::other::Other;\n{user}"),
+  );
+}
+
+#[test]
+fn a_struct_literal_base_reaches_its_type_s_default() {
+  let r = Repo::new();
+  trait_project(
+    &r,
+    "pub fn literal() -> Opts {\n    Opts { a: 5, ..Default::default() }\n}\n",
+  );
+  let out = callers(&r, "Opts.default");
+  assert!(out.contains("src/user.rs::literal  (Exact)"), "{out}");
+  let out = callers(&r, "Other.default");
+  assert!(!out.contains("literal"), "{out}");
+}
+
+#[test]
+fn a_self_literal_base_reaches_the_impl_type_s_default() {
+  let r = Repo::new();
+  trait_project(&r, "");
+  let out = callers(&r, "Opts.default");
+  assert!(out.contains("Opts::with_a  (Exact)"), "{out}");
+}
+
+#[test]
+fn a_typed_let_reaches_its_type_s_method() {
+  let r = Repo::new();
+  trait_project(
+    &r,
+    "pub fn annotated() -> u8 {\n    let o: Opts = Default::default();\n    o.a\n}\n\
+     pub fn converted() -> u8 {\n    let o: Opts = From::from(3u8);\n    o.a\n}\n",
+  );
+  let out = callers(&r, "Opts.default");
+  assert!(out.contains("src/user.rs::annotated  (Exact)"), "{out}");
+  let out = callers(&r, "Opts.from");
+  assert!(out.contains("src/user.rs::converted  (Exact)"), "{out}");
+}
+
+#[test]
+fn an_impl_in_another_file_than_its_type_is_reached() {
+  let r = Repo::new();
+  trait_project(
+    &r,
+    "pub fn annotated() -> Other {\n    let o: Other = From::from(1u8);\n    o\n}\n",
+  );
+  r.write(
+    "src/conv.rs",
+    "use crate::other::Other;\n\
+     impl From<u8> for Other {\n    fn from(_: u8) -> Self {\n        Other\n    }\n}\n",
+  );
+  r.write(
+    "src/lib.rs",
+    "pub mod conv;\npub mod opts;\npub mod other;\npub mod user;\n",
+  );
+  let out = callees(&r, "annotated");
+  assert!(
+    out.contains("src/conv.rs::impl_Other::from  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_tail_or_return_reaches_the_return_type_s_method() {
+  let r = Repo::new();
+  trait_project(
+    &r,
+    "pub fn tail() -> Other {\n    Default::default()\n}\n\
+     pub fn early(x: bool) -> Opts {\n    if x {\n        return Default::default();\n    }\n    Opts { a: 0, b: 0 }\n}\n",
+  );
+  let out = callers(&r, "Other.default");
+  assert!(out.contains("src/user.rs::tail  (Exact)"), "{out}");
+  let out = callers(&r, "Opts.default");
+  assert!(out.contains("src/user.rs::early  (Exact)"), "{out}");
+  assert!(!out.contains("tail"), "{out}");
+}
+
+#[test]
+fn a_std_trait_call_without_a_project_type_stays_external() {
+  let r = Repo::new();
+  trait_project(
+    &r,
+    "pub fn std_only() -> u8 {\n    let n: u8 = Default::default();\n    n\n}\n\
+     pub fn take(o: Opts) -> u8 {\n    o.a\n}\n\
+     pub fn argument() -> u8 {\n    take(Default::default())\n}\n\
+     pub fn generic<T: Default>() -> T {\n    Default::default()\n}\n",
+  );
+  for f in ["std_only", "argument", "generic"] {
+    let out = callees(&r, f);
+    assert!(out.contains("[external] Default::default"), "{f}: {out}");
+  }
+}

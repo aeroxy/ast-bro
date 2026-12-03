@@ -743,6 +743,54 @@ fn a_rust_workspace_member_that_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_trait_call_whose_typed_impl_arrives_and_leaves() {
+  // `let o: Opts = Default::default();` reaches `Opts::default` while a
+  // file implements it, is `External` without it, and goes back to passes
+  // B and C when the project declares a `Default` of its own (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(root, "src/a.rs", "pub struct Opts {\n    pub a: u8,\n}\n");
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Opts;\npub fn make() -> u8 {\n    let o: Opts = Default::default();\n    o.a\n}\n\
+       pub fn literal() -> Opts {\n    Opts { ..Default::default() }\n}\n",
+    );
+  };
+  let with_impl = |r: &Path| {
+    write(
+      r,
+      "src/c.rs",
+      "use crate::a::Opts;\nimpl Default for Opts {\n    fn default() -> Self {\n        Opts { a: 1 }\n    }\n}\n",
+    )
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &with_impl,
+      &|r| write(r, "src/e.rs", "pub struct Default;\n"),
+      &|r| remove(r, "src/e.rs"),
+      &|r| {
+        write(
+          r,
+          "src/d.rs",
+          "use crate::a::Opts;\nimpl Opts {\n    pub fn default() -> Opts {\n        Opts { a: 2 }\n    }\n}\n",
+        )
+      },
+      &|r| {
+        remove(r, "src/c.rs");
+        remove(r, "src/d.rs");
+      },
+    ],
+  );
+}
+
+#[test]
 fn a_rust_path_into_a_type_that_goes_and_returns() {
   // `Holder::new()` binds the project's `Holder::new` while `Holder` is
   // declared, and is `External` once the type and its module are gone

@@ -354,5 +354,6 @@ fn call_to_raw(source: Qn, cs: &CallSite, nesting: &Nesting) -> RawEdge {
     object_receiver: false,
     receiver_import: None,
     path_root: cs.path_root.clone(),
+    expected_type: cs.expected_type.clone(),
   }
 }

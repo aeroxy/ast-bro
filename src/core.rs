@@ -54,7 +54,8 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// `--tests` can judge a caller its file's path does not give away (#186);
 /// v15 adds `CallableMeta::file_local`, so no other file's call binds to a
 /// C++ function with internal linkage (#172); v16 adds
-/// `CallEdge::path_root` and `CallGraph::type_aliases`, so an update
+/// `CallEdge::path_root`, `CallEdge::expected_type` and
+/// `CallGraph::type_aliases`, so an update
 /// decides whether a Rust path starts in the project as a cold build does
 /// (#145).
 ///
@@ -287,6 +288,16 @@ pub struct CallSite {
   /// the project reaches no project function (#145). Resolver input only.
   #[serde(skip)]
   pub path_root: Option<String>,
+  /// The type the syntax around a Rust call gives its value, by name:
+  /// `Opts` for the base of `Opts { a: 5, ..Default::default() }`, for
+  /// `let o: Opts = Default::default();`, and for the tail or a `return` of
+  /// a function that returns `Opts`. `Self` reads as the type of the `impl`
+  /// around it. `None` where no such syntax is, and for a type that is no
+  /// plain name (`&T`, a tuple). A call through a path outside the project
+  /// (`Default::default()`) reaches that type's method of its name when the
+  /// project declares one (#145). Resolver input only.
+  #[serde(skip)]
+  pub expected_type: Option<String>,
 }
 
 /// A module named by an `import` in scope at a call site (Elixir).

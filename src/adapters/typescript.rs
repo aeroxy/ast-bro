@@ -860,6 +860,7 @@ fn _call_site_from_call<'a, D: Doc>(
     imports: Vec::new(),
     arity: None,
     path_root: None,
+    expected_type: None,
   })
 }
 

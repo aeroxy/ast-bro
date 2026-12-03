@@ -228,18 +228,30 @@ pub fn run_with_table(
       // -------- Rust path outside the project -------- //
       // `std::fs::read()` and `Vec::new()` name where the callee lives, and
       // it is not the project: the name-based passes below would bind them
-      // to a project `read` or `Config::new` (#145).
+      // to a project `read` or `Config::new` (#145). A trait call reaches
+      // the project's method only through the type the syntax gives it.
       raw.path_root = path_root_through(raw.path_root.take(), |n| import_lookup.get(n));
       if path_outside(raw.path_root.as_deref(), scopes) {
-        let target = outside_target(raw.receiver.as_deref(), &raw.bare_name);
-        let edge = raw_to_edge(
-          raw,
-          target,
-          Confidence::Exact,
-          rel_path(root, &fp.file),
-          Vec::new(),
-        );
-        forward.entry(edge.source.clone()).or_default().push(edge);
+        match resolve_outside(
+          raw.receiver.as_deref(),
+          &raw.bare_name,
+          raw.expected_type.as_deref(),
+          &symbol_table,
+        ) {
+          Scoped::Done(target, confidence) => {
+            let edge = raw_to_edge(
+              raw,
+              target,
+              confidence,
+              rel_path(root, &fp.file),
+              Vec::new(),
+            );
+            forward.entry(edge.source.clone()).or_default().push(edge);
+          }
+          Scoped::Ambiguous(cands) => {
+            ambiguous_buffer.push((raw, fp.file.clone(), cands));
+          }
+        }
         continue;
       }
 
@@ -1269,9 +1281,9 @@ pub(crate) fn path_root_through<'b>(
 
 /// Whether a Rust call goes through a path that starts outside the project
 /// (`CallEdge::path_root`): at no name `Scopes::rust_roots` holds, such as
-/// `std`, `Vec` or another crate's name. Such a call reaches no project
-/// function, whatever its name, so it is `External` rather than bound by
-/// name to a project `read` or `Config::new` (#145).
+/// `std`, `Vec` or another crate's name. Such a call is not bound by name
+/// to a project `read` or `Config::new` (#145); `resolve_outside` decides
+/// it.
 pub(crate) fn path_outside(root: Option<&str>, scopes: &Scopes) -> bool {
   root.is_some_and(|r| !scopes.rust_roots.contains(r))
 }
@@ -1280,6 +1292,44 @@ pub(crate) fn path_outside(root: Option<&str>, scopes: &Scopes) -> bool {
 /// as written, `std::fs::read`.
 pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
   CallTarget::External(format!("{}::{}", receiver.unwrap_or_default(), name))
+}
+
+/// Resolve a call through a Rust path outside the project
+/// (`path_outside`). Such a path can name a trait of std or another crate
+/// (`Default::default()`, `From::from(x)`), whose method the project
+/// implements for its own types. The call reaches the method of `name` in
+/// the type the syntax gives its value (`CallEdge::expected_type`), when
+/// the project declares one: `Exact` for one, pass C for several. Any
+/// other such call reaches no project function and is `External`.
+pub(crate) fn resolve_outside(
+  receiver: Option<&str>,
+  name: &str,
+  expected_type: Option<&str>,
+  symbol_table: &HashMap<String, Vec<Qn>>,
+) -> Scoped {
+  // A method sits under its type's name, or under `impl_Opts` when the
+  // `impl` is in another file than the type; generics do not count.
+  let in_type = |qn: &Qn| {
+    enclosing_parts(qn).last().is_some_and(|t| {
+      let t = t.strip_prefix("impl_").unwrap_or(t);
+      Some(t.split('<').next().unwrap_or(t)) == expected_type
+    })
+  };
+  let mut cands: Vec<Qn> = match expected_type {
+    Some(_) => symbol_table
+      .get(name)
+      .into_iter()
+      .flatten()
+      .filter(|qn| qn_lang(qn) == Some(Lang::Rust) && in_type(qn))
+      .cloned()
+      .collect(),
+    None => Vec::new(),
+  };
+  match cands.len() {
+    0 => Scoped::Done(outside_target(receiver, name), Confidence::Exact),
+    1 => Scoped::Done(CallTarget::Resolved(cands.remove(0)), Confidence::Exact),
+    _ => Scoped::Ambiguous(cands),
+  }
 }
 
 /// Qn parts as one path, with a dotted part split as pass A splits a
