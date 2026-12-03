@@ -167,6 +167,18 @@ pub struct CallEdge {
   /// `resolve::on_object`). Same no-skip rule as `receiver`.
   #[serde(default)]
   pub receiver_import: Option<crate::core::ImportBinding>,
+  /// Where a Rust path the call goes through starts, once a `use` binding
+  /// of its first segment is followed: `std` for `std::fs::read()`,
+  /// `ignore` for `WalkBuilder::new()` after `use ignore::WalkBuilder;`.
+  /// `None` when the callee is no path, or the path starts at a keyword,
+  /// directly or through its binding (`use crate::a::Config;`). A path
+  /// that starts at no name the project declares reaches no project
+  /// function, so the call is `External` (see `resolve::path_outside`,
+  /// #145). The project can gain or lose that name without an edit to the
+  /// caller, so the update decides it again. Same no-skip rule as
+  /// `receiver`.
+  #[serde(default)]
+  pub path_root: Option<String>,
 }
 
 // `CallEdge::target.name_or_raw()` is the only consumer surface — kept on
@@ -344,6 +356,11 @@ pub struct CallGraph {
   /// another file, as an inline `mod x { … }` does not.
   #[serde(default)]
   pub external_modules: HashSet<Qn>,
+  /// Rust `type X = …;` declarations. A Rust path that starts at one starts
+  /// in the project (`resolve::path_outside`), as one that starts at a type
+  /// or a module does.
+  #[serde(default)]
+  pub type_aliases: HashSet<Qn>,
   /// Bare type-name → list of type qns. Lets `resolve_target_qns` find
   /// `LanguageAdapter` even though traits aren't in `symbol_table`.
   #[serde(default)]
@@ -369,6 +386,7 @@ impl CallGraph {
       namespaces: HashSet::new(),
       tests: HashSet::new(),
       external_modules: HashSet::new(),
+      type_aliases: HashSet::new(),
       type_by_name: HashMap::new(),
       implementors: HashMap::new(),
       root,

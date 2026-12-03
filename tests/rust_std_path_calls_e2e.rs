@@ -1,0 +1,237 @@
+//! A Rust call through a path that names nothing in the project does not
+//! bind by name to a project function (#145). `std::fs::read(p)` is not a
+//! call to the project's `read`, and `Vec::new()` is not a call to
+//! `Config::new`. A path that starts in the project keeps resolving.
+
+mod common;
+
+use common::{stderr, stdout, Repo};
+
+const CARGO: &str = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n";
+
+/// The project of the issue: a `Config::new` and a free `read`, with the
+/// calls in `uses` written in the crate root, which reaches both.
+fn project(r: &Repo, uses: &str) {
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    &format!(
+      "pub mod config;\n\
+       pub fn read(p: &str) -> String {{\n    p.to_string()\n}}\n{uses}"
+    ),
+  );
+  r.write(
+    "src/config.rs",
+    "pub struct Config;\n\
+     impl Config {\n    pub fn new() -> Config {\n        Config\n    }\n}\n",
+  );
+}
+
+fn callers(r: &Repo, symbol: &str) -> String {
+  let out = r.run(&["callers", symbol, "."]);
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+  stdout(&out)
+}
+
+fn callees(r: &Repo, symbol: &str) -> String {
+  let out = r.run(&["callees", symbol, "."]);
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+  stdout(&out)
+}
+
+#[test]
+fn a_std_path_does_not_reach_a_project_function() {
+  let r = Repo::new();
+  project(
+    &r,
+    "pub fn uses_std(p: &str) -> usize {\n    std::fs::read(p).map(|b| b.len()).unwrap_or(0)\n}\n",
+  );
+  let out = callers(&r, "read");
+  assert!(!out.contains("uses_std"), "{out}");
+  let out = callees(&r, "uses_std");
+  assert!(!out.contains("src/lib.rs::read"), "{out}");
+}
+
+#[test]
+fn a_std_type_does_not_reach_a_project_method() {
+  let r = Repo::new();
+  project(
+    &r,
+    "pub fn uses_vec() -> usize {\n    let v: Vec<u8> = Vec::new();\n    v.len()\n}\n\
+     pub fn uses_turbofish() -> usize {\n    Vec::<u8>::new().len()\n}\n\
+     pub fn uses_absolute() -> String {\n    ::std::string::String::new()\n}\n",
+  );
+  let out = callers(&r, "Config.new");
+  assert!(!out.contains("uses_vec"), "{out}");
+  assert!(!out.contains("uses_turbofish"), "{out}");
+  assert!(!out.contains("uses_absolute"), "{out}");
+}
+
+#[test]
+fn an_external_crate_path_does_not_reach_a_project_method() {
+  let r = Repo::new();
+  project(
+    &r,
+    "use ignore::WalkBuilder;\n\
+     pub fn walk_full() {\n    ignore::WalkBuilder::new(\".\");\n}\n\
+     pub fn walk_used() {\n    WalkBuilder::new(\".\");\n}\n",
+  );
+  let out = callers(&r, "Config.new");
+  assert!(!out.contains("walk_full"), "{out}");
+  assert!(!out.contains("walk_used"), "{out}");
+}
+
+#[test]
+fn an_external_macro_path_does_not_reach_a_project_function() {
+  let r = Repo::new();
+  project(&r, "pub fn logs() {\n    log::read!(\"x\");\n}\n");
+  let out = callers(&r, "read");
+  assert!(!out.contains("logs"), "{out}");
+}
+
+#[test]
+fn a_path_into_the_project_keeps_resolving() {
+  let r = Repo::new();
+  project(
+    &r,
+    "use crate::config::Config;\n\
+     use crate::config;\n\
+     pub fn by_import() -> Config {\n    Config::new()\n}\n\
+     pub fn by_module() -> Config {\n    config::Config::new()\n}\n\
+     pub fn by_crate() -> Config {\n    crate::config::Config::new()\n}\n\
+     pub fn by_crate_fn() -> String {\n    crate::read(\"x\")\n}\n",
+  );
+  let out = callers(&r, "Config.new");
+  for f in ["by_import", "by_module", "by_crate"] {
+    assert!(out.contains(&format!("src/lib.rs::{f}")), "{f}: {out}");
+  }
+  let out = callers(&r, "read");
+  assert!(out.contains("src/lib.rs::by_crate_fn"), "{out}");
+}
+
+#[test]
+fn a_project_type_and_self_keep_resolving() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub struct Config;\n\
+     impl Config {\n    pub fn new() -> Config {\n        Config\n    }\n\
+     \x20   pub fn again() -> Config {\n        Self::new()\n    }\n}\n\
+     pub fn by_type() -> Config {\n    Config::new()\n}\n",
+  );
+  let out = callers(&r, "Config.new");
+  assert!(out.contains("src/lib.rs::by_type"), "{out}");
+  assert!(out.contains("Config::again"), "{out}");
+}
+
+#[test]
+fn a_workspace_member_s_name_starts_in_the_project() {
+  // The member lives in `crates/core` but is named `foo-core`: no
+  // directory gives its name.
+  let r = Repo::new();
+  r.write(
+    "Cargo.toml",
+    "[workspace]\nmembers = [\n    \"crates/core\",\n    \"crates/app\",\n]\n",
+  );
+  r.write(
+    "crates/core/Cargo.toml",
+    "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\n",
+  );
+  r.write(
+    "crates/core/src/lib.rs",
+    "pub struct Config;\n\
+     impl Config {\n    pub fn new() -> Config {\n        Config\n    }\n}\n\
+     pub fn read(p: &str) -> usize {\n    p.len()\n}\n",
+  );
+  r.write(
+    "crates/app/Cargo.toml",
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+  );
+  r.write(
+    "crates/app/src/lib.rs",
+    "use foo_core::Config;\n\
+     pub fn by_path() -> usize {\n    foo_core::read(\"p\")\n}\n\
+     pub fn by_use() -> Config {\n    Config::new()\n}\n",
+  );
+  let out = callees(&r, "by_path");
+  assert!(!out.contains("[external]"), "{out}");
+  let out = callees(&r, "by_use");
+  assert!(!out.contains("[external]"), "{out}");
+}
+
+#[test]
+fn a_project_impl_for_a_std_type_does_not_make_it_a_project_type() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub struct Config;\n\
+     impl Config {\n    pub fn new() -> Config {\n        Config\n    }\n}\n\
+     pub trait Make {\n    fn make() -> Self;\n}\n\
+     impl Make for Vec<u8> {\n    fn make() -> Self {\n        Vec::new()\n    }\n}\n\
+     impl From<Config> for String {\n    fn from(_: Config) -> String {\n        String::new()\n    }\n}\n\
+     pub fn walk() -> usize {\n    let v: Vec<u8> = Vec::new();\n    String::new().len() + v.len()\n}\n",
+  );
+  let out = callees(&r, "walk");
+  assert!(out.contains("[external] Vec::new"), "{out}");
+  assert!(out.contains("[external] String::new"), "{out}");
+}
+
+#[test]
+fn a_project_type_alias_starts_in_the_project() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub struct Config;\n\
+     impl Config {\n    pub fn new() -> Config {\n        Config\n    }\n}\n\
+     pub type Settings = Config;\n\
+     pub fn by_alias() -> Settings {\n    Settings::new()\n}\n",
+  );
+  let out = callers(&r, "Config.new");
+  assert!(out.contains("src/lib.rs::by_alias"), "{out}");
+}
+
+#[test]
+fn the_crate_s_own_name_starts_in_the_project() {
+  let r = Repo::new();
+  project(&r, "");
+  r.write(
+    "tests/it.rs",
+    "#[test]\nfn reads() {\n    x::read(\"p\");\n}\n",
+  );
+  let out = callers(&r, "read");
+  assert!(out.contains("tests/it.rs::reads"), "{out}");
+}
+
+#[test]
+fn a_generic_parameter_is_not_taken_for_a_path_outside_the_project() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub trait Make {\n    fn make() -> Self;\n}\n\
+     pub fn build<T: Make>() -> T {\n    T::make()\n}\n\
+     pub struct Holder<U>(U);\n\
+     impl<U: Make> Holder<U> {\n    pub fn fill() -> Holder<U> {\n        Holder(U::make())\n    }\n}\n",
+  );
+  // `T` and `U` name no project type, but each may stand for one: the call
+  // keeps the binding passes B and C give it.
+  let out = callers(&r, "Make.make");
+  assert!(out.contains("src/lib.rs::build"), "{out}");
+  assert!(out.contains("Holder::fill"), "{out}");
+}
+
+#[test]
+fn a_type_declared_in_the_function_is_not_outside_the_project() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub fn walk() -> u8 {\n    enum Step {\n        Visit(u8),\n    }\n\
+     \x20   let s = Step::Visit(1);\n    match s {\n        Step::Visit(n) => n,\n    }\n}\n",
+  );
+  let out = callees(&r, "walk");
+  assert!(!out.contains("[external] Step"), "{out}");
+}

@@ -514,6 +514,12 @@ fn _function_to_decl<'a, D: Doc>(
   let mut calls = Vec::new();
   if let Some(body) = node.field("body") {
     _walk_calls_in_body(&body, src, &mut calls);
+    let local = _local_type_names(node, &body);
+    for cs in &mut calls {
+      if cs.path_root.as_ref().is_some_and(|r| local.contains(r)) {
+        cs.path_root = None;
+      }
+    }
   }
 
   Declaration {
@@ -815,6 +821,7 @@ fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Ca
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: _path_root(&func, src),
   })
 }
 
@@ -829,6 +836,7 @@ fn _call_site_from_struct<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
   })
 }
 
@@ -843,7 +851,81 @@ fn _call_site_from_macro<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<C
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: _path_root(&macro_name, src),
   })
+}
+
+/// The first segment of the path a callee is written through, for
+/// `CallSite::path_root`: `std` in `std::fs::read`, also written
+/// `::std::fs::read`, and `Vec` in `Vec::<u8>::new`. `None` for a callee
+/// that is no path, and for a path that starts at a keyword or at a
+/// qualified type (`<T as Trait>::f`). A generic parameter and an item the
+/// function declares are ruled out by the function (`_local_type_names`).
+fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
+  let callee = match callee.kind().as_ref() {
+    "generic_function" => callee.field("function")?,
+    _ => callee.clone(),
+  };
+  if callee.kind() != "scoped_identifier" {
+    return None;
+  }
+  let path = callee.field("path")?;
+  let text = String::from_utf8_lossy(&src[path.range()]);
+  let text = text.trim_start_matches("::");
+  let end = text
+    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+    .unwrap_or(text.len());
+  let head = &text[..end];
+  if head.is_empty() || matches!(head, "crate" | "self" | "super" | "Self") {
+    return None;
+  }
+  Some(head.to_string())
+}
+
+/// The type names a function declares for its own body: its generic
+/// parameters and those of the `impl` or `trait` around it (`T` in
+/// `impl<T> Wrapper<T>`), and the items declared inside the body (an
+/// `enum Step` in it). A path through one (`T::default()`,
+/// `Step::Visit(n)`) may name a project type that no declaration of the
+/// project gives, so the call is not taken for a call outside the project.
+fn _local_type_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut node = Some(func.clone());
+  while let Some(n) = node {
+    if matches!(
+      n.kind().as_ref(),
+      "function_item" | "impl_item" | "trait_item"
+    ) {
+      if let Some(params) = n.field("type_parameters") {
+        for p in params.children() {
+          let name = match p.kind().as_ref() {
+            "type_identifier" => Some(p.clone()),
+            "type_parameter" | "constrained_type_parameter" | "optional_type_parameter" => p
+              .field("name")
+              .or_else(|| p.field("left"))
+              .or_else(|| p.children().find(|c| c.kind() == "type_identifier")),
+            _ => None,
+          };
+          if let Some(name) = name {
+            out.push(name.text().to_string());
+          }
+        }
+      }
+    }
+    node = n.parent();
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    if matches!(
+      n.kind().as_ref(),
+      "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item" | "mod_item"
+    ) {
+      if let Some(name) = n.field("name") {
+        out.push(name.text().to_string());
+      }
+    }
+    true
+  });
+  out
 }
 
 fn _extract_callee_name<'a, D: Doc>(
