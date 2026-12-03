@@ -28,7 +28,7 @@ use crate::type_reference::{normalize_type_name, TypeReference};
 use rust_modules::{Anchor, Module};
 use serde::Serialize;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -676,6 +676,7 @@ struct ImportIndex<'a> {
   rust_modules: Vec<Option<Rc<Module>>>,
   native_scopes: native_scope::Index,
   results: &'a [ParseResult],
+  source_identities: Vec<OnceCell<PathBuf>>,
   csharp_namespaces: HashSet<String>,
   csharp_projects: Vec<CSharpProject>,
   csharp_globals: HashMap<CSharpProject, Vec<FileImport>>,
@@ -716,6 +717,7 @@ impl<'a> ImportIndex<'a> {
     }
     Self {
       results,
+      source_identities: (0..results.len()).map(|_| OnceCell::new()).collect(),
       csharp_namespaces,
       csharp_projects,
       csharp_globals,
@@ -724,6 +726,11 @@ impl<'a> ImportIndex<'a> {
       native_scopes: native_scope::Index::new(results),
       cache: RefCell::new(HashMap::new()),
     }
+  }
+
+  fn source_identity(&self, file: usize) -> &Path {
+    self.source_identities[file]
+      .get_or_init(|| crate::file_filter::file_identity(&self.results[file].path))
   }
 
   fn base_spelling<'b>(&'b self, file: usize, base: &'b str) -> &'b str {
@@ -1233,16 +1240,13 @@ struct Lookup<'q, 'r> {
 }
 
 /// Keep the nearest copies of a qualified type declared in several source trees.
-fn _nearest_source_root(
-  types: &[TypeEntry<'_>],
-  from: usize,
-  spelling: &[String],
-  candidates: &mut Vec<usize>,
-) {
-  let Some(&first) = candidates.first() else {
+fn _nearest_source_root(lookup: &Lookup<'_, '_>, spelling: &[String], candidates: &mut Vec<usize>) {
+  let [first, _, ..] = candidates.as_slice() else {
     return;
   };
-  let first = &types[first];
+  let types = lookup.types;
+  let from = lookup.from;
+  let first = &types[*first];
   if !candidates.iter().all(|&i| {
     let t = &types[i];
     t.qname == first.qname && t.type_parameter_count == first.type_parameter_count
@@ -1265,17 +1269,18 @@ fn _nearest_source_root(
   {
     _narrow(candidates, |&i| types[i].project == types[from].project);
   }
-  let from_dir = types[from].path.parent().unwrap_or(Path::new(""));
+  let directory = |i: usize| {
+    lookup
+      .imports
+      .source_identity(types[i].file)
+      .parent()
+      .unwrap_or(Path::new(""))
+  };
+  let from_dir = directory(from);
   let shared = |i: &usize| {
     from_dir
       .components()
-      .zip(
-        types[*i]
-          .path
-          .parent()
-          .unwrap_or(Path::new(""))
-          .components(),
-      )
+      .zip(directory(*i).components())
       .take_while(|(a, b)| a == b)
       .count()
   };
@@ -1311,12 +1316,7 @@ impl Lookup<'_, '_> {
   /// Convert a spelling and its surviving declarations to an edge, an external name, or a tie.
   fn finish(&self, mut live: Vec<usize>, spelling: Spelling) -> BaseRef {
     if live.len() > 1 {
-      _nearest_source_root(
-        self.types,
-        self.from,
-        &spelling.reference.segments,
-        &mut live,
-      );
+      _nearest_source_root(self, &spelling.reference.segments, &mut live);
       if let Some(one) = _one_type(self.types, &live) {
         return BaseRef::One(one);
       }
@@ -1600,7 +1600,7 @@ impl Lookup<'_, '_> {
     if heads.is_empty() || reference.segments.len() == 1 {
       return self.finish(heads, spelling);
     }
-    _nearest_source_root(self.types, self.from, &reference.segments[..1], &mut heads);
+    _nearest_source_root(self, &reference.segments[..1], &mut heads);
     for h in &mut heads {
       *h = self.types[*h].identity;
     }

@@ -1,6 +1,102 @@
 use std::fs;
 use std::process::Command;
 
+fn assert_nearest_base_with_mixed_paths(relative_input: &str) {
+  let tree = tempfile::tempdir().unwrap();
+  for (path, source) in [
+    (
+      "desktop/p/Base.java",
+      "package p; class DesktopRoot {} public class Base extends DesktopRoot {}",
+    ),
+    (
+      "desktop/p/Child.java",
+      "package p; public class Child extends Base {}",
+    ),
+    (
+      "mobile/p/Base.java",
+      "package p; class MobileRoot {} public class Base extends MobileRoot {}",
+    ),
+  ] {
+    let file = tree.path().join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, source).unwrap();
+  }
+  let paths = [
+    "desktop/p/Base.java",
+    "desktop/p/Child.java",
+    "mobile/p/Base.java",
+  ];
+  let mixed = paths.map(|path| {
+    if path == relative_input {
+      std::path::PathBuf::from(path)
+    } else {
+      tree.path().join(path)
+    }
+  });
+  let query = |args: &[&std::path::Path]| {
+    ["p.DesktopRoot", "p.MobileRoot"].map(|target| {
+      let output = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+        .current_dir(tree.path())
+        .args(["implements", target, "--json"])
+        .args(args)
+        .output()
+        .unwrap();
+      assert!(
+        output.status.success(),
+        "{args:?} {target}: {}",
+        String::from_utf8_lossy(&output.stderr)
+      );
+      serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    })
+  };
+  let shape = |reports: &[serde_json::Value; 2]| {
+    reports.each_ref().map(|report| {
+      let matches: Vec<String> = report["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap().to_owned())
+        .collect();
+      (matches, report["ambiguous"].as_array().map_or(0, Vec::len))
+    })
+  };
+  let all_relative = query(&paths.map(std::path::Path::new));
+  let mixed_report = query(&mixed.each_ref().map(std::path::PathBuf::as_path));
+  assert_eq!(
+    shape(&all_relative),
+    [
+      (vec![String::from("Base"), String::from("Child")], 0),
+      (vec![String::from("Base")], 0)
+    ]
+  );
+  assert_eq!(
+    shape(&mixed_report),
+    shape(&all_relative),
+    "{mixed:?}: {mixed_report:#?}"
+  );
+  let child = mixed_report[0]["matches"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|m| m["name"] == "Child")
+    .unwrap();
+  assert_eq!(
+    child["path"],
+    mixed[1].to_string_lossy().as_ref(),
+    "{mixed_report:#?}"
+  );
+}
+
+#[test]
+fn a_relative_base_path_preserves_source_root_proximity() {
+  assert_nearest_base_with_mixed_paths("desktop/p/Base.java");
+}
+
+#[test]
+fn a_relative_child_path_preserves_source_root_proximity() {
+  assert_nearest_base_with_mixed_paths("desktop/p/Child.java");
+}
+
 #[test]
 fn duplicate_qualified_names_prefer_the_closest_source_root() {
   let tree = tempfile::tempdir().unwrap();

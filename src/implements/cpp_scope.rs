@@ -218,7 +218,7 @@ impl<'q, 'r> Resolver<'q, 'r> {
       self.lookup.types[index].file == at.file
     });
     _narrow(&mut types, |&index| self.visible_from_include(index, at));
-    _nearest_source_root(self.lookup.types, self.lookup.from, &[], &mut types);
+    _nearest_source_root(self.lookup, &[], &mut types);
     if !types.is_empty() {
       return types
         .into_iter()
