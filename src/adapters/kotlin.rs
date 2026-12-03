@@ -1087,6 +1087,7 @@ fn _call_site_from_call_kt<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option
     expected_type: None,
     receiver_type: None,
     through_path: false,
+    receiver_local: false,
   })
 }
 

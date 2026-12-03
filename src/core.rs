@@ -326,6 +326,13 @@ pub struct CallSite {
   /// Resolver input only.
   #[serde(skip)]
   pub through_path: bool,
+  /// Whether the function around the call binds the receiver's name
+  /// itself: a parameter, a local, a loop, `with`, `catch` or `except`
+  /// variable, a callback's parameter on the call's line. Such a value
+  /// shadows a module binding of the same name (`import a`), so
+  /// `a.helper()` is no call through the module. Resolver input only.
+  #[serde(skip)]
+  pub receiver_local: bool,
 }
 
 /// A module named by an `import` in scope at a call site (Elixir).

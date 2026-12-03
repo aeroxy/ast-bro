@@ -1106,6 +1106,7 @@ fn _call_site_from_call<'a, D: Doc>(
     expected_type: None,
     receiver_type: None,
     through_path: false,
+    receiver_local: false,
   })
 }
 

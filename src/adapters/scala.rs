@@ -1015,6 +1015,7 @@ fn _call_site_from_call_scala<'a, D: Doc>(
     expected_type: None,
     receiver_type: None,
     through_path: false,
+    receiver_local: false,
   })
 }
 
@@ -1046,6 +1047,7 @@ fn _call_site_from_instance<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Optio
           expected_type: None,
           receiver_type: None,
           through_path: false,
+          receiver_local: false,
         });
       }
     }

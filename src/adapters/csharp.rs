@@ -827,6 +827,7 @@ fn _call_site_from_invocation<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Opt
     expected_type: None,
     receiver_type: None,
     through_path: false,
+    receiver_local: false,
   })
 }
 
@@ -850,6 +851,7 @@ fn _call_site_from_object_creation<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     expected_type: None,
     receiver_type: None,
     through_path: false,
+    receiver_local: false,
   })
 }
 
