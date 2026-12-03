@@ -486,7 +486,25 @@ fn repeated_equivalent_aliases_share_their_remaining_qualifier() {
 }
 
 #[test]
-fn an_inactive_include_does_not_displace_cpp_source_root_lookup() {
+fn an_inactive_if_include_does_not_displace_cpp_source_root_lookup() {
+  assert_conditional_include_uses_source_root(DISABLED_INCLUDE);
+}
+
+#[test]
+fn an_inactive_else_include_does_not_displace_cpp_source_root_lookup() {
+  assert_conditional_include_uses_source_root(
+    "#if 1\n#else\n#include \"../other/other.hpp\"\n#endif\n",
+  );
+}
+
+#[test]
+fn an_inactive_include_in_a_quoted_header_does_not_displace_cpp_source_root_lookup() {
+  assert_conditional_include_uses_source_root("#include \"bridge.hpp\"\n");
+}
+
+const DISABLED_INCLUDE: &str = "#if 0\n#include \"../other/other.hpp\"\n#endif\n";
+
+fn assert_conditional_include_uses_source_root(include: &str) {
   let repo = Repo::new();
   repo.write(
     "real/real.hpp",
@@ -496,24 +514,17 @@ fn an_inactive_include_does_not_displace_cpp_source_root_lookup() {
     "other/other.hpp",
     "struct OtherTag {}; struct Root : OtherTag {};\n",
   );
-  let disabled = "#if 0\n#include \"../other/other.hpp\"\n#endif\n";
-  repo.write("real/bridge.hpp", disabled);
-  for include in [
-    disabled,
-    "#if 1\n#else\n#include \"../other/other.hpp\"\n#endif\n",
-    "#include \"bridge.hpp\"\n",
-  ] {
-    repo.write(
-      "real/use.cpp",
-      &format!("{include}#include <real.hpp>\nstruct Child : Root {{}};\n"),
-    );
-    assert_eq!(
-      (children(&repo, "RealTag"), children(&repo, "OtherTag")),
-      (
-        vec![String::from("Child"), String::from("Root")],
-        vec![String::from("Root")],
-      ),
-      "include directive {include:?}"
-    );
-  }
+  repo.write("real/bridge.hpp", DISABLED_INCLUDE);
+  repo.write(
+    "real/use.cpp",
+    &format!("{include}#include <real.hpp>\nstruct Child : Root {{}};\n"),
+  );
+  assert_eq!(
+    (children(&repo, "RealTag"), children(&repo, "OtherTag")),
+    (
+      vec![String::from("Child"), String::from("Root")],
+      vec![String::from("Root")],
+    ),
+    "include directive {include:?}"
+  );
 }
