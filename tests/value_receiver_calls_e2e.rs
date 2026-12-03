@@ -913,6 +913,28 @@ fn a_type_from_outside_the_project_leaves_no_possible_caller() {
   assert!(!out.contains("src/user.rs"), "{out}");
 }
 
+#[test]
+fn a_type_from_outside_the_project_decides_a_call_an_earlier_rule_emptied() {
+  // A free function is no candidate of a call on a value, and test code is
+  // none of production code: the call has no candidates before the
+  // receiver rule, and its type still says it reaches no project method.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod w;\npub mod u;\n");
+  r.write(
+    "src/w.rs",
+    "pub fn weigh() -> usize { 0 }\n#[cfg(test)]\nmod tests {\n    pub struct T;\n    impl T {\n        pub fn tare(&self) {}\n    }\n}\n",
+  );
+  r.write(
+    "src/u.rs",
+    "pub fn f(xs: Vec<u8>) -> usize { xs.weigh() }\npub fn g(xs: Vec<u8>) { xs.tare() }\n",
+  );
+  for target in ["weigh", "tare"] {
+    let out = callers(&r, target);
+    assert!(!out.contains("recv=xs"), "{target}: {out}");
+  }
+}
+
 // ---------- A project type and methods of other project types ----------
 
 #[test]

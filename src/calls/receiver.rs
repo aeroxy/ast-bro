@@ -128,7 +128,10 @@ pub(crate) struct TypeOrigin {
 
 /// Narrow the candidates of `call` by its receiver; see the module docs.
 pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrowed {
-  if cands.is_empty() || call.path || !(call.on_value || call.on_self) {
+  // A call left with no candidates is still decided by its type, so
+  // `callers` reads whether the type ruled the name out
+  // (`CallEdge::ruled_out_by_type`).
+  if call.path || !(call.on_value || call.on_self) {
     return Narrowed::Unchanged(cands);
   }
   let lang = call.lang;
