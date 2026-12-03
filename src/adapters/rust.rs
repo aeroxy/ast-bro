@@ -519,6 +519,9 @@ fn _function_to_decl<'a, D: Doc>(
       if cs.path_root.as_ref().is_some_and(|r| local.contains(r)) {
         cs.path_root = None;
       }
+      if cs.expected_type.as_ref().is_some_and(|t| local.contains(t)) {
+        cs.expected_type = None;
+      }
     }
   }
 
@@ -822,6 +825,7 @@ fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Ca
     imports: Vec::new(),
     arity: None,
     path_root: _path_root(&func, src),
+    expected_type: _expected_type(node, src),
   })
 }
 
@@ -837,6 +841,7 @@ fn _call_site_from_struct<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<
     imports: Vec::new(),
     arity: None,
     path_root: None,
+    expected_type: None,
   })
 }
 
@@ -852,6 +857,7 @@ fn _call_site_from_macro<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<C
     imports: Vec::new(),
     arity: None,
     path_root: _path_root(&macro_name, src),
+    expected_type: None,
   })
 }
 
@@ -880,6 +886,73 @@ fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
     return None;
   }
   Some(head.to_string())
+}
+
+/// The type the syntax around a call gives its value, for
+/// `CallSite::expected_type`: the struct of a struct literal whose base the
+/// call is (`Opts { a: 5, ..Default::default() }`), the type of a `let` it
+/// initializes, or the return type of the function it is the tail or a
+/// `return` of. No inference: anything else gives `None`.
+fn _expected_type<'a, D: Doc>(call: &Node<'a, D>, src: &[u8]) -> Option<String> {
+  let parent = call.parent()?;
+  let ty = match parent.kind().as_ref() {
+    "base_field_initializer" => parent.parent()?.parent()?.field("name")?,
+    "let_declaration" if parent.field("value")?.range() == call.range() => parent.field("type")?,
+    "return_expression" => {
+      let mut n = parent.parent();
+      loop {
+        let cur = n?;
+        match cur.kind().as_ref() {
+          "function_item" => break cur.field("return_type")?,
+          "closure_expression" | "async_block" => return None,
+          _ => n = cur.parent(),
+        }
+      }
+    }
+    "block" => {
+      let func = parent.parent()?;
+      let is_body = func.kind() == "function_item"
+        && func
+          .field("body")
+          .is_some_and(|b| b.range() == parent.range());
+      let tail = parent
+        .children()
+        .filter(|c| c.is_named() && !c.kind().ends_with("comment"))
+        .last()
+        .is_some_and(|c| c.range() == call.range());
+      if !(is_body && tail) {
+        return None;
+      }
+      func.field("return_type")?
+    }
+    _ => return None,
+  };
+  _type_name(&ty, src, true)
+}
+
+/// A type as the name the project would declare it by: `Opts` for `Opts`,
+/// `crate::a::Opts` and `Opts<u8>`, and for `Self` the type of the `impl`
+/// around it (`self_ok`). `None` for any other form (`&Opts`, a tuple).
+fn _type_name<'a, D: Doc>(ty: &Node<'a, D>, src: &[u8], self_ok: bool) -> Option<String> {
+  match ty.kind().as_ref() {
+    "type_identifier" | "self" if ty.text() == "Self" => {
+      if !self_ok {
+        return None;
+      }
+      let mut n = ty.parent();
+      loop {
+        let cur = n?;
+        if cur.kind() == "impl_item" {
+          return _type_name(&cur.field("type")?, src, false);
+        }
+        n = cur.parent();
+      }
+    }
+    "type_identifier" => Some(String::from_utf8_lossy(&src[ty.range()]).to_string()),
+    "scoped_type_identifier" => _type_name(&ty.field("name")?, src, false),
+    "generic_type" => _type_name(&ty.field("type")?, src, false),
+    _ => None,
+  }
 }
 
 /// The type names a function declares for its own body: its generic
