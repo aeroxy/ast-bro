@@ -2045,6 +2045,63 @@ fn rust_use_through_the_package_name_reaches_the_library() {
   }
 }
 
+/// Whether `from` has a `use` edge to `to`, apart from any `mod x;` edge.
+fn has_use_edge(edges: &serde_json::Value, from: &str, to: &str) -> bool {
+  edges
+    .as_array()
+    .unwrap()
+    .iter()
+    .any(|e| e["from"] == from && e["to"] == to && e["kind"] == "use")
+}
+
+/// A package named like one of its library's child modules (`engine` with
+/// `src/engine.rs`).
+const RUST_PACKAGE_NAMED_LIKE_A_CHILD: &[(&str, &str)] = &[
+  ("Cargo.toml", "[package]\nname = \"engine\"\n"),
+  (
+    "src/lib.rs",
+    "pub mod engine;\npub mod user;\nuse engine::run as r;\npub fn run() {}\npub fn go() { r(); }\n",
+  ),
+  ("src/engine.rs", "pub fn run() {}\n"),
+  ("src/user.rs", "use engine::run as r3;\npub fn go3() { r3(); }\n"),
+  ("src/main.rs", "use engine::run;\nfn main() { run(); }\n"),
+];
+
+#[test]
+fn rust_use_of_a_child_module_named_like_the_package_is_that_module() {
+  let (_tmp, edges, _) = rust_crate(RUST_PACKAGE_NAMED_LIKE_A_CHILD);
+  // In `lib.rs`, `engine` is the child module before the crate's name.
+  assert!(
+    has_use_edge(&edges, "src/lib.rs", "src/engine.rs"),
+    "{edges}"
+  );
+  // `src/user.rs` has no child `engine`, and `main.rs` is another crate
+  // root: both keep the package-name rule.
+  assert!(has_use_edge(&edges, "src/user.rs", "src/lib.rs"), "{edges}");
+  assert!(
+    !has_use_edge(&edges, "src/user.rs", "src/engine.rs"),
+    "{edges}"
+  );
+  assert!(has_use_edge(&edges, "src/main.rs", "src/lib.rs"), "{edges}");
+  assert!(
+    !has_use_edge(&edges, "src/main.rs", "src/engine.rs"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn rust_call_through_a_child_module_named_like_the_package_reaches_it() {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+  for (rel, body) in RUST_PACKAGE_NAMED_LIKE_A_CHILD {
+    write_in(tmp.path(), rel, body);
+  }
+  let (code, out, err) = run_in(tmp.path(), &["callees", "go", "--rebuild"]);
+  assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+  assert!(out.contains("src/engine.rs::run  (Exact)"), "`r()`:\n{out}");
+  assert!(!out.contains("src/lib.rs::run"), "`r()`:\n{out}");
+}
+
 #[test]
 fn rust_each_super_goes_up_one_module() {
   let (_tmp, edges, _) = rust_crate(&[
@@ -2166,4 +2223,27 @@ fn incremental_update_follows_an_edit_to_the_package_name() {
     write_in(root, "Cargo.toml", "[package]\nname = \"mycli\"\n");
   });
   assert!(has_edge(&edges, "src/main.rs", "src/lib.rs"), "{edges}");
+}
+
+#[test]
+fn incremental_update_moves_a_package_name_path_to_a_new_child_module() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "Cargo.toml", "[package]\nname = \"engine\"\n");
+  write_in(
+    root,
+    "src/lib.rs",
+    "pub mod engine;\nuse engine::run as r;\npub fn go() { r(); }\n",
+  );
+  let edges = incremental_matches_cold(root, |root| {
+    write_in(root, "src/engine.rs", "pub fn run() {}\n");
+  });
+  assert!(
+    has_use_edge(&edges, "src/lib.rs", "src/engine.rs"),
+    "{edges}"
+  );
+  let edges = incremental_matches_cold(root, |root| {
+    std::fs::remove_file(root.join("src/engine.rs")).unwrap();
+  });
+  assert!(!has_edge(&edges, "src/lib.rs", "src/engine.rs"), "{edges}");
 }
