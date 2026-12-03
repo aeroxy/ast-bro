@@ -2033,9 +2033,10 @@ pub(crate) fn module_call(
   };
   match module {
     ModuleRef::RustPath { path, bare } => {
-      // A bare path starts at the crate's own name (the library root), or
-      // else at a child module of the file's module, which the walk must
-      // then find a module file for: at the name or below it.
+      // A bare path starts at the crate's own name (the library root, or,
+      // inside the library, a child module of that name, which the walk
+      // decides), or else at a child module of the file's module, which
+      // the walk must then find a module file for: at the name or below it.
       let (spec, head) = match path.split("::").next() {
         Some(first) if *bare && Some(first) != ctx.rust_crate_name => (format!("self::{path}"), 1),
         _ => (path.clone(), 0),
