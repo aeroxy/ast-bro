@@ -166,6 +166,39 @@ fn a_path_through_the_package_name_reaches_the_library() {
 }
 
 #[test]
+fn a_child_module_named_like_the_package_comes_first_in_the_library() {
+  // Inside the library, `engine` is the child module `src/engine.rs`
+  // before the package's own name; in `src/main.rs`, another crate of the
+  // package, it is the library.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"engine\"\n");
+  r.write(
+    "src/lib.rs",
+    "pub mod engine;\nuse engine::run as r;\npub fn run() {}\n\
+     pub fn go() {\n    engine::run();\n    r();\n}\n",
+  );
+  r.write("src/engine.rs", "pub fn run() {}\n");
+  r.write("src/main.rs", "fn main() {\n    engine::run();\n}\n");
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/lib.rs", 5),
+    ["src/engine.rs::run  (Exact)"],
+    "`engine::run()`:\n{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/lib.rs", 6),
+    ["src/engine.rs::run  (Exact)"],
+    "`r()`:\n{out}"
+  );
+  let out = callees(&r, "main");
+  assert_eq!(
+    rows(&out, "src/main.rs", 2),
+    ["src/lib.rs::run  (Exact)"],
+    "{out}"
+  );
+}
+
+#[test]
 fn super_super_climbs_two_modules() {
   let r = Repo::new();
   r.write("Cargo.toml", "[package]\nname = \"x\"\n");
