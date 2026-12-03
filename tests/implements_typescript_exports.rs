@@ -4,11 +4,7 @@ use common::{stderr, Repo};
 use serde_json::Value;
 
 fn children(repo: &Repo, target: &str, paths: &[&str]) -> Vec<String> {
-  let mut args = vec!["implements", target, "--json"];
-  args.extend_from_slice(paths);
-  let out = repo.run(&args);
-  assert!(out.status.success(), "{args:?}: {}", stderr(&out));
-  let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+  let json = hierarchy(repo, target, paths);
   let mut names: Vec<_> = json["matches"]
     .as_array()
     .unwrap()
@@ -17,6 +13,14 @@ fn children(repo: &Repo, target: &str, paths: &[&str]) -> Vec<String> {
     .collect();
   names.sort();
   names
+}
+
+fn hierarchy(repo: &Repo, target: &str, paths: &[&str]) -> Value {
+  let mut args = vec!["implements", target, "--json"];
+  args.extend_from_slice(paths);
+  let out = repo.run(&args);
+  assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+  serde_json::from_slice(&out.stdout).unwrap()
 }
 
 #[test]
@@ -295,29 +299,73 @@ fn a_star_export_cycle_can_still_reach_a_declaration() {
 
 #[test]
 fn an_unwalked_star_export_leaves_other_star_bindings_unconfirmed() {
+  assert_partial_star_export(
+    "export * from './actual'; export * from './unwalked';",
+    "import { Base } from './facade'; export class Child extends Base {}",
+  );
+}
+
+#[test]
+fn an_unwalked_star_export_preserves_namespace_member_candidates() {
+  assert_partial_star_export(
+    "export * from './unwalked'; export * from './actual';",
+    "import * as facade from './facade'; export class Child extends facade.Base {}",
+  );
+}
+
+fn assert_partial_star_export(barrel: &str, child: &str) {
   let repo = Repo::new();
   repo.write("actual.ts", "export class Base {}");
   repo.write("unwalked.ts", "export class Other {}");
+  repo.write("facade.ts", barrel);
+  repo.write("child.ts", child);
+
+  let paths = ["actual.ts", "facade.ts", "child.ts"];
+  let partial = hierarchy(&repo, "actual.Base", &paths);
+  let ambiguity = &partial["ambiguous"][0];
+  assert_eq!(
+    (
+      &partial["matches"],
+      &ambiguity["name"],
+      &ambiguity["outside_walk"],
+      ambiguity["candidates"].as_array().map(Vec::len),
+      &ambiguity["candidates"][0]["qname"],
+      &ambiguity["candidates"][0]["path"],
+    ),
+    (
+      &serde_json::json!([]),
+      &serde_json::json!("Child"),
+      &serde_json::json!(true),
+      Some(1),
+      &serde_json::json!("Base"),
+      &serde_json::json!("actual.ts")
+    ),
+    "{partial}"
+  );
+  let full = hierarchy(&repo, "actual.Base", &["."]);
+  assert_eq!(full["matches"][0]["name"], "Child", "{full}");
+  assert_eq!(
+    full["ambiguous"].as_array().map_or(0, Vec::len),
+    0,
+    "{full}"
+  );
+}
+
+#[test]
+fn an_explicit_export_resolves_beside_an_unwalked_star() {
+  let repo = Repo::new();
+  repo.write("actual.ts", "export class Base {}");
+  repo.write("unwalked.ts", "export class Base {}");
   repo.write(
     "facade.ts",
-    "export * from './actual';\nexport * from './unwalked';",
+    "export * from './unwalked'; export { Base } from './actual';",
   );
   repo.write(
     "child.ts",
-    "import { Base } from './facade';\nexport class Child extends Base {}",
+    "import { Base } from './facade'; export class Child extends Base {}",
   );
-
-  assert_eq!(
-    (
-      children(&repo, "actual.Base", &["."]),
-      children(
-        &repo,
-        "actual.Base",
-        &["actual.ts", "facade.ts", "child.ts"]
-      )
-    ),
-    (vec![String::from("Child")], vec![])
-  );
+  let paths = ["actual.ts", "facade.ts", "child.ts"];
+  assert_eq!(children(&repo, "actual.Base", &paths), ["Child"]);
 }
 
 #[test]
@@ -331,6 +379,42 @@ fn a_namespace_reexport_resolves_an_exported_member() {
   );
 
   assert_eq!(children(&repo, "actual.Base", &["."]), ["Child"]);
+}
+
+#[test]
+fn conflicting_namespace_exports_stay_ambiguous_when_the_member_agrees() {
+  let repo = Repo::new();
+  repo.write("actual.ts", "export class Base {}");
+  repo.write("left.ts", "export { Base } from './actual';");
+  repo.write("right.ts", "export { Base } from './actual';");
+  repo.write("first.ts", "export * as api from './left';");
+  repo.write("second.ts", "export * as api from './right';");
+  repo.write(
+    "facade.ts",
+    "export * from './first'; export * from './second';",
+  );
+  repo.write(
+    "child.ts",
+    "import { api } from './facade'; export class Child extends api.Base {}",
+  );
+
+  let report = hierarchy(&repo, "actual.Base", &["."]);
+  let entry = &report["ambiguous"][0];
+  assert_eq!(
+    (
+      &report["matches"],
+      &entry["name"],
+      &entry["outside_walk"],
+      entry["candidates"].as_array().map(Vec::len)
+    ),
+    (
+      &serde_json::json!([]),
+      &serde_json::json!("Child"),
+      &Value::Null,
+      Some(1)
+    ),
+    "{report}"
+  );
 }
 
 #[test]

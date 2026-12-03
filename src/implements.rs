@@ -1662,49 +1662,16 @@ impl Lookup<'_, '_> {
     let scope = bindings.peek()?.scope_span;
     let mut candidates = Vec::new();
     let mut external = Vec::new();
-    let mut module_only = false;
+    let mut unpinned = false;
     for binding in bindings.take_while(|i| i.scope_span == scope) {
       let rest = &reference.segments[1..];
       if matches!(binding.rust_anchor, Some(Anchor::Invalid))
         || rest.is_empty() && matches!(binding.binds, Bind::ModuleName(_))
       {
-        module_only = true;
+        unpinned = true;
         continue;
       }
       let path = reference.through(binding);
-      let mut selected_path = path.clone();
-      let script_file = if let Some(ImportModule::Script { file, prefix_len }) = &binding.resolved {
-        file.as_deref().and_then(|file| {
-          let exported = self
-            .imports
-            .ts_modules
-            .exported_type(file, &path.segments[*prefix_len..])?;
-          let remaining = *prefix_len + exported.consumed;
-          selected_path
-            .segments
-            .splice(*prefix_len..remaining, [exported.name]);
-          selected_path.arities.drain(*prefix_len..remaining - 1);
-          Some(exported.file)
-        })
-      } else {
-        None
-      };
-      let mut live = self.candidates(&selected_path);
-      live.retain(|&c| {
-        let entry = &self.types[c];
-        if let Some(ImportModule::Script { prefix_len, .. }) = &binding.resolved {
-          script_file.as_deref().is_some_and(|selected| {
-            self.imports.ts_modules.identity(entry.path) == selected
-              && entry.qname.split('.').eq(
-                selected_path.segments[*prefix_len..]
-                  .iter()
-                  .map(String::as_str),
-              )
-          })
-        } else {
-          _matches_import_path(entry, binding, &path.segments)
-        }
-      });
       let spelling = Spelling {
         reference: path,
         lang: self.types[self.from].lang,
@@ -1721,12 +1688,25 @@ impl Lookup<'_, '_> {
               .map(Path::to_owned)
           }),
       };
-      match self.finish(live, spelling) {
+      let resolved = match &binding.resolved {
+        Some(ImportModule::Script { file, prefix_len }) => {
+          self.script_base(file.as_deref(), *prefix_len, spelling)
+        }
+        _ => {
+          let mut live = self.candidates(&spelling.reference);
+          live.retain(|&c| {
+            _matches_import_path(&self.types[c], binding, &spelling.reference.segments)
+          });
+          self.finish(live, spelling)
+        }
+      };
+      match resolved {
         BaseRef::One(one) => candidates.push(one),
         BaseRef::Several {
           candidates: more,
           outside,
         } => {
+          unpinned = true;
           candidates.extend(more);
           external.extend(outside);
         }
@@ -1736,7 +1716,7 @@ impl Lookup<'_, '_> {
     }
     candidates.sort_unstable();
     candidates.dedup();
-    Some(match (candidates.as_slice(), external.len(), module_only) {
+    Some(match (candidates.as_slice(), external.len(), unpinned) {
       ([one], 0, false) => BaseRef::One(*one),
       ([], 1, false) => BaseRef::External(external.pop().unwrap()),
       ([], 0, _) => BaseRef::None,
@@ -1745,6 +1725,46 @@ impl Lookup<'_, '_> {
         outside: external,
       },
     })
+  }
+
+  fn script_base(&self, file: Option<&Path>, prefix_len: usize, spelling: Spelling) -> BaseRef {
+    let Some(file) = file else {
+      return BaseRef::External(spelling);
+    };
+    let segments = &spelling.reference.segments[prefix_len..];
+    let modules = &self.imports.ts_modules;
+    let exports = modules.exported_types(file, segments);
+    if exports.types.is_empty() && !exports.conflicting {
+      return BaseRef::External(spelling);
+    }
+
+    let mut candidates = Vec::new();
+    for exported in exports.types {
+      let suffix = &segments[exported.consumed..];
+      let name = suffix.last().unwrap_or(&exported.name);
+      candidates.extend(
+        _candidates_for(self.types, self.index, self.from, name)
+          .into_iter()
+          .filter(|&c| {
+            let entry = &self.types[c];
+            let qualified = std::iter::once(&exported.name)
+              .chain(suffix)
+              .map(String::as_str);
+            modules.identity(entry.path) == exported.file && entry.qname.split('.').eq(qualified)
+          }),
+      );
+    }
+    if !exports.conflicting && !exports.outside_walk {
+      return self.finish(candidates, spelling);
+    }
+    BaseRef::Several {
+      candidates,
+      outside: exports
+        .outside_walk
+        .then_some(spelling)
+        .into_iter()
+        .collect(),
+    }
   }
 }
 

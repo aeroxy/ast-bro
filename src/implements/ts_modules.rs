@@ -16,10 +16,18 @@ struct Config {
   aliases: ProjectAliases,
 }
 
+#[derive(Eq, Hash, PartialEq)]
 pub(super) struct ExportedType {
   pub(super) file: PathBuf,
   pub(super) name: String,
   pub(super) consumed: usize,
+}
+
+#[derive(Default)]
+pub(super) struct ExportedTypes {
+  pub(super) types: HashSet<ExportedType>,
+  pub(super) outside_walk: bool,
+  pub(super) conflicting: bool,
 }
 
 struct Module {
@@ -34,10 +42,16 @@ enum Export {
   Namespace(String),
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Eq, Hash, PartialEq)]
 enum ExportTarget {
   Local { file: PathBuf, name: String },
   Namespace(PathBuf),
+}
+
+#[derive(Default)]
+struct ExportTargets {
+  targets: HashSet<ExportTarget>,
+  outside_walk: bool,
 }
 
 impl Module {
@@ -160,65 +174,83 @@ impl TsModules {
     resolve_typescript_module(spec, &context, root, None).map(|p| file_identity(&p))
   }
 
-  /// Resolve a sequence of exported namespace members to a walked declaration.
-  pub(super) fn exported_type(&self, selected: &Path, exported: &[String]) -> Option<ExportedType> {
-    let mut file = selected.to_owned();
-    for (offset, name) in exported.iter().enumerate() {
-      match self.export_target(file, name.clone())? {
-        ExportTarget::Local { file, name } => {
-          return Some(ExportedType {
-            file,
-            name,
-            consumed: offset + 1,
-          });
-        }
-        ExportTarget::Namespace(next) => file = next,
-      }
-    }
-    None
-  }
-
-  fn export_target(&self, file: PathBuf, name: String) -> Option<ExportTarget> {
-    let mut pending = vec![(file, name)];
+  /// Follow an exported path and keep walked declarations and unresolved alternatives.
+  pub(super) fn exported_types(&self, selected: &Path, exported: &[String]) -> ExportedTypes {
+    let mut resolved = ExportedTypes::default();
+    let mut pending = vec![(selected.to_owned(), 0)];
     let mut seen = HashSet::new();
-    let mut target = None;
-    while let Some((file, name)) = pending.pop() {
-      if !seen.insert((file.clone(), name.clone())) {
+    while let Some((file, offset)) = pending.pop() {
+      let Some(name) = exported.get(offset) else {
+        continue;
+      };
+      if !seen.insert((file.clone(), offset)) {
         continue;
       }
-      let module = self.modules.get(&file)?;
-      let candidate = match module.exports.get(&name) {
-        Some(Export::Local(local)) => ExportTarget::Local {
-          file,
-          name: local.clone(),
-        },
+      let result = self.export_targets(file, name);
+      resolved.outside_walk |= result.outside_walk;
+      resolved.conflicting |= result.targets.len() > 1;
+      for target in result.targets {
+        match target {
+          ExportTarget::Local { file, name } => {
+            resolved.types.insert(ExportedType {
+              file,
+              name,
+              consumed: offset + 1,
+            });
+          }
+          ExportTarget::Namespace(next) => pending.push((next, offset + 1)),
+        }
+      }
+    }
+    resolved
+  }
+
+  fn export_targets(&self, file: PathBuf, name: &str) -> ExportTargets {
+    let mut pending = vec![(file, name)];
+    let mut seen = HashSet::new();
+    let mut result = ExportTargets::default();
+    while let Some((file, name)) = pending.pop() {
+      if !seen.insert((file.clone(), name)) {
+        continue;
+      }
+      let Some(module) = self.modules.get(&file) else {
+        result.outside_walk = true;
+        continue;
+      };
+      let mut resolve = |specifier| {
+        let next = self.resolve(specifier, &file, module.lang);
+        result.outside_walk |= next.is_none();
+        next
+      };
+      match module.exports.get(name) {
+        Some(Export::Local(local)) => {
+          result.targets.insert(ExportTarget::Local {
+            file,
+            name: local.clone(),
+          });
+        }
         Some(Export::Namespace(specifier)) => {
-          ExportTarget::Namespace(self.resolve(specifier, &file, module.lang)?)
+          if let Some(next) = resolve(specifier.as_str()) {
+            result.targets.insert(ExportTarget::Namespace(next));
+          }
         }
         Some(Export::Forward { specifier, name }) => {
-          let next = self.resolve(specifier, &file, module.lang)?;
-          pending.push((next, name.clone()));
-          continue;
+          if let Some(next) = resolve(specifier.as_str()) {
+            pending.push((next, name.as_str()));
+          }
         }
         None => {
           if name != "default" {
             for specifier in &module.stars {
-              let next = self.resolve(specifier, &file, module.lang)?;
-              pending.push((next, name.clone()));
+              if let Some(next) = resolve(specifier.as_str()) {
+                pending.push((next, name));
+              }
             }
           }
-          continue;
         }
-      };
-      if target
-        .as_ref()
-        .is_some_and(|resolved| resolved != &candidate)
-      {
-        return None;
       }
-      target = Some(candidate);
     }
-    target
+    result
   }
 
   fn config_for(&self, dir: &Path) -> Option<Rc<Config>> {
