@@ -146,7 +146,7 @@ pub fn parse_go_module(path: &Path) -> Option<String> {
 }
 
 /// Pull `[package].name` out of a Cargo.toml without depending on `toml`.
-fn parse_cargo_name(path: &Path) -> Option<String> {
+pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
   let s = crate::file_filter::read_regular_to_string(path).ok()?;
   let mut in_package = false;
   for line in s.lines() {

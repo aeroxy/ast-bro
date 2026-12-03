@@ -373,6 +373,7 @@ fn compute_impact(
             import: None,
             object_receiver: false,
             receiver_import: None,
+            path_root: None,
           },
         });
       }
@@ -488,6 +489,7 @@ fn compute_impact(
               import: None,
               object_receiver: false,
               receiver_import: None,
+              path_root: None,
             },
           });
         }
@@ -782,6 +784,7 @@ fn build_callers_section(
               import: None,
               object_receiver: false,
               receiver_import: None,
+              path_root: None,
             },
           });
         }
