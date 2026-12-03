@@ -1791,7 +1791,8 @@ fn _handle_require_decl<'a, D: Doc>(
         module,
         imported: None,
         line,
-        whole_module: false,
+        // `require` gives the module object.
+        whole_module: true,
       }),
       "object_pattern" => {
         for prop in name.children() {
@@ -1871,7 +1872,7 @@ fn _handle_import_stmt<'a, D: Doc>(
                   module: source.clone(),
                   imported: None,
                   line,
-                  whole_module: false,
+                  whole_module: true,
                 });
               }
             }

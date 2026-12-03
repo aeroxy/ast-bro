@@ -1028,7 +1028,7 @@ fn a_dependency_inherited_from_a_workspace_below_the_root_is_a_crate_of_the_proj
 #[test]
 fn a_lib_header_inside_a_multiline_string_is_no_lib_table() {
   // The `[lib]` line is part of the description: the library is still
-  // named `actual_crate`, so the call keeps its candidates, as on main.
+  // named `actual_crate`, so the call is to the library's `read`.
   for quote in ["'''", "\"\"\""] {
     let r = Repo::new();
     r.write(
@@ -1041,10 +1041,7 @@ fn a_lib_header_inside_a_multiline_string_is_no_lib_table() {
     r.write("src/lib.rs", "pub fn read() {}\n");
     r.write("src/main.rs", "fn main() {\n    actual_crate::read();\n}\n");
     let out = callees(&r, "main");
-    assert!(
-      out.contains("[unresolved] read  (Ambiguous)"),
-      "{quote}: {out}"
-    );
+    assert!(out.contains("src/lib.rs::read  (Exact)"), "{quote}: {out}");
   }
 }
 
