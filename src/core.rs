@@ -57,13 +57,14 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// `CallEdge::path_root`, `CallEdge::expected_type` and
 /// `CallGraph::type_aliases`, so an update
 /// decides whether a Rust path starts in the project as a cold build does
-/// (#145), and `CallEdge::receiver_type`, `CallEdge::receiver_type_import`,
+/// (#145); `CallEdge::receiver_type`, `CallEdge::receiver_type_import`,
 /// `CallEdge::ruled_out_by_type`, `CallEdge::through_path` and
-/// `CallableMeta::extension`, with
-/// `CallGraph::type_aliases` holding every language's aliases, so an update
-/// decides a call on a value by its receiver's type as a cold build does
-/// (#277). No release
-/// wrote v16 before these fields, so they share its number.
+/// `CallableMeta::extension`, with `CallGraph::type_aliases` holding every
+/// language's aliases, so an update decides a call on a value by its
+/// receiver's type as a cold build does (#277); and `CallEdge::module_ref`
+/// and `ImportBinding::whole_module`, so an update looks a call up again in
+/// the module its receiver names (#203, #228). No release wrote v16 before
+/// these fields, so they share its number.
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
