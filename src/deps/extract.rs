@@ -11,7 +11,7 @@ use ast_grep_language::SupportLang;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use crate::adapters::base::collapse_ws;
+use crate::adapters::base::{children_through_conditionals, collapse_ws};
 use crate::deps::graph::ImportKind;
 use crate::deps::resolver::build::Lang;
 use crate::surface::imports as surface_imports;
@@ -792,7 +792,7 @@ fn csharp_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<CSharpImport> {
 }
 
 fn _walk_csharp<D: Doc>(node: &Node<'_, D>, out: &mut Vec<CSharpImport>) {
-  for child in node.children().filter(|c| c.is_named()) {
+  for child in children_through_conditionals(node) {
     match child.kind().as_ref() {
       "using_directive" => out.extend(csharp_using(&child)),
       "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list" => {

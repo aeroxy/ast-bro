@@ -112,6 +112,68 @@ fn a_namespace_using_target_starts_in_its_declaring_namespace() {
 }
 
 #[test]
+fn a_conditional_type_alias_uses_its_enclosing_namespace() {
+  let d = project(&[
+    ("Bases.cs", BASES),
+    (
+      "Child.cs",
+      "#define FEATURE\nnamespace A {\n#if FEATURE\nusing Alias = N.Base;\n#endif\nclass Child : Alias {}\n}",
+    ),
+  ]);
+  assert_matches(d.path(), "A.N.Base", &["Child"]);
+  assert_matches(d.path(), "B.N.Base", &[]);
+}
+
+#[test]
+fn a_conditional_namespace_using_works_in_a_file_scoped_namespace() {
+  let d = project(&[
+    ("Bases.cs", BASES),
+    (
+      "Child.cs",
+      "#define FEATURE\nnamespace A;\n#if FEATURE\nusing N;\n#endif\nclass Child : Base {}",
+    ),
+  ]);
+  assert_matches(d.path(), "A.N.Base", &["Child"]);
+  assert_matches(d.path(), "B.N.Base", &[]);
+}
+
+#[test]
+fn unknown_conditional_branches_keep_both_alias_targets() {
+  let d = project(&[
+    ("Bases.cs", BASES),
+    (
+      "Child.cs",
+      "#if FEATURE\nusing Alias = A.N.Base;\n#else\nusing Alias = B.N.Base;\n#endif\nclass Child : Alias {}",
+    ),
+  ]);
+  let report = report(d.path(), "A.N.Base", &["."]);
+  let candidates: Vec<_> = report["ambiguous"][0]["candidates"]
+    .as_array()
+    .unwrap_or_else(|| panic!("expected two alias targets: {report}"))
+    .iter()
+    .map(|entry| entry["qname"].as_str().unwrap())
+    .collect();
+  assert_eq!(
+    (matched_names(&report), candidates),
+    (Vec::<String>::new(), vec!["A.N.Base", "B.N.Base"]),
+    "{report}"
+  );
+}
+
+#[test]
+fn a_using_in_a_disabled_branch_keeps_the_live_alias_unambiguous() {
+  let d = project(&[
+    ("Bases.cs", BASES),
+    (
+      "Child.cs",
+      "using Alias = A.N.Base;\n#if false\nusing Alias = B.N.Base;\n#endif\nclass Child : Alias {}",
+    ),
+  ]);
+  assert_matches(d.path(), "A.N.Base", &["Child"]);
+  assert_matches(d.path(), "B.N.Base", &[]);
+}
+
+#[test]
 fn a_global_alias_target_bypasses_the_declaring_namespace() {
   let d = project(&[
     (

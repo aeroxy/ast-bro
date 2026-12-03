@@ -34,6 +34,36 @@ fn run_ok(args: &[&str]) -> String {
   stdout
 }
 
+#[test]
+fn csharp_deps_follows_the_using_in_the_live_else_branch() {
+  let d = tempfile::tempdir().unwrap();
+  write_in(
+    d.path(),
+    "Api/Base.cs",
+    "namespace Api { public class Base {} }",
+  );
+  write_in(
+    d.path(),
+    "Other/Base.cs",
+    "namespace Other { public class Base {} }",
+  );
+  write_in(
+    d.path(),
+    "Child.cs",
+    "#if false\nusing Alias = Other.Base;\n#else\nusing Alias = Api.Base;\n#endif\npublic class Child : Alias {}",
+  );
+  let (code, out, err) = run_in(d.path(), &["deps", "Child.cs", "--json", "--rebuild"]);
+  assert_eq!(code, 0, "{out}\n{err}");
+  let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+  let targets: Vec<_> = report["hits"]
+    .as_array()
+    .unwrap_or_else(|| panic!("expected dependency hits: {report}"))
+    .iter()
+    .map(|hit| hit["file"].as_str().unwrap())
+    .collect();
+  assert_eq!(targets, ["Api/Base.cs"], "{report}");
+}
+
 // ---- Rust ----
 
 #[test]
