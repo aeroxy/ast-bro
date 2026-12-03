@@ -80,6 +80,9 @@ pub struct RawEdge {
   pub through_path: bool,
   /// See `CallEdge::receiver_type_import`; the resolver sets it.
   pub receiver_type_import: Option<ImportBinding>,
+  /// `CallSite::receiver_local`: the receiver is a value the caller binds,
+  /// so it names no module.
+  pub receiver_local: bool,
 }
 
 pub fn qn_from(rel_file: &str, parents: &[String]) -> Qn {

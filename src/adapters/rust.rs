@@ -825,6 +825,7 @@ fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Ca
     path_root: _path_root(&func, src),
     receiver_type: None,
     through_path: _through_path(&func),
+    receiver_local: false,
   })
 }
 
@@ -842,6 +843,7 @@ fn _call_site_from_struct<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<
     path_root: None,
     receiver_type: None,
     through_path: false,
+    receiver_local: false,
   })
 }
 
@@ -859,6 +861,7 @@ fn _call_site_from_macro<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<C
     path_root: _path_root(&macro_name, src),
     receiver_type: None,
     through_path: _through_path(&macro_name),
+    receiver_local: false,
   })
 }
 

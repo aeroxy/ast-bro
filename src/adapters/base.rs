@@ -119,11 +119,24 @@ impl ReceiverTypes {
     }
   }
 
+  /// Whether the function binds `name` on `line`, with a type or not.
+  fn binds_at(&self, name: &str, line: u32) -> bool {
+    self.outer.contains_key(name)
+      || self
+        .scoped
+        .iter()
+        .any(|(n, _, first, last)| n == name && (*first..=*last).contains(&line))
+  }
+
   /// Fill `receiver_type` of each call whose receiver is a name with a
-  /// known type. A path (`json::parse()`, `T::parse()`) is no value,
-  /// whatever a local is called.
+  /// known type, and `receiver_local` of each call whose receiver is a
+  /// name the function binds. A path (`json::parse()`, `T::parse()`) is no
+  /// value, whatever a local is called, so it takes no type.
   pub fn fill(&self, calls: &mut [crate::core::CallSite]) {
     for cs in calls {
+      if let Some(r) = cs.receiver.as_deref() {
+        cs.receiver_local |= self.binds_at(r, cs.line);
+      }
       if !cs.through_path {
         cs.receiver_type = cs
           .receiver

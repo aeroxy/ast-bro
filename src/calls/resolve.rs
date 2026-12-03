@@ -188,6 +188,15 @@ pub fn run_with_table(
       if let Some(binding) = &held {
         raw.bare_name = binding.local.clone();
       }
+      // In Python and TS/JS a parameter or a local of the caller's shadows
+      // an import of the same name: `a.helper()` in `def f(a: Foo)` is on
+      // the value, whatever `import a` binds.
+      let shadowed = raw.receiver_local
+        && matches!(
+          lang,
+          Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
+        );
+      let imports_name = |n: &str| !shadowed && imports_name(n);
       raw.object_receiver =
         held.is_none() && receiver_is_object(raw.receiver.as_deref(), imports_name);
       // A receiver that is an object but for an import binding: the binding
@@ -196,7 +205,9 @@ pub fn run_with_table(
       // `api.get()` reaches no project function.
       raw.receiver_import = match raw.receiver.as_deref() {
         _ if held.is_some() => held.clone(),
-        Some(recv) if !raw.object_receiver && receiver_is_object(Some(recv), |_| false) => {
+        Some(recv)
+          if !shadowed && !raw.object_receiver && receiver_is_object(Some(recv), |_| false) =>
+        {
           head_lookup.get(receiver_head(recv)).cloned()
         }
         _ => None,
@@ -250,6 +261,7 @@ pub fn run_with_table(
           lang,
           raw.receiver.as_deref(),
           raw.path_root.is_some(),
+          raw.receiver_local,
           &head_lookup,
           &inline_modules(&raw.source, &namespaces),
         )
@@ -1935,6 +1947,11 @@ pub(crate) fn inline_modules(caller: &Qn, namespaces: &HashSet<&str>) -> Vec<Str
 /// a call can go through: Go binds a package directory, and the JVM
 /// languages bind types.
 ///
+/// In Python and TS/JS a module and a value share one namespace, so a
+/// receiver the caller binds itself (`receiver_local`: a parameter, a
+/// local, a loop or `catch` variable) shadows the module binding and names
+/// no module.
+///
 /// A Rust method call (`config.load()`, `self.load()`) is on a value,
 /// which Rust looks up apart from modules, so only a path call counts:
 /// `path_call` says the callee is a path that starts at a name
@@ -1944,6 +1961,7 @@ pub(crate) fn module_ref_of(
   lang: Option<Lang>,
   receiver: Option<&str>,
   path_call: bool,
+  receiver_local: bool,
   heads: &HashMap<String, ImportBinding>,
   inline: &[String],
 ) -> Option<ModuleRef> {
@@ -1992,6 +2010,11 @@ pub(crate) fn module_ref_of(
       }
     }
     Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript => {
+      // A parameter or a local of the caller's named like the module is a
+      // value that shadows the binding: `a.helper()` calls its method.
+      if receiver_local {
+        return None;
+      }
       let b = heads.get(recv)?;
       let python_member = lang == Some(Lang::Python) && b.imported.is_some();
       (b.whole_module || python_member).then(|| ModuleRef::Binding(b.clone()))
