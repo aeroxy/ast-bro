@@ -32,6 +32,9 @@ pub struct ResolveCtx<'a> {
   /// already in slash form (`App/`) — see `manifest::parse_composer_psr4`.
   /// Sorted longest-first so the resolver picks the most specific match.
   pub php_psr4: &'a [(String, String)],
+  /// The Rust crate name of the root package (`[package] name`, `-` as
+  /// `_`): a path that starts with it starts at the library root.
+  pub rust_crate_name: Option<&'a str>,
 }
 
 impl<'a> ResolveCtx<'a> {
@@ -43,6 +46,7 @@ impl<'a> ResolveCtx<'a> {
       path_aliases: &[],
       base_url: None,
       php_psr4: &[],
+      rust_crate_name: None,
     }
   }
 }
