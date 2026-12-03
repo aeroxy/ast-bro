@@ -502,6 +502,14 @@ pub struct ImportBinding {
   pub imported: Option<String>,
   /// 1-indexed line of the import statement.
   pub line: u32,
+  /// Whether the binding names a whole module, as the syntax says:
+  /// `import utils` and `import pkg.utils as u` (Python),
+  /// `import * as ns` and `const ns = require("./x")` (TS/JS), and
+  /// `use a::b::{self}` (Rust). `false` for a default import, for
+  /// Python's `import pkg.utils`, which binds `pkg` and not `utils`, and
+  /// where the syntax does not say (`from pkg import a`, Rust `use a::b`).
+  #[serde(default)]
+  pub whole_module: bool,
 }
 
 impl Declaration {
