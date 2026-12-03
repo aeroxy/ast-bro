@@ -6,13 +6,14 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct Index {
   cpp: Heads,
+  pub(super) cpp_includes: cpp_scope::Includes,
   ruby: Heads,
   ruby_scopes: HashMap<(usize, usize), Vec<String>>,
 }
 
 type Heads = HashMap<String, Vec<Site>>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Site {
   pub(super) file: usize,
   pub(super) byte: usize,
@@ -20,7 +21,10 @@ pub(super) struct Site {
 
 impl Index {
   pub(super) fn new(results: &[ParseResult]) -> Self {
-    let mut index = Self::default();
+    let mut index = Self {
+      cpp_includes: cpp_scope::Includes::new(results),
+      ..Self::default()
+    };
     for (file, result) in results.iter().enumerate() {
       if matches!(result.language, "cpp" | "ruby") {
         index.collect(file, result.language, &result.declarations, &mut Vec::new());

@@ -1,17 +1,24 @@
 use super::native_scope::{in_unnamed_namespace, join, Index, Site};
-use super::{_nearest_source_root, BaseRef, HierarchyImports, Lookup, Spelling};
+use super::{_narrow, _nearest_source_root, BaseRef, HierarchyImports, Lookup, Spelling};
+use crate::core::ParseResult;
 use crate::deps::extract::cpp_aliases::{Alias, ScopeBindings};
+use crate::file_filter::file_identity;
 use crate::type_reference::{normalize_type_name, TypeReference};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 enum Binding<'a> {
+  Scope(Scope),
+  Alias(&'a Alias, Site),
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+enum Scope {
   Namespace(String),
   Type(usize),
-  Alias(&'a Alias, Site),
   External(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 struct Suffix<'a> {
   segments: &'a [String],
   site: Site,
@@ -39,7 +46,7 @@ pub(super) fn resolve(
     if !rooted && tail.is_empty() {
       return None;
     }
-    bindings.push(Binding::External(head.clone()));
+    bindings.push(Binding::Scope(Scope::External(head.clone())));
   }
   Some(resolver.follow(bindings, tail, site, spelling))
 }
@@ -69,48 +76,57 @@ impl<'q, 'r> Resolver<'q, 'r> {
       .collect();
     let mut types = Vec::new();
     let mut outside = Vec::new();
+    let mut visited = HashSet::new();
     while let Some((binding, mut remaining)) = pending.pop() {
-      if let Binding::Alias(alias, declaration) = binding {
-        if remaining
-          .iter()
-          .any(|frame| frame.alias == Some(declaration))
-        {
+      let scope = match binding {
+        Binding::Scope(scope) => scope,
+        Binding::Alias(alias, declaration) => {
+          if remaining
+            .iter()
+            .any(|frame| frame.alias == Some(declaration))
+          {
+            continue;
+          }
+          let Some((head, tail)) = alias.target.segments.split_first() else {
+            continue;
+          };
+          let mut bindings = self.lexical(&alias.scope, alias.rooted, head, declaration);
+          if bindings.is_empty() {
+            bindings.push(Binding::Scope(Scope::External(head.clone())));
+          }
+          remaining.push(Suffix {
+            segments: tail,
+            site: declaration,
+            alias: Some(declaration),
+          });
+          push_bindings(&mut pending, bindings, remaining);
           continue;
         }
-        let Some((head, tail)) = alias.target.segments.split_first() else {
-          continue;
-        };
-        let mut bindings = self.lexical(&alias.scope, alias.rooted, head, declaration);
-        if bindings.is_empty() {
-          bindings.push(Binding::External(head.clone()));
-        }
-        remaining.push(Suffix {
-          segments: tail,
-          site: declaration,
-          alias: Some(declaration),
-        });
-        push_bindings(&mut pending, bindings, remaining);
-        continue;
-      }
+      };
 
-      // The alias is no longer active when lookup resumes its use-site suffix.
+      // Completed targets release their alias before lookup resumes at the use site.
       while remaining
         .last()
         .is_some_and(|frame| frame.segments.is_empty())
       {
         remaining.pop();
       }
+      if (!pending.is_empty() || !visited.is_empty())
+        && !visited.insert((scope.clone(), remaining.clone()))
+      {
+        continue;
+      }
       if let Some(frame) = remaining.last_mut() {
         let name = &frame.segments[0];
         frame.segments = &frame.segments[1..];
-        let bindings = self.child(binding, name, frame.site);
+        let bindings = self.child(scope, name, frame.site);
         push_bindings(&mut pending, bindings, remaining);
       } else {
-        match binding {
-          Binding::Type(index) if index != self.lookup.from => {
+        match scope {
+          Scope::Type(index) if index != self.lookup.from => {
             types.push(self.definition_at(index, site));
           }
-          Binding::External(path) => outside.push(path),
+          Scope::External(path) => outside.push(path),
           _ => {}
         }
       }
@@ -162,21 +178,20 @@ impl<'q, 'r> Resolver<'q, 'r> {
     Vec::new()
   }
 
-  fn child(&self, binding: Binding<'r>, name: &str, at: Site) -> Vec<Binding<'r>> {
-    let (parent, children) = match binding {
-      Binding::Namespace(path) => {
+  fn child(&self, scope: Scope, name: &str, at: Site) -> Vec<Binding<'r>> {
+    let (parent, children) = match scope {
+      Scope::Namespace(path) => {
         let children = self.namespace_child(&path, name, at);
         (path, children)
       }
-      Binding::Type(owner) => {
+      Scope::Type(owner) => {
         let children = self.members(owner, name, at);
         (self.lookup.types[owner].qname.clone(), children)
       }
-      Binding::External(path) => return vec![Binding::External(join(&path, name))],
-      Binding::Alias(..) => unreachable!("alias target is resolved before its qualifier"),
+      Scope::External(path) => return vec![Binding::Scope(Scope::External(join(&path, name)))],
     };
     if children.is_empty() {
-      return vec![Binding::External(join(&parent, name))];
+      return vec![Binding::Scope(Scope::External(join(&parent, name)))];
     }
     children
   }
@@ -199,12 +214,24 @@ impl<'q, 'r> Resolver<'q, 'r> {
       .collect();
     types.sort_unstable();
     types.dedup();
+    _narrow(&mut types, |&index| {
+      self.lookup.types[index].file == at.file
+    });
+    _narrow(&mut types, |&index| {
+      self
+        .namespaces
+        .cpp_includes
+        .contains(at, self.lookup.types[index].file)
+    });
     _nearest_source_root(self.lookup.types, self.lookup.from, &[], &mut types);
     if !types.is_empty() {
-      return types.into_iter().map(Binding::Type).collect();
+      return types
+        .into_iter()
+        .map(|index| Binding::Scope(Scope::Type(index)))
+        .collect();
     }
     if self.namespaces.cpp_namespace_visible(&path, at) {
-      return vec![Binding::Namespace(path)];
+      return vec![Binding::Scope(Scope::Namespace(path))];
     }
     Vec::new()
   }
@@ -234,7 +261,7 @@ impl<'q, 'r> Resolver<'q, 'r> {
         (member.owner == Some(owner)
           && member.decl.start_byte < site.byte
           && (owner == start || member.decl.visibility != "private"))
-          .then(|| Binding::Type(self.definition_at(index, at)))
+          .then(|| Binding::Scope(Scope::Type(self.definition_at(index, at))))
       }));
       if bindings.len() == before {
         pending.extend(self.lookup.member_parents(owner));
@@ -242,7 +269,7 @@ impl<'q, 'r> Resolver<'q, 'r> {
     }
     let mut types = HashSet::new();
     bindings.retain(|binding| match binding {
-      Binding::Type(index) => types.insert(*index),
+      Binding::Scope(Scope::Type(index)) => types.insert(*index),
       _ => true,
     });
     bindings
@@ -267,19 +294,37 @@ impl<'q, 'r> Resolver<'q, 'r> {
     if !bindings.forward_declarations.contains(&ty.decl.start_byte) {
       return index;
     }
-    self
+    let definitions: Vec<_> = self
       .named_types(&normalize_type_name(&ty.decl.name))
-      .find(|&candidate| {
+      .filter(|&candidate| {
         let definition = &self.lookup.types[candidate];
-        definition.file == ty.file
-          && definition.owner == ty.owner
+        definition.owner == ty.owner
           && definition.qname == ty.qname
-          && !bindings
-            .forward_declarations
-            .contains(&definition.decl.start_byte)
+          && !self.scope_bindings(definition.file).is_some_and(|scope| {
+            scope
+              .forward_declarations
+              .contains(&definition.decl.start_byte)
+          })
           && (definition.file != at.file || definition.decl.start_byte < at.byte)
       })
-      .unwrap_or(index)
+      .collect();
+    if let Some(definition) = definitions
+      .iter()
+      .find(|&&i| self.lookup.types[i].file == ty.file)
+    {
+      return *definition;
+    }
+    let includes = &self.namespaces.cpp_includes;
+    if !includes.contains(at, ty.file) {
+      return index;
+    }
+    let mut visible = definitions
+      .into_iter()
+      .filter(|&i| includes.contains(at, self.lookup.types[i].file));
+    match (visible.next(), visible.next()) {
+      (Some(definition), None) => definition,
+      _ => index,
+    }
   }
 
   fn scope_bindings(&self, file: usize) -> Option<&'r ScopeBindings> {
@@ -303,6 +348,102 @@ impl<'q, 'r> Resolver<'q, 'r> {
         ..at
       },
     ))
+  }
+}
+
+#[derive(Default)]
+pub(super) struct Includes {
+  direct: HashMap<usize, Vec<Site>>,
+}
+
+impl Includes {
+  pub(super) fn new(results: &[ParseResult]) -> Self {
+    let files: Vec<_> = results
+      .iter()
+      .enumerate()
+      .filter_map(|(file, result)| {
+        let HierarchyImports::Cpp { bindings, .. } = &result.hierarchy_imports else {
+          return None;
+        };
+        Some((file, result, bindings))
+      })
+      .collect();
+    let is_local = |spec: &str| spec.starts_with("./") || spec.starts_with("../");
+    if !files
+      .iter()
+      .any(|(_, _, imports)| imports.iter().any(|import| is_local(&import.spec)))
+    {
+      return Self::default();
+    }
+    let by_path: HashMap<_, _> = files
+      .iter()
+      .map(|(file, result, _)| (file_identity(&result.path), *file))
+      .collect();
+    let mut direct = HashMap::new();
+    for (file, result, imports) in files {
+      let Some(parent) = result.path.parent() else {
+        continue;
+      };
+      let mut local = imports
+        .iter()
+        .filter(|import| is_local(&import.spec))
+        .peekable();
+      if local.peek().is_none() {
+        continue;
+      }
+      let line_bytes: Vec<_> = std::iter::once(0)
+        .chain(
+          result
+            .source
+            .iter()
+            .enumerate()
+            .filter_map(|(byte, &b)| (b == b'\n').then_some(byte + 1)),
+        )
+        .collect();
+      let edges: Vec<_> = local
+        .filter_map(|import| {
+          let file = *by_path.get(&file_identity(&parent.join(&import.spec)))?;
+          let line = import.line.checked_sub(1)? as usize;
+          let byte = *line_bytes.get(line)?;
+          Some(Site { file, byte })
+        })
+        .collect();
+      if !edges.is_empty() {
+        direct.insert(file, edges);
+      }
+    }
+    Self { direct }
+  }
+
+  fn contains(&self, at: Site, target: usize) -> bool {
+    if at.file == target {
+      return true;
+    }
+    let Some(includes) = self.direct.get(&at.file) else {
+      return false;
+    };
+    let mut seen = HashSet::from([at.file]);
+    let mut pending: Vec<_> = includes
+      .iter()
+      .filter(|edge| edge.byte < at.byte)
+      .map(|edge| edge.file)
+      .collect();
+    while let Some(file) = pending.pop() {
+      if file == target {
+        return true;
+      }
+      if seen.insert(file) {
+        pending.extend(
+          self
+            .direct
+            .get(&file)
+            .into_iter()
+            .flatten()
+            .map(|edge| edge.file),
+        );
+      }
+    }
+    false
   }
 }
 

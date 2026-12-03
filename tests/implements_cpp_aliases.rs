@@ -400,3 +400,87 @@ struct Owner : Left, Right { struct Child : Alias {}; };
     assert_eq!(candidates, ["Base", "Left.Alias"], "{target}: {report}");
   }
 }
+
+#[test]
+fn owner_definitions_in_included_headers_complete_forward_declarations() {
+  let repo = Repo::new();
+  repo.write("forward.hpp", "struct Owner;\n");
+  repo.write(
+    "owner.hpp",
+    "#include \"forward.hpp\"\nstruct IncludedTag {};\n\
+     struct Owner { struct Base : IncludedTag {}; };\n",
+  );
+  repo.write(
+    "types.cpp",
+    "#include \"owner.hpp\"\nusing View = Owner;\n\
+     struct Direct : Owner::Base {};\n\
+     struct ThroughAlias : View::Base {};\n",
+  );
+  repo.write(
+    "unrelated.cpp",
+    "struct UnrelatedTag {}; struct Owner { struct Base : UnrelatedTag {}; };\n",
+  );
+
+  assert_eq!(
+    (
+      children(&repo, "IncludedTag"),
+      children(&repo, "UnrelatedTag")
+    ),
+    (
+      vec![
+        String::from("Base"),
+        String::from("Direct"),
+        String::from("ThroughAlias")
+      ],
+      vec![String::from("Base")]
+    )
+  );
+}
+
+#[test]
+fn a_same_file_cpp_definition_wins_over_a_homonym() {
+  let repo = Repo::new();
+  repo.write(
+    "types.cpp",
+    "struct LocalTag {}; struct Base : LocalTag {}; struct Child : Base {};\n",
+  );
+  repo.write(
+    "other.cpp",
+    "struct OtherTag {}; struct Base : OtherTag {};\n",
+  );
+
+  assert_eq!(
+    (children(&repo, "LocalTag"), children(&repo, "OtherTag")),
+    (
+      vec![String::from("Base"), String::from("Child")],
+      vec![String::from("Base")]
+    )
+  );
+}
+
+#[test]
+fn repeated_equivalent_aliases_share_their_remaining_qualifier() {
+  let repo = Repo::new();
+  let repeated = "View::".repeat(24);
+  repo.write(
+    "types.cpp",
+    &format!(
+      "struct Owner;\n\
+       struct Left {{ using View = Owner; }};\n\
+       struct Right {{ using View = Owner; }};\n\
+       struct Owner : Left, Right {{ struct Base {{}}; }};\n\
+       struct Child : Owner::{repeated}Base {{}};\n"
+    ),
+  );
+  let out = output_within(
+    isolated(&mut Command::new(bin()))
+      .current_dir(repo.path())
+      .args(["implements", "Owner.Base", ".", "--json"]),
+    b"",
+    Duration::from_secs(5),
+  );
+  assert_eq!(
+    matched_children(out, "Owner.Base"),
+    vec![String::from("Child")]
+  );
+}
