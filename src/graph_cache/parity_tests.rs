@@ -743,6 +743,51 @@ fn a_rust_workspace_member_that_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_workspace_member_that_is_renamed() {
+  // `foo_core::read()` starts in the project while the member in
+  // `crates/core` is named `foo-core`, and outside it once the member is
+  // renamed: an edit to a member manifest alone, with no source edit, has
+  // to reach the cache (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[workspace]\nmembers = [\"crates/core\", \"crates/app\"]\n",
+    );
+    write(
+      root,
+      "crates/core/Cargo.toml",
+      "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "crates/core/src/lib.rs",
+      "pub fn read(p: &str) -> usize { p.len() }\n",
+    );
+    write(
+      root,
+      "crates/app/Cargo.toml",
+      "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "crates/app/src/main.rs",
+      "fn main() {\n    foo_core::read(\"p\");\n}\n",
+    );
+  };
+  let named = |name: &'static str| {
+    move |r: &Path| {
+      write(
+        r,
+        "crates/core/Cargo.toml",
+        &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+      )
+    }
+  };
+  incremental_matches_cold(&setup, &[&named("bar-core"), &named("foo-core")]);
+}
+
+#[test]
 fn a_rust_trait_call_whose_typed_impl_arrives_and_leaves() {
   // `let o: Opts = Default::default();` reaches `Opts::default` while a
   // file implements it, is `External` without it, and goes back to passes
