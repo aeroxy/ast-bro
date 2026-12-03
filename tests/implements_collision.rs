@@ -954,7 +954,10 @@ fn a_nested_type_resolves_however_the_import_shortened_it() {
     "an imported outer or nested type did not pin the reference"
   );
   // The identically-shaped path in the other package keeps none of them.
-  assert!(subtypes("org.other.TestClass.NestedClass.SubNestedClass", &java).is_empty());
+  assert_eq!(
+    subtypes("org.other.TestClass.NestedClass.SubNestedClass", &java),
+    Vec::<String>::new(),
+  );
 
   // Kotlin: the same two forms plus a rename, against their own pair.
   let kt = format!("{dir}/kotlin");
@@ -963,7 +966,10 @@ fn a_nested_type_resolves_however_the_import_shortened_it() {
     ["ChildAliased", "ChildOuter"],
     "a renamed nested import did not pin the reference"
   );
-  assert!(subtypes("org.other.TestClass.NestedClass.SubNestedClass", &kt).is_empty());
+  assert_eq!(
+    subtypes("org.other.TestClass.NestedClass.SubNestedClass", &kt),
+    Vec::<String>::new(),
+  );
 
   // An imported nested type whose leaf repeats deeper: `B.A.C` is a
   // trailing run of `A.B.A.C`, and the bare receiver `A` must still mean
@@ -1182,7 +1188,7 @@ fn the_inner_binding_of_a_name_shadows_the_outer_one() {
   let rs = format!("{}/rust_shadow", fixture("scope"));
   assert_eq!(subtypes("other.Root", &rs), ["Child"]);
   assert_eq!(subtypes("api.Root", &rs), ["Plain"]);
-  assert!(subtypes("other.Widget", &rs).is_empty());
+  assert_eq!(subtypes("other.Widget", &rs), Vec::<String>::new());
 
   // And it is decided, not dropped: nothing is reported as ambiguous.
   for dir in [&cs, &rs] {

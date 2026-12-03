@@ -72,15 +72,10 @@ pub struct AmbiguousBase {
   pub name: String,
   /// The supertype reference as written in the source.
   pub base: String,
-  /// Every declaration the reference could have meant, sorted. Each
-  /// carries where it is declared, because a qualified name does not
-  /// always tell them apart: in a language with no namespace syntax both
-  /// candidates are just `Base`.
+  /// The possible declarations found in the searched paths, sorted by location.
+  /// Two candidates can share the same qualified name.
   pub candidates: Vec<BaseCandidate>,
-  /// Whether the reference could also mean a type the walk does not
-  /// declare: the file binds the name more than once, and one binding
-  /// names nothing in the given paths. `candidates` then lists only the
-  /// declarations the walk holds, possibly just one.
+  /// Whether any possible base is outside the searched paths.
   #[serde(skip_serializing_if = "std::ops::Not::not")]
   pub outside_walk: bool,
 }
