@@ -680,6 +680,19 @@ pub fn run_with_table(
           forward.entry(edge.source.clone()).or_default().push(edge);
           continue;
         }
+        Narrowed::Typed { cands, .. } if cands.is_empty() => {
+          // The receiver's type ruled every project method out.
+          let mut edge = raw_to_edge(
+            raw.clone(),
+            CallTarget::Bare(raw.bare_name.clone()),
+            Confidence::Ambiguous,
+            rel_path(root, &fp.file),
+            Vec::new(),
+          );
+          edge.ruled_out_by_type = true;
+          forward.entry(edge.source.clone()).or_default().push(edge);
+          continue;
+        }
         Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => (cands, false),
         Narrowed::Hold(cands) => (cands, true),
       };
@@ -1187,6 +1200,15 @@ pub struct Scopes {
   /// The names a Rust path into the project can start with; see
   /// `path_outside`.
   rust_roots: HashSet<String>,
+}
+
+impl Scopes {
+  /// Whether the project declares a scope `path` in `lang`, at the top
+  /// level or inside another scope (`Utils` for `Jekyll::Utils`).
+  pub(crate) fn declares(&self, lang: Option<Lang>, path: &str) -> bool {
+    let key = (lang, path.to_string());
+    self.paths.contains(&key) || self.tails.contains(&key)
+  }
 }
 
 /// Every scope path the project declares, with the language that declares

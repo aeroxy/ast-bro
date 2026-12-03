@@ -204,6 +204,15 @@ pub struct CallEdge {
   /// (`receiver::type_origin`). Same no-skip rule as `receiver`.
   #[serde(default)]
   pub receiver_type_import: Option<crate::core::ImportBinding>,
+  /// The receiver's type ruled out every project method of the call's name
+  /// (`receiver::Narrowed::Typed` with none left), so `callers` does not
+  /// list the call among the unresolved sites that may reach one:
+  /// `names.is_empty()` on a `Vec` is no possible caller of a project
+  /// `is_empty`. Set where the edge is resolved, cold or in the update, so
+  /// the listing reads the decision the resolver made. Same no-skip rule
+  /// as `receiver`.
+  #[serde(default)]
+  pub ruled_out_by_type: bool,
 }
 
 // `CallEdge::target.name_or_raw()` is the only consumer surface — kept on
@@ -275,6 +284,11 @@ pub struct CallableMeta {
   /// or in an unnamed namespace, which has internal linkage (#172).
   #[serde(default)]
   pub file_local: bool,
+  /// A C# extension method (`static int WordCount(this string s)`): called
+  /// on a value of the type its first parameter names, which its qn, in a
+  /// static class of its own, does not name (`calls::receiver`, #277).
+  #[serde(default)]
+  pub extension: bool,
 }
 
 /// The argument counts one definition accepts, `min..=max`, and whether an

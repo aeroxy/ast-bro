@@ -576,6 +576,7 @@ mod tests {
       expected_type: None,
       receiver_type: None,
       receiver_type_import: None,
+      ruled_out_by_type: false,
     }
   }
 

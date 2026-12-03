@@ -424,8 +424,12 @@ pub fn apply_delta_to_calls(
   //    the project candidates the dep filter had ruled out, so one
   //    unrelated file edit changed answers everywhere.
   let mut closures = crate::calls::resolve::ClosureCache::default();
-  let receiver_tables =
-    crate::calls::receiver::TypeTables::new(&calls.types, &calls.type_by_name, &calls.type_aliases);
+  let receiver_tables = crate::calls::receiver::TypeTables::new(
+    &calls.types,
+    &calls.type_by_name,
+    &calls.type_aliases,
+    &calls.callable_meta,
+  );
   let marks = crate::test_marks::TestMarks::of(
     root,
     &calls.tests,
@@ -561,6 +565,8 @@ pub fn apply_delta_to_calls(
       let CallTarget::Bare(name) = &e.target else {
         continue;
       };
+      // Decided again below, as the cold build decides it.
+      e.ruled_out_by_type = false;
       // Pass B's language rule: only a function the caller's language
       // can call is a candidate (issue #96).
       let lang = crate::deps::resolver::Lang::from_path(&e.file);
@@ -640,6 +646,13 @@ pub fn apply_delta_to_calls(
         ),
       };
       let (cands, hold) = match crate::calls::receiver::narrow(&call, cands, &receiver_tables) {
+        Narrowed::Typed { cands, .. } if cands.is_empty() => {
+          // What a cold build leaves: bare, with no candidates, ruled out.
+          e.confidence = crate::calls::graph::Confidence::Ambiguous;
+          e.candidates.clear();
+          e.ruled_out_by_type = true;
+          continue;
+        }
         Narrowed::Typed { cands, exact: true } => {
           e.target = CallTarget::Resolved(cands[0].clone());
           e.confidence = crate::calls::graph::Confidence::Exact;
@@ -697,7 +710,12 @@ pub fn apply_delta_to_calls(
 
 /// The project's types as `calls` holds them, for the receiver rule.
 fn resolve_tables(calls: &CallGraph) -> crate::calls::receiver::TypeTables<'_> {
-  crate::calls::receiver::TypeTables::new(&calls.types, &calls.type_by_name, &calls.type_aliases)
+  crate::calls::receiver::TypeTables::new(
+    &calls.types,
+    &calls.type_by_name,
+    &calls.type_aliases,
+    &calls.callable_meta,
+  )
 }
 
 /// The definitions in `qns` by name.

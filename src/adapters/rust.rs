@@ -1224,8 +1224,13 @@ fn _receiver_type_name<'a, D: Doc>(
     "type_identifier" => _type_name(ty, src, true),
     // A path keeps its first name, which says whether the type is the
     // project's (`std::io::Error`, `crate::a::Foo`); also in a constructor
-    // (`a::Foo::new`).
-    "scoped_type_identifier" | "scoped_identifier" => Some(ty.text().to_string()),
+    // (`a::Foo::new`). One through a generic parameter (`I::Item`) names
+    // an associated type, which no declaration gives.
+    "scoped_type_identifier" | "scoped_identifier" => {
+      let text = ty.text().to_string();
+      let head = text.split("::").next().unwrap_or_default();
+      (!local.iter().any(|l| l == head)).then_some(text)
+    }
     "identifier" if local.iter().any(|l| *l == ty.text()) => None,
     "identifier" => Some(ty.text().to_string()),
     _ => None,

@@ -126,5 +126,6 @@ pub(crate) fn raw_to_edge(
     expected_type: raw.expected_type,
     receiver_type: raw.receiver_type,
     receiver_type_import: raw.receiver_type_import,
+    ruled_out_by_type: false,
   }
 }

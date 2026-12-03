@@ -940,6 +940,49 @@ fn a_rust_receiver_type_that_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_receiver_type_imported_under_another_name_that_arrives_and_leaves() {
+  // `c.load()` with `c: &Cfg` after `use crate::a::Config as Cfg;` reaches
+  // `Config::load` while the project declares it, and `t.load()` with
+  // `t: TempDir` from outside the project is ruled out by its type while a
+  // project `load` exists, which `callers` reads off the edge (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod u;\n");
+    write(
+      root,
+      "src/u.rs",
+      "use crate::a::Config as Cfg;\nuse tempfile::TempDir;\n\
+       pub fn f(c: &Cfg, t: TempDir) {\n    c.load();\n    t.load();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/a.rs",
+          "pub struct Config;\nimpl Config {\n    pub fn load(&self) {}\n}\n",
+        )
+      },
+      &|r| write(r, "src/a.rs", "pub struct Config;\n"),
+      &|r| {
+        write(
+          r,
+          "src/a.rs",
+          "pub struct Config;\nimpl Config {\n    pub fn load(&self) {}\n}\n",
+        )
+      },
+      &|r| remove(r, "src/a.rs"),
+    ],
+  );
+}
+
+#[test]
 fn a_receiver_type_s_base_that_arrives_and_leaves() {
   // `s.size()` with `s: Sub` reaches the `size` of `Sub`'s base, and
   // nothing once `Sub` loses the base or the base loses `size` (#277).

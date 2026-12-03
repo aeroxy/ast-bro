@@ -79,7 +79,8 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   // Callers and candidates are judged as test code the way `--tests` judges
   // them, from the marks gathered above (#177).
   let marks = crate::test_marks::TestMarks::of(root, &tests, &namespaces, &external_modules);
-  let tables = crate::calls::receiver::TypeTables::new(&types, &type_by_name, &type_aliases);
+  let tables =
+    crate::calls::receiver::TypeTables::new(&types, &type_by_name, &type_aliases, &callable_meta);
   let resolved = resolve::run(
     root,
     deps,
@@ -284,6 +285,7 @@ fn walk(
         file_local: language == "cpp"
           && d.kind == DeclarationKind::Function
           && d.visibility == "private",
+        extension: language == "csharp" && csharp_extension(&d.signature),
       });
       for cs in &d.calls {
         raw_edges.push(call_to_raw(qn.clone(), cs, nesting));
@@ -325,6 +327,14 @@ fn walk(
       );
     }
   }
+}
+
+/// Whether a C# method's signature declares an extension method: its first
+/// parameter is written `this T x`.
+fn csharp_extension(signature: &str) -> bool {
+  signature
+    .split_once('(')
+    .is_some_and(|(_, params)| params.trim_start().starts_with("this "))
 }
 
 /// Whether `d` is a node of the call graph.

@@ -514,9 +514,10 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
 // ---------------------------------------------------------------------------
 
 /// The types the syntax gives the local variables of a method, for
-/// `CallSite::receiver_type`: `x = Foo.new(…)` and `x = A::Foo.new(…)`
-/// give `Foo`. Any other binding (a parameter, a block parameter, an
-/// assignment of another value) binds the name with no type. Ruby names
+/// `CallSite::receiver_type`: `x = Foo.new(…)` gives `Foo`, and
+/// `x = A::Foo.new(…)` gives `A::Foo`. Any other binding (a parameter, a
+/// block parameter, an assignment of another value) binds the name with no
+/// type. Ruby names
 /// no other types, and `self` may reach a method a module mixes in, which
 /// the call graph does not record as a base.
 fn _receiver_types<'a, D: Doc>(
@@ -570,7 +571,8 @@ fn _receiver_types<'a, D: Doc>(
   out
 }
 
-/// `Foo` for `Foo.new(…)` and `A::Foo.new(…)`.
+/// `Foo` for `Foo.new(…)`, `A::Foo` for `A::Foo.new(…)`: the path's first
+/// name says whether the type is the project's.
 fn _rb_constructed_type<'a, D: Doc>(value: &Node<'a, D>) -> Option<String> {
   if value.kind() != "call" || value.field("method").is_none_or(|m| m.text() != "new") {
     return None;
@@ -578,7 +580,7 @@ fn _rb_constructed_type<'a, D: Doc>(value: &Node<'a, D>) -> Option<String> {
   let recv = value.field("receiver")?;
   match recv.kind().as_ref() {
     "constant" => Some(recv.text().to_string()),
-    "scope_resolution" => Some(recv.field("name")?.text().to_string()),
+    "scope_resolution" => Some(recv.text().trim_start_matches("::").to_string()),
     _ => None,
   }
 }

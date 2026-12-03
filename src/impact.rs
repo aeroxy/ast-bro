@@ -370,6 +370,7 @@ fn compute_impact(
             expected_type: None,
             receiver_type: None,
             receiver_type_import: None,
+            ruled_out_by_type: false,
           },
         });
       }
@@ -489,6 +490,7 @@ fn compute_impact(
               expected_type: None,
               receiver_type: None,
               receiver_type_import: None,
+              ruled_out_by_type: false,
             },
           });
         }
@@ -787,6 +789,7 @@ fn build_callers_section(
               expected_type: None,
               receiver_type: None,
               receiver_type_import: None,
+              ruled_out_by_type: false,
             },
           });
         }

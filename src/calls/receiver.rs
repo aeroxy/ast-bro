@@ -21,10 +21,10 @@
 //! agree. The decision reads the types of other files, so the update
 //! decides every edge with a receiver type again (`graph_cache::delta`).
 
-use crate::calls::graph::{type_key, CallEdge, Qn, TypeMeta};
+use crate::calls::graph::{type_key, CallableMeta, Qn, TypeMeta};
 use crate::calls::resolve::{
   lang_family, names_an_external_import, path_outside, path_root_through, qn_lang, receiver_head,
-  receiver_is_scope_shifting, receiver_is_self_like, Scopes,
+  Scopes,
 };
 use crate::core::ImportBinding;
 use crate::deps::resolver::Lang;
@@ -36,6 +36,8 @@ use std::path::Path;
 pub struct TypeTables<'a> {
   types: &'a HashMap<Qn, TypeMeta>,
   type_by_name: &'a HashMap<String, Vec<Qn>>,
+  /// For the C# extension methods (`CallableMeta::extension`).
+  callables: &'a HashMap<Qn, CallableMeta>,
   /// The keys of the type aliases and the other declarations that name a
   /// type by another (`CallGraph::type_aliases`), with their language
   /// family.
@@ -47,6 +49,7 @@ impl<'a> TypeTables<'a> {
     types: &'a HashMap<Qn, TypeMeta>,
     type_by_name: &'a HashMap<String, Vec<Qn>>,
     aliases: &HashSet<Qn>,
+    callables: &'a HashMap<Qn, CallableMeta>,
   ) -> Self {
     let alias_keys = aliases
       .iter()
@@ -58,6 +61,7 @@ impl<'a> TypeTables<'a> {
     Self {
       types,
       type_by_name,
+      callables,
       alias_keys,
     }
   }
@@ -91,22 +95,35 @@ pub(crate) struct Call<'a> {
   /// (`CallEdge::path_root`, `json::parse()`): no call on a value, though
   /// its one-segment receiver reads as one.
   pub path: bool,
-  /// Where the import of the receiver's type leads; see [`type_origin`].
-  pub type_origin: Origin,
+  /// Where the import of the receiver's type leads, and the name it
+  /// renames; see [`type_origin`].
+  pub type_origin: TypeOrigin,
 }
 
 /// Where the import of a receiver's type leads.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Origin {
   /// No import outside the project names the type.
+  #[default]
   Project,
   /// The type comes from outside the project: a Rust path or `use` that
   /// starts outside it (`std::io::Error`), a Go package outside the module
   /// (`bytes.Buffer`).
   Outside,
   /// The dep graph lists the import as external, which a package of the
-  /// project's own workspace can be too (`@excalidraw/element`): no type.
+  /// project's own workspace can be too (`@excalidraw/element`): no type
+  /// where a project type has the name.
   Unsure,
+}
+
+/// What the import of a receiver's type says about it.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub(crate) struct TypeOrigin {
+  pub origin: Origin,
+  /// The name the type is declared under, when the import renames it:
+  /// `Config` for `Cfg` after `use crate::a::Config as Cfg;`,
+  /// `from a import Config as Cfg` or `import demo.a.Config as Cfg`.
+  pub declared: Option<String>,
 }
 
 /// Narrow the candidates of `call` by its receiver; see the module docs.
@@ -116,12 +133,7 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
   }
   let lang = call.lang;
   if let Some(ty) = call.receiver_type {
-    let kind = match (call.type_origin, project_types(lang, ty, tables)) {
-      (Origin::Outside, _) => Kind::Outside,
-      (Origin::Unsure, Kind::Project(_)) => Kind::Unknown,
-      (_, kind) => kind,
-    };
-    match kind {
+    match classify(lang, ty, &call.type_origin, tables) {
       Kind::Project(type_qns) => {
         let (exempt, typed): (Vec<Qn>, Vec<Qn>) = cands
           .iter()
@@ -152,10 +164,22 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
           return Narrowed::Typed { cands: kept, exact };
         }
       }
-      Kind::Outside => {
+      Kind::Outside(key) => {
+        // What the project adds to a type outside it: an extension function,
+        // and in Rust the methods of an `impl` for it (`impl_Path`) and of
+        // the traits such an `impl` names (`impl PathExt for Path`).
+        let impls = foreign_impls(lang, &key, tables);
+        let levels = ancestry(lang, &impls, tables);
         let cands = cands
           .into_iter()
-          .filter(|qn| exempt(lang, qn, tables))
+          .filter(|qn| {
+            exempt(lang, qn, tables)
+              || (!impls.is_empty() && impl_owner(qn) == Some(key.as_str()))
+              || owner_type(qn).is_some_and(|o| {
+                let o = type_key(lang, o);
+                levels.iter().skip(1).any(|l| l.contains(&o))
+              })
+          })
           .collect();
         return Narrowed::Typed {
           cands,
@@ -176,23 +200,6 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
   Narrowed::Unchanged(cands)
 }
 
-/// Whether the receiver's type decided the candidates of `e`, so a call
-/// left with none is no evidence about a method of its name: `callers`
-/// does not list `names.is_empty()` on a `Vec` as a possible caller of a
-/// project `is_empty`.
-pub(crate) fn decided_by_type(e: &CallEdge, tables: &TypeTables) -> bool {
-  let Some(ty) = e.receiver_type.as_deref() else {
-    return false;
-  };
-  let recv = e.receiver.as_deref();
-  let on_value = e.object_receiver && e.receiver_import.is_none();
-  let on_self = recv.is_some() && receiver_is_self_like(recv) && !receiver_is_scope_shifting(recv);
-  let lang = Lang::from_path(&e.file);
-  (on_value || on_self)
-    && e.path_root.is_none()
-    && !matches!(project_types(lang, ty, tables), Kind::Unknown)
-}
-
 /// The first name of a receiver type as written: `std` in
 /// `std::io::Error`, `pkg` in Go's `pkg.T`, `Node` in `Node`.
 pub(crate) fn type_head(ty: &str) -> &str {
@@ -205,10 +212,12 @@ pub(crate) fn type_head(ty: &str) -> &str {
 }
 
 /// Where the import of a receiver's type leads, by the import of its first
-/// name (`binding`, `CallEdge::receiver_type_import`). `std::io::Error`, or
-/// `Error` after `use std::io::Error;`, is no project `Error`, and a Rust
-/// path starts outside the project as `resolve::path_outside` decides; a Go
-/// package outside the module is outside too. In the other languages the
+/// name (`binding`, `CallEdge::receiver_type_import`), and the name the
+/// import renames. `std::io::Error`, or `Error` after `use std::io::Error;`,
+/// is no project `Error`, and a Rust path starts outside the project as
+/// `resolve::path_outside` decides; a Go package outside the module is
+/// outside too, and so is a Ruby constant path whose first name no project
+/// scope has (`ActiveSupport::MessageVerifier`). In the other languages the
 /// dep graph lists an import of the project's own workspace package as
 /// external as well (`import { Scene } from "@excalidraw/element"`), so an
 /// external import there leaves the type unknown (`Origin::Unsure`) where a
@@ -221,24 +230,47 @@ pub(crate) fn type_origin(
   deps: &DepGraph,
   file: &Path,
   scopes: &Scopes,
-) -> Origin {
+) -> TypeOrigin {
   let Some(ty) = ty else {
-    return Origin::Project;
+    return TypeOrigin::default();
+  };
+  // The type with its first name replaced by the one the import renames.
+  let renamed = |declared: &str| {
+    let head = type_head(ty);
+    (declared != head).then(|| format!("{declared}{}", &ty[head.len()..]))
+  };
+  let from_binding = || {
+    binding
+      .and_then(|b| b.imported.as_deref().filter(|_| b.local == type_head(ty)))
+      .and_then(renamed)
   };
   if lang == Some(Lang::Rust) {
+    let declared = from_binding();
     if binding.is_none() && !ty.contains("::") {
       // A plain name with no `use`: a project type or not, by its name.
-      return Origin::Project;
+      return TypeOrigin::default();
     }
     let head = type_head(ty);
     if matches!(head, "crate" | "self" | "super" | "Self") {
-      return Origin::Project;
+      return TypeOrigin::default();
     }
     let root = path_root_through(Some(head.to_string()), |n| binding.filter(|b| b.local == n));
-    return if path_outside(root.as_deref(), scopes) {
+    let origin = if path_outside(root.as_deref(), scopes) {
       Origin::Outside
     } else {
       Origin::Project
+    };
+    return TypeOrigin { origin, declared };
+  }
+  if lang == Some(Lang::Ruby) {
+    let origin = if ty.contains("::") && !scopes.declares(lang, type_head(ty)) {
+      Origin::Outside
+    } else {
+      Origin::Project
+    };
+    return TypeOrigin {
+      origin,
+      declared: None,
     };
   }
   // Go names a type through its package (`pkg.T`), and Java, Kotlin,
@@ -251,40 +283,69 @@ pub(crate) fn type_origin(
     Some(Lang::Java | Lang::Kotlin | Lang::Scala | Lang::Php) => Some(ty),
     _ => None,
   };
-  let external = match name {
+  let (external, declared) = match name {
     Some(name) => {
       let external = deps.external.get(file);
-      deps.imports.get(file).is_some_and(|imports| {
-        imports.iter().any(|i| {
+      let import = deps.imports.get(file).and_then(|imports| {
+        imports.iter().find(|i| {
           let spec = i.raw_path.as_deref().unwrap_or(&i.spec);
-          let named = match i.local_name.as_deref() {
+          match i.local_name.as_deref() {
             Some(alias) => alias == name,
             None => spec.rsplit(['/', '.', '\\']).next() == Some(name),
-          };
-          named && external.is_some_and(|ext| ext.iter().any(|x| x == spec))
+          }
         })
-      })
+      });
+      match import {
+        None => (false, None),
+        Some(i) => {
+          let spec = i.raw_path.as_deref().unwrap_or(&i.spec);
+          // A Go alias names a package, not a type.
+          let declared = i
+            .local_name
+            .as_ref()
+            .filter(|_| lang != Some(Lang::Go))
+            .and_then(|_| spec.rsplit(['/', '.', '\\']).next())
+            .and_then(renamed);
+          (
+            external.is_some_and(|ext| ext.iter().any(|x| x == spec)),
+            declared,
+          )
+        }
+      }
     }
-    None => binding.is_some_and(|b| names_an_external_import(deps, file, b)),
+    None => (
+      binding.is_some_and(|b| names_an_external_import(deps, file, b)),
+      from_binding(),
+    ),
   };
-  match (external, lang) {
+  let origin = match (external, lang) {
     (false, _) => Origin::Project,
     (true, Some(Lang::Go)) => Origin::Outside,
     (true, _) => Origin::Unsure,
-  }
+  };
+  TypeOrigin { origin, declared }
 }
 
 enum Kind {
   /// The project types of that name, in the caller's language family.
   Project(Vec<Qn>),
-  /// A type the project does not declare (`Vec`, `str`, `List`).
-  Outside,
-  /// A name the project declares as an alias: its methods are not known.
+  /// A type outside the project on evidence, by its key: an import that
+  /// leads outside, or a name the language itself defines (`Vec`, `str`,
+  /// `list`, `string`).
+  Outside(String),
+  /// A name the project does not declare, with no evidence that it is
+  /// outside (a Python type variable, a DOM type, a C++ `using`), or one it
+  /// declares as an alias: its methods are not known.
   Unknown,
 }
 
-fn project_types(lang: Option<Lang>, ty: &str, tables: &TypeTables) -> Kind {
-  let key = type_key(lang, ty);
+/// What the receiver's type `ty` is, after the import that renames it.
+fn classify(lang: Option<Lang>, ty: &str, origin: &TypeOrigin, tables: &TypeTables) -> Kind {
+  let name = origin.declared.as_deref().unwrap_or(ty);
+  let key = type_key(lang, name);
+  if origin.origin == Origin::Outside {
+    return Kind::Outside(key);
+  }
   // An alias may name any type, and a project type of the same name does
   // not say which one is meant.
   if tables
@@ -302,15 +363,74 @@ fn project_types(lang: Option<Lang>, ty: &str, tables: &TypeTables) -> Kind {
     .cloned()
     .collect();
   if !types.is_empty() {
-    return Kind::Project(types);
+    return match origin.origin {
+      Origin::Unsure => Kind::Unknown,
+      _ => Kind::Project(types),
+    };
   }
-  // C++ declares types the call graph does not see (a `using` or `typedef`
-  // alias, a class behind a macro, a header the walk leaves out), so only a
-  // type written in `std::` is known to be outside the project.
-  if lang == Some(Lang::Cpp) && !ty.starts_with("std::") {
-    return Kind::Unknown;
+  // An external import with no project type of the name leads outside, as
+  // far as the project can tell.
+  if origin.origin == Origin::Unsure || builtin_type(lang, name, &key) {
+    return Kind::Outside(key);
   }
-  Kind::Outside
+  Kind::Unknown
+}
+
+/// Whether the language defines the type `name` (`key` once normalised):
+/// a builtin or a type every file sees without an import, or one written
+/// through the standard library's namespace (`std::vector`,
+/// `System.String`, `java.util.List`). A type a file imports by name
+/// (`use std::collections::HashMap;`, `from typing import List`) is known
+/// by its import instead.
+fn builtin_type(lang: Option<Lang>, name: &str, key: &str) -> bool {
+  let list: &[&str] = match lang {
+    Some(Lang::Rust) => RUST_BUILTIN_TYPES,
+    Some(Lang::Python) => PYTHON_BUILTIN_TYPES,
+    Some(Lang::TypeScript | Lang::Tsx | Lang::JavaScript) => TS_BUILTIN_TYPES,
+    Some(Lang::Java) => JAVA_BUILTIN_TYPES,
+    Some(Lang::Kotlin) => KOTLIN_BUILTIN_TYPES,
+    Some(Lang::Scala) => SCALA_BUILTIN_TYPES,
+    Some(Lang::CSharp) => CSHARP_BUILTIN_TYPES,
+    Some(Lang::Go) => GO_BUILTIN_TYPES,
+    Some(Lang::Php) => PHP_BUILTIN_TYPES,
+    Some(Lang::Ruby) => RUBY_BUILTIN_TYPES,
+    _ => &[],
+  };
+  let by_namespace = match lang {
+    Some(Lang::Cpp) => name.starts_with("std::"),
+    Some(Lang::CSharp) => name.starts_with("System."),
+    Some(Lang::Java | Lang::Kotlin | Lang::Scala) => {
+      name.starts_with("java.") || name.starts_with("kotlin.") || name.starts_with("scala.")
+    }
+    _ => false,
+  };
+  by_namespace || list.contains(&name) || list.contains(&key)
+}
+
+/// The Rust `impl` blocks the project writes for a type outside it, which
+/// sit apart from any type declaration under `impl_<Type>`: none when a
+/// project type has the name, as then such a block is that type's.
+fn foreign_impls(lang: Option<Lang>, key: &str, tables: &TypeTables) -> Vec<Qn> {
+  if lang != Some(Lang::Rust) || tables.type_by_name.contains_key(key) {
+    return Vec::new();
+  }
+  tables
+    .type_by_name
+    .get(&type_key(lang, &format!("impl_{key}")))
+    .into_iter()
+    .flatten()
+    .filter(|qn| same_family(lang, qn))
+    .cloned()
+    .collect()
+}
+
+/// The type a method of a Rust `impl` block apart from its type sits in:
+/// `Path` for `impl_Path::rel`.
+fn impl_owner(qn: &Qn) -> Option<&str> {
+  let parts: Vec<&str> = qn.0.split("::").skip(1).collect();
+  let owner = *parts.get(parts.len().checked_sub(2)?)?;
+  let owner = owner.strip_prefix("impl_")?;
+  Some(owner.split('<').next().unwrap_or(owner))
 }
 
 fn same_family(lang: Option<Lang>, qn: &Qn) -> bool {
@@ -369,11 +489,13 @@ pub(crate) fn owner_type(qn: &Qn) -> Option<&str> {
 
 /// A Kotlin or Scala free function, at file level or in its package, is an
 /// extension function, called on a value of the type it extends, which its
-/// qn does not name: the receiver rule leaves it as it is.
+/// qn does not name; so is a C# extension method (`this string s`), which
+/// sits in a static class of its own. The receiver rule leaves it as it is.
 fn exempt(lang: Option<Lang>, qn: &Qn, tables: &TypeTables) -> bool {
-  matches!(lang, Some(Lang::Kotlin | Lang::Scala))
+  let kotlin = matches!(lang, Some(Lang::Kotlin | Lang::Scala))
     && matches!(qn_lang(qn), Some(Lang::Kotlin | Lang::Scala))
-    && owner_type(qn).is_none_or(|o| !tables.type_by_name.contains_key(&type_key(lang, o)))
+    && owner_type(qn).is_none_or(|o| !tables.type_by_name.contains_key(&type_key(lang, o)));
+  kotlin || (lang == Some(Lang::CSharp) && tables.callables.get(qn).is_some_and(|m| m.extension))
 }
 
 /// A C++ method defined outside its class (`int Box::size() {}`) is a
@@ -595,6 +717,188 @@ const TS_BUILTIN_METHODS: &[&str] = &[
   "unshift",
   "valueOf",
   "values",
+];
+
+/// Rust's primitives, slices (`[]`) and the prelude's types. Others come
+/// through a `use` or a path (`std::collections::HashMap`).
+const RUST_BUILTIN_TYPES: &[&str] = &[
+  "[]", "Option", "Result", "String", "Vec", "bool", "char", "f32", "f64", "i128", "i16", "i32",
+  "i64", "i8", "isize", "str", "u128", "u16", "u32", "u64", "u8", "usize",
+];
+
+/// Python's builtin types. `typing`'s come through an import.
+const PYTHON_BUILTIN_TYPES: &[&str] = &[
+  "bool",
+  "bytearray",
+  "bytes",
+  "complex",
+  "dict",
+  "float",
+  "frozenset",
+  "int",
+  "list",
+  "object",
+  "set",
+  "str",
+  "tuple",
+  "type",
+];
+
+/// JavaScript's global objects and TypeScript's primitive types; the DOM's
+/// are left out, as a project may declare them for another runtime.
+const TS_BUILTIN_TYPES: &[&str] = &[
+  "Array",
+  "Boolean",
+  "Date",
+  "Error",
+  "Function",
+  "Map",
+  "Number",
+  "Object",
+  "Promise",
+  "ReadonlyArray",
+  "RegExp",
+  "Set",
+  "String",
+  "WeakMap",
+  "WeakSet",
+  "bigint",
+  "boolean",
+  "number",
+  "object",
+  "string",
+  "symbol",
+];
+
+/// `java.lang`'s common classes, which no file imports.
+const JAVA_BUILTIN_TYPES: &[&str] = &[
+  "Boolean",
+  "Byte",
+  "CharSequence",
+  "Character",
+  "Class",
+  "Double",
+  "Enum",
+  "Exception",
+  "Float",
+  "Integer",
+  "Iterable",
+  "Long",
+  "Number",
+  "Object",
+  "RuntimeException",
+  "Short",
+  "String",
+  "StringBuilder",
+  "Thread",
+  "Throwable",
+];
+
+/// The types of `kotlin` and `kotlin.collections`, which no file imports.
+const KOTLIN_BUILTIN_TYPES: &[&str] = &[
+  "Any",
+  "Array",
+  "Boolean",
+  "Byte",
+  "Char",
+  "Collection",
+  "Double",
+  "Float",
+  "Int",
+  "Iterable",
+  "List",
+  "Long",
+  "Map",
+  "MutableList",
+  "MutableMap",
+  "MutableSet",
+  "Pair",
+  "Sequence",
+  "Set",
+  "Short",
+  "String",
+  "StringBuilder",
+  "Throwable",
+];
+
+/// The types of `scala` and `scala.Predef`, which no file imports.
+const SCALA_BUILTIN_TYPES: &[&str] = &[
+  "Any", "AnyRef", "Array", "Boolean", "Double", "Either", "Int", "Iterator", "List", "Long",
+  "Map", "Option", "Seq", "Set", "String", "Vector",
+];
+
+/// C#'s keyword types and the `System` and `System.Collections.Generic`
+/// types a `using` brings in: a `using` names a namespace, not a type, so
+/// it gives no evidence of its own.
+const CSHARP_BUILTIN_TYPES: &[&str] = &[
+  "Dictionary",
+  "HashSet",
+  "ICollection",
+  "IDictionary",
+  "IEnumerable",
+  "IList",
+  "List",
+  "Object",
+  "String",
+  "Task",
+  "bool",
+  "byte",
+  "char",
+  "decimal",
+  "double",
+  "float",
+  "int",
+  "long",
+  "object",
+  "string",
+];
+
+/// Go's predeclared types, slices (`[]`) and maps.
+const GO_BUILTIN_TYPES: &[&str] = &[
+  "[]",
+  "any",
+  "bool",
+  "byte",
+  "complex128",
+  "complex64",
+  "error",
+  "float32",
+  "float64",
+  "int",
+  "int16",
+  "int32",
+  "int64",
+  "int8",
+  "map",
+  "rune",
+  "string",
+  "uint",
+  "uint16",
+  "uint32",
+  "uint64",
+  "uint8",
+  "uintptr",
+];
+
+/// PHP's builtin classes and interfaces of the global namespace.
+const PHP_BUILTIN_TYPES: &[&str] = &[
+  "ArrayIterator",
+  "ArrayObject",
+  "Closure",
+  "DateTime",
+  "DateTimeImmutable",
+  "DateTimeInterface",
+  "Exception",
+  "Generator",
+  "SplObjectStorage",
+  "Throwable",
+  "stdClass",
+];
+
+/// Ruby's core classes.
+const RUBY_BUILTIN_TYPES: &[&str] = &[
+  "Array", "Hash", "Integer", "Mutex", "Object", "Proc", "Queue", "Range", "Set", "String",
+  "Struct", "Symbol", "Thread", "Time",
 ];
 
 #[cfg(test)]

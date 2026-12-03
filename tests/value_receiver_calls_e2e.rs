@@ -738,3 +738,177 @@ fn a_java_type_imported_from_the_jdk_reaches_no_project_method() {
     "{out}"
   );
 }
+
+// ---------- A type the project names otherwise, or does not declare ----------
+
+#[test]
+fn an_aliased_import_of_a_project_type_reaches_its_method() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod a;\npub mod user;\n");
+  r.write(
+    "src/a.rs",
+    "pub struct Config;\nimpl Config {\n    pub fn load(&self) {}\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::a::Config as Cfg;\npub fn f(c: &Cfg) {\n    c.load();\n}\n",
+  );
+  let out = callees(&r, "f");
+  assert_eq!(edge(&out, "src/a.rs::Config::load"), Some("Exact"), "{out}");
+  let out = callers(&r, "Config.load");
+  assert!(out.contains("depth=1 src/user.rs::f"), "{out}");
+
+  let r = Repo::new();
+  r.write("a.py", "class Config:\n    def load(self):\n        pass\n");
+  r.write(
+    "user.py",
+    "from a import Config as Cfg\n\n\ndef f(c: Cfg):\n    c.load()\n",
+  );
+  let out = callees(&r, "f");
+  assert_eq!(edge(&out, "a.py::Config::load"), Some("Exact"), "{out}");
+
+  let r = Repo::new();
+  r.write("node.ts", "export class Node {\n  run(): void {}\n}\n");
+  r.write(
+    "main.ts",
+    "import type { Node as Mine } from \"./node\";\nexport function b(n: Mine) {\n  n.run();\n}\n",
+  );
+  let out = callees(&r, "b");
+  assert_eq!(edge(&out, "node.ts::Node::run"), Some("Exact"), "{out}");
+
+  let r = Repo::new();
+  r.write(
+    "A.kt",
+    "package demo.a\n\nclass Config {\n    fun load() {}\n}\n",
+  );
+  r.write(
+    "User.kt",
+    "package demo.user\n\nimport demo.a.Config as Cfg\n\nfun f(c: Cfg) {\n    c.load()\n}\n",
+  );
+  let out = callees(&r, "f");
+  assert_eq!(edge(&out, "Config::load"), Some("Exact"), "{out}");
+
+  let r = Repo::new();
+  r.write(
+    "A.php",
+    "<?php\nnamespace Demo\\A;\n\nclass Config {\n    public function load() {}\n}\n",
+  );
+  r.write(
+    "User.php",
+    "<?php\nnamespace Demo\\User;\n\nuse Demo\\A\\Config as Cfg;\n\nfunction f(Cfg $c) {\n    $c->load();\n}\n",
+  );
+  // The dep graph lists an unresolved PHP import as external, which a
+  // project class can be: the call keeps its candidate.
+  let out = callers(&r, "Config.load");
+  assert!(out.contains("User.php::f"), "{out}");
+}
+
+#[test]
+fn a_type_name_the_project_does_not_declare_is_of_unknown_type() {
+  // A Python type variable, bound or not, names no type of its own.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "from typing import TypeVar, Generic\n\nclass Runner:\n    def run(self):\n        pass\n\n\
+     T = TypeVar(\"T\", bound=Runner)\n\n\
+     def generic(x: T):\n    x.run()\n\n\
+     def pep695[U: Runner](x: U):\n    x.run()\n\n\
+     class Box(Generic[T]):\n    def go(self, x: T):\n        x.run()\n",
+  );
+  let out = callers(&r, "Runner.run");
+  for f in ["m.py::generic", "m.py::pep695", "m.py::Box::go"] {
+    assert!(out.contains(f), "{f}: {out}");
+  }
+  // A Rust associated type of a generic parameter.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub trait Runner {\n    fn run(&self) {}\n}\n\
+     pub fn assoc<I: Iterator>(x: I::Item) where I::Item: Runner {\n    x.run();\n}\n",
+  );
+  let out = callees(&r, "assoc");
+  assert_eq!(
+    edge(&out, "src/lib.rs::Runner::run"),
+    Some("Inferred"),
+    "{out}"
+  );
+  // A TypeScript DOM type is no type of the language's own list.
+  let r = Repo::new();
+  r.write("view.ts", "export class View {\n  paint(): void {}\n}\n");
+  r.write(
+    "main.ts",
+    "import { View } from \"./view\";\nexport function f(el: HTMLElement, _v: View) {\n  el.paint();\n}\n",
+  );
+  let out = callees(&r, "f");
+  assert_eq!(
+    edge(&out, "view.ts::View::paint"),
+    Some("Inferred"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_project_trait_or_extension_on_a_foreign_type_keeps_its_call() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "mod ext;\nmod user;\n");
+  r.write(
+    "src/ext.rs",
+    "use std::path::Path;\n\
+     pub trait PathExt {\n    fn rel(&self) -> String;\n    fn dflt(&self) -> usize {\n        1\n    }\n}\n\
+     impl PathExt for Path {\n    fn rel(&self) -> String {\n        String::new()\n    }\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::ext::PathExt;\nuse std::path::Path;\n\n\
+     pub fn f(p: &Path) -> String {\n    p.dflt();\n    p.rel()\n}\n\n\
+     pub fn g(s: String) -> usize {\n    s.dflt2()\n}\n\n\
+     pub trait StrExt {\n    fn dflt2(&self) -> usize;\n}\n\
+     impl StrExt for String {\n    fn dflt2(&self) -> usize {\n        2\n    }\n}\n",
+  );
+  let out = callees(&r, "f");
+  assert_eq!(
+    edge(&out, "src/ext.rs::PathExt::dflt"),
+    Some("Inferred"),
+    "{out}"
+  );
+  let out = callers(&r, "impl_Path.rel");
+  assert!(out.contains("src/user.rs::f"), "{out}");
+  let out = callers(&r, "impl_String.dflt2");
+  assert!(out.contains("src/user.rs::g"), "{out}");
+
+  // A C# extension method, on a builtin type and on a project type.
+  let r = Repo::new();
+  r.write(
+    "Ext.cs",
+    "namespace Demo {\n  public static class StringExt {\n\
+     public static int WordCount(this string s) { return 0; }\n\
+     public static int Twice(this Widget w) { return 0; }\n  }\n\
+     public class Widget {\n    public int Size() { return 1; }\n  }\n\
+     public class User {\n    public int Go(string s, Widget w) {\n\
+     return s.WordCount() + w.Twice() + w.Size();\n    }\n  }\n}\n",
+  );
+  let out = callees(&r, "Go");
+  assert!(out.contains("StringExt::WordCount"), "{out}");
+  assert!(out.contains("StringExt::Twice"), "{out}");
+  assert_eq!(edge(&out, "Widget::Size"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_type_from_outside_the_project_leaves_no_possible_caller() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod thing;\npub mod user;\n");
+  r.write(
+    "src/thing.rs",
+    "pub struct Thing;\nimpl Thing {\n    pub fn close_it(&self) {}\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use tempfile::TempDir;\npub fn f(t: TempDir) {\n    t.close_it();\n}\n",
+  );
+  let out = callers(&r, "Thing.close_it");
+  assert!(!out.contains("src/user.rs"), "{out}");
+}
