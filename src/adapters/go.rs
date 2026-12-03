@@ -884,7 +884,229 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
   let body = node.field("body").unwrap_or_else(|| node.clone());
   _walk_calls_in_body(&body, src, &mut out);
+  // Only a call with a receiver needs its type, and the lookup walks up
+  // the tree, which costs a deep node its depth.
+  if out.iter().any(|c| c.receiver.is_some()) {
+    _receiver_types(node, &body).fill(&mut out);
+  }
   out
+}
+
+// ---------------------------------------------------------------------------
+// Receiver types (#277)
+// ---------------------------------------------------------------------------
+
+/// The types the syntax gives the names a function binds, for
+/// `CallSite::receiver_type`: its receiver and parameters, each `var` with
+/// a type or a literal, each `x := T{…}`, `&T{…}` or `new(T)`, the
+/// parameters of a function literal, and `r.f` for a field of the
+/// receiver's struct when this file declares it. Any other binding (a
+/// `range` variable, `x := f()`) binds the name with no type.
+fn _receiver_types<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+) -> super::base::ReceiverTypes {
+  let mut out = super::base::ReceiverTypes::default();
+  let generics = _go_generics(func);
+  let ty = |t: &Node<'a, D>| _go_type_name(t, &generics);
+  let mut receiver: Option<(String, String)> = None;
+  for field in ["receiver", "parameters"] {
+    let Some(params) = func.field(field) else {
+      continue;
+    };
+    for p in params
+      .children()
+      .filter(|c| c.kind() == "parameter_declaration")
+    {
+      let t = p.field("type").and_then(|t| ty(&t));
+      for name in p.children().filter(|c| c.kind() == "identifier") {
+        if field == "receiver" {
+          if let Some(t) = &t {
+            receiver = Some((name.text().to_string(), t.clone()));
+          }
+        }
+        out.bind(&name.text(), t.clone());
+      }
+    }
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    match n.kind().as_ref() {
+      "short_var_declaration" | "assignment_statement" => {
+        let left: Vec<Node<'a, D>> = n
+          .field("left")
+          .map(|l| l.children().filter(|c| c.is_named()).collect())
+          .unwrap_or_default();
+        let right: Vec<Node<'a, D>> = n
+          .field("right")
+          .map(|r| r.children().filter(|c| c.is_named()).collect())
+          .unwrap_or_default();
+        for (i, l) in left.iter().enumerate() {
+          if l.kind() != "identifier" {
+            continue;
+          }
+          let t = (left.len() == right.len())
+            .then(|| {
+              right
+                .get(i)
+                .and_then(|v| _go_constructed_type(v, &generics))
+            })
+            .flatten();
+          out.bind(&l.text(), t);
+        }
+      }
+      "var_spec" | "const_spec" => {
+        let declared = n.field("type").and_then(|t| ty(&t));
+        let names: Vec<Node<'a, D>> = n.children().filter(|c| c.kind() == "identifier").collect();
+        let values: Vec<Node<'a, D>> = n
+          .field("value")
+          .map(|v| v.children().filter(|c| c.is_named()).collect())
+          .unwrap_or_default();
+        for (i, name) in names.iter().enumerate() {
+          let t = declared.clone().or_else(|| {
+            (names.len() == values.len())
+              .then(|| {
+                values
+                  .get(i)
+                  .and_then(|v| _go_constructed_type(v, &generics))
+              })
+              .flatten()
+          });
+          out.bind(&name.text(), t);
+        }
+      }
+      "range_clause" => {
+        if let Some(left) = n.field("left") {
+          for name in left.children().filter(|c| c.kind() == "identifier") {
+            out.bind(&name.text(), None);
+          }
+        }
+      }
+      "func_literal" => {
+        if let Some(params) = n.field("parameters") {
+          for p in params
+            .children()
+            .filter(|c| c.kind() == "parameter_declaration")
+          {
+            let t = p.field("type").and_then(|t| ty(&t));
+            for name in p.children().filter(|c| c.kind() == "identifier") {
+              out.bind_in(n, &name.text(), t.clone());
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+    true
+  });
+  if let Some((name, owner)) = receiver {
+    for (field, t) in _go_struct_fields(func, &owner, &generics) {
+      out.bind_outer(&format!("{name}.{field}"), t);
+    }
+  }
+  out
+}
+
+/// The type a literal or `new` gives a value: `T` for `T{…}`, `&T{…}`,
+/// `pkg.T{…}` and `new(T)`.
+fn _go_constructed_type<'a, D: Doc>(value: &Node<'a, D>, generics: &[String]) -> Option<String> {
+  match value.kind().as_ref() {
+    "composite_literal" => _go_type_name(&value.field("type")?, generics),
+    "unary_expression" => _go_constructed_type(&value.field("operand")?, generics),
+    "call_expression" => {
+      let f = value.field("function")?;
+      if f.kind() != "identifier" || f.text() != "new" {
+        return None;
+      }
+      let arg = value
+        .field("arguments")?
+        .children()
+        .find(|c| c.is_named())?;
+      _go_type_name(&arg, generics)
+    }
+    _ => None,
+  }
+}
+
+/// The fields of the struct `owner` this file declares, with their types.
+fn _go_struct_fields<'a, D: Doc>(
+  func: &Node<'a, D>,
+  owner: &str,
+  generics: &[String],
+) -> Vec<(String, Option<String>)> {
+  let mut root = func.clone();
+  while let Some(p) = root.parent() {
+    root = p;
+  }
+  let mut out = Vec::new();
+  for decl in root.children().filter(|c| c.kind() == "type_declaration") {
+    for spec in decl.children().filter(|c| c.kind() == "type_spec") {
+      if spec.field("name").is_none_or(|n| n.text() != owner) {
+        continue;
+      }
+      let Some(st) = spec.field("type").filter(|t| t.kind() == "struct_type") else {
+        continue;
+      };
+      crate::adapters::base::walk_preorder(&st, |n| {
+        if n.kind() == "field_declaration" {
+          let t = n.field("type").and_then(|t| _go_type_name(&t, generics));
+          for name in n.children().filter(|c| c.kind() == "field_identifier") {
+            out.push((name.text().to_string(), t.clone()));
+          }
+          return false;
+        }
+        true
+      });
+    }
+  }
+  out
+}
+
+/// The type parameters of a function and of its receiver's type.
+fn _go_generics<'a, D: Doc>(func: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  if let Some(tp) = func.field("type_parameters") {
+    crate::adapters::base::walk_preorder(&tp, |c| {
+      if c.kind() == "type_parameter_declaration" {
+        for name in c.children().filter(|n| n.kind() == "identifier") {
+          out.push(name.text().to_string());
+        }
+        return false;
+      }
+      true
+    });
+  }
+  // `func (s *Set[T]) Add(v T)`: `T` is the receiver type's parameter.
+  if let Some(recv) = func.field("receiver") {
+    crate::adapters::base::walk_preorder(&recv, |c| {
+      if c.kind() == "type_arguments" {
+        for a in c.children().filter(|n| n.is_named()) {
+          out.push(a.text().to_string());
+        }
+        return false;
+      }
+      true
+    });
+  }
+  out
+}
+
+/// A declared type as a name: `T` for `T`, `*T`, `pkg.T` and `T[int]`;
+/// `[]` for a slice or an array, `map` for a map. `None` for a type
+/// parameter (`generics`), an interface or struct literal type, a function
+/// type.
+fn _go_type_name<'a, D: Doc>(ty: &Node<'a, D>, generics: &[String]) -> Option<String> {
+  let name = match ty.kind().as_ref() {
+    "type_identifier" => ty.text().to_string(),
+    "qualified_type" => return _go_type_name(&ty.field("name")?, generics),
+    "pointer_type" | "parenthesized_type" => {
+      return _go_type_name(&ty.children().find(|c| c.is_named())?, generics)
+    }
+    "generic_type" => return _go_type_name(&ty.field("type")?, generics),
+    "slice_type" | "array_type" | "implicit_length_array_type" => "[]".to_string(),
+    "map_type" => "map".to_string(),
+    _ => return None,
+  };
+  (!generics.contains(&name)).then_some(name)
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {

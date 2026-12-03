@@ -501,7 +501,86 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
   let body = node.field("body").unwrap_or_else(|| node.clone());
   _walk_calls_in_body(&body, src, &mut out);
+  // Only a call with a receiver needs its type, and the lookup walks up
+  // the tree, which costs a deep node its depth.
+  if out.iter().any(|c| c.receiver.is_some()) {
+    _receiver_types(node, &body).fill(&mut out);
+  }
   out
+}
+
+// ---------------------------------------------------------------------------
+// Receiver types (#277)
+// ---------------------------------------------------------------------------
+
+/// The types the syntax gives the local variables of a method, for
+/// `CallSite::receiver_type`: `x = Foo.new(…)` and `x = A::Foo.new(…)`
+/// give `Foo`. Any other binding (a parameter, a block parameter, an
+/// assignment of another value) binds the name with no type. Ruby names
+/// no other types, and `self` may reach a method a module mixes in, which
+/// the call graph does not record as a base.
+fn _receiver_types<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+) -> super::base::ReceiverTypes {
+  let mut out = super::base::ReceiverTypes::default();
+  let bind_params = |out: &mut super::base::ReceiverTypes, params: &Node<'a, D>| {
+    crate::adapters::base::walk_preorder(params, |c| {
+      if c.kind() == "identifier" {
+        out.bind(&c.text(), None);
+      }
+      // A default value is no binding.
+      !matches!(
+        c.kind().as_ref(),
+        "optional_parameter" | "keyword_parameter"
+      ) || {
+        if let Some(name) = c.field("name") {
+          out.bind(&name.text(), None);
+        }
+        false
+      }
+    });
+  };
+  if let Some(params) = func.field("parameters") {
+    bind_params(&mut out, &params);
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    match n.kind().as_ref() {
+      "method" | "singleton_method" | "class" | "module" => return false,
+      "assignment" | "operator_assignment" => {
+        if let Some(left) = n.field("left").filter(|l| l.kind() == "identifier") {
+          let t = if n.kind() == "assignment" {
+            n.field("right").and_then(|r| _rb_constructed_type(&r))
+          } else {
+            None
+          };
+          out.bind(&left.text(), t);
+        }
+      }
+      "block_parameters" | "lambda_parameters" => bind_params(&mut out, n),
+      "for" => {
+        if let Some(pattern) = n.field("pattern") {
+          bind_params(&mut out, &pattern);
+        }
+      }
+      _ => {}
+    }
+    true
+  });
+  out
+}
+
+/// `Foo` for `Foo.new(…)` and `A::Foo.new(…)`.
+fn _rb_constructed_type<'a, D: Doc>(value: &Node<'a, D>) -> Option<String> {
+  if value.kind() != "call" || value.field("method").is_none_or(|m| m.text() != "new") {
+    return None;
+  }
+  let recv = value.field("receiver")?;
+  match recv.kind().as_ref() {
+    "constant" => Some(recv.text().to_string()),
+    "scope_resolution" => Some(recv.field("name")?.text().to_string()),
+    _ => None,
+  }
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {

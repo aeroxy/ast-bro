@@ -393,6 +393,110 @@ fn a_csharp_typed_receiver_reaches_its_type_s_method() {
 
 // ---------- C++, Go, PHP, Ruby ----------
 
+#[test]
+fn a_cpp_typed_receiver_reaches_its_type_s_method() {
+  let r = Repo::new();
+  r.write(
+    "boxx.hpp",
+    "struct Boxx { int size() { return 0; } int weigh() { return 0; } };\n",
+  );
+  r.write("other.hpp", "struct Other { int size() { return 1; } };\n");
+  r.write(
+    "user.cpp",
+    "#include \"boxx.hpp\"\n#include \"other.hpp\"\n#include <vector>\n\
+     struct User {\n  Other o;\n\
+     int on_vector(std::vector<int> xs) { return xs.weigh(); }\n\
+     int on_ptr(Boxx* p) { return p->size(); }\n\
+     int on_local() { Other l; return l.size(); }\n\
+     int on_field() { return o.size(); }\n};\n",
+  );
+  let out = callees(&r, "on_vector");
+  assert!(!out.contains("::weigh"), "{out}");
+  let out = callees(&r, "on_ptr");
+  assert_eq!(edge(&out, "Boxx::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "on_local");
+  assert_eq!(edge(&out, "Other::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "on_field");
+  assert_eq!(edge(&out, "Other::size"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_go_typed_receiver_reaches_its_type_s_method() {
+  let r = Repo::new();
+  r.write("go.mod", "module example.com/fx\n\ngo 1.21\n");
+  r.write(
+    "box/box.go",
+    "package box\n\ntype Boxx struct{}\n\nfunc (b *Boxx) Size() int { return 0 }\n\nfunc (b *Boxx) Weigh() int { return 0 }\n\n\
+     type Other struct{}\n\nfunc (o *Other) Size() int { return 1 }\n",
+  );
+  r.write(
+    "user.go",
+    "package main\n\nimport (\n\t\"bytes\"\n\t\"example.com/fx/box\"\n)\n\n\
+     func OnBuffer(buf *bytes.Buffer) int { return buf.Weigh() }\n\n\
+     func OnParam(p *box.Boxx) int { return p.Size() }\n\n\
+     func OnLiteral() int { o := &box.Other{}; return o.Size() }\n\n\
+     func OnVar() int { var b box.Boxx; return b.Size() }\n",
+  );
+  let out = callees(&r, "OnBuffer");
+  assert!(!out.contains("::Weigh"), "{out}");
+  let out = callees(&r, "OnParam");
+  assert_eq!(edge(&out, "Boxx::Size"), Some("Exact"), "{out}");
+  let out = callees(&r, "OnLiteral");
+  assert_eq!(edge(&out, "Other::Size"), Some("Exact"), "{out}");
+  let out = callees(&r, "OnVar");
+  assert_eq!(edge(&out, "Boxx::Size"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_php_typed_receiver_reaches_its_type_s_method() {
+  let r = Repo::new();
+  r.write(
+    "Boxx.php",
+    "<?php\nnamespace App;\nclass Boxx { public function size() { return 0; } public function weigh() { return 0; } }\n",
+  );
+  r.write(
+    "Other.php",
+    "<?php\nnamespace App;\nclass Other { public function size() { return 1; } }\n",
+  );
+  r.write(
+    "User.php",
+    "<?php\nnamespace App;\nuse App\\Boxx;\nuse App\\Other;\nuse Psr\\Http\\Message\\ServerRequestInterface;\n\
+     class User {\n  private Other $o;\n\
+     function onRequest(ServerRequestInterface $r) { return $r->weigh(); }\n\
+     function onParam(Boxx $p) { return $p->size(); }\n\
+     function onNew() { $b = new Boxx(); return $b->size(); }\n\
+     function onField() { return $this->o->size(); }\n}\n",
+  );
+  let out = callees(&r, "onRequest");
+  assert!(!out.contains("::weigh"), "{out}");
+  let out = callees(&r, "onParam");
+  assert_eq!(edge(&out, "Boxx::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "onNew");
+  assert_eq!(edge(&out, "Boxx::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "onField");
+  assert_eq!(edge(&out, "Other::size"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_ruby_constructed_receiver_reaches_its_type_s_method() {
+  let r = Repo::new();
+  r.write(
+    "boxx.rb",
+    "class Boxx\n  def size(n); 0; end\n  def weigh(n); 0; end\nend\n",
+  );
+  r.write("other.rb", "class Other\n  def size(n); 1; end\nend\n");
+  r.write(
+    "user.rb",
+    "require_relative \"boxx\"\nrequire_relative \"other\"\n\
+     class User\n  def on_new\n    o = Other.new\n    o.size(1)\n  end\n\n\
+     def on_lib\n    v = ActiveSupport::MessageVerifier.new(\"k\")\n    v.weigh(1)\n  end\nend\n",
+  );
+  let out = callees(&r, "on_new");
+  assert_eq!(edge(&out, "other.rb::Other::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "on_lib");
+  assert!(!out.contains("::weigh"), "{out}");
+}
+
 // ---------- Guards: what the receiver's type does not rule out ----------
 
 #[test]
@@ -415,6 +519,37 @@ fn a_kotlin_extension_function_on_the_receiver_s_type_keeps_its_call() {
     out.contains("Fixture.kt::com.acme.fixture::setupExpectation"),
     "{out}"
   );
+}
+
+#[test]
+fn a_php_method_this_inherits_keeps_its_call() {
+  // PHP records no base classes, so `$this` may inherit what its class
+  // does not declare: the call keeps its candidates.
+  let r = Repo::new();
+  r.write(
+    "src/Base.php",
+    "<?php\nnamespace App;\nclass Base { public function title() { return 1; } }\n",
+  );
+  r.write(
+    "src/Child.php",
+    "<?php\nnamespace App;\nuse App\\Base;\nclass Child extends Base { public function run() { return $this->title(); } }\n",
+  );
+  let out = callees(&r, "run");
+  assert!(out.contains("src/Base.php::"), "{out}");
+}
+
+#[test]
+fn a_cpp_type_the_project_may_declare_unseen_is_of_unknown_type() {
+  // `json` is an alias the call graph does not see; only a type written in
+  // `std::` is known to be outside the project.
+  let r = Repo::new();
+  r.write("thing.hpp", "struct Thing { int dump() { return 0; } };\n");
+  r.write(
+    "user.cpp",
+    "#include \"thing.hpp\"\nusing json = Thing;\nint use_alias(const json & j) { return j.dump(); }\n",
+  );
+  let out = callees(&r, "use_alias");
+  assert!(out.contains("thing.hpp::Thing::dump"), "{out}");
 }
 
 #[test]
