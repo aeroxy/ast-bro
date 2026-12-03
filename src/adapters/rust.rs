@@ -523,9 +523,10 @@ fn _function_to_decl<'a, D: Doc>(
         cs.expected_type = None;
       }
     }
-    // A path (`json::parse()`) is no value, whatever a local is called.
+    // A path (`json::parse()`, `T::parse()`) is no value, whatever a local
+    // is called.
     let types = _receiver_types(node, &body, src, &local);
-    for cs in calls.iter_mut().filter(|cs| cs.path_root.is_none()) {
+    for cs in calls.iter_mut().filter(|cs| !cs.through_path) {
       types.fill(std::slice::from_mut(cs));
     }
   }
@@ -834,6 +835,7 @@ fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Ca
       .then(|| _expected_type(node, src))
       .flatten(),
     receiver_type: None,
+    through_path: _through_path(&func),
   })
 }
 
@@ -851,6 +853,7 @@ fn _call_site_from_struct<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<
     path_root: None,
     expected_type: None,
     receiver_type: None,
+    through_path: false,
   })
 }
 
@@ -868,7 +871,18 @@ fn _call_site_from_macro<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<C
     path_root: _path_root(&macro_name, src),
     expected_type: None,
     receiver_type: None,
+    through_path: _through_path(&macro_name),
   })
+}
+
+/// Whether a callee is written through a path (`T::parse`, `json::parse`,
+/// `Vec::<u8>::new`), for `CallSite::through_path`.
+fn _through_path<'a, D: Doc>(callee: &Node<'a, D>) -> bool {
+  let callee = match callee.kind().as_ref() {
+    "generic_function" => callee.field("function"),
+    _ => Some(callee.clone()),
+  };
+  callee.is_some_and(|c| c.kind() == "scoped_identifier")
 }
 
 /// The first segment of the path a callee is written through, for

@@ -76,6 +76,8 @@ pub struct RawEdge {
   pub expected_type: Option<String>,
   /// `CallSite::receiver_type`; see `CallEdge::receiver_type`.
   pub receiver_type: Option<String>,
+  /// `CallSite::through_path`.
+  pub through_path: bool,
   /// See `CallEdge::receiver_type_import`; the resolver sets it.
   pub receiver_type_import: Option<ImportBinding>,
 }
@@ -125,6 +127,7 @@ pub(crate) fn raw_to_edge(
     path_root: raw.path_root,
     expected_type: raw.expected_type,
     receiver_type: raw.receiver_type,
+    through_path: raw.through_path,
     receiver_type_import: raw.receiver_type_import,
     ruled_out_by_type: false,
   }

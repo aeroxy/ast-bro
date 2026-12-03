@@ -655,7 +655,7 @@ pub fn run_with_table(
         receiver_type: raw.receiver_type.as_deref(),
         on_value: raw.object_receiver && raw.receiver_import.is_none() && !held_import,
         on_self: self_like && !scope_shifting && raw.receiver.is_some(),
-        path: raw.path_root.is_some(),
+        path: raw.path_root.is_some() || raw.through_path,
         type_origin: receiver::type_origin(
           lang,
           raw.receiver_type.as_deref(),

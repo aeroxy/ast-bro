@@ -635,7 +635,7 @@ pub fn apply_delta_to_calls(
         on_self: recv.is_some()
           && crate::calls::resolve::receiver_is_self_like(recv)
           && !crate::calls::resolve::receiver_is_scope_shifting(recv),
-        path: e.path_root.is_some(),
+        path: e.path_root.is_some() || e.through_path,
         type_origin: crate::calls::receiver::type_origin(
           lang,
           e.receiver_type.as_deref(),

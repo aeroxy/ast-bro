@@ -983,6 +983,7 @@ impl<'s> Walker<'s> {
           path_root: None,
           expected_type: None,
           receiver_type: None,
+          through_path: false,
         });
       }
       return out;
@@ -1284,6 +1285,7 @@ impl<'s> Walker<'s> {
       path_root: None,
       expected_type: None,
       receiver_type: None,
+      through_path: false,
     }
   }
 

@@ -58,7 +58,8 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// `CallGraph::type_aliases`, so an update
 /// decides whether a Rust path starts in the project as a cold build does
 /// (#145), and `CallEdge::receiver_type`, `CallEdge::receiver_type_import`,
-/// `CallEdge::ruled_out_by_type` and `CallableMeta::extension`, with
+/// `CallEdge::ruled_out_by_type`, `CallEdge::through_path` and
+/// `CallableMeta::extension`, with
 /// `CallGraph::type_aliases` holding every language's aliases, so an update
 /// decides a call on a value by its receiver's type as a cold build does
 /// (#277). No release
@@ -317,6 +318,13 @@ pub struct CallSite {
   /// (#277). Resolver input only.
   #[serde(skip)]
   pub receiver_type: Option<String>,
+  /// The callee is written through a Rust path (`T::parse()`,
+  /// `json::parse()`), so the call is on no value, though a one-segment
+  /// path reads as a receiver. `path_root` is `None` for a path through a
+  /// generic parameter or a keyword, which this still marks (#277).
+  /// Resolver input only.
+  #[serde(skip)]
+  pub through_path: bool,
 }
 
 /// A module named by an `import` in scope at a call site (Elixir).

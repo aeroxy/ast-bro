@@ -997,3 +997,26 @@ fn a_project_receiver_type_keeps_the_trait_methods_it_may_have() {
   );
   assert!(!out.contains("src/other.rs::Other::area"), "{out}");
 }
+
+// ---------- A path call is no call on a value ----------
+
+#[test]
+fn a_path_through_a_generic_parameter_is_no_value_call() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod t;\npub mod user;\n");
+  r.write(
+    "src/t.rs",
+    "pub trait Make {\n    fn parse(s: &str) -> Self;\n    fn build(s: &str) -> Self;\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::t::Make;\npub fn generic<T: Make>(s: &str) -> T {\n    T::parse(s)\n}\n",
+  );
+  let out = callees(&r, "generic");
+  assert_eq!(
+    edge(&out, "src/t.rs::Make::parse"),
+    Some("Inferred"),
+    "{out}"
+  );
+}

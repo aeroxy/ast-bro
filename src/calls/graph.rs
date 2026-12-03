@@ -204,6 +204,12 @@ pub struct CallEdge {
   /// (`receiver::type_origin`). Same no-skip rule as `receiver`.
   #[serde(default)]
   pub receiver_type_import: Option<crate::core::ImportBinding>,
+  /// `CallSite::through_path`: the callee is a Rust path (`T::parse()`),
+  /// not a method of a value, so the receiver rule leaves it alone even
+  /// where `path_root` is unset (`calls::receiver`, #277). Same no-skip
+  /// rule as `receiver`.
+  #[serde(default)]
+  pub through_path: bool,
   /// The receiver's type ruled out every project method of the call's name
   /// (`receiver::Narrowed::Typed` with none left), so `callers` does not
   /// list the call among the unresolved sites that may reach one:

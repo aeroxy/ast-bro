@@ -91,9 +91,9 @@ pub(crate) struct Call<'a> {
   pub on_value: bool,
   /// A call on `self`, `this` or `$this`.
   pub on_self: bool,
-  /// A call through a Rust path that starts in the project
-  /// (`CallEdge::path_root`, `json::parse()`): no call on a value, though
-  /// its one-segment receiver reads as one.
+  /// A call through a Rust path (`CallEdge::path_root`,
+  /// `CallEdge::through_path`: `json::parse()`, `T::parse()`): no call on
+  /// a value, though its one-segment receiver reads as one.
   pub path: bool,
   /// Where the import of the receiver's type leads, and the name it
   /// renames; see [`type_origin`].
