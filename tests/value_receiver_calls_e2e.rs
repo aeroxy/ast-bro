@@ -304,9 +304,118 @@ fn a_typescript_static_call_through_a_class_keeps_its_target() {
 
 // ---------- Java, Kotlin, C# ----------
 
+#[test]
+fn a_java_typed_receiver_reaches_its_type_s_method() {
+  let r = Repo::new();
+  r.write(
+    "lib/Boxx.java",
+    "package lib;\npublic class Boxx { public int size() { return 0; } public int weigh() { return 0; } }\n",
+  );
+  r.write(
+    "lib/Other.java",
+    "package lib;\npublic class Other { public int size() { return 1; } }\n",
+  );
+  r.write(
+    "app/User.java",
+    "package app;\nimport lib.Boxx;\nimport lib.Other;\nimport java.util.List;\n\
+     public class User {\n  private Other o;\n\
+     int onList(List<Integer> xs) { return xs.weigh(); }\n\
+     int onParam(Boxx p) { return p.size(); }\n\
+     int onNew() { var b = new Boxx(); return b.size(); }\n\
+     int onField() { return this.o.size(); }\n}\n",
+  );
+  let out = callees(&r, "onList");
+  assert!(!out.contains("::weigh"), "{out}");
+  let out = callees(&r, "onParam");
+  assert_eq!(
+    edge(&out, "lib/Boxx.java::lib::Boxx::size").or(edge(&out, "Boxx::size")),
+    Some("Exact"),
+    "{out}"
+  );
+  let out = callees(&r, "onNew");
+  assert_eq!(edge(&out, "Boxx::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "onField");
+  assert_eq!(edge(&out, "Other::size"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_kotlin_typed_receiver_reaches_its_type_s_method() {
+  let r = Repo::new();
+  r.write(
+    "lib/Boxx.kt",
+    "package lib\nclass Boxx { fun size(): Int { return 0 }\n fun weigh(): Int { return 0 } }\n",
+  );
+  r.write(
+    "lib/Other.kt",
+    "package lib\nclass Other { fun size(): Int { return 1 } }\n",
+  );
+  r.write(
+    "app/User.kt",
+    "package app\nimport lib.Boxx\nimport lib.Other\n\
+     fun onList(xs: List<Int>): Int { return xs.weigh() }\n\
+     fun onParam(p: Boxx): Int { return p.size() }\n\
+     fun onCtor(): Int { val o = Other(); return o.size() }\n",
+  );
+  let out = callees(&r, "onList");
+  assert!(!out.contains("::weigh"), "{out}");
+  let out = callees(&r, "onParam");
+  assert_eq!(edge(&out, "Boxx::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "onCtor");
+  assert_eq!(edge(&out, "Other::size"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_csharp_typed_receiver_reaches_its_type_s_method() {
+  let r = Repo::new();
+  r.write("Boxx.cs", "namespace Lib { public class Boxx { public int Size() { return 0; } public int Weigh() { return 0; } } }\n");
+  r.write(
+    "Other.cs",
+    "namespace Lib { public class Other { public int Size() { return 1; } } }\n",
+  );
+  r.write(
+    "User.cs",
+    "using Lib;\nusing System.Collections.Generic;\n\
+     namespace App { public class User {\n  private Other o;\n\
+     int OnList(List<int> xs) { return xs.Weigh(); }\n\
+     int OnParam(Boxx p) { return p.Size(); }\n\
+     int OnNew() { var b = new Boxx(); return b.Size(); }\n\
+     int OnField() { return o.Size(); }\n} }\n",
+  );
+  let out = callees(&r, "OnList");
+  assert!(!out.contains("::Weigh"), "{out}");
+  let out = callees(&r, "OnParam");
+  assert_eq!(edge(&out, "Boxx::Size"), Some("Exact"), "{out}");
+  let out = callees(&r, "OnNew");
+  assert_eq!(edge(&out, "Boxx::Size"), Some("Exact"), "{out}");
+  let out = callees(&r, "OnField");
+  assert_eq!(edge(&out, "Other::Size"), Some("Exact"), "{out}");
+}
+
 // ---------- C++, Go, PHP, Ruby ----------
 
 // ---------- Guards: what the receiver's type does not rule out ----------
+
+#[test]
+fn a_kotlin_extension_function_on_the_receiver_s_type_keeps_its_call() {
+  let r = Repo::new();
+  r.write(
+    "src/com/acme/fixture/Fixture.kt",
+    "package com.acme.fixture\nimport org.mockserver.client.MockServerClient\n\
+     object Fixture { const val ID = 1 }\n\
+     fun MockServerClient.setupExpectation(): Int { return 0 }\n",
+  );
+  r.write(
+    "src/com/acme/app/Card.kt",
+    "package com.acme.app\nimport com.acme.fixture.Fixture\nimport com.acme.fixture.setupExpectation\n\
+     import org.mockserver.client.MockServerClient\n\
+     class CardTest(private val client: MockServerClient) {\n  fun run(): Int { return client.setupExpectation() + Fixture.ID }\n}\n",
+  );
+  let out = callees(&r, "run");
+  assert!(
+    out.contains("Fixture.kt::com.acme.fixture::setupExpectation"),
+    "{out}"
+  );
+}
 
 #[test]
 fn a_python_class_declared_in_the_function_is_of_unknown_type() {

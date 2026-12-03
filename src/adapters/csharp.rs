@@ -545,6 +545,11 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
   let body = _member_body(node).unwrap_or_else(|| node.clone());
   _walk_calls_in_body(&body, src, &mut out);
+  // Only a call with a receiver needs its type, and the lookup walks up
+  // the tree, which costs a deep node its depth.
+  if out.iter().any(|c| c.receiver.is_some()) {
+    _receiver_types(node, &body).fill(&mut out);
+  }
   out
 }
 
@@ -559,6 +564,212 @@ fn _member_body<'a, D: Doc>(node: &Node<'a, D>) -> Option<Node<'a, D>> {
     }
   }
   None
+}
+
+// ---------------------------------------------------------------------------
+// Receiver types (#277)
+// ---------------------------------------------------------------------------
+
+/// The types the syntax gives the names a member binds, for
+/// `CallSite::receiver_type`: its parameters, each local with a type (or
+/// `var` with a `new Foo(…)`), a `foreach` variable with a type, `this`
+/// (the type around it), `base` (that type's first base), and the fields
+/// and properties that type declares, as `this.f` and as `f`. Any other
+/// binding (a lambda parameter, a `catch` variable) binds the name with no
+/// type.
+fn _receiver_types<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+) -> super::base::ReceiverTypes {
+  let mut out = super::base::ReceiverTypes::default();
+  let generics = _cs_generics(func);
+  let ty = |t: &Node<'a, D>| _cs_type_name(t, &generics);
+  if let Some(params) = func.field("parameters") {
+    for p in params.children().filter(|c| c.kind() == "parameter") {
+      let t = p.field("type").and_then(|t| ty(&t));
+      if let Some(name) = p.field("name") {
+        out.bind(&name.text(), t);
+      }
+    }
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    match n.kind().as_ref() {
+      "class_declaration"
+      | "struct_declaration"
+      | "interface_declaration"
+      | "record_declaration"
+      | "local_function_statement" => return false,
+      "variable_declaration" => {
+        let declared = n.field("type").and_then(|t| ty(&t));
+        for d in n.children().filter(|c| c.kind() == "variable_declarator") {
+          let t = declared.clone().or_else(|| {
+            d.children()
+              .find(|c| c.kind() == "object_creation_expression")
+              .and_then(|v| v.field("type"))
+              .and_then(|t| ty(&t))
+          });
+          let name = d
+            .field("name")
+            .or_else(|| d.children().find(|c| c.kind() == "identifier"));
+          if let Some(name) = name {
+            out.bind(&name.text(), t);
+          }
+        }
+      }
+      "foreach_statement" => {
+        if let Some(left) = n.field("left").filter(|l| l.kind() == "identifier") {
+          out.bind(&left.text(), n.field("type").and_then(|t| ty(&t)));
+        }
+      }
+      "lambda_expression" | "anonymous_method_expression" => {
+        for p in n.children() {
+          match p.kind().as_ref() {
+            "implicit_parameter" => out.bind_in(n, &p.text(), None),
+            "parameter_list" => {
+              for q in p.children().filter(|c| c.kind() == "parameter") {
+                if let Some(name) = q.field("name") {
+                  out.bind_in(n, &name.text(), None);
+                }
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+      "catch_declaration" => {
+        if let Some(name) = n.field("name") {
+          out.bind(&name.text(), None);
+        }
+      }
+      _ => {}
+    }
+    true
+  });
+  if let Some(class) = _cs_enclosing_type(func) {
+    out.bind_outer("this", class.field("name").map(|n| n.text().to_string()));
+    let generics = _cs_generics(&class);
+    let base = class.field("bases").and_then(|b| {
+      b.children()
+        .find(|c| c.is_named())
+        .and_then(|t| _cs_type_name(&t, &generics))
+    });
+    out.bind_outer("base", base);
+    if let Some(body) = class.field("body") {
+      for m in body.children() {
+        match m.kind().as_ref() {
+          "field_declaration" => {
+            let Some(decl) = m.children().find(|c| c.kind() == "variable_declaration") else {
+              continue;
+            };
+            let t = decl
+              .field("type")
+              .and_then(|t| _cs_type_name(&t, &generics));
+            for d in decl
+              .children()
+              .filter(|c| c.kind() == "variable_declarator")
+            {
+              let name = d
+                .field("name")
+                .or_else(|| d.children().find(|c| c.kind() == "identifier"));
+              if let Some(name) = name {
+                out.bind_outer(&format!("this.{}", name.text()), t.clone());
+                out.bind_outer(&name.text(), t.clone());
+              }
+            }
+          }
+          "property_declaration" => {
+            let t = m.field("type").and_then(|t| _cs_type_name(&t, &generics));
+            if let Some(name) = m.field("name") {
+              out.bind_outer(&format!("this.{}", name.text()), t.clone());
+              out.bind_outer(&name.text(), t);
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+  out
+}
+
+/// How far a receiver type's lookup walks up from a member: to the type
+/// around it, past a few `#if` levels.
+const ANCESTOR_HOPS: usize = 6;
+
+/// The class, struct, record or interface around a member.
+fn _cs_enclosing_type<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let mut n = func.parent();
+  // A few levels at most: `parent()` costs the node's depth, and a long
+  // `#elif` chain nests thousands deep.
+  for _ in 0..ANCESTOR_HOPS {
+    let Some(cur) = n else { break };
+    match cur.kind().as_ref() {
+      "class_declaration"
+      | "struct_declaration"
+      | "record_declaration"
+      | "interface_declaration" => return Some(cur),
+      _ => n = cur.parent(),
+    }
+  }
+  None
+}
+
+/// The generic parameters in scope at `node`.
+fn _cs_generics<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut n = Some(node.clone());
+  // A few levels at most: `parent()` costs the node's depth, and a long
+  // `#elif` chain nests thousands deep.
+  for _ in 0..ANCESTOR_HOPS {
+    let Some(cur) = n else { break };
+    for tp in cur.children().filter(|c| c.kind() == "type_parameter_list") {
+      for p in tp.children().filter(|c| c.kind() == "type_parameter") {
+        let name = p
+          .field("name")
+          .or_else(|| p.children().find(|c| c.kind() == "identifier"));
+        if let Some(name) = name {
+          out.push(name.text().to_string());
+        }
+      }
+    }
+    n = cur.parent();
+  }
+  out
+}
+
+/// A declared type as a name: `Foo` for `Foo`, `A.Foo`, `Foo<T>` and
+/// `Foo?`; `[]` for an array; `int` for a predefined type. `None` for
+/// `var`, a generic parameter (`generics`) and any other form.
+fn _cs_type_name<'a, D: Doc>(ty: &Node<'a, D>, generics: &[String]) -> Option<String> {
+  let name = match ty.kind().as_ref() {
+    "identifier" => ty.text().to_string(),
+    "predefined_type" => ty.text().to_string(),
+    "qualified_name" => {
+      return _cs_type_name(
+        &ty
+          .field("name")
+          .or_else(|| ty.children().filter(|c| c.is_named()).last())?,
+        generics,
+      )
+    }
+    "alias_qualified_name" => return _cs_type_name(&ty.field("name")?, generics),
+    "generic_name" => ty
+      .field("name")
+      .or_else(|| ty.children().find(|c| c.kind() == "identifier"))?
+      .text()
+      .to_string(),
+    "nullable_type" => {
+      return _cs_type_name(
+        &ty
+          .field("type")
+          .or_else(|| ty.children().find(|c| c.is_named()))?,
+        generics,
+      )
+    }
+    "array_type" => "[]".to_string(),
+    _ => return None,
+  };
+  (!generics.contains(&name)).then_some(name)
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
