@@ -429,6 +429,7 @@ pub fn apply_delta_to_calls(
     &calls.type_by_name,
     &calls.type_aliases,
     &calls.callable_meta,
+    &calls.implementors,
   );
   let marks = crate::test_marks::TestMarks::of(
     root,
@@ -715,6 +716,7 @@ fn resolve_tables(calls: &CallGraph) -> crate::calls::receiver::TypeTables<'_> {
     &calls.type_by_name,
     &calls.type_aliases,
     &calls.callable_meta,
+    &calls.implementors,
   )
 }
 

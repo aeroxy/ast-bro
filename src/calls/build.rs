@@ -79,8 +79,13 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   // Callers and candidates are judged as test code the way `--tests` judges
   // them, from the marks gathered above (#177).
   let marks = crate::test_marks::TestMarks::of(root, &tests, &namespaces, &external_modules);
-  let tables =
-    crate::calls::receiver::TypeTables::new(&types, &type_by_name, &type_aliases, &callable_meta);
+  let tables = crate::calls::receiver::TypeTables::new(
+    &types,
+    &type_by_name,
+    &type_aliases,
+    &callable_meta,
+    &implementors,
+  );
   let resolved = resolve::run(
     root,
     deps,

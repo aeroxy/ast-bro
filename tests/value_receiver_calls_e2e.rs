@@ -1068,3 +1068,48 @@ fn a_go_type_switch_variable_takes_its_case_s_type() {
   assert_eq!(edge(&out, "m.go::x::Boxx::Run"), Some("Exact"), "{out}");
   assert_eq!(edge(&out, "m.go::x::Other::Run"), Some("Exact"), "{out}");
 }
+
+// ---------- A type outside the project that project types extend ----------
+
+#[test]
+fn a_type_outside_the_project_reaches_the_methods_of_its_project_subtypes() {
+  // A `dyn Write` may be a project type that implements `Write`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod s;\npub mod u;\n");
+  r.write(
+    "src/s.rs",
+    "use std::io::Write;\npub struct Sink;\nimpl Write for Sink {\n    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) }\n    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }\n}\n",
+  );
+  r.write(
+    "src/u.rs",
+    "use std::io::Write;\npub fn emit(w: &mut dyn Write) {\n    let _ = w.flush();\n}\n",
+  );
+  let out = callers(&r, "Sink.flush");
+  assert!(out.contains("src/u.rs::emit"), "{out}");
+
+  // A Java `Exception` may be a project exception, and an `Object` any
+  // project class.
+  let r = Repo::new();
+  r.write(
+    "M.java",
+    "class AppError extends Exception { String describe() { return \"e\"; } }\n\
+     class Thing { public String toString() { return \"t\"; } }\n\
+     class U {\n  String f(Exception e) { return e.describe(); }\n  String g(Object o) { return o.toString(); }\n}\n",
+  );
+  let out = callers(&r, "AppError.describe");
+  assert!(out.contains("M.java::U::f"), "{out}");
+  let out = callers(&r, "Thing.toString");
+  assert!(out.contains("M.java::U::g"), "{out}");
+
+  // A Go `error` may be any project type with an `Error` method.
+  let r = Repo::new();
+  r.write("go.mod", "module example.com/x\n\ngo 1.21\n");
+  r.write(
+    "m.go",
+    "package x\n\ntype MyErr struct{}\n\nfunc (e MyErr) Error() string { return \"\" }\n\n\
+     func Show(err error) string { return err.Error() }\n",
+  );
+  let out = callers(&r, "MyErr.Error");
+  assert!(out.contains("m.go::x::Show"), "{out}");
+}

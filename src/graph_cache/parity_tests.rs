@@ -1047,6 +1047,48 @@ fn a_rust_receiver_type_s_trait_impl_and_another_type_s_method() {
 }
 
 #[test]
+fn a_rust_project_type_that_implements_a_std_trait_arrives_and_leaves() {
+  // `w.flush()` with `w: &mut dyn Write` reaches the `flush` of a project
+  // type that implements `Write`, and no project method once `Sink` holds
+  // the same method but implements no `Write` (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod s;\npub mod u;\n");
+    write(root, "src/s.rs", "pub struct Sink;\n");
+    write(
+      root,
+      "src/u.rs",
+      "use crate::s::Sink;\nuse std::io::Write;\n\
+       pub fn emit(w: &mut dyn Write, _s: Sink) {\n    let _ = w.flush();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/s.rs",
+          "pub struct Sink;\nimpl std::io::Write for Sink {\n    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) }\n    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/s.rs",
+          "pub struct Sink;\nimpl Sink {\n    pub fn flush(&mut self) {}\n}\n",
+        )
+      },
+      &|r| write(r, "src/s.rs", "pub struct Sink;\n"),
+    ],
+  );
+}
+
+#[test]
 fn a_receiver_type_s_base_that_arrives_and_leaves() {
   // `s.size()` with `s: Sub` reaches the `size` of `Sub`'s base, and
   // nothing once `Sub` loses the base or the base loses `size` (#277).

@@ -38,6 +38,9 @@ pub struct TypeTables<'a> {
   type_by_name: &'a HashMap<String, Vec<Qn>>,
   /// For the C# extension methods (`CallableMeta::extension`).
   callables: &'a HashMap<Qn, CallableMeta>,
+  /// The project types that name a type among their bases, by its key
+  /// (`CallGraph::implementors`).
+  implementors: &'a HashMap<String, Vec<Qn>>,
   /// The keys of the type aliases and the other declarations that name a
   /// type by another (`CallGraph::type_aliases`), with their language
   /// family.
@@ -50,6 +53,7 @@ impl<'a> TypeTables<'a> {
     type_by_name: &'a HashMap<String, Vec<Qn>>,
     aliases: &HashSet<Qn>,
     callables: &'a HashMap<Qn, CallableMeta>,
+    implementors: &'a HashMap<String, Vec<Qn>>,
   ) -> Self {
     let alias_keys = aliases
       .iter()
@@ -62,6 +66,7 @@ impl<'a> TypeTables<'a> {
       types,
       type_by_name,
       callables,
+      implementors,
       alias_keys,
     }
   }
@@ -178,18 +183,22 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
       }
       Kind::Outside(key) => {
         // What the project adds to a type outside it: an extension function,
-        // and in Rust the methods of an `impl` for it (`impl_Path`) and of
-        // the traits such an `impl` names (`impl PathExt for Path`).
+        // in Rust the methods of an `impl` for it (`impl_Path`) and of the
+        // traits such an `impl` names (`impl PathExt for Path`), and the
+        // methods of the project types that extend or implement it (a
+        // `dyn Write` may be a project `Sink`).
         let impls = foreign_impls(lang, &key, tables);
         let levels = ancestry(lang, &impls, tables);
+        let subtypes = descendants(lang, &key, tables);
         let cands = cands
           .into_iter()
           .filter(|qn| {
             exempt(lang, qn, tables)
-              || (!impls.is_empty() && impl_owner(qn) == Some(key.as_str()))
+              || (!impls.is_empty()
+                && impl_owner(qn).map(|o| type_key(lang, o)) == Some(key.clone()))
               || owner_type(qn).is_some_and(|o| {
                 let o = type_key(lang, o);
-                levels.iter().skip(1).any(|l| l.contains(&o))
+                subtypes.contains(&o) || levels.iter().skip(1).any(|l| l.contains(&o))
               })
           })
           .collect();
@@ -393,7 +402,11 @@ fn classify(lang: Option<Lang>, ty: &str, origin: &TypeOrigin, tables: &TypeTabl
 /// through the standard library's namespace (`std::vector`,
 /// `System.String`, `java.util.List`). A type a file imports by name
 /// (`use std::collections::HashMap;`, `from typing import List`) is known
-/// by its import instead.
+/// by its import instead. The root of each class hierarchy (`Object`,
+/// `Any`, `object`) and Go's `error` and `any` are left out: a value of one
+/// may hold any project type, so they name no type here. A listed type the
+/// project extends or implements reaches the methods of those project
+/// subtypes ([`descendants`]).
 fn builtin_type(lang: Option<Lang>, name: &str, key: &str) -> bool {
   let list: &[&str] = match lang {
     Some(Lang::Rust) => RUST_BUILTIN_TYPES,
@@ -434,6 +447,36 @@ fn foreign_impls(lang: Option<Lang>, key: &str, tables: &TypeTables) -> Vec<Qn> 
     .filter(|qn| same_family(lang, qn))
     .cloned()
     .collect()
+}
+
+/// The keys of the project types that extend or implement the type `key`,
+/// directly or through one another: a Rust `impl Write for Sink`, a Java
+/// `class AppError extends Exception`.
+fn descendants(lang: Option<Lang>, key: &str, tables: &TypeTables) -> HashSet<String> {
+  let mut out: HashSet<String> = HashSet::new();
+  let mut frontier = vec![key.to_string()];
+  // A deep or cyclic hierarchy stops somewhere.
+  for _ in 0..16 {
+    let mut next = Vec::new();
+    for k in &frontier {
+      for qn in tables.implementors.get(k).into_iter().flatten() {
+        if !same_family(lang, qn) {
+          continue;
+        }
+        let name = qn.name();
+        let name = name.strip_prefix("impl_").unwrap_or(name);
+        let sub = type_key(lang, name);
+        if out.insert(sub.clone()) {
+          next.push(sub);
+        }
+      }
+    }
+    if next.is_empty() {
+      break;
+    }
+    frontier = next;
+  }
+  out
 }
 
 /// The type a method of a Rust `impl` block apart from its type sits in:
@@ -815,11 +858,9 @@ const PYTHON_BUILTIN_TYPES: &[&str] = &[
   "frozenset",
   "int",
   "list",
-  "object",
   "set",
   "str",
   "tuple",
-  "type",
 ];
 
 /// JavaScript's global objects and TypeScript's primitive types; the DOM's
@@ -832,7 +873,6 @@ const TS_BUILTIN_TYPES: &[&str] = &[
   "Function",
   "Map",
   "Number",
-  "Object",
   "Promise",
   "ReadonlyArray",
   "RegExp",
@@ -863,7 +903,6 @@ const JAVA_BUILTIN_TYPES: &[&str] = &[
   "Iterable",
   "Long",
   "Number",
-  "Object",
   "RuntimeException",
   "Short",
   "String",
@@ -874,7 +913,6 @@ const JAVA_BUILTIN_TYPES: &[&str] = &[
 
 /// The types of `kotlin` and `kotlin.collections`, which no file imports.
 const KOTLIN_BUILTIN_TYPES: &[&str] = &[
-  "Any",
   "Array",
   "Boolean",
   "Byte",
@@ -901,8 +939,8 @@ const KOTLIN_BUILTIN_TYPES: &[&str] = &[
 
 /// The types of `scala` and `scala.Predef`, which no file imports.
 const SCALA_BUILTIN_TYPES: &[&str] = &[
-  "Any", "AnyRef", "Array", "Boolean", "Double", "Either", "Int", "Iterator", "List", "Long",
-  "Map", "Option", "Seq", "Set", "String", "Vector",
+  "Array", "Boolean", "Double", "Either", "Int", "Iterator", "List", "Long", "Map", "Option",
+  "Seq", "Set", "String", "Vector",
 ];
 
 /// C#'s keyword types and the `System` and `System.Collections.Generic`
@@ -916,7 +954,6 @@ const CSHARP_BUILTIN_TYPES: &[&str] = &[
   "IEnumerable",
   "IList",
   "List",
-  "Object",
   "String",
   "Task",
   "bool",
@@ -927,19 +964,16 @@ const CSHARP_BUILTIN_TYPES: &[&str] = &[
   "float",
   "int",
   "long",
-  "object",
   "string",
 ];
 
 /// Go's predeclared types, slices (`[]`) and maps.
 const GO_BUILTIN_TYPES: &[&str] = &[
   "[]",
-  "any",
   "bool",
   "byte",
   "complex128",
   "complex64",
-  "error",
   "float32",
   "float64",
   "int",
@@ -975,8 +1009,8 @@ const PHP_BUILTIN_TYPES: &[&str] = &[
 
 /// Ruby's core classes.
 const RUBY_BUILTIN_TYPES: &[&str] = &[
-  "Array", "Hash", "Integer", "Mutex", "Object", "Proc", "Queue", "Range", "Set", "String",
-  "Struct", "Symbol", "Thread", "Time",
+  "Array", "Hash", "Integer", "Mutex", "Proc", "Queue", "Range", "Set", "String", "Struct",
+  "Symbol", "Thread", "Time",
 ];
 
 #[cfg(test)]
