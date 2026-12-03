@@ -271,13 +271,26 @@ fn distinct_star_exports_do_not_choose_a_declaration() {
     "import { Base } from './facade';\nexport class Child extends Base {}",
   );
 
-  assert_eq!(
-    (
-      children(&repo, "left.Base", &["."]),
-      children(&repo, "right.Base", &["."])
-    ),
-    (Vec::<String>::new(), Vec::<String>::new())
-  );
+  for target in ["left.Base", "right.Base"] {
+    let report = hierarchy(&repo, target, &["."]);
+    let entry = &report["ambiguous"][0];
+    let mut paths: Vec<_> = entry["candidates"]
+      .as_array()
+      .unwrap_or_else(|| panic!("{target}: {report}"))
+      .iter()
+      .map(|candidate| candidate["path"].as_str().unwrap())
+      .collect();
+    paths.sort_unstable();
+    assert_eq!(
+      (&report["matches"], &entry["outside_walk"], paths.as_slice()),
+      (
+        &serde_json::json!([]),
+        &Value::Null,
+        &["./left.ts", "./right.ts"][..]
+      ),
+      "{target}: {report}"
+    );
+  }
 }
 
 #[test]
@@ -313,6 +326,22 @@ fn an_unwalked_star_export_preserves_namespace_member_candidates() {
   );
 }
 
+#[test]
+fn a_missing_star_export_preserves_walked_candidates() {
+  let repo = Repo::new();
+  repo.write("actual.ts", "export class Base {}");
+  repo.write(
+    "facade.ts",
+    "export * from './actual'; export * from './missing';",
+  );
+  repo.write(
+    "child.ts",
+    "import { Base } from './facade'; export class Child extends Base {}",
+  );
+
+  assert_known_candidate_outside_walk(&hierarchy(&repo, "actual.Base", &["."]), "./actual.ts");
+}
+
 fn assert_partial_star_export(barrel: &str, child: &str) {
   let repo = Repo::new();
   repo.write("actual.ts", "export class Base {}");
@@ -322,6 +351,17 @@ fn assert_partial_star_export(barrel: &str, child: &str) {
 
   let paths = ["actual.ts", "facade.ts", "child.ts"];
   let partial = hierarchy(&repo, "actual.Base", &paths);
+  assert_known_candidate_outside_walk(&partial, "actual.ts");
+  let full = hierarchy(&repo, "actual.Base", &["."]);
+  assert_eq!(full["matches"][0]["name"], "Child", "{full}");
+  assert_eq!(
+    full["ambiguous"].as_array().map_or(0, Vec::len),
+    0,
+    "{full}"
+  );
+}
+
+fn assert_known_candidate_outside_walk(partial: &Value, path: &str) {
   let ambiguity = &partial["ambiguous"][0];
   assert_eq!(
     (
@@ -338,16 +378,9 @@ fn assert_partial_star_export(barrel: &str, child: &str) {
       &serde_json::json!(true),
       Some(1),
       &serde_json::json!("Base"),
-      &serde_json::json!("actual.ts")
+      &serde_json::json!(path)
     ),
     "{partial}"
-  );
-  let full = hierarchy(&repo, "actual.Base", &["."]);
-  assert_eq!(full["matches"][0]["name"], "Child", "{full}");
-  assert_eq!(
-    full["ambiguous"].as_array().map_or(0, Vec::len),
-    0,
-    "{full}"
   );
 }
 

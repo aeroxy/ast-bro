@@ -174,7 +174,7 @@ impl TsModules {
     resolve_typescript_module(spec, &context, root, None).map(|p| file_identity(&p))
   }
 
-  /// Follow an exported path and keep walked declarations and unresolved alternatives.
+  /// Collect local bindings and report unresolved or conflicting branches of an exported path.
   pub(super) fn exported_types(&self, selected: &Path, exported: &[String]) -> ExportedTypes {
     let mut resolved = ExportedTypes::default();
     let mut pending = vec![(selected.to_owned(), 0)];
