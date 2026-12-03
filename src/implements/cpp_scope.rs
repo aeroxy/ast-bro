@@ -362,17 +362,13 @@ impl Includes {
       .iter()
       .enumerate()
       .filter_map(|(file, result)| {
-        let HierarchyImports::Cpp { bindings, .. } = &result.hierarchy_imports else {
+        let HierarchyImports::Cpp { scope, .. } = &result.hierarchy_imports else {
           return None;
         };
-        Some((file, result, bindings))
+        Some((file, result, &scope.local_includes))
       })
       .collect();
-    let is_local = |spec: &str| spec.starts_with("./") || spec.starts_with("../");
-    if !files
-      .iter()
-      .any(|(_, _, imports)| imports.iter().any(|import| is_local(&import.spec)))
-    {
+    if !files.iter().any(|(_, _, includes)| !includes.is_empty()) {
       return Self::default();
     }
     let by_path: HashMap<_, _> = files
@@ -380,32 +376,18 @@ impl Includes {
       .map(|(file, result, _)| (file_identity(&result.path), *file))
       .collect();
     let mut direct = HashMap::new();
-    for (file, result, imports) in files {
+    for (file, result, includes) in files {
       let Some(parent) = result.path.parent() else {
         continue;
       };
-      let mut local = imports
+      let edges: Vec<_> = includes
         .iter()
-        .filter(|import| is_local(&import.spec))
-        .peekable();
-      if local.peek().is_none() {
-        continue;
-      }
-      let line_bytes: Vec<_> = std::iter::once(0)
-        .chain(
-          result
-            .source
-            .iter()
-            .enumerate()
-            .filter_map(|(byte, &b)| (b == b'\n').then_some(byte + 1)),
-        )
-        .collect();
-      let edges: Vec<_> = local
-        .filter_map(|import| {
-          let file = *by_path.get(&file_identity(&parent.join(&import.spec)))?;
-          let line = import.line.checked_sub(1)? as usize;
-          let byte = *line_bytes.get(line)?;
-          Some(Site { file, byte })
+        .filter_map(|include| {
+          let file = *by_path.get(&file_identity(&parent.join(&include.path)))?;
+          Some(Site {
+            file,
+            byte: include.byte,
+          })
         })
         .collect();
       if !edges.is_empty() {

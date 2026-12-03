@@ -7,6 +7,13 @@ use std::collections::HashSet;
 pub(crate) struct ScopeBindings {
   pub(crate) aliases: Vec<Alias>,
   pub(crate) forward_declarations: HashSet<usize>,
+  pub(crate) local_includes: Vec<LocalInclude>,
+}
+
+#[derive(Debug)]
+pub(crate) struct LocalInclude {
+  pub(crate) path: String,
+  pub(crate) byte: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +33,21 @@ pub(crate) fn extract<'a, D: Doc>(root: &Node<'a, D>) -> ScopeBindings {
 
 fn collect<'a, D: Doc>(node: &Node<'a, D>, scope: &mut Vec<String>, bindings: &mut ScopeBindings) {
   match node.kind().as_ref() {
+    "preproc_include"
+      if node
+        .parent()
+        .is_some_and(|parent| parent.kind() == "translation_unit") =>
+    {
+      if let Some(path) = node
+        .field("path")
+        .and_then(|path| super::cpp_quoted_include_path(&path))
+      {
+        bindings.local_includes.push(LocalInclude {
+          path,
+          byte: node.range().start,
+        });
+      }
+    }
     "translation_unit" | "declaration_list" | "field_declaration_list" => {
       for child in children_through_conditionals(node) {
         collect(&child, scope, bindings);

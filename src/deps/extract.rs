@@ -912,13 +912,8 @@ fn consume_cpp_include<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>)
     }
     let k = sub.kind();
     let k = k.as_ref();
-    if k == "string_literal" {
+    if let Some(path) = cpp_quoted_include_path(&sub) {
       // `#include "local.h"` — local include, resolve relative.
-      let raw = sub.text().into_owned();
-      let path = raw.trim().trim_matches('"').to_string();
-      if path.is_empty() {
-        continue;
-      }
       let spec = if path.starts_with("./") || path.starts_with("../") {
         path.clone()
       } else {
@@ -954,6 +949,15 @@ fn consume_cpp_include<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>)
       });
     }
   }
+}
+
+fn cpp_quoted_include_path<D: Doc>(node: &Node<'_, D>) -> Option<String> {
+  if node.kind() != "string_literal" {
+    return None;
+  }
+  let raw = node.text();
+  let path = raw.trim().strip_prefix('"')?.strip_suffix('"')?;
+  (!path.is_empty()).then(|| path.to_owned())
 }
 
 // ---- PHP ----

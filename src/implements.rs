@@ -1190,7 +1190,7 @@ enum BaseRef {
     outside: Vec<Spelling>,
   },
   External(Spelling),
-  /// The written name binds a module, which cannot itself be a base type.
+  /// The reference supplied no type or external spelling.
   None,
 }
 

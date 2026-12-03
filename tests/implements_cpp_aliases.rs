@@ -484,3 +484,36 @@ fn repeated_equivalent_aliases_share_their_remaining_qualifier() {
     vec![String::from("Child")]
   );
 }
+
+#[test]
+fn an_inactive_include_does_not_displace_cpp_source_root_lookup() {
+  let repo = Repo::new();
+  repo.write(
+    "real/real.hpp",
+    "struct RealTag {}; struct Root : RealTag {};\n",
+  );
+  repo.write(
+    "other/other.hpp",
+    "struct OtherTag {}; struct Root : OtherTag {};\n",
+  );
+  let disabled = "#if 0\n#include \"../other/other.hpp\"\n#endif\n";
+  repo.write("real/bridge.hpp", disabled);
+  for include in [
+    disabled,
+    "#if 1\n#else\n#include \"../other/other.hpp\"\n#endif\n",
+    "#include \"bridge.hpp\"\n",
+  ] {
+    repo.write(
+      "real/use.cpp",
+      &format!("{include}#include <real.hpp>\nstruct Child : Root {{}};\n"),
+    );
+    assert_eq!(
+      (children(&repo, "RealTag"), children(&repo, "OtherTag")),
+      (
+        vec![String::from("Child"), String::from("Root")],
+        vec![String::from("Root")],
+      ),
+      "include directive {include:?}"
+    );
+  }
+}

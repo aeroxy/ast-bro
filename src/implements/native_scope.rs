@@ -33,7 +33,7 @@ impl Index {
     index
   }
 
-  /// Resolves a qualified source spelling from its language's enclosing scopes.
+  /// Resolve C++ names and qualified Ruby names from their enclosing scopes.
   pub(super) fn resolve(
     &self,
     lookup: &Lookup<'_, '_>,
