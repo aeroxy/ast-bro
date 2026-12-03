@@ -235,3 +235,16 @@ fn a_type_declared_in_the_function_is_not_outside_the_project() {
   let out = callees(&r, "walk");
   assert!(!out.contains("[external] Step"), "{out}");
 }
+
+#[test]
+fn a_std_type_is_not_a_use_of_a_project_type_of_its_name() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub struct Error;\n\
+     pub fn fail() -> std::io::Error {\n    std::io::Error::other(\"disk full\")\n}\n",
+  );
+  let out = callers(&r, "Error");
+  assert!(!out.contains("fail"), "{out}");
+}
