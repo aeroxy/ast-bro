@@ -575,6 +575,12 @@ mod tests {
       "---\nname: Explore\ntools:\n  - Read\n  - Grep\n---\nbody\n".into(),
       format!("{EXPLORE_FRONTMATTER}body\n"),
       format!("{legacy}body\n"),
+      // The old frontmatter with the `tools` line the note asks for, added by
+      // hand. It still does not parse as YAML, so only the line check sees it.
+      format!(
+        "{}tools: Read, Grep, Glob, Bash\n---\nbody\n",
+        legacy.strip_suffix("---\n").unwrap()
+      ),
       // No frontmatter: Claude Code reads no agent from it, so no tools either.
       agent_prompt().to_string(),
     ] {
