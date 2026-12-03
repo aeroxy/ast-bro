@@ -75,7 +75,7 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
       surface_imports::UseSegmentKind::Glob => ImportKind::Glob,
     };
     out.push(RawImport {
-      spec: u.path.clone(),
+      spec: rust_path_from_file(&u.path, &u.inline),
       kind,
       line: u.line as u32,
       statement: u.statement,
@@ -88,7 +88,7 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
       continue;
     }
     out.push(RawImport {
-      spec: format!("self::{}", m.name),
+      spec: rust_path_from_file(&format!("self::{}", m.name), &m.inline),
       kind: ImportKind::Mod,
       line: m.line as u32,
       statement: format!("mod {};", m.name),
@@ -97,6 +97,34 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
     });
   }
   out
+}
+
+/// A Rust path written inside the inline modules `inline` (`mod a { … }`),
+/// as a path from the file's own module: `self::x` in `mod a` is
+/// `self::a::x`, and each `super` first leaves one inline module, so
+/// `super::f` in `mod tests` is `self::f`. Other paths are unchanged.
+fn rust_path_from_file(path: &str, inline: &[String]) -> String {
+  if inline.is_empty() {
+    return path.to_string();
+  }
+  let segs: Vec<&str> = path.split("::").collect();
+  let ups = segs.iter().take_while(|s| **s == "super").count();
+  let rest = if segs[0] == "self" {
+    &segs[1..]
+  } else if ups > 0 {
+    &segs[ups..]
+  } else {
+    return path.to_string();
+  };
+  let mut out: Vec<&str> = if ups > inline.len() {
+    vec!["super"; ups - inline.len()]
+  } else {
+    let mut v = vec!["self"];
+    v.extend(inline[..inline.len() - ups].iter().map(String::as_str));
+    v
+  };
+  out.extend_from_slice(rest);
+  out.join("::")
 }
 
 // ---- Python ----
