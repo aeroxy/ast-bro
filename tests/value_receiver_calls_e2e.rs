@@ -1055,7 +1055,7 @@ fn a_go_type_switch_variable_takes_its_case_s_type() {
      func One(item Boxx, o interface{}) {\n\tswitch item := o.(type) {\n\tcase Other:\n\t\titem.Run()\n\t}\n}\n\n\
      func Two(item Boxx, o interface{}) {\n\tswitch item := o.(type) {\n\tcase Other, Boxx:\n\t\titem.Run()\n\t}\n}\n\n\
      func Dflt(item Boxx, o interface{}) {\n\tswitch item := o.(type) {\n\tdefault:\n\t\titem.Run()\n\t}\n}\n\n\
-     func After(item Boxx, o interface{}) {\n\tswitch v := o.(type) {\n\tcase Other:\n\t\tv.Run()\n\t}\n\titem.Run()\n}\n",
+     func After(item Boxx, o interface{}) {\n\tswitch item := o.(type) {\n\tcase Other:\n\t\titem.Run()\n\t}\n\titem.Run()\n}\n",
   );
   let out = callees(&r, "One");
   assert_eq!(edge(&out, "m.go::x::Other::Run"), Some("Exact"), "{out}");
