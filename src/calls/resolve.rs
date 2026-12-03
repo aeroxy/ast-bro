@@ -1127,6 +1127,51 @@ pub(crate) fn scope_paths<'a>(
   out
 }
 
+/// The name a file's module goes by at the start of a call path
+/// (`config::load()`): its stem, or its directory's name for a file that
+/// stands for its directory (`mod.rs`, `__init__.py`, `index.ts`).
+pub(crate) fn module_name(path: &str) -> String {
+  let p = Path::new(path);
+  let stem = p
+    .file_stem()
+    .map(|s| s.to_string_lossy().into_owned())
+    .unwrap_or_default();
+  if matches!(stem.as_str(), "mod" | "__init__" | "index") {
+    if let Some(dir) = p.parent().and_then(Path::file_name) {
+      return dir.to_string_lossy().into_owned();
+    }
+  }
+  stem
+}
+
+/// The first segments a call path into the project can start with: the
+/// crate's own name (`crate_name`), every directory and module that holds
+/// one of `qns`, and every inline module among `namespaces`. `review`
+/// keeps a call through a path that starts here (#144).
+pub(crate) fn path_roots<'a>(
+  crate_name: Option<String>,
+  qns: impl Iterator<Item = &'a Qn>,
+  namespaces: impl Iterator<Item = &'a Qn>,
+) -> HashSet<String> {
+  let mut out: HashSet<String> = HashSet::new();
+  out.extend(crate_name);
+  let files: HashSet<&str> = qns
+    .filter_map(|q| q.as_str().split_once("::").map(|(f, _)| f))
+    .collect();
+  for f in files {
+    out.insert(module_name(f));
+    if let Some(dirs) = Path::new(f).parent() {
+      for d in dirs.iter() {
+        let d = d.to_string_lossy();
+        out.insert(d.replace('-', "_"));
+        out.insert(d.into_owned());
+      }
+    }
+  }
+  out.extend(namespaces.filter_map(|q| q.as_str().rsplit("::").next().map(str::to_string)));
+  out
+}
+
 /// Qn parts as one path, with a dotted part split as pass A splits a
 /// receiver (`Shop.Cart` reads as `Shop::Cart`).
 fn dotted_path<'a>(parts: &[&'a str]) -> Vec<&'a str> {
