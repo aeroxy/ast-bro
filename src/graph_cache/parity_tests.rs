@@ -865,3 +865,137 @@ fn a_rust_path_into_a_type_that_goes_and_returns() {
     }],
   );
 }
+
+#[test]
+fn a_rust_receiver_type_that_arrives_and_leaves() {
+  // `b.size()` with `b: &Boxx` reaches `Boxx::size` while the project
+  // declares `Boxx`, and no project method while it does not (#277). A
+  // trait it stops implementing, a second `Boxx`, a method its `impl` in
+  // another file adds, and an alias of the name each change the answer
+  // with no edit to the caller.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod boxx;\npub mod extra;\npub mod other;\npub mod u;\n",
+    );
+    write(
+      root,
+      "src/other.rs",
+      "pub trait Shape {\n    fn area(&self) -> usize { 0 }\n}\n\
+       pub struct Other;\nimpl Other {\n    pub fn size(&self) -> usize { 1 }\n    pub fn more(&self) -> usize { 1 }\n    pub fn area(&self) -> usize { 1 }\n}\n",
+    );
+    write(
+      root,
+      "src/u.rs",
+      "use crate::boxx::Boxx;\nuse crate::other::Other;\n\
+       pub fn f(b: &Boxx, o: &Other) -> usize {\n    b.size() + b.more() + b.area() + o.size() + b.len()\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/boxx.rs",
+          "pub struct Boxx;\nimpl Boxx {\n    pub fn size(&self) -> usize { 0 }\n}\n\
+           impl crate::other::Shape for Boxx {}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/boxx.rs",
+          "pub struct Boxx;\nimpl Boxx {\n    pub fn size(&self) -> usize { 0 }\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/extra.rs",
+          "use crate::boxx::Boxx;\nimpl Boxx {\n    pub fn more(&self) -> usize { 0 }\n}\n",
+        )
+      },
+      &|r| remove(r, "src/extra.rs"),
+      &|r| {
+        write(
+          r,
+          "src/extra.rs",
+          "pub struct Boxx;\nimpl Boxx {\n    pub fn size(&self) -> usize { 2 }\n}\n",
+        )
+      },
+      &|r| write(r, "src/boxx.rs", "pub type Boxx = crate::other::Other;\n"),
+      &|r| {
+        remove(r, "src/boxx.rs");
+        remove(r, "src/extra.rs");
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_receiver_type_s_base_that_arrives_and_leaves() {
+  // `s.size()` with `s: Sub` reaches the `size` of `Sub`'s base, and
+  // nothing once `Sub` loses the base or the base loses `size` (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "base.py",
+      "class Base:\n    def size(self):\n        return 0\n",
+    );
+    write(
+      root,
+      "other.py",
+      "class Other:\n    def size(self):\n        return 1\n",
+    );
+    write(
+      root,
+      "sub.py",
+      "from base import Base\n\n\nclass Sub(Base):\n    def run(self):\n        return 1\n",
+    );
+    write(
+      root,
+      "caller.py",
+      "from sub import Sub\nfrom other import Other\n\n\ndef f(s: Sub):\n    return s.size()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "sub.py",
+          "from base import Base\n\n\nclass Sub:\n    def run(self):\n        return 1\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "sub.py",
+          "from base import Base\n\n\nclass Sub(Base):\n    def run(self):\n        return 1\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "sub.py",
+          "from base import Base\n\n\nclass Sub(Base):\n    def size(self):\n        return 3\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "base.py",
+          "class Base:\n    def other(self):\n        return 0\n",
+        )
+      },
+    ],
+  );
+}

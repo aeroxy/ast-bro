@@ -30,6 +30,7 @@ use rayon::prelude::*;
 use crate::calls::build::extract_file;
 use crate::calls::graph::{add_callable, type_key, type_key_of, CallGraph, CallTarget};
 use crate::calls::pass::{file_rel, FilePass};
+use crate::calls::receiver::Narrowed;
 use crate::calls::resolve;
 use crate::deps::extract::{extract, RawImport};
 use crate::deps::manifest::{detect_aliases, ProjectAliases};
@@ -248,6 +249,7 @@ pub fn apply_delta_to_calls(
     &calls.namespaces,
     &calls.external_modules,
   );
+  let tables = resolve_tables(calls);
   let resolved = resolve::run_with_table(
     root,
     deps,
@@ -257,6 +259,7 @@ pub fn apply_delta_to_calls(
     &calls.type_by_name,
     &calls.callable_meta,
     &marks,
+    &tables,
   );
   for (qn, edges) in resolved.forward {
     calls.forward.entry(qn).or_default().extend(edges);
@@ -359,6 +362,16 @@ pub fn apply_delta_to_calls(
             || (Path::new(qn.file()) != e.file
               && !step8_marks.is_test(&e.file, &e.source)
               && step8_marks.is_test(Path::new(qn.file()), qn))
+            // A call whose receiver has a type: the type, its bases and its
+            // methods can come and go with no edit to the caller, which
+            // changes what a cold build sees (#277). Step 9 resolves it
+            // again by the cold rules. Pass A's match on `self` in the
+            // caller's own file stays: step 9 does not repeat pass A.
+            || (e.receiver_type.is_some()
+              && e.receiver_scope == crate::core::ReceiverScope::None
+              && !(e.confidence == crate::calls::graph::Confidence::Exact
+                && Path::new(qn.file()) == e.file
+                && resolve::receiver_is_self_like(e.receiver.as_deref())))
             // A call whose receiver names an import binding: whether the
             // binding's module is external can change with this update
             // (`vendor.py` added or removed), and so can the candidates a
@@ -411,6 +424,8 @@ pub fn apply_delta_to_calls(
   //    the project candidates the dep filter had ruled out, so one
   //    unrelated file edit changed answers everywhere.
   let mut closures = crate::calls::resolve::ClosureCache::default();
+  let receiver_tables =
+    crate::calls::receiver::TypeTables::new(&calls.types, &calls.type_by_name, &calls.type_aliases);
   let marks = crate::test_marks::TestMarks::of(
     root,
     &calls.tests,
@@ -603,6 +618,26 @@ pub fn apply_delta_to_calls(
         cands
       };
       let cands = crate::calls::resolve::drop_test_only(&marks, &e.file, &e.source, cands);
+      // The cold build's receiver rule; see `calls::receiver`.
+      let recv = e.receiver.as_deref();
+      let call = crate::calls::receiver::Call {
+        lang,
+        receiver_type: e.receiver_type.as_deref(),
+        on_value: e.object_receiver && e.receiver_import.is_none() && !held_import,
+        on_self: recv.is_some()
+          && crate::calls::resolve::receiver_is_self_like(recv)
+          && !crate::calls::resolve::receiver_is_scope_shifting(recv),
+        path: e.path_root.is_some(),
+      };
+      let cands = match crate::calls::receiver::narrow(&call, cands, &receiver_tables) {
+        Narrowed::Typed { cands, exact: true } => {
+          e.target = CallTarget::Resolved(cands[0].clone());
+          e.confidence = crate::calls::graph::Confidence::Exact;
+          e.candidates.clear();
+          continue;
+        }
+        Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => cands,
+      };
       if cands.is_empty() {
         // What a cold build leaves: bare, with no candidates. Leaving
         // the edge as it was would keep candidates that may since
@@ -640,6 +675,11 @@ pub fn apply_delta_to_calls(
   // 10. Reverse adjacency + stats are derived; rebuild fresh.
   calls.rebuild_reverse();
   recompute_call_stats(calls);
+}
+
+/// The project's types as `calls` holds them, for the receiver rule.
+fn resolve_tables(calls: &CallGraph) -> crate::calls::receiver::TypeTables<'_> {
+  crate::calls::receiver::TypeTables::new(&calls.types, &calls.type_by_name, &calls.type_aliases)
 }
 
 /// The definitions in `qns` by name.

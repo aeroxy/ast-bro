@@ -25,6 +25,7 @@
 
 use crate::calls::graph::{CallEdge, CallTarget, CallableMeta, Confidence, Qn};
 use crate::calls::pass::{file_rel, raw_to_edge, FilePass, RawEdge};
+use crate::calls::receiver::{self, Narrowed, TypeTables};
 use crate::core::{ImportBinding, ImportOnly, ReceiverScope};
 use crate::deps::graph::ImportKind;
 use crate::deps::manifest::detect_aliases;
@@ -67,6 +68,7 @@ pub fn run(
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
   marks: &crate::test_marks::TestMarks,
+  types: &TypeTables,
 ) -> Resolved {
   let symbol_table = build_symbol_table(&passes);
   let scopes = scope_paths(
@@ -89,6 +91,7 @@ pub fn run(
     type_by_name,
     callable_meta,
     marks,
+    types,
   )
 }
 
@@ -109,6 +112,7 @@ pub fn run_with_table(
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
   marks: &crate::test_marks::TestMarks,
+  types: &TypeTables,
 ) -> Resolved {
   // ---------- Suffix index for import resolution (reused from deps). ----------
   let aliases = detect_aliases(root);
@@ -636,6 +640,31 @@ pub fn run_with_table(
         cands
       };
       let cands = drop_test_only(marks, &fp.file, &raw.source, cands);
+      // The receiver's type, or a builtin method name; see `calls::receiver`.
+      let call = receiver::Call {
+        lang,
+        receiver_type: raw.receiver_type.as_deref(),
+        on_value: raw.object_receiver && raw.receiver_import.is_none() && !held_import,
+        on_self: self_like && !scope_shifting && raw.receiver.is_some(),
+        path: raw.path_root.is_some(),
+      };
+      let cands = match receiver::narrow(&call, cands, types) {
+        Narrowed::Typed {
+          mut cands,
+          exact: true,
+        } => {
+          let edge = raw_to_edge(
+            raw.clone(),
+            CallTarget::Resolved(cands.remove(0)),
+            Confidence::Exact,
+            rel_path(root, &fp.file),
+            Vec::new(),
+          );
+          forward.entry(edge.source.clone()).or_default().push(edge);
+          continue;
+        }
+        Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => cands,
+      };
       if cands.len() == 1 && !has_receiver {
         let edge = raw_to_edge(
           raw.clone(),

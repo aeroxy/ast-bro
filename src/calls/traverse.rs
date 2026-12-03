@@ -347,6 +347,8 @@ pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> 
     .iter()
     .map(crate::calls::elixir::module_of)
     .collect();
+  let tables =
+    crate::calls::receiver::TypeTables::new(&graph.types, &graph.type_by_name, &graph.type_aliases);
   let mut out: Vec<CallEdge> = Vec::new();
   for edges in graph.forward.values() {
     for e in edges {
@@ -361,10 +363,11 @@ pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> 
         continue;
       }
       let hit = if e.candidates.is_empty() {
+        // Not a call whose receiver's type ruled every method out (#277).
         // Only a target the call's language can reach (issue #96), no
         // method for a call that reaches none without a receiver (#167),
         // and no other file's function with internal linkage (#172).
-        names.contains(name.as_str()) && {
+        names.contains(name.as_str()) && !crate::calls::receiver::decided_by_type(e, &tables) && {
           targets.iter().any(|t| {
             t.name() == name
               && crate::calls::resolve::can_reach(lang, t)
