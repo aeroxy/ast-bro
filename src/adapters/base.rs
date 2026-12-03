@@ -70,7 +70,8 @@ impl ReceiverTypes {
     }
   }
 
-  /// Record that a closure written over `node`'s lines binds `name`.
+  /// Record that a closure, or another scope such as a Go type switch's
+  /// clause, written over `node`'s lines binds `name`.
   pub fn bind_in<D: Doc>(&mut self, node: &Node<'_, D>, name: &str, ty: Option<String>) {
     let first = node.start_pos().line() as u32 + 1;
     let last = node.end_pos().line() as u32 + 1;

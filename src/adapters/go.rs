@@ -899,9 +899,10 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
 /// The types the syntax gives the names a function binds, for
 /// `CallSite::receiver_type`: its receiver and parameters, each `var` with
 /// a type or a literal, each `x := T{…}`, `&T{…}` or `new(T)`, the
-/// parameters of a function literal, and `r.f` for a field of the
-/// receiver's struct when this file declares it. Any other binding (a
-/// `range` variable, `x := f()`) binds the name with no type.
+/// parameters of a function literal, the variable of a type switch in
+/// each of its clauses, and `r.f` for a field of the receiver's struct when
+/// this file declares it. Any other binding (a `range` variable,
+/// `x := f()`) binds the name with no type.
 fn _receiver_types<'a, D: Doc>(
   func: &Node<'a, D>,
   body: &Node<'a, D>,
@@ -972,6 +973,37 @@ fn _receiver_types<'a, D: Doc>(
               .flatten()
           });
           out.bind(&name.text(), t);
+        }
+      }
+      // `switch v := x.(type)`: in each clause `v` has the type the clause
+      // lists, when it lists one, and none otherwise (`case A, B:`,
+      // `default:`). Outside the clauses the name keeps its binding.
+      "type_switch_statement" => {
+        let names: Vec<String> = n
+          .field("alias")
+          .map(|a| {
+            if a.kind() == "identifier" {
+              vec![a.text().to_string()]
+            } else {
+              a.children()
+                .filter(|c| c.kind() == "identifier")
+                .map(|c| c.text().to_string())
+                .collect()
+            }
+          })
+          .unwrap_or_default();
+        for clause in n
+          .children()
+          .filter(|c| matches!(c.kind().as_ref(), "type_case" | "default_case"))
+        {
+          let types: Vec<Node<'a, D>> = clause.field_children("type").collect();
+          let t = match types.as_slice() {
+            [one] => ty(one),
+            _ => None,
+          };
+          for name in &names {
+            out.bind_in(&clause, name, t.clone());
+          }
         }
       }
       "range_clause" => {
