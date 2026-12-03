@@ -53,6 +53,21 @@ fn a_rust_vec_receiver_does_not_reach_a_project_method() {
 }
 
 #[test]
+fn a_python_value_of_unknown_type_does_not_reach_a_project_method_of_a_builtin_name() {
+  let r = Repo::new();
+  r.write(
+    "palette.py",
+    "class Palette:\n    def count(self, color):\n        return 0\n",
+  );
+  r.write(
+    "views.py",
+    "from palette import Palette\n\n\ndef tally(names, name):\n    return names.count(name)\n",
+  );
+  let out = callees(&r, "tally");
+  assert!(!out.contains("Palette::count"), "{out}");
+}
+
+#[test]
 fn a_typescript_array_receiver_does_not_reach_a_project_method() {
   let r = Repo::new();
   r.write(
@@ -173,6 +188,48 @@ fn rust_self_and_a_field_reach_the_type_s_method() {
     Some("Exact"),
     "{out}"
   );
+}
+
+#[test]
+fn a_rust_receiver_of_unknown_type_keeps_a_project_name_and_holds_a_builtin_name() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod qn;\npub mod user;\n");
+  r.write(
+    "src/qn.rs",
+    "pub struct Qn;\nimpl Qn {\n    pub fn name(&self) -> usize { 0 }\n    pub fn is_empty(&self) -> bool { true }\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::qn::Qn;\n\
+     pub fn names(qns: &[Qn]) -> usize { qns.iter().map(|qn| qn.name()).sum() }\n\
+     pub fn empties(qns: &[Qn]) -> usize { qns.iter().filter(|qn| qn.is_empty()).count() }\n",
+  );
+  let out = callees(&r, "names");
+  assert_eq!(edge(&out, "src/qn.rs::Qn::name"), Some("Inferred"), "{out}");
+  let out = callees(&r, "empties");
+  assert!(!out.contains("src/qn.rs::Qn::is_empty"), "{out}");
+  assert_eq!(
+    edge(&out, "[unresolved] is_empty"),
+    Some("Ambiguous"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_rust_box_or_generic_receiver_is_of_unknown_type() {
+  let r = Repo::new();
+  rust_project(
+    &r,
+    "pub fn on_box(b: Box<Boxx>) -> usize { b.get() }\n\
+     pub fn on_generic<T: AsRef<Boxx>>(t: T) -> usize { t.size() }\n",
+  );
+  // `get` is a builtin name: held.
+  let out = callees(&r, "on_box");
+  assert!(!out.contains("src/boxx.rs::Boxx::get"), "{out}");
+  // `size` is not: name-matched as before, two candidates.
+  let out = callees(&r, "on_generic");
+  assert_eq!(edge(&out, "[unresolved] size"), Some("Ambiguous"), "{out}");
 }
 
 #[test]

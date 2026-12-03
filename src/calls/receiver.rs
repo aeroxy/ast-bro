@@ -4,13 +4,18 @@
 //! (`names.is_empty()`) they used to keep any project method of that name
 //! whose file the caller's imports reach, so `names.is_empty()` on a
 //! `Vec<String>` became a call to the project's `Delta::is_empty`. Two rules
-//! narrow the candidates of a call on a value or on `self`; this is the first:
+//! narrow the candidates of a call on a value or on `self`:
 //!
 //! - **The receiver's type** (`CallEdge::receiver_type`), where the syntax
 //!   gives it: a call reaches a method of that type, or of its nearest
 //!   ancestor that has one. A type the project does not declare (`Vec`,
 //!   `str`, `List`) reaches no project method. A type alias names no type
 //!   whose methods are known here, so it counts as no type.
+//! - **Builtin method names**, where the syntax gives no type: a call on a
+//!   value whose name is a method of the language's builtin collection,
+//!   string, option or iterator types (`is_empty`, `count`, `includes`) has
+//!   a candidate outside the project as well, so pass C does not make it
+//!   `Inferred` (`RUST_BUILTIN_METHODS` and its siblings).
 //!
 //! The cold build and the incremental update both call [`narrow`], so they
 //! agree. The decision reads the types of other files, so the update
@@ -18,7 +23,7 @@
 
 use crate::calls::graph::{type_key, CallEdge, Qn, TypeMeta};
 use crate::calls::resolve::{
-  lang_family, qn_lang, receiver_is_scope_shifting, receiver_is_self_like,
+  lang_family, qn_lang, receiver_head, receiver_is_scope_shifting, receiver_is_self_like,
 };
 use crate::deps::resolver::Lang;
 use std::collections::{HashMap, HashSet};
@@ -62,11 +67,16 @@ pub(crate) enum Narrowed {
   /// nearest ancestor that has one. `exact` when the type's name names one
   /// project type and one method is left, which makes the call `Exact`.
   Typed { cands: Vec<Qn>, exact: bool },
+  /// A builtin method name on a value of unknown type: pass C must not
+  /// make one survivor `Inferred`.
+  Hold(Vec<Qn>),
 }
 
 /// The facts of a call that [`narrow`] reads.
 pub(crate) struct Call<'a> {
   pub lang: Option<Lang>,
+  pub name: &'a str,
+  pub receiver: Option<&'a str>,
   pub receiver_type: Option<&'a str>,
   /// A call on an object (`CallEdge::object_receiver`), not through an
   /// import binding.
@@ -128,6 +138,14 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
         };
       }
       Kind::Unknown => {}
+    }
+  }
+  if call.on_value && !call.path && builtin_method(lang, call.name) {
+    // A receiver that names the candidate's own type is a call through it
+    // (`Boxx.get()`), not on a value of unknown type.
+    let head = call.receiver.map(receiver_head).unwrap_or_default();
+    if !cands.iter().any(|qn| owner_type(qn) == Some(head)) {
+      return Narrowed::Hold(cands);
     }
   }
   Narrowed::Unchanged(cands)
@@ -263,9 +281,230 @@ fn out_of_line(lang: Option<Lang>, qn: &Qn, tables: &TypeTables) -> bool {
     && owner_type(qn).is_none_or(|o| !tables.type_by_name.contains_key(&type_key(lang, o)))
 }
 
+/// Whether `name` is a method of a builtin collection, string, option or
+/// iterator type of `lang`.
+pub(crate) fn builtin_method(lang: Option<Lang>, name: &str) -> bool {
+  let list: &[&str] = match lang.map(lang_family) {
+    Some(Lang::Rust) => RUST_BUILTIN_METHODS,
+    Some(Lang::Python) => PYTHON_BUILTIN_METHODS,
+    Some(Lang::TypeScript) => TS_BUILTIN_METHODS,
+    _ => &[],
+  };
+  list.binary_search(&name).is_ok()
+}
+
+/// Methods of Rust's `Vec`, slices, `str`/`String`, `HashMap`/`HashSet`,
+/// `Option`/`Result`, iterators and the universal std traits (`clone`,
+/// `eq`, `fmt`). Not I/O (`read`, `write`, `flush`), not `Path` (`display`,
+/// `parent`, `is_file`), not constructors (`new`, `default`, `from`): many
+/// projects name their own methods so. Sorted, for `binary_search`.
+const RUST_BUILTIN_METHODS: &[&str] = &[
+  "all",
+  "and_then",
+  "any",
+  "append",
+  "as_bytes",
+  "as_deref",
+  "as_ref",
+  "as_str",
+  "bytes",
+  "chain",
+  "chars",
+  "clear",
+  "clone",
+  "cloned",
+  "cmp",
+  "collect",
+  "contains",
+  "contains_key",
+  "copied",
+  "count",
+  "dedup",
+  "drain",
+  "ends_with",
+  "entry",
+  "enumerate",
+  "eq",
+  "err",
+  "expect",
+  "extend",
+  "filter",
+  "find",
+  "first",
+  "fmt",
+  "fold",
+  "get",
+  "get_mut",
+  "hash",
+  "insert",
+  "into_iter",
+  "is_empty",
+  "is_none",
+  "is_some",
+  "iter",
+  "iter_mut",
+  "join",
+  "keys",
+  "last",
+  "len",
+  "lines",
+  "map",
+  "max",
+  "min",
+  "next",
+  "ok",
+  "ok_or",
+  "parse",
+  "pop",
+  "position",
+  "push",
+  "push_str",
+  "remove",
+  "replace",
+  "retain",
+  "rev",
+  "rsplit_once",
+  "skip",
+  "sort",
+  "split",
+  "split_once",
+  "starts_with",
+  "strip_prefix",
+  "strip_suffix",
+  "sum",
+  "take",
+  "to_lowercase",
+  "to_owned",
+  "to_string",
+  "to_uppercase",
+  "to_vec",
+  "trim",
+  "truncate",
+  "unwrap",
+  "unwrap_or",
+  "values",
+  "zip",
+];
+
+/// Methods of Python's `dict`, `list`, `set` and `str`. Not file methods
+/// (`read`, `write`, `close`): many projects name their own methods so.
+/// Sorted, for `binary_search`.
+const PYTHON_BUILTIN_METHODS: &[&str] = &[
+  "add",
+  "append",
+  "clear",
+  "copy",
+  "count",
+  "decode",
+  "difference",
+  "discard",
+  "encode",
+  "endswith",
+  "extend",
+  "find",
+  "format",
+  "get",
+  "index",
+  "insert",
+  "intersection",
+  "issubset",
+  "items",
+  "join",
+  "keys",
+  "lower",
+  "lstrip",
+  "pop",
+  "popitem",
+  "remove",
+  "replace",
+  "reverse",
+  "rstrip",
+  "setdefault",
+  "sort",
+  "split",
+  "startswith",
+  "strip",
+  "union",
+  "update",
+  "upper",
+  "values",
+];
+
+/// Methods of JavaScript's `Array`, `Map`, `Set`, `String`, `Promise`,
+/// `RegExp`, `Function` and `Object.prototype`. Sorted, for
+/// `binary_search`.
+const TS_BUILTIN_METHODS: &[&str] = &[
+  "add",
+  "apply",
+  "at",
+  "bind",
+  "call",
+  "catch",
+  "charAt",
+  "clear",
+  "concat",
+  "delete",
+  "endsWith",
+  "entries",
+  "every",
+  "exec",
+  "fill",
+  "filter",
+  "finally",
+  "find",
+  "findIndex",
+  "flat",
+  "flatMap",
+  "forEach",
+  "get",
+  "has",
+  "hasOwnProperty",
+  "includes",
+  "indexOf",
+  "join",
+  "keys",
+  "map",
+  "match",
+  "padStart",
+  "pop",
+  "push",
+  "reduce",
+  "replace",
+  "reverse",
+  "set",
+  "shift",
+  "slice",
+  "some",
+  "sort",
+  "splice",
+  "split",
+  "startsWith",
+  "substring",
+  "test",
+  "then",
+  "toLowerCase",
+  "toString",
+  "toUpperCase",
+  "trim",
+  "unshift",
+  "valueOf",
+  "values",
+];
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn the_lists_are_sorted_for_binary_search() {
+    for list in [
+      RUST_BUILTIN_METHODS,
+      PYTHON_BUILTIN_METHODS,
+      TS_BUILTIN_METHODS,
+    ] {
+      assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?}");
+    }
+  }
 
   #[test]
   fn a_method_s_owner_is_the_part_before_its_name() {

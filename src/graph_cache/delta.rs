@@ -462,7 +462,7 @@ pub fn apply_delta_to_calls(
         ) {
           resolve::Scoped::Done(target, confidence) => (target, confidence, Vec::new()),
           resolve::Scoped::Ambiguous(cands) => {
-            resolve::disambiguate(deps, root, &src_file, &name, &cands, &mut closures)
+            resolve::disambiguate(deps, root, &src_file, &name, &cands, false, &mut closures)
           }
         };
         continue;
@@ -494,7 +494,7 @@ pub fn apply_delta_to_calls(
           ) {
             resolve::Scoped::Done(target, confidence) => (target, confidence, Vec::new()),
             resolve::Scoped::Ambiguous(cands) => {
-              resolve::disambiguate(deps, root, &src_file, &name, &cands, &mut closures)
+              resolve::disambiguate(deps, root, &src_file, &name, &cands, false, &mut closures)
             }
           };
           continue;
@@ -622,6 +622,8 @@ pub fn apply_delta_to_calls(
       let recv = e.receiver.as_deref();
       let call = crate::calls::receiver::Call {
         lang,
+        name,
+        receiver: recv,
         receiver_type: e.receiver_type.as_deref(),
         on_value: e.object_receiver && e.receiver_import.is_none() && !held_import,
         on_self: recv.is_some()
@@ -629,14 +631,15 @@ pub fn apply_delta_to_calls(
           && !crate::calls::resolve::receiver_is_scope_shifting(recv),
         path: e.path_root.is_some(),
       };
-      let cands = match crate::calls::receiver::narrow(&call, cands, &receiver_tables) {
+      let (cands, hold) = match crate::calls::receiver::narrow(&call, cands, &receiver_tables) {
         Narrowed::Typed { cands, exact: true } => {
           e.target = CallTarget::Resolved(cands[0].clone());
           e.confidence = crate::calls::graph::Confidence::Exact;
           e.candidates.clear();
           continue;
         }
-        Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => cands,
+        Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => (cands, false),
+        Narrowed::Hold(cands) => (cands, true),
       };
       if cands.is_empty() {
         // What a cold build leaves: bare, with no candidates. Leaving
@@ -664,8 +667,15 @@ pub fn apply_delta_to_calls(
         continue;
       }
       let src_file = root.join(&e.file);
-      let (target, confidence, candidates) =
-        crate::calls::resolve::disambiguate(deps, root, &src_file, name, &cands, &mut closures);
+      let (target, confidence, candidates) = crate::calls::resolve::disambiguate(
+        deps,
+        root,
+        &src_file,
+        name,
+        &cands,
+        hold,
+        &mut closures,
+      );
       e.target = target;
       e.confidence = confidence;
       e.candidates = candidates;
