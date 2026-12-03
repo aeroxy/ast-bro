@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use super::build::{Lang, SuffixIndex};
+use super::rust_path::resolve_rust;
 use crate::calls::resolve::lang_family;
 
 /// Per-call resolution context — what file is doing the import, and which
@@ -54,42 +55,8 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
     return None;
   }
 
-  // Language-specific normalisation: `crate::x::y` → `x/y`,
-  // `self::x` → relative-to-current-dir, `super::x` → ascend one.
   if ctx.lang == Lang::Rust {
-    let resolve_with_fallback = |key: String| -> Option<PathBuf> {
-      if let Some(p) = pick_closest(idx.lookup(&key), ctx) {
-        return Some(p);
-      }
-      let mut parts: Vec<&str> = key.split('/').collect();
-      while parts.len() > 1 {
-        parts.pop();
-        let trimmed = parts.join("/");
-        if let Some(p) = pick_closest(idx.lookup(&trimmed), ctx) {
-          return Some(p);
-        }
-      }
-      None
-    };
-
-    if let Some(rest) = spec.strip_prefix("crate::") {
-      return resolve_with_fallback(rest.replace("::", "/"));
-    }
-    if let Some(rest) = spec.strip_prefix("self::") {
-      let key = rest.replace("::", "/");
-      return resolve_relative(&key, ctx, idx, 0);
-    }
-    let mut s = spec;
-    let mut up = 0usize;
-    while let Some(rest) = s.strip_prefix("super::") {
-      s = rest;
-      up += 1;
-    }
-    if up > 0 {
-      let key = s.replace("::", "/");
-      return resolve_relative(&key, ctx, idx, up);
-    }
-    return resolve_with_fallback(spec.replace("::", "/"));
+    return resolve_rust(spec, ctx, idx).map(|(file, _)| file);
   }
 
   // Python relative imports come in as a key like `./x/y` or
@@ -348,6 +315,15 @@ fn at_import_root(file: &Path, key: &str, idx: &SuffixIndex) -> bool {
       .any(|init| idx.by_file.contains_key(&root.join(init)))
 }
 
+/// Resolve a Rust `mod x;`, whose spec is `self::x`: it names a module
+/// file, so it resolves only when the last segment finds one. A missing
+/// file stays external instead of falling back to the importer itself.
+pub fn resolve_mod(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<PathBuf> {
+  resolve_rust(spec.trim(), ctx, idx)
+    .filter(|(_, names_a_file)| *names_a_file)
+    .map(|(file, _)| file)
+}
+
 /// Resolve a Python `from a.b import c`, whose spec is `a.b.c`: `c` may be
 /// a module (`a/b/c.py`) or a name `a/b.py` declares, so the last segment
 /// is dropped once when the whole does not resolve, as the relative form
@@ -520,42 +496,6 @@ fn with_ext(p: &Path, ext: &str) -> PathBuf {
   PathBuf::from(s)
 }
 
-/// Variant for Rust `super::` / `self::` chains that *don't* arrive as
-/// `./x` strings — `key` is already slash-joined.
-fn resolve_relative(
-  key: &str,
-  ctx: &ResolveCtx<'_>,
-  idx: &SuffixIndex,
-  ascend: usize,
-) -> Option<PathBuf> {
-  let mut parent = ctx.from_file.parent()?.to_path_buf();
-  for _ in 0..ascend {
-    parent = parent.parent()?.to_path_buf();
-  }
-  let target = parent.join(key);
-  let candidates = [
-    with_ext(&target, ".rs"),
-    target.join("mod.rs"),
-    target.clone(),
-  ];
-  for c in candidates {
-    if c.is_file() {
-      return Some(c);
-    }
-  }
-  // Fall back to suffix index (caller may have given us a path that
-  // matches a deeper file).
-  let rel = match target.strip_prefix(&idx.root) {
-    Ok(r) => r
-      .components()
-      .map(|c| c.as_os_str().to_string_lossy().into_owned())
-      .collect::<Vec<_>>()
-      .join("/"),
-    Err(_) => return None,
-  };
-  pick_closest(idx.lookup(&rel), ctx)
-}
-
 /// For Go: given a relative directory like `pkg/foo`, return any source
 /// file inside it that we've indexed, the lexicographically first one of
 /// the package an import compiles: a `_test.go` file is never part of it.
@@ -599,7 +539,10 @@ fn shared_leading_segments(a: &Path, b: &Path) -> usize {
 /// language's files under extensionless keys, so a file the importer's
 /// language cannot import is no match: `util.c` is not `./util` in
 /// JavaScript, nor `App/Foo.c` the class `App\Foo` in PHP.
-fn pick_closest(candidates: Option<&[PathBuf]>, ctx: &ResolveCtx<'_>) -> Option<PathBuf> {
+pub(super) fn pick_closest(
+  candidates: Option<&[PathBuf]>,
+  ctx: &ResolveCtx<'_>,
+) -> Option<PathBuf> {
   let family = lang_family(ctx.lang);
   let mut best: Option<(usize, &PathBuf)> = None;
   for c in candidates? {

@@ -1891,3 +1891,211 @@ fn paths_keys_match_as_tsc_matches_them() {
     assert_eq!(from, 0, "{importer}: {edges}");
   }
 }
+
+// ---- Rust module paths (#135, #133) ----
+//
+// A Rust path names a module in the module tree, as rustc walks it: from
+// the crate root for `crate::`, from the file's own module for `self::`
+// and `mod x;`, one module up for each `super::`.
+
+/// Write `files` into a new crate, then return the edges and external
+/// imports of a cold build.
+fn rust_crate(files: &[(&str, &str)]) -> (tempfile::TempDir, serde_json::Value, serde_json::Value) {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+  for (rel, body) in files {
+    write_in(tmp.path(), rel, body);
+  }
+  let (_, edges, external) = graph_answer(tmp.path(), true);
+  (tmp, edges, external)
+}
+
+/// The external specs of `from`.
+fn externals_of(external: &serde_json::Value, from: &str) -> Vec<String> {
+  // The key is absent when no file has an external import.
+  external
+    .as_array()
+    .into_iter()
+    .flatten()
+    .filter(|e| e["from"] == from)
+    .map(|e| e["spec"].as_str().unwrap().to_string())
+    .collect()
+}
+
+/// The #135 layout: `src/a.rs` owns `src/a/`, and `src/util.rs` is a decoy
+/// one level up.
+const RUST_FILE_MODULE_WITH_FOLDER: &[(&str, &str)] = &[
+  ("Cargo.toml", "[package]\nname = \"x\"\n"),
+  ("src/lib.rs", "mod a;\nmod util;\npub fn top() {}\n"),
+  ("src/util.rs", "pub fn helper() {}\n"),
+  ("src/a.rs", "mod b;\nmod util;\nmod missing;\n"),
+  ("src/a/util.rs", "pub fn helper() {}\n"),
+  (
+    "src/a/b.rs",
+    "use super::util;\nuse super::util::helper as h2;\nuse crate::top as t;\npub fn go() { util::helper(); h2(); t(); }\n",
+  ),
+];
+
+#[test]
+fn rust_file_module_owns_the_folder_of_its_name() {
+  let (_tmp, edges, external) = rust_crate(RUST_FILE_MODULE_WITH_FOLDER);
+  // `mod b;` and `mod util;` in `src/a.rs` are in `src/a/`.
+  assert!(has_edge(&edges, "src/a.rs", "src/a/b.rs"), "{edges}");
+  assert!(has_edge(&edges, "src/a.rs", "src/a/util.rs"), "{edges}");
+  assert!(!has_edge(&edges, "src/a.rs", "src/util.rs"), "{edges}");
+  // `super` in `src/a/b.rs` is the module `a`, and `crate` is `lib.rs`.
+  assert!(has_edge(&edges, "src/a/b.rs", "src/a/util.rs"), "{edges}");
+  assert!(has_edge(&edges, "src/a/b.rs", "src/lib.rs"), "{edges}");
+  assert!(!has_edge(&edges, "src/a/b.rs", "src/util.rs"), "{edges}");
+  assert!(
+    externals_of(&external, "src/a/b.rs").is_empty(),
+    "{external}"
+  );
+  // A `mod x;` with no file stays external.
+  assert_eq!(
+    externals_of(&external, "src/a.rs"),
+    ["missing"],
+    "{external}"
+  );
+}
+
+#[test]
+fn rust_file_module_calls_reach_the_folder_of_its_name() {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+  for (rel, body) in RUST_FILE_MODULE_WITH_FOLDER {
+    write_in(tmp.path(), rel, body);
+  }
+  let (code, out, err) = run_in(tmp.path(), &["callees", "go", "--rebuild"]);
+  assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+  // `h2()` goes through its `use`, and `t()` reaches `lib.rs`.
+  assert!(
+    out.contains("src/a/util.rs::helper  (Exact)"),
+    "`h2()`:\n{out}"
+  );
+  assert!(out.contains("src/lib.rs::top  (Exact)"), "`t()`:\n{out}");
+  // `util::helper()` is a path call: only the dep graph narrows it, and
+  // through `lib.rs` the file reaches both `helper`s. It must not take
+  // the decoy.
+  assert!(!out.contains("src/util.rs::helper"), "{out}");
+}
+
+#[test]
+fn rust_super_in_a_child_of_a_mod_rs_folder_is_that_folder() {
+  let (_tmp, edges, _) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"x\"\n"),
+    ("src/lib.rs", "mod m;\nmod b;\n"),
+    ("src/b.rs", "pub fn decoy() {}\n"),
+    ("src/m/mod.rs", "mod a;\nmod b;\n"),
+    ("src/m/b.rs", "pub fn bf() {}\n"),
+    ("src/m/a.rs", "use super::b;\npub fn go() { b::bf(); }\n"),
+  ]);
+  assert!(has_edge(&edges, "src/m/a.rs", "src/m/b.rs"), "{edges}");
+  assert!(!has_edge(&edges, "src/m/a.rs", "src/b.rs"), "{edges}");
+}
+
+#[test]
+fn rust_crate_path_to_an_item_reaches_the_crate_root() {
+  for root in ["src/lib.rs", "src/main.rs"] {
+    let (_tmp, edges, external) = rust_crate(&[
+      ("Cargo.toml", "[package]\nname = \"x\"\n"),
+      (root, "mod c;\npub fn top() {}\n"),
+      ("src/c.rs", "use crate::top;\npub fn f() { top(); }\n"),
+    ]);
+    assert!(has_edge(&edges, "src/c.rs", root), "{root}: {edges}");
+    assert!(externals_of(&external, "src/c.rs").is_empty(), "{external}");
+  }
+}
+
+#[test]
+fn rust_use_path_into_a_mod_rs_folder_resolves() {
+  let (_tmp, edges, external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"x\"\n"),
+    ("src/lib.rs", "mod c;\nmod m;\n"),
+    ("src/m/mod.rs", "pub fn real() {}\n"),
+    (
+      "src/c.rs",
+      "use crate::m::real as m_real;\npub fn via_mod() { m_real(); }\n",
+    ),
+  ]);
+  assert!(has_edge(&edges, "src/c.rs", "src/m/mod.rs"), "{edges}");
+  assert!(externals_of(&external, "src/c.rs").is_empty(), "{external}");
+}
+
+#[test]
+fn rust_each_super_goes_up_one_module() {
+  let (_tmp, edges, _) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"x\"\n"),
+    ("src/lib.rs", "mod a;\nmod x;\nmod y;\n"),
+    ("src/x.rs", "pub fn decoy() {}\n"),
+    ("src/y.rs", "pub fn y() {}\n"),
+    ("src/a.rs", "mod b;\nmod x;\n"),
+    ("src/a/x.rs", "pub fn x() {}\n"),
+    ("src/a/b.rs", "mod c;\n"),
+    ("src/a/b/x.rs", "pub fn decoy() {}\n"),
+    (
+      "src/a/b/c.rs",
+      "use super::super::x;\nuse super::super::super::y;\n",
+    ),
+  ]);
+  assert!(has_edge(&edges, "src/a/b/c.rs", "src/a/x.rs"), "{edges}");
+  assert!(has_edge(&edges, "src/a/b/c.rs", "src/y.rs"), "{edges}");
+  assert!(!has_edge(&edges, "src/a/b/c.rs", "src/x.rs"), "{edges}");
+  assert!(!has_edge(&edges, "src/a/b/c.rs", "src/a/b/x.rs"), "{edges}");
+}
+
+#[test]
+fn rust_bin_and_test_files_are_crate_roots() {
+  // A file no module declares is its own crate root: its `mod x;` is
+  // beside it.
+  let (_tmp, edges, _) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"x\"\n"),
+    ("src/lib.rs", "pub fn run() {}\n"),
+    ("src/bin/tool.rs", "mod helper;\n"),
+    ("src/bin/helper.rs", "pub fn h() {}\n"),
+    ("src/bin/multi/main.rs", "mod part;\n"),
+    ("src/bin/multi/part.rs", "use crate::main_item;\n"),
+    ("tests/it.rs", "mod common;\n"),
+    ("tests/common/mod.rs", "mod util;\n"),
+    ("tests/common/util.rs", "pub fn u() {}\n"),
+  ]);
+  assert!(
+    has_edge(&edges, "src/bin/tool.rs", "src/bin/helper.rs"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "src/bin/multi/main.rs", "src/bin/multi/part.rs"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "src/bin/multi/part.rs", "src/bin/multi/main.rs"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "tests/it.rs", "tests/common/mod.rs"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "tests/common/mod.rs", "tests/common/util.rs"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn incremental_update_moves_a_rust_path_to_a_new_module_file() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "Cargo.toml", "[package]\nname = \"x\"\n");
+  write_in(root, "src/lib.rs", "mod c;\nmod m;\n");
+  write_in(root, "src/m/mod.rs", "pub fn real() {}\n");
+  write_in(root, "src/c.rs", "use crate::m::sub::f;\n");
+  let edges = incremental_matches_cold(root, |root| {
+    write_in(root, "src/m/sub.rs", "pub fn f() {}\n");
+  });
+  assert!(has_edge(&edges, "src/c.rs", "src/m/sub.rs"), "{edges}");
+  assert!(!has_edge(&edges, "src/c.rs", "src/m/mod.rs"), "{edges}");
+  let edges = incremental_matches_cold(root, |root| {
+    std::fs::remove_file(root.join("src/m/sub.rs")).unwrap();
+  });
+  assert!(has_edge(&edges, "src/c.rs", "src/m/mod.rs"), "{edges}");
+}
