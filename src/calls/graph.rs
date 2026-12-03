@@ -179,6 +179,14 @@ pub struct CallEdge {
   /// `receiver`.
   #[serde(default)]
   pub path_root: Option<String>,
+  /// `CallSite::expected_type`: the type the syntax gives the call's value
+  /// (`Opts` for `let o: Opts = Default::default();`). A call through a path
+  /// outside the project reaches that type's method of its name, when the
+  /// project declares one (`resolve::resolve_outside`). The update decides
+  /// it again, as the type and its methods can come and go. Same no-skip
+  /// rule as `receiver`.
+  #[serde(default)]
+  pub expected_type: Option<String>,
 }
 
 // `CallEdge::target.name_or_raw()` is the only consumer surface — kept on
