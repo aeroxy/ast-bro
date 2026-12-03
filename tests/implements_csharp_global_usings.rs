@@ -106,6 +106,22 @@ fn csharp_global_aliases_do_not_cross_exclusive_branches_in_their_file() {
 }
 
 #[test]
+fn csharp_global_alias_branch_offsets_are_local_to_their_file() {
+  let imports = "#if FEATURE\nglobal using Alias = N1.Base;\n#else\n// This arm is exclusive to the using.\n#endif";
+  let other_file = format!(
+    "{}class Child : Alias {{}}",
+    " ".repeat(imports.find("exclusive").unwrap())
+  );
+  let dir = project(&[
+    ("P/P.csproj", "<Project />"),
+    ("P/Imports.cs", imports),
+    ("P/Bases.cs", "namespace N1 { class Base {} }"),
+    ("P/Child.cs", &other_file),
+  ]);
+  assert_matches(dir.path(), "N1.Base", &["Child"]);
+}
+
+#[test]
 fn csharp_global_alias_is_local_to_the_project_that_declares_it() {
   let dir = project(&[
     ("A/A.csproj", "<Project />"),

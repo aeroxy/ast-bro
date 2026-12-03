@@ -39,9 +39,9 @@ pub fn walk_preorder<'r, D: Doc>(root: &Node<'r, D>, mut visit: impl FnMut(&Node
   }
 }
 
-/// [`walk_preorder`] for a C-family body, leaving out what a branch switched
-/// off with `#if 0` holds ([`is_switched_off`]) while still visiting its
-/// `#else` side, so a call in code that is never built is not recorded.
+/// [`walk_preorder`] for a C-family body, skipping unreachable preprocessor
+/// arms. A constant-false branch leaves its alternatives reachable, and a
+/// literal C# `true` excludes its following alternatives.
 pub fn walk_preorder_built<'r, D: Doc>(
   root: &Node<'r, D>,
   mut visit: impl FnMut(&Node<'r, D>) -> bool,
@@ -52,7 +52,15 @@ pub fn walk_preorder_built<'r, D: Doc>(
       stack.extend(node.field("alternative"));
     } else if visit(&node) {
       let first = stack.len();
-      stack.extend(node.children());
+      if let Some(alternative) = unreachable_alternative(&node) {
+        stack.extend(
+          node
+            .children()
+            .filter(|child| child.node_id() != alternative.node_id()),
+        );
+      } else {
+        stack.extend(node.children());
+      }
       stack[first..].reverse();
     }
   }
@@ -85,6 +93,13 @@ pub fn is_switched_off<'r, D: Doc>(node: &Node<'r, D>) -> bool {
   // A leading digit makes it a number: `'0'` is a character constant, and
   // not zero. After it, `'` is a digit separator (`0'0`).
   digits.starts_with('0') && digits.chars().all(|c| c == '0' || c == '\'')
+}
+
+fn unreachable_alternative<'r, D: Doc>(node: &Node<'r, D>) -> Option<Node<'r, D>> {
+  let alternative = node.field("alternative")?;
+  (matches!(node.kind().as_ref(), "preproc_if" | "preproc_elif")
+    && has_literal_true_condition(node))
+  .then_some(alternative)
 }
 
 fn has_literal_true_condition<D: Doc>(node: &Node<'_, D>) -> bool {
@@ -139,10 +154,7 @@ pub fn children_through_conditionals<'r, D: Doc>(node: &Node<'r, D>) -> Vec<Node
         .field("condition")
         .into_iter()
         .chain(n.field("name"))
-        .chain(
-          n.field("alternative")
-            .filter(|_| has_literal_true_condition(&n)),
-        )
+        .chain(unreachable_alternative(&n))
         .map(|c| c.range())
         .collect();
       stack.extend(n.children().filter(|c| !own.contains(&c.range())));
