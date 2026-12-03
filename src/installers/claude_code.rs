@@ -148,19 +148,16 @@ impl Installer for ClaudeCode {
         "Explore" => (EXPLORE_FRONTMATTER, LEGACY_EXPLORE_FRONTMATTERS),
         _ => ("", &[][..]),
       };
+      let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+      let installed = common::install_subagent_in(&path, frontmatter, legacy, agent_prompt(), opts);
       if *name == "Explore" {
-        let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
-        if let Some(note) = explore_tools_note(&path, &on_disk) {
+        // An install that stops (on an edited marker block, say) replaces
+        // no old frontmatter either, so that one gets the note too.
+        if let Some(note) = explore_tools_note(&path, &on_disk, installed.is_ok()) {
           eprintln!("{note}");
         }
       }
-      changes.push(common::install_subagent_in(
-        &path,
-        frontmatter,
-        legacy,
-        agent_prompt(),
-        opts,
-      )?);
+      changes.push(installed?);
     }
     Ok(changes)
   }
@@ -240,22 +237,30 @@ impl Installer for ClaudeCode {
   }
 }
 
-/// A note for an `Explore.md` whose frontmatter is the user's and has no
-/// `tools` line: Claude Code then gives the agent every tool. The install
-/// does not touch that frontmatter, so the note leaves the choice to the user.
-/// A frontmatter the install writes or replaces gets no note, and neither
-/// does a file with no frontmatter, which defines no agent.
-fn explore_tools_note(path: &Path, on_disk: &str) -> Option<String> {
-  let ours =
-    std::iter::once(EXPLORE_FRONTMATTER).chain(LEGACY_EXPLORE_FRONTMATTERS.iter().copied());
-  if ours.into_iter().any(|f| on_disk.starts_with(f)) {
+/// A note for an `Explore.md` whose frontmatter has no `tools` key: Claude
+/// Code then gives the agent every tool. The install leaves a user's own
+/// frontmatter as it is, so the note leaves the choice to the user. No note
+/// for a file with no frontmatter, which defines no agent, nor for an old
+/// frontmatter of ours when `legacy_replaced` says the install replaced it.
+fn explore_tools_note(path: &Path, on_disk: &str, legacy_replaced: bool) -> Option<String> {
+  if legacy_replaced
+    && LEGACY_EXPLORE_FRONTMATTERS
+      .iter()
+      .any(|f| on_disk.starts_with(f))
+  {
     return None;
   }
   let rest = on_disk
     .strip_prefix("---\n")
     .or_else(|| on_disk.strip_prefix("---\r\n"))?;
-  let mut fields = rest.lines().take_while(|l| l.trim_end() != "---");
-  if fields.any(|l| l.starts_with("tools:")) {
+  let block: Vec<&str> = rest.lines().take_while(|l| l.trim_end() != "---").collect();
+  let has_tools = match serde_yaml::from_str::<serde_yaml::Mapping>(&block.join("\n")) {
+    Ok(yaml) => yaml.contains_key("tools"),
+    // Not YAML, as the frontmatter of 1.0.1 to 4.10.0 is not (#113): look
+    // for the key at the start of a line.
+    Err(_) => block.iter().any(|l| l.starts_with("tools:")),
+  };
+  if has_tools {
     return None;
   }
   Some(format!(
@@ -516,7 +521,7 @@ mod tests {
 
   #[test]
   fn install_subagents_replaces_the_frontmatter_an_older_version_wrote() {
-    // Versions 1.0.1 to 4.9.0 wrote a frontmatter with no `tools` line that
+    // Versions 1.0.1 to 4.10.0 wrote a frontmatter with no `tools` line that
     // did not parse as YAML (#113, #158). A re-install brings an untouched copy up to date.
     let dir = TempDir::new().unwrap();
     let scope = local_scope(&dir);
@@ -537,15 +542,22 @@ mod tests {
   fn explore_tools_note_names_a_user_frontmatter_without_tools() {
     let path = std::path::Path::new(".claude/agents/Explore.md");
     let legacy = LEGACY_EXPLORE_FRONTMATTERS[0];
-    for user in [
-      "---\nname: Explore\n---\nKeep me.\n".to_string(),
-      "---\r\nname: Explore\r\ndescription: mine\r\n---\r\nKeep me.\r\n".into(),
+    for (on_disk, legacy_replaced) in [
+      ("---\nname: Explore\n---\nKeep me.\n".to_string(), true),
+      (
+        "---\r\nname: Explore\r\ndescription: mine\r\n---\r\nKeep me.\r\n".into(),
+        true,
+      ),
       // An old frontmatter turned to CRLF is not replaced: a re-install of a
       // CRLF file fails on its marker block today (#257), so name it instead.
-      format!("{legacy}body\n").replace('\n', "\r\n"),
+      (format!("{legacy}body\n").replace('\n', "\r\n"), true),
+      // An old frontmatter the install did not replace, because it stopped
+      // on an edited marker block.
+      (format!("{legacy}body\n"), false),
     ] {
-      let note = explore_tools_note(path, &user).expect("a note");
+      let note = explore_tools_note(path, &on_disk, legacy_replaced).expect("a note");
       assert!(note.contains("Explore.md"), "{note}");
+      assert!(note.contains("gets every tool"), "{note}");
       assert!(note.contains("tools: Read, Grep, Glob, Bash"), "{note}");
     }
   }
@@ -557,12 +569,16 @@ mod tests {
     for quiet in [
       String::new(),
       "---\nname: Explore\ntools: Read, Grep\n---\nUser prompt body.\n".into(),
+      // Other YAML spellings of the same key.
+      "---\nname: Explore\ntools : Read, Grep\n---\nbody\n".into(),
+      "---\nname: Explore\n\"tools\": Read, Grep\n---\nbody\n".into(),
+      "---\nname: Explore\ntools:\n  - Read\n  - Grep\n---\nbody\n".into(),
       format!("{EXPLORE_FRONTMATTER}body\n"),
       format!("{legacy}body\n"),
       // No frontmatter: Claude Code reads no agent from it, so no tools either.
       agent_prompt().to_string(),
     ] {
-      assert_eq!(explore_tools_note(path, &quiet), None, "{quiet:.60}");
+      assert_eq!(explore_tools_note(path, &quiet, true), None, "{quiet:.60}");
     }
   }
 
