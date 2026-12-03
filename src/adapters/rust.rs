@@ -1279,6 +1279,17 @@ fn _expand_use_tree<'a, D: Doc>(
   let kind = node.kind();
   let kind: &str = kind.as_ref();
   match kind {
+    // `a::b::{self}` binds the module `b` itself, under its own name.
+    "self" if !prefix.is_empty() => {
+      let name = prefix.last().cloned().unwrap_or_default();
+      out.push(ImportBinding {
+        imported: Some(name.clone()),
+        local: name,
+        module: prefix.join("::"),
+        line,
+        whole_module: true,
+      });
+    }
     "identifier" | "self" | "super" | "crate" => {
       let name = String::from_utf8_lossy(&src[node.range()]).to_string();
       let mut full = prefix.clone();
@@ -1288,6 +1299,7 @@ fn _expand_use_tree<'a, D: Doc>(
         local: name,
         module: full.join("::"),
         line,
+        whole_module: false,
       });
     }
     "scoped_identifier" => {
@@ -1304,6 +1316,7 @@ fn _expand_use_tree<'a, D: Doc>(
           local,
           module: full.join("::"),
           line,
+          whole_module: false,
         });
       }
     }
@@ -1317,6 +1330,11 @@ fn _expand_use_tree<'a, D: Doc>(
         _collect_scope_segments(&path, src, &mut segs);
         full.extend(segs);
       }
+      // `a::b::{self as c}` binds the module `b` as `c`.
+      let whole_module = full.len() > 1 && full.last().is_some_and(|s| s == "self");
+      if whole_module {
+        full.pop();
+      }
       let module = full.join("::");
       let imported = full.last().cloned();
       let local = alias
@@ -1327,6 +1345,7 @@ fn _expand_use_tree<'a, D: Doc>(
         module,
         imported,
         line,
+        whole_module,
       });
     }
     "use_list" => {
@@ -1790,4 +1809,42 @@ enum Vis {
 fn _is_pub_self(v: &str) -> bool {
   let collapsed: String = v.chars().filter(|c| !c.is_whitespace()).collect();
   collapsed == "pub(self)" || collapsed == "pub(inself)"
+}
+
+#[cfg(test)]
+mod tests {
+  use super::_walk_imports;
+  use ast_grep_language::SupportLang;
+
+  /// `(local, module, imported, whole_module)` of each binding in `src`.
+  fn bindings(src: &str) -> Vec<(String, String, Option<String>, bool)> {
+    let ast = crate::parse::ast_grep(SupportLang::Rust, src).unwrap();
+    let mut out = Vec::new();
+    _walk_imports(&ast.root(), src.as_bytes(), &mut out);
+    out
+      .into_iter()
+      .map(|b| (b.local, b.module, b.imported, b.whole_module))
+      .collect()
+  }
+
+  #[test]
+  fn self_in_a_use_list_binds_the_module() {
+    let got =
+      bindings("use crate::calls::resolve::{self, Resolved};\nuse crate::a::b::{self as c};\n");
+    let want =
+      |l: &str, m: &str, i: &str, w: bool| (l.to_string(), m.to_string(), Some(i.to_string()), w);
+    assert_eq!(
+      got,
+      [
+        want("resolve", "crate::calls::resolve", "resolve", true),
+        want(
+          "Resolved",
+          "crate::calls::resolve::Resolved",
+          "Resolved",
+          false
+        ),
+        want("c", "crate::a::b", "b", true),
+      ]
+    );
+  }
 }

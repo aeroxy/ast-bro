@@ -144,14 +144,13 @@ pub fn run_with_table(
     }
     let local = |want: String| defined_qns.contains(want.as_str()).then(|| Qn::new(want));
 
-    // Build a quick `local_name -> binding` lookup for pass A.
-    let import_lookup: HashMap<String, ImportBinding> = fp
-      .imports
-      .iter()
-      .map(|b| (b.local.clone(), b.clone()))
-      .collect();
-
     let lang = Lang::from_path(&fp.file);
+    // Build a quick `local_name -> binding` lookup for pass A, and one for
+    // the head of a receiver. Rust keeps a module and a function of one
+    // name apart (`use a::resolve::{self};` beside `use b::resolve;`): a
+    // call `resolve()` names the function, and the head of
+    // `resolve::run()` the module. Elsewhere the last binding wins.
+    let (import_lookup, head_lookup) = binding_lookups(&fp.imports, lang);
     // For pass B's builtin rule (`drop_builtin_namesakes`); the star
     // imports are read only for a call the rule applies to.
     let caller_file = file_rel(root, &fp.file);
@@ -161,7 +160,7 @@ pub fn run_with_table(
     // `pkg` in Python's `import pkg.sub`) is checked against the dep graph
     // when the candidates are dropped, so an update sees an import whose
     // package it adds, and an external package never counts.
-    let imports_name = |n: &str| import_lookup.contains_key(n);
+    let imports_name = |n: &str| head_lookup.contains_key(n);
     let resolved_alias = |n: &str| names_a_resolved_alias(deps, &fp.file, n);
     // `(object, property) -> name` for the file's module-level objects.
     let held_by: HashMap<(&str, &str), &str> = fp
@@ -194,7 +193,7 @@ pub fn run_with_table(
       raw.receiver_import = match raw.receiver.as_deref() {
         _ if held.is_some() => held.clone(),
         Some(recv) if !raw.object_receiver && receiver_is_object(Some(recv), |_| false) => {
-          import_lookup.get(receiver_head(recv)).cloned()
+          head_lookup.get(receiver_head(recv)).cloned()
         }
         _ => None,
       };
@@ -243,7 +242,7 @@ pub fn run_with_table(
       // `std::fs::read()` and `Vec::new()` name where the callee lives, and
       // it is not the project: the name-based passes below would bind them
       // to a project `read` or `Config::new` (#145).
-      raw.path_root = path_root_through(raw.path_root.take(), |n| import_lookup.get(n));
+      raw.path_root = path_root_through(raw.path_root.take(), |n| head_lookup.get(n));
       if path_outside(raw.path_root.as_deref(), scopes) {
         match resolve_outside(
           raw.receiver.as_deref(),
@@ -761,6 +760,37 @@ pub fn run_with_table(
     forward,
     symbol_table,
   }
+}
+
+/// The file's bindings by local name: one map for a call of the name
+/// (`resolve()`), one for the head of a receiver (`resolve::run()`). In
+/// Rust a module lives in another namespace than a function, so a binding
+/// of a whole module (`use a::resolve::{self};`) gives way to any other
+/// binding of its name in the first map, and takes its place in the
+/// second. Elsewhere both maps keep the last binding of each name.
+fn binding_lookups(
+  imports: &[ImportBinding],
+  lang: Option<Lang>,
+) -> (
+  HashMap<String, ImportBinding>,
+  HashMap<String, ImportBinding>,
+) {
+  let mut calls: HashMap<String, ImportBinding> = HashMap::new();
+  let mut heads: HashMap<String, ImportBinding> = HashMap::new();
+  let rust = lang == Some(Lang::Rust);
+  // A later binding replaces an earlier one, unless only the earlier one
+  // is of the kind the map is for.
+  let keep = |map: &mut HashMap<String, ImportBinding>, b: &ImportBinding, module: bool| {
+    let held_fits = map.get(&b.local).is_some_and(|k| k.whole_module == module);
+    if !rust || b.whole_module == module || !held_fits {
+      map.insert(b.local.clone(), b.clone());
+    }
+  };
+  for b in imports {
+    keep(&mut calls, b, false);
+    keep(&mut heads, b, true);
+  }
+  (calls, heads)
 }
 
 /// Pass B's test rule: a production caller does not reach a candidate that
