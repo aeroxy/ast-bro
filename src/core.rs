@@ -61,8 +61,10 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// `CallEdge::ruled_out_by_type` and `CallEdge::through_path`, with
 /// `CallGraph::type_aliases` holding TypeScript's aliases too, so an update
 /// decides a call on a value by its receiver's type as a cold build does
-/// (#277). No release
-/// wrote v16 before these fields, so they share its number.
+/// (#277), and `CallEdge::module_ref` and `ImportBinding::whole_module`, so
+/// an update looks a call up again in the module its receiver names (#203,
+/// #228). No release wrote v16 before these fields, so they share its
+/// number.
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an

@@ -72,6 +72,8 @@ pub struct RawEdge {
   /// segment of the module a `use` binding of it names; see
   /// `CallEdge::path_root`.
   pub path_root: Option<String>,
+  /// See `CallEdge::module_ref`; the resolver sets it.
+  pub module_ref: Option<crate::calls::graph::ModuleRef>,
   /// `CallSite::receiver_type`; see `CallEdge::receiver_type`.
   pub receiver_type: Option<String>,
   /// `CallSite::through_path`.
@@ -123,6 +125,7 @@ pub(crate) fn raw_to_edge(
     object_receiver: raw.object_receiver,
     receiver_import: raw.receiver_import,
     path_root: raw.path_root,
+    module_ref: raw.module_ref,
     receiver_type: raw.receiver_type,
     through_path: raw.through_path,
     receiver_type_import: raw.receiver_type_import,

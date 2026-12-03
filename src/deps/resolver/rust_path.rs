@@ -36,12 +36,58 @@ pub(super) fn resolve_rust(
   idx: &SuffixIndex,
 ) -> Option<(PathBuf, bool)> {
   let segs: Vec<&str> = spec.split("::").collect();
+  match start(&segs, ctx, idx)? {
+    Start::At(module, rest) => {
+      let w = walk(module, &segs[rest..], idx);
+      let last = w.last_is_file();
+      Some((w.file, last))
+    }
+    Start::Outside(from) => suffix_lookup(&segs[from..], ctx, idx),
+  }
+}
+
+/// Resolve the Rust path `spec` to the item it names, for a call: the
+/// module file the walk ends at, and how many of the last segments name
+/// items inside that file (`Engine` in `crate::engine::Engine`, `inner`
+/// for an inline `mod inner { … }`). `None` when the path starts at no
+/// module of this crate: a call through it is not looked up by suffix.
+pub fn resolve_rust_item(
+  spec: &str,
+  ctx: &ResolveCtx<'_>,
+  idx: &SuffixIndex,
+) -> Option<(PathBuf, usize)> {
+  let segs: Vec<&str> = spec.split("::").collect();
+  match start(&segs, ctx, idx)? {
+    Start::At(module, rest) => {
+      let w = walk(module, &segs[rest..], idx);
+      Some((w.file, w.items))
+    }
+    Start::Outside(_) => None,
+  }
+}
+
+/// Where a path starts.
+enum Start {
+  /// At a module of this crate. The walk goes on from the segment at the
+  /// index.
+  At(Module, usize),
+  /// At no module of this crate: the suffix lookup takes the segments from
+  /// the index on.
+  Outside(usize),
+}
+
+/// The module `segs` starts at: the crate root for `crate` and for the
+/// package's own crate name (unless, inside the library, a child module of
+/// the file's module has that name), the file's own module for `self` and
+/// for a first segment that names one of its child modules, and one module
+/// up for each `super`. `None` for `super` above a crate root.
+fn start(segs: &[&str], ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Start> {
   let from = ctx.from_file;
-  let (start, rest) = match segs[0] {
+  Some(match segs[0] {
     "crate" => match crate_root(from, idx) {
-      Some(root) => (module_of(root, idx), &segs[1..]),
+      Some(root) => Start::At(module_of(root, idx), 1),
       // No crate root above the file: keep the suffix lookup.
-      None => return suffix_lookup(&segs[1..], ctx, idx),
+      None => Start::Outside(1),
     },
     "self" | "super" => {
       let ups = segs.iter().take_while(|s| **s == "super").count();
@@ -50,7 +96,7 @@ pub(super) fn resolve_rust(
         // `super` above a crate root names no module.
         module = parent_module(&module, idx)?;
       }
-      (module, &segs[ups.max(1)..])
+      Start::At(module, ups.max(1))
     }
     name => {
       // A first segment names a child module of the current module when
@@ -61,42 +107,63 @@ pub(super) fn resolve_rust(
       if Some(name) == ctx.rust_crate_name {
         let lib = idx.root.join("src").join("lib.rs");
         if !idx.by_file.contains_key(&lib) {
-          return suffix_lookup(&segs, ctx, idx);
+          return Some(Start::Outside(0));
         }
         // The crate's own name is an extern crate only to the package's
         // other crates (`main.rs`, `src/bin/`, `tests/`): inside the
         // library, a child module of the name comes first.
         if child && crate_root(from, idx).as_ref() == Some(&lib) {
-          (here, &segs[..])
+          Start::At(here, 0)
         } else {
-          (module_of(lib, idx), &segs[1..])
+          Start::At(module_of(lib, idx), 1)
         }
       } else if child {
-        (here, &segs[..])
+        Start::At(here, 0)
       } else {
-        return suffix_lookup(&segs, ctx, idx);
+        Start::Outside(0)
       }
     }
-  };
-  walk(start, rest, idx)
+  })
+}
+
+/// Where a walk ends.
+struct Walked {
+  /// The last module file found.
+  file: PathBuf,
+  /// How many segments follow the one that named that file: all of them
+  /// when none did.
+  items: usize,
+  /// Whether the walk had any segment.
+  any: bool,
+}
+
+impl Walked {
+  /// Whether the last segment named that file.
+  fn last_is_file(&self) -> bool {
+    self.any && self.items == 0
+  }
 }
 
 /// Follow `segs` down from `start`. A segment with no module file may be
 /// an inline module (`mod a { … }`), whose children live in `<dir>/a/`,
 /// so the walk goes on below it. The answer is the last module file found,
 /// or the start module's file when no segment names one.
-fn walk(start: Module, segs: &[&str], idx: &SuffixIndex) -> Option<(PathBuf, bool)> {
+fn walk(start: Module, segs: &[&str], idx: &SuffixIndex) -> Walked {
   let Module { mut file, mut dir } = start;
-  let mut last_is_file = false;
-  for seg in segs {
+  let mut items = segs.len();
+  for (i, seg) in segs.iter().enumerate() {
     let child = child_module(&dir, seg, idx);
     dir = dir.join(seg);
-    last_is_file = child.is_some();
     if let Some(child) = child {
       file = child;
+      items = segs.len() - i - 1;
     }
   }
-  Some((file, last_is_file))
+  Walked {
+    file,
+    items,
+    any: !segs.is_empty(),
+  }
 }
 
 /// The file of the child module `seg` of the module whose children live

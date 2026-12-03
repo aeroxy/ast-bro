@@ -302,6 +302,11 @@ pub fn apply_delta_to_calls(
       {
         continue;
       }
+      // Step 9 looks the name up again in the module the receiver names,
+      // on every such edge: pass A's module lookup reads other files.
+      if e.module_ref.is_some() {
+        continue;
+      }
       if let Some(binding) = &e.import {
         let from_file = root.join(&e.file);
         let resolved = resolve::resolve_via_imports(
@@ -509,6 +514,37 @@ pub fn apply_delta_to_calls(
           e.target = CallTarget::Bare(name);
           e.confidence = crate::calls::graph::Confidence::Ambiguous;
           e.candidates.clear();
+        }
+      }
+      // The module the receiver names: pass A's lookup again, on every
+      // edge that has one, as the module can gain or lose the name, or move
+      // to another file (#203, #228). A miss goes to passes B and C below,
+      // as on a cold build.
+      if let Some(module) = &e.module_ref {
+        // The path block above has turned an `External` target back into
+        // the bare name.
+        let name = e.target.name_or_raw();
+        match resolve::module_call(
+          module,
+          &name,
+          &root.join(&e.file),
+          &imports.aliases,
+          &imports.idx,
+          root,
+          &calls.type_by_name,
+          &calls.callable_meta,
+        ) {
+          Some(qn) => {
+            e.target = CallTarget::Resolved(qn);
+            e.confidence = crate::calls::graph::Confidence::Exact;
+            e.candidates.clear();
+            continue;
+          }
+          None => {
+            e.target = CallTarget::Bare(name);
+            e.confidence = crate::calls::graph::Confidence::Ambiguous;
+            e.candidates.clear();
+          }
         }
       }
       // Elixir's other edges re-resolve by module; see `calls::elixir`.

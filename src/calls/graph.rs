@@ -179,6 +179,16 @@ pub struct CallEdge {
   /// `receiver`.
   #[serde(default)]
   pub path_root: Option<String>,
+  /// The module the receiver names, when pass A looked the call's name up
+  /// there (#203, #228): `util` after `use super::util;`, `crate::engine`,
+  /// `utils` after `import utils`. The cold build sets it when pass A's
+  /// same-file match fails, and also on a Rust path it makes `External`,
+  /// which a later update can bring back into the project. The module can
+  /// gain or lose the name, or move to another file, with no edit to the
+  /// caller, so the update looks the name up again. Same no-skip rule as
+  /// `receiver`.
+  #[serde(default)]
+  pub module_ref: Option<ModuleRef>,
   /// `CallSite::receiver_type`: the type the syntax gives the receiver
   /// (`Vec` for `names.is_empty()` with `names: Vec<String>`). A call on a
   /// value or on `self` reaches a method of that type or of its ancestors
@@ -211,6 +221,25 @@ pub struct CallEdge {
   /// as `receiver`.
   #[serde(default)]
   pub ruled_out_by_type: bool,
+}
+
+/// How a call's receiver names a module (`CallEdge::module_ref`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ModuleRef {
+  /// A Rust path from the module of the caller's file. A `use` binding of
+  /// the receiver's first segment is replaced by the binding's path, and
+  /// the inline modules around the caller are written out:
+  /// `super::util` for `util::helper()` after `use super::util;`,
+  /// `self::b` for `super::helper()` in `mod tests` of `b`. `bare` says
+  /// that the path starts at a name, not at `crate`, `self` or `super`
+  /// (`engine::compute()`, `mycli::run()`): the lookup decides then whether
+  /// the name is the crate's own name or a child module, as the package
+  /// name can change with no edit to the caller.
+  RustPath { path: String, bare: bool },
+  /// An import binding of a whole module (`import utils`,
+  /// `import * as a from "./a"`), or Python's `from pkg import a`, where
+  /// `a` may be a module or a value.
+  Binding(crate::core::ImportBinding),
 }
 
 // `CallEdge::target.name_or_raw()` is the only consumer surface — kept on

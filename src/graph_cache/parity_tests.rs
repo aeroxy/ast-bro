@@ -906,6 +906,182 @@ fn a_rust_path_into_a_type_that_goes_and_returns() {
   );
 }
 
+const CARGO_X: &str = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n";
+
+#[test]
+fn a_rust_module_path_whose_file_arrives_and_leaves() {
+  // `crate::engine::compute()` and `super::engine::compute()` look their
+  // name up in `src/engine.rs`, which arrives, gains a homonym in another
+  // module, stops declaring the name, and leaves (#228).
+  let setup = |root: &Path| {
+    write(root, "Cargo.toml", CARGO_X);
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod b;\npub mod engine;\npub mod other;\n",
+    );
+    write(root, "src/other.rs", "pub fn compute() {}\n");
+    write(
+      root,
+      "src/b.rs",
+      "pub fn go() {\n    crate::engine::compute();\n    super::engine::compute();\n    crate::engine::Engine::new();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/engine.rs",
+          "pub fn compute() {}\npub struct Engine;\nimpl Engine {\n    pub fn new() -> Engine { Engine }\n}\n",
+        )
+      },
+      &|r| write(r, "src/third.rs", "pub fn compute() {}\n"),
+      &|r| write(r, "src/engine.rs", "pub fn calculate() {}\n"),
+      &|r| remove(r, "src/engine.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_module_file_that_moves_into_its_folder() {
+  // `src/a/util.rs` becomes `src/a/util/mod.rs`, and the call follows; a
+  // `src/util.rs` one level up is never the module (#135).
+  let setup = |root: &Path| {
+    write(root, "Cargo.toml", CARGO_X);
+    write(root, "src/lib.rs", "mod a;\nmod util;\n");
+    write(root, "src/util.rs", "pub fn helper() {}\n");
+    write(root, "src/a.rs", "mod b;\nmod util;\n");
+    write(root, "src/a/util.rs", "pub fn helper() {}\n");
+    write(
+      root,
+      "src/a/b.rs",
+      "use super::util;\npub fn go() {\n    util::helper();\n    super::util::helper();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        remove(r, "src/a/util.rs");
+        write(r, "src/a/util/mod.rs", "pub fn helper() {}\n");
+      },
+      &|r| remove(r, "src/a/util/mod.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_library_root_that_arrives_for_the_package_name() {
+  // `x::run()` in `src/main.rs` names the library, which arrives later and
+  // then leaves (#154).
+  let setup = |root: &Path| {
+    write(root, "Cargo.toml", CARGO_X);
+    write(
+      root,
+      "src/main.rs",
+      "mod other;\nfn main() {\n    x::run();\n}\n",
+    );
+    write(root, "src/other.rs", "pub fn run() {}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| write(r, "src/lib.rs", "pub fn run() {}\n"), &|r| {
+      remove(r, "src/lib.rs")
+    }],
+  );
+}
+
+#[test]
+fn a_rust_bare_module_path_whose_module_arrives_and_leaves() {
+  // `engine::compute()` in the crate root starts outside the project until
+  // `src/engine.rs` arrives, and then names that module.
+  let setup = |root: &Path| {
+    write(root, "Cargo.toml", CARGO_X);
+    write(
+      root,
+      "src/lib.rs",
+      "mod engine;\nmod other;\npub fn go() {\n    engine::compute();\n}\n",
+    );
+    write(root, "src/other.rs", "pub fn compute() {}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "src/engine.rs", "pub fn compute() {}\n"),
+      &|r| remove(r, "src/engine.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_python_module_binding_whose_module_comes_and_goes() {
+  // `utils.run()` after `import utils` names `utils.py`, which arrives,
+  // gets a homonym in another imported module, stops declaring `run`, and
+  // leaves (#203). `a.run()` after `from pkg import a` follows `pkg/a.py`
+  // until `pkg/__init__.py` declares an `a` of its own.
+  let setup = |root: &Path| {
+    write(root, "other.py", "def run():\n    pass\n");
+    write(root, "pkg/__init__.py", "");
+    write(root, "pkg/a.py", "def run():\n    pass\n");
+    write(
+      root,
+      "main.py",
+      "import utils\nimport other\nfrom pkg import a\n\ndef go():\n    utils.run()\n    a.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "utils.py", "def run():\n    pass\n"),
+      &|r| write(r, "third.py", "def run():\n    pass\n"),
+      &|r| write(r, "pkg/__init__.py", "def a():\n    pass\n"),
+      &|r| write(r, "utils.py", "def walk():\n    pass\n"),
+      &|r| remove(r, "utils.py"),
+    ],
+  );
+}
+
+#[test]
+fn a_typescript_namespace_import_whose_module_comes_and_goes() {
+  let setup = |root: &Path| {
+    write(root, "b.ts", "export function helper() {}\n");
+    write(
+      root,
+      "main.ts",
+      "import * as a from \"./a\";\nimport * as b from \"./b\";\n\nexport function go() {\n  a.helper();\n  b.helper();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "a.ts", "export function helper() {}\n"),
+      &|r| write(r, "a.ts", "export * from \"./b\";\n"),
+      &|r| remove(r, "a.ts"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_package_name_edit_for_a_path_through_it() {
+  // `mycli::run()` names the library once the package is called `mycli`,
+  // with no edit to the caller (#154).
+  let setup = |root: &Path| {
+    write(root, "Cargo.toml", CARGO_X);
+    write(root, "src/lib.rs", "pub mod other;\npub fn run() {}\n");
+    write(root, "src/other.rs", "pub fn run() {}\n");
+    write(root, "src/main.rs", "fn main() {\n    mycli::run();\n}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "Cargo.toml", "[package]\nname = \"mycli\"\n"),
+      &|r| write(r, "Cargo.toml", CARGO_X),
+    ],
+  );
+}
+
 #[test]
 fn a_rust_receiver_type_that_arrives_and_leaves() {
   // `b.size()` with `b: &Boxx` reaches `Boxx::size` while the project
