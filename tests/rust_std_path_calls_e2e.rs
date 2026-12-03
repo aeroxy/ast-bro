@@ -362,3 +362,49 @@ fn a_std_trait_call_without_a_project_type_stays_external() {
     assert!(out.contains("[external] Default::default"), "{f}: {out}");
   }
 }
+
+#[test]
+fn a_module_function_does_not_reach_the_expected_type_s_method() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod state;\npub mod user;\n");
+  r.write(
+    "src/state.rs",
+    "#[derive(Default)]\npub struct State {\n    pub n: u8,\n}\n\
+     impl State {\n    pub fn take(&mut self) -> State {\n        State { n: 0 }\n    }\n\
+     \x20   pub fn random() -> State {\n        State { n: 1 }\n    }\n\
+     \x20   pub fn replace(&mut self, _o: State) {}\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use std::mem;\nuse crate::state::State;\n\
+     pub fn taken(s: &mut State) -> State {\n    std::mem::take(s)\n}\n\
+     pub fn replaced(s: &mut State, n: State) -> State {\n    let old: State = std::mem::replace(s, n);\n    old\n}\n\
+     pub fn rolled() -> State {\n    rand::random()\n}\n\
+     pub fn through_use(s: &mut State) -> State {\n    mem::take(s)\n}\n",
+  );
+  for (f, call) in [
+    ("taken", "[external] std::mem::take"),
+    ("replaced", "[external] std::mem::replace"),
+    ("rolled", "[external] rand::random"),
+    ("through_use", "[external] mem::take"),
+  ] {
+    let out = callees(&r, f);
+    assert!(out.contains(call), "{f}: {out}");
+    assert!(!out.contains("src/state.rs"), "{f}: {out}");
+  }
+}
+
+#[test]
+fn a_trait_through_a_module_path_reaches_the_expected_type_s_method() {
+  let r = Repo::new();
+  trait_project(
+    &r,
+    "pub fn spelled_out() -> u8 {\n    let o: Opts = std::default::Default::default();\n    o.a\n}\n\
+     pub fn rooted() -> Opts {\n    ::core::convert::From::from(3u8)\n}\n",
+  );
+  let out = callers(&r, "Opts.default");
+  assert!(out.contains("src/user.rs::spelled_out  (Exact)"), "{out}");
+  let out = callers(&r, "Opts.from");
+  assert!(out.contains("src/user.rs::rooted  (Exact)"), "{out}");
+}

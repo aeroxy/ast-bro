@@ -825,7 +825,9 @@ fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Ca
     imports: Vec::new(),
     arity: None,
     path_root: _path_root(&func, src),
-    expected_type: _expected_type(node, src),
+    expected_type: _path_names_type(&func)
+      .then(|| _expected_type(node, src))
+      .flatten(),
   })
 }
 
@@ -886,6 +888,40 @@ fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
     return None;
   }
   Some(head.to_string())
+}
+
+/// Whether a callee path ends in a type or a trait (`Default::default`,
+/// `std::default::Default::default`, `Vec::<u8>::new`) rather than a module
+/// (`std::mem::take`, `rand::random`). Only a function under a type can be
+/// the method a project type implements, so only then does the expected
+/// type count (`CallSite::expected_type`). The syntax writes both as plain
+/// identifiers; Rust's naming convention tells them apart, which rustc
+/// warns about when broken: types and traits are UpperCamelCase, modules
+/// snake_case. A primitive (`u8::from`) is a lowercase type, but no project
+/// method sits under it.
+fn _path_names_type<'a, D: Doc>(callee: &Node<'a, D>) -> bool {
+  let callee = match callee.kind().as_ref() {
+    "generic_function" => match callee.field("function") {
+      Some(f) => f,
+      None => return false,
+    },
+    _ => callee.clone(),
+  };
+  if callee.kind() != "scoped_identifier" {
+    return false;
+  }
+  let mut seg = callee.field("path");
+  while let Some(n) = seg.clone() {
+    seg = match n.kind().as_ref() {
+      "scoped_identifier" | "scoped_type_identifier" => n.field("name"),
+      "generic_type" => n.field("type"),
+      "identifier" | "type_identifier" => {
+        return n.text().starts_with(|c: char| c.is_ascii_uppercase());
+      }
+      _ => return false,
+    };
+  }
+  false
 }
 
 /// The type the syntax around a call gives its value, for
