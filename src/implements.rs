@@ -10,7 +10,7 @@
 //! Shared by the CLI and the MCP tool so the two cannot drift.
 
 use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEMENTS};
-mod cpp_aliases;
+mod cpp_scope;
 mod csharp_member_access;
 mod csharp_project;
 mod csharp_resolution;
@@ -1504,7 +1504,6 @@ impl Lookup<'_, '_> {
           t.owner.is_none()
             && t.qname == qname
             && (t.lang != "csharp" || t.type_parameter_count == reference.arities[offset])
-            && (t.lang != "cpp" || native_scope::cpp_type_visible(t, &self.types[self.from]))
         })
         .collect();
       if !heads.is_empty() {
@@ -1517,28 +1516,17 @@ impl Lookup<'_, '_> {
   }
 
   fn inherited_lexical_member(&self, name: &str, arity: usize) -> Option<Vec<usize>> {
-    self
-      .inherited_lexical_binding(name, arity)
-      .map(|(_, members)| members)
-  }
-
-  fn inherited_lexical_binding(&self, name: &str, arity: usize) -> Option<(usize, Vec<usize>)> {
     std::iter::successors(self.types[self.from].owner, |&owner| {
       self.types[owner].owner
     })
-    .map(|owner| {
+    .find_map(|owner| {
       let mut members = self.member_types(owner, name, arity);
       members.retain(|&member| member != self.types[self.from].identity);
-      (owner, members)
+      (!members.is_empty()).then_some(members)
     })
-    .find(|(_, members)| !members.is_empty())
   }
 
   fn member_types(&self, start: usize, name: &str, arity: usize) -> Vec<usize> {
-    self.member_types_at(start, name, arity, self.types[self.from].decl.start_byte)
-  }
-
-  fn member_types_at(&self, start: usize, name: &str, arity: usize, at: usize) -> Vec<usize> {
     let mut members = Vec::new();
     let mut seen = HashSet::new();
     let mut pending = vec![(start, true)];
@@ -1556,12 +1544,10 @@ impl Lookup<'_, '_> {
               "internal" => same_package,
               _ => true,
             },
-            "cpp" => t.decl.visibility != "private",
             _ => true,
           };
         (t.owner == Some(owner)
           && accessible
-          && (t.lang != "cpp" || native_scope::cpp_type_visible_at(t, &self.types[self.from], at))
           && (t.lang != "csharp"
             || (t.type_parameter_count == arity && self.csharp_can_access_member(i))))
         .then_some(t.identity)

@@ -1,31 +1,45 @@
 use crate::adapters::base::children_through_conditionals;
 use crate::type_reference::TypeReference;
 use ast_grep_core::{Doc, Node};
+use std::collections::HashSet;
+
+#[derive(Debug, Default)]
+pub(crate) struct ScopeBindings {
+  pub(crate) aliases: Vec<Alias>,
+  pub(crate) forward_declarations: HashSet<usize>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Alias {
-  pub(crate) scope: Vec<String>,
+  pub(crate) scope: String,
   pub(crate) name: String,
   pub(crate) target: TypeReference,
   pub(crate) rooted: bool,
   pub(crate) declared_at: usize,
 }
 
-pub(crate) fn extract<'a, D: Doc>(root: &Node<'a, D>) -> Vec<Alias> {
-  let mut aliases = Vec::new();
-  collect(root, &mut Vec::new(), &mut aliases);
-  aliases
+pub(crate) fn extract<'a, D: Doc>(root: &Node<'a, D>) -> ScopeBindings {
+  let mut bindings = ScopeBindings::default();
+  collect(root, &mut Vec::new(), &mut bindings);
+  bindings
 }
 
-fn collect<'a, D: Doc>(node: &Node<'a, D>, scope: &mut Vec<String>, aliases: &mut Vec<Alias>) {
+fn collect<'a, D: Doc>(node: &Node<'a, D>, scope: &mut Vec<String>, bindings: &mut ScopeBindings) {
   match node.kind().as_ref() {
     "translation_unit" | "declaration_list" | "field_declaration_list" => {
       for child in children_through_conditionals(node) {
-        collect(&child, scope, aliases);
+        collect(&child, scope, bindings);
       }
     }
-    "namespace_definition" | "class_specifier" | "struct_specifier" | "union_specifier" => {
+    "namespace_definition"
+    | "class_specifier"
+    | "struct_specifier"
+    | "union_specifier"
+    | "enum_specifier" => {
       let Some(body) = node.field("body") else {
+        if node.field("name").is_some() {
+          bindings.forward_declarations.insert(node.range().start);
+        }
         return;
       };
       let old_len = scope.len();
@@ -34,12 +48,17 @@ fn collect<'a, D: Doc>(node: &Node<'a, D>, scope: &mut Vec<String>, aliases: &mu
       } else {
         scope.push("?".to_owned());
       }
-      collect(&body, scope, aliases);
+      collect(&body, scope, bindings);
       scope.truncate(old_len);
     }
     "linkage_specification" => {
       if let Some(body) = node.field("body") {
-        collect(&body, scope, aliases);
+        collect(&body, scope, bindings);
+      }
+    }
+    "field_declaration" => {
+      if let Some(ty) = node.field("type").filter(|ty| ty.field("name").is_some()) {
+        collect(&ty, scope, bindings);
       }
     }
     "template_declaration" => {
@@ -49,12 +68,12 @@ fn collect<'a, D: Doc>(node: &Node<'a, D>, scope: &mut Vec<String>, aliases: &mu
           "class_specifier" | "struct_specifier" | "union_specifier"
         )
       }) {
-        collect(&child, scope, aliases);
+        collect(&child, scope, bindings);
       }
     }
     "alias_declaration" | "namespace_alias_definition" => {
       if let Some(alias) = read_alias(node, scope) {
-        aliases.push(alias);
+        bindings.aliases.push(alias);
       }
     }
     _ => {}
@@ -87,7 +106,7 @@ fn read_alias<'a, D: Doc>(node: &Node<'a, D>, scope: &[String]) -> Option<Alias>
   let spelling = reference_text(&target);
   let target = TypeReference::parse(&spelling);
   (!target.segments.is_empty()).then(|| Alias {
-    scope: scope.to_owned(),
+    scope: scope.join("."),
     name: name.text().into_owned(),
     target,
     rooted: spelling.starts_with("::"),

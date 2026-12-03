@@ -167,11 +167,12 @@ fn parse_source_for(path: &Path, source: String, purpose: ParseFor) -> Option<Pa
     SupportLang::Elixir => ElixirAdapter.parse(path, source.as_bytes(), root),
     _ => return None,
   };
-  // Another file can supply an exported class, a Java static type, or a C# global using.
+  // Another file can supply an export, a static member type, a global using, or a C++ member alias.
   if purpose == ParseFor::Hierarchy
     && (matches!(
       lang,
-      SupportLang::CSharp
+      SupportLang::Cpp
+        | SupportLang::CSharp
         | SupportLang::Java
         | SupportLang::TypeScript
         | SupportLang::Tsx

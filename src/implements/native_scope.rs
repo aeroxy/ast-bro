@@ -1,4 +1,4 @@
-use super::{cpp_aliases, BaseRef, HierarchyImports, Lookup, Spelling, TypeEntry};
+use super::{cpp_scope, BaseRef, Lookup, Spelling};
 use crate::core::{Declaration, DeclarationKind, ParseResult};
 use crate::type_reference::TypeReference;
 use std::collections::HashMap;
@@ -12,9 +12,10 @@ pub(super) struct Index {
 
 type Heads = HashMap<String, Vec<Site>>;
 
-struct Site {
-  file: usize,
-  byte: usize,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Site {
+  pub(super) file: usize,
+  pub(super) byte: usize,
 }
 
 impl Index {
@@ -38,31 +39,9 @@ impl Index {
     let from = &lookup.types[lookup.from];
     let rooted = written.trim_start().starts_with("::");
     if from.lang == "cpp" {
-      let head = spelling.reference.segments.first()?;
-      let owner = from
-        .owner
-        .map_or(from.package.as_str(), |i| lookup.types[i].qname.as_str());
-      let lexical = (!rooted)
-        .then(|| lookup.inherited_lexical_binding(head, 0))
-        .flatten();
-      if let HierarchyImports::Cpp { aliases, .. } =
-        &lookup.imports.results[from.file].hierarchy_imports
-      {
-        let binding = |head: &[String], at| self.cpp_head(lookup, from, head, at);
-        if let Some(reference) =
-          cpp_aliases::expand(aliases, written, owner, from.decl.start_byte, binding)
-        {
-          return Some(lookup.absolute_type(Spelling {
-            reference,
-            ..spelling.clone()
-          }));
-        }
-      }
-      if let Some((_, members)) = lexical {
-        return Some(lookup.nested_type(members, spelling.clone()));
-      }
+      return cpp_scope::resolve(self, lookup, rooted, spelling);
     }
-    if !matches!(from.lang, "cpp" | "ruby")
+    if from.lang != "ruby"
       || (!rooted && (spelling.reference.segments.len() < 2 || !written.contains("::")))
     {
       return None;
@@ -71,70 +50,42 @@ impl Index {
     let mut spelling = spelling.clone();
     if !rooted {
       let head = &spelling.reference.segments[0];
-      if let Some(scope) = self.enclosing_scope(lookup, from, head) {
+      let scope = self
+        .ruby_scopes
+        .get(&(from.file, from.decl.start_byte))
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|scope| {
+          head_is_visible(
+            &self.ruby,
+            from.file,
+            from.decl.start_byte,
+            &join(scope, head),
+            false,
+          )
+        });
+      if let Some(scope) = scope {
         let mut absolute = TypeReference::parse(scope);
         absolute.segments.extend(spelling.reference.segments);
         absolute.arities.extend(spelling.reference.arities);
         spelling.reference = absolute;
       }
     }
-    if from.lang == "cpp" {
-      return Some(lookup.absolute_type(spelling));
-    }
-
     let qname = spelling.reference.segments.join(".");
     let mut candidates = lookup.candidates(&spelling.reference);
     candidates.retain(|&candidate| lookup.types[candidate].qname == qname);
     Some(lookup.finish(candidates, spelling))
   }
 
-  fn cpp_head(
-    &self,
-    lookup: &Lookup<'_, '_>,
-    from: &TypeEntry<'_>,
-    path: &[String],
-    at: usize,
-  ) -> Option<Vec<String>> {
-    let full = path.join(".");
-    if head_is_visible(&self.cpp, from, &full, at) {
-      return Some(path.to_vec());
-    }
-    let (name, scope) = path.split_last()?;
-    let owner_name = scope.last()?;
-    let owner_path = scope.join(".");
-    let owner = lookup.index.get(owner_name)?.iter().copied().find(|&i| {
-      let ty = &lookup.types[i];
-      ty.lang == "cpp" && ty.file == from.file && ty.qname == owner_path && ty.decl.start_byte < at
-    })?;
-    let members = lookup.member_types_at(owner, name, 0, at);
-    if let [member] = members.as_slice() {
-      return Some(TypeReference::parse(&lookup.types[*member].qname).segments);
-    }
-    None
-  }
-
-  fn enclosing_scope<'a>(
-    &'a self,
-    lookup: &'a Lookup<'_, '_>,
-    from: &'a TypeEntry<'_>,
-    head: &str,
-  ) -> Option<&'a str> {
-    if from.lang == "ruby" {
-      let scopes = self.ruby_scopes.get(&(from.file, from.decl.start_byte))?;
-      scopes
-        .iter()
-        .rev()
-        .map(String::as_str)
-        .find(|scope| visible(&self.ruby, from, scope, head))
-    } else {
-      let scope = from.owner.map_or(from.package.as_str(), |owner| {
-        lookup.types[owner].qname.as_str()
-      });
-      std::iter::successors(Some(scope), |scope| {
-        scope.rsplit_once('.').map(|(outer, _)| outer)
-      })
-      .find(|scope| visible(&self.cpp, from, scope, head))
-    }
+  pub(super) fn cpp_namespace_visible(&self, path: &str, site: Site) -> bool {
+    head_is_visible(
+      &self.cpp,
+      site.file,
+      site.byte,
+      path,
+      in_unnamed_namespace(path),
+    )
   }
 
   fn collect(
@@ -168,7 +119,9 @@ impl Index {
         let mut name = parent.to_string();
         for (index, segment) in segments.iter().enumerate() {
           name = join(&name, segment);
-          if index + 1 == segments.len() || language == "cpp" && declaration.kind == Namespace {
+          if language == "cpp" && declaration.kind == Namespace
+            || language == "ruby" && index + 1 == segments.len()
+          {
             let heads = if language == "cpp" {
               &mut self.cpp
             } else {
@@ -192,16 +145,11 @@ impl Index {
   }
 }
 
-fn visible(heads: &Heads, from: &TypeEntry<'_>, scope: &str, head: &str) -> bool {
-  head_is_visible(heads, from, &join(scope, head), from.decl.start_byte)
-}
-
-fn head_is_visible(heads: &Heads, from: &TypeEntry<'_>, name: &str, at: usize) -> bool {
-  let local = has_unnamed_scope(from.lang, name);
+fn head_is_visible(heads: &Heads, file: usize, byte: usize, name: &str, local: bool) -> bool {
   heads.get(name).is_some_and(|sites| {
     sites.iter().any(|site| {
-      if site.file == from.file {
-        site.byte < at
+      if site.file == file {
+        site.byte < byte
       } else {
         !local
       }
@@ -209,27 +157,11 @@ fn head_is_visible(heads: &Heads, from: &TypeEntry<'_>, name: &str, at: usize) -
   })
 }
 
-pub(super) fn cpp_type_visible(candidate: &TypeEntry<'_>, from: &TypeEntry<'_>) -> bool {
-  cpp_type_visible_at(candidate, from, from.decl.start_byte)
+pub(super) fn in_unnamed_namespace(path: &str) -> bool {
+  path.split('.').any(|name| name == "?")
 }
 
-pub(super) fn cpp_type_visible_at(
-  candidate: &TypeEntry<'_>,
-  from: &TypeEntry<'_>,
-  at: usize,
-) -> bool {
-  if candidate.file == from.file {
-    candidate.decl.start_byte < at
-  } else {
-    !has_unnamed_scope("cpp", &candidate.qname)
-  }
-}
-
-fn has_unnamed_scope(language: &str, path: &str) -> bool {
-  language == "cpp" && path.split('.').any(|name| name == "?")
-}
-
-fn join(scope: &str, name: &str) -> String {
+pub(super) fn join(scope: &str, name: &str) -> String {
   if scope.is_empty() {
     name.to_string()
   } else {

@@ -85,7 +85,7 @@ pub(crate) enum HierarchyImports {
   },
   Cpp {
     bindings: Vec<RawImport>,
-    aliases: Vec<cpp_aliases::Alias>,
+    scope: cpp_aliases::ScopeBindings,
   },
   Php(Vec<(std::ops::Range<usize>, RawImport)>),
   Rust(Vec<(usize, RawImport)>),
@@ -124,7 +124,7 @@ pub(crate) fn hierarchy_imports<D: Doc>(
     SupportLang::Cpp => {
       return HierarchyImports::Cpp {
         bindings: cpp_imports_from_tree(root),
-        aliases: cpp_aliases::extract(root),
+        scope: cpp_aliases::extract(root),
       }
     }
     SupportLang::Ruby => (Lang::Ruby, ruby_imports_from_tree(root)),

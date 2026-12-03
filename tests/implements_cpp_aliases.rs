@@ -227,3 +227,176 @@ fn repeated_namespace_aliases_can_consume_more_of_the_qualifier() {
 
   assert_eq!(children(&repo, "Model.Base"), vec![String::from("Child")]);
 }
+
+#[test]
+fn an_inherited_alias_hides_an_enclosing_alias() {
+  let repo = Repo::new();
+  repo.write(
+    "types.cpp",
+    r#"
+namespace Real { struct Base {}; }
+namespace Other { struct Base {}; }
+using Alias = Other::Base;
+struct Ancestor { using Alias = Real::Base; };
+struct Enclosing : Ancestor {
+  struct Bare : Alias {};
+  struct Rooted : ::Alias {};
+};
+struct Qualified : Enclosing::Alias {};
+"#,
+  );
+  assert_eq!(
+    (children(&repo, "Real.Base"), children(&repo, "Other.Base")),
+    (
+      vec![String::from("Bare"), String::from("Qualified")],
+      vec![String::from("Rooted")]
+    )
+  );
+}
+
+#[test]
+fn a_qualifier_resolves_each_inherited_owner_before_its_next_name() {
+  let repo = Repo::new();
+  repo.write(
+    "types.cpp",
+    r#"
+namespace Real { struct Base {}; }
+namespace Other { struct Base {}; }
+namespace Model {
+  struct Ancestor { struct Owner { using Alias = Real::Base; struct Declared {}; }; };
+  struct Enclosing : Ancestor {
+    using Export = Owner::Alias;
+    struct FromDeclaration : Export {};
+  };
+  struct Overriding : Ancestor { struct Owner { using Alias = Other::Base; }; };
+}
+namespace View = Model;
+using Export = Model::Enclosing;
+struct FromNamespaceAlias : View::Enclosing::Owner::Alias {};
+struct FromTypeAlias : Export::Owner::Alias {};
+struct FromDeclarationMember : Export::Owner::Declared {};
+struct Hidden : View::Overriding::Owner::Alias {};
+"#,
+  );
+  assert_eq!(
+    (
+      children(&repo, "Real.Base"),
+      children(&repo, "Other.Base"),
+      children(&repo, "Model.Ancestor.Owner.Declared"),
+    ),
+    (
+      vec![
+        String::from("FromDeclaration"),
+        String::from("FromNamespaceAlias"),
+        String::from("FromTypeAlias"),
+      ],
+      vec![String::from("Hidden")],
+      vec![String::from("FromDeclarationMember")]
+    )
+  );
+}
+
+#[test]
+fn an_inherited_alias_uses_its_defining_files_scope() {
+  let repo = Repo::new();
+  repo.write(
+    "parents.hpp",
+    r#"
+namespace Real { struct Base {}; }
+namespace Models {
+  using Target = Real::Base;
+  struct Ancestor { using Alias = Target; };
+}
+"#,
+  );
+  repo.write(
+    "children.cpp",
+    r#"
+#include "parents.hpp"
+namespace Other { struct Base {}; }
+using Target = Other::Base;
+struct Owner : Models::Ancestor { struct Child : Alias {}; };
+struct Qualified : Owner::Alias {};
+struct Control : Target {};
+"#,
+  );
+  assert_eq!(
+    (children(&repo, "Real.Base"), children(&repo, "Other.Base")),
+    (
+      vec![String::from("Child"), String::from("Qualified")],
+      vec![String::from("Control")]
+    )
+  );
+}
+
+#[test]
+fn a_forward_declared_alias_target_uses_the_definition_at_the_use_site() {
+  let repo = Repo::new();
+  repo.write(
+    "types.cpp",
+    r#"
+struct Owner;
+using View = Owner;
+struct Owner {
+  struct Base {};
+};
+struct Direct : Owner::Base {};
+struct ThroughAlias : View::Base {};
+"#,
+  );
+  assert_eq!(
+    children(&repo, "Owner.Base"),
+    vec![String::from("Direct"), String::from("ThroughAlias")]
+  );
+}
+
+#[test]
+fn aliases_in_two_bases_can_name_the_same_type() {
+  let repo = Repo::new();
+  repo.write(
+    "types.cpp",
+    r#"
+struct Base {};
+struct Left { using Alias = Base; };
+struct Right { using Alias = Base; };
+struct Owner : Left, Right { struct Child : Alias {}; };
+"#,
+  );
+  assert_eq!(children(&repo, "Base"), vec![String::from("Child")]);
+}
+
+#[test]
+fn conflicting_inherited_type_and_alias_are_reported_as_ambiguous() {
+  let repo = Repo::new();
+  repo.write(
+    "types.cpp",
+    r#"
+struct Base {};
+struct Left { struct Alias {}; };
+struct Right { using Alias = Base; };
+struct Owner : Left, Right { struct Child : Alias {}; };
+"#,
+  );
+  for target in ["Base", "Left.Alias"] {
+    let output = repo.run(&["implements", target, ".", "--json"]);
+    assert!(output.status.success(), "{target}: {}", stderr(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+      report["matches"],
+      serde_json::json!([]),
+      "{target}: {report}"
+    );
+    let entries = report["ambiguous"]
+      .as_array()
+      .unwrap_or_else(|| panic!("{target}: {report}"));
+    assert_eq!(entries.len(), 1, "{target}: {report}");
+    assert_eq!(entries[0]["name"], "Child", "{target}: {report}");
+    let candidates: Vec<_> = entries[0]["candidates"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|entry| entry["qname"].as_str().unwrap())
+      .collect();
+    assert_eq!(candidates, ["Base", "Left.Alias"], "{target}: {report}");
+  }
+}
