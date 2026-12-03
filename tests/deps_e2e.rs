@@ -2068,6 +2068,34 @@ fn rust_each_super_goes_up_one_module() {
 }
 
 #[test]
+fn rust_paths_inside_an_inline_module_start_at_that_module() {
+  // `super` in `mod tests { … }` is the file's own module, and `mod deep;`
+  // in `mod inner { … }` is in the folder `inner/` of the file's module.
+  let (_tmp, edges, external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"x\"\n"),
+    ("src/lib.rs", "mod a;\nmod c;\nmod top {\n  pub mod b;\n}\n"),
+    ("src/b.rs", "pub fn decoy() {}\n"),
+    ("src/top/b.rs", "pub fn f() {}\n"),
+    ("src/c.rs", "use crate::top::b::f;\n"),
+    (
+      "src/a.rs",
+      "pub fn f() {}\nmod inner {\n  mod deep;\n  use super::super::c;\n}\n#[cfg(test)]\nmod tests {\n  use super::f;\n  use super::*;\n}\n",
+    ),
+    ("src/a/inner/deep.rs", "pub fn d() {}\n"),
+  ]);
+  assert!(has_edge(&edges, "src/lib.rs", "src/top/b.rs"), "{edges}");
+  assert!(!has_edge(&edges, "src/lib.rs", "src/b.rs"), "{edges}");
+  assert!(has_edge(&edges, "src/c.rs", "src/top/b.rs"), "{edges}");
+  assert!(
+    has_edge(&edges, "src/a.rs", "src/a/inner/deep.rs"),
+    "{edges}"
+  );
+  assert!(has_edge(&edges, "src/a.rs", "src/c.rs"), "{edges}");
+  assert!(!has_edge(&edges, "src/a.rs", "src/lib.rs"), "{edges}");
+  assert!(externals_of(&external, "src/a.rs").is_empty(), "{external}");
+}
+
+#[test]
 fn rust_bin_and_test_files_are_crate_roots() {
   // A file no module declares is its own crate root: its `mod x;` is
   // beside it.
