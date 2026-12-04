@@ -70,10 +70,15 @@ pub fn run(
 ) -> Resolved {
   let symbol_table = build_symbol_table(&passes);
   let scopes = scope_paths(
+    root,
     passes.iter().flat_map(|fp| &fp.defined),
-    passes
-      .iter()
-      .flat_map(|fp| fp.types.iter().map(|(qn, _)| qn).chain(&fp.namespaces)),
+    passes.iter().flat_map(|fp| {
+      fp.types
+        .iter()
+        .map(|(qn, _)| qn)
+        .chain(&fp.namespaces)
+        .chain(&fp.type_aliases)
+    }),
   );
   run_with_table(
     root,
@@ -202,6 +207,38 @@ pub fn run_with_table(
           &symbol_table,
           callable_meta,
           scopes,
+        ) {
+          Scoped::Done(target, confidence) => {
+            let edge = raw_to_edge(
+              raw,
+              target,
+              confidence,
+              rel_path(root, &fp.file),
+              Vec::new(),
+            );
+            forward.entry(edge.source.clone()).or_default().push(edge);
+          }
+          Scoped::Ambiguous(cands) => {
+            ambiguous_buffer.push((raw, fp.file.clone(), cands));
+          }
+        }
+        continue;
+      }
+
+      // -------- Rust path outside the project -------- //
+      // `std::fs::read()` and `Vec::new()` name where the callee lives, and
+      // it is not the project: the name-based passes below would bind them
+      // to a project `read` or `Config::new` (#145). A trait call reaches
+      // the project's method only through the type the syntax gives it.
+      raw.path_root = path_root_through(raw.path_root.take(), |n| import_lookup.get(n));
+      raw.expected_type = expected_type_through(raw.expected_type.take(), |n| import_lookup.get(n));
+      if path_outside(raw.path_root.as_deref(), scopes) {
+        match resolve_outside(
+          raw.receiver.as_deref(),
+          &raw.bare_name,
+          raw.expected_type.as_deref(),
+          scopes,
+          &symbol_table,
         ) {
           Scoped::Done(target, confidence) => {
             let edge = raw_to_edge(
@@ -1095,19 +1132,29 @@ pub struct Scopes {
   /// Each path without one or more leading segments (`Utils` for
   /// `Jekyll::Utils`): what a receiver may name through ancestors.
   tails: HashSet<(Option<Lang>, String)>,
+  /// The names a Rust path into the project can start with; see
+  /// `path_outside`.
+  rust_roots: HashSet<String>,
 }
 
 /// Every scope path the project declares, with the language that declares
 /// it: each declaration enclosing a callable or a scope, and each scope
 /// itself, a type or a namespace (`module Shop; class Cart` declares `Shop`
 /// and `Shop::Cart`). One dotted declaration is one scope: a declaration
-/// named `Shop.Cart` does not declare `Shop`.
+/// named `Shop.Cart` does not declare `Shop`. Also the names a Rust path
+/// into the project starts with: those `path_roots` gives for the Rust
+/// declarations and the crates under `root` (`rust_crate_names`), and the
+/// name of each Rust type, trait, type alias and module. An `impl` block
+/// names no type of its own: the project can implement its trait for `Vec`.
 pub(crate) fn scope_paths<'a>(
+  root: &Path,
   callables: impl Iterator<Item = &'a Qn>,
   scopes: impl Iterator<Item = &'a Qn>,
 ) -> Scopes {
   let mut out = Scopes::default();
-  let mut add = |qn: &Qn, drop: usize| {
+  let mut rust_files: Vec<&Qn> = Vec::new();
+  let mut rust_scopes: Vec<&Qn> = Vec::new();
+  let mut add = |qn: &'a Qn, drop: usize| {
     let lang = qn_lang(qn);
     let parts: Vec<&str> = qn.0.split("::").skip(1).collect();
     for end in 1..=parts.len().saturating_sub(drop) {
@@ -1117,6 +1164,12 @@ pub(crate) fn scope_paths<'a>(
       }
       out.paths.insert((lang, path.join("::")));
     }
+    if lang == Some(Lang::Rust) {
+      rust_files.push(qn);
+      if drop == 0 {
+        rust_scopes.push(qn);
+      }
+    }
   };
   for qn in callables {
     add(qn, 1);
@@ -1124,7 +1177,200 @@ pub(crate) fn scope_paths<'a>(
   for qn in scopes {
     add(qn, 0);
   }
+  let crates = rust_crate_names(root, rust_files.iter().copied());
+  out.rust_roots = path_roots(crates, rust_files.into_iter(), std::iter::empty());
+  out.rust_roots.extend(
+    rust_scopes
+      .into_iter()
+      .map(|qn| qn.name())
+      .filter(|name| !name.starts_with("impl_"))
+      .map(str::to_string),
+  );
   out
+}
+
+/// The name a file's module goes by at the start of a call path
+/// (`config::load()`): its stem, or its directory's name for a file that
+/// stands for its directory (`mod.rs`, `__init__.py`, `index.ts`).
+pub(crate) fn module_name(path: &str) -> String {
+  let p = Path::new(path);
+  let stem = p
+    .file_stem()
+    .map(|s| s.to_string_lossy().into_owned())
+    .unwrap_or_default();
+  if matches!(stem.as_str(), "mod" | "__init__" | "index") {
+    if let Some(dir) = p.parent().and_then(Path::file_name) {
+      return dir.to_string_lossy().into_owned();
+    }
+  }
+  stem
+}
+
+/// The names the project's Rust crates go by at the start of a path, with
+/// hyphens as underscores: the package at `root`, and the package of each
+/// crate whose library root (`src/lib.rs`) holds one of `qns`. A workspace
+/// member in `crates/core` can be named `foo-core`, which no directory
+/// gives.
+pub(crate) fn rust_crate_names<'a>(root: &Path, qns: impl Iterator<Item = &'a Qn>) -> Vec<String> {
+  use crate::deps::manifest::parse_cargo_name;
+  let libs: HashSet<&str> = qns
+    .map(Qn::file)
+    .filter(|f| *f == "src/lib.rs" || f.ends_with("/src/lib.rs"))
+    .collect();
+  let mut out: Vec<String> = parse_cargo_name(&root.join("Cargo.toml"))
+    .into_iter()
+    .collect();
+  for lib in libs {
+    let package = Path::new(lib).parent().and_then(Path::parent);
+    if let Some(name) = package.and_then(|p| parse_cargo_name(&root.join(p).join("Cargo.toml"))) {
+      out.push(name);
+    }
+  }
+  out.sort();
+  out.dedup();
+  out
+}
+
+/// The first segments a call path into the project can start with: the
+/// names of the project's crates (`crate_names`), every directory and
+/// module that holds one of `qns`, and every inline module among
+/// `namespaces`. `review` keeps a call through a path that starts here
+/// (#144), and the resolver makes a Rust call through any other path
+/// `External` (#145).
+pub(crate) fn path_roots<'a>(
+  crate_names: Vec<String>,
+  qns: impl Iterator<Item = &'a Qn>,
+  namespaces: impl Iterator<Item = &'a Qn>,
+) -> HashSet<String> {
+  let mut out: HashSet<String> = HashSet::new();
+  out.extend(crate_names);
+  let files: HashSet<&str> = qns
+    .filter_map(|q| q.as_str().split_once("::").map(|(f, _)| f))
+    .collect();
+  for f in files {
+    out.insert(module_name(f));
+    if let Some(dirs) = Path::new(f).parent() {
+      for d in dirs.iter() {
+        let d = d.to_string_lossy();
+        out.insert(d.replace('-', "_"));
+        out.insert(d.into_owned());
+      }
+    }
+  }
+  out.extend(namespaces.filter_map(|q| q.as_str().rsplit("::").next().map(str::to_string)));
+  out
+}
+
+/// Where a Rust path starts once a `use` binding of its first segment is
+/// followed (`CallEdge::path_root`): the first segment of the binding's
+/// module, so `WalkBuilder` after `use ignore::WalkBuilder;` starts at
+/// `ignore`. A binding whose module starts at another binding is followed
+/// on (`use crate::config as cfg; use cfg::Config;`). `None` for a path
+/// that starts at a keyword this way (`use crate::a::Config;`), which is
+/// always in the project.
+pub(crate) fn path_root_through<'b>(
+  root: Option<String>,
+  binding: impl Fn(&str) -> Option<&'b ImportBinding>,
+) -> Option<String> {
+  let mut root = root?;
+  let mut seen: Vec<String> = Vec::new();
+  while let Some(b) = binding(&root) {
+    let first = b.module.trim_start_matches("::").split("::").next()?;
+    if first.is_empty() || matches!(first, "crate" | "self" | "super" | "Self") {
+      return None;
+    }
+    // A binding that names itself, or a cycle, ends the walk.
+    if first == root || seen.iter().any(|s| s == first) {
+      return Some(first.to_string());
+    }
+    seen.push(std::mem::replace(&mut root, first.to_string()));
+  }
+  Some(root)
+}
+
+/// The type a Rust call's value has (`CallEdge::expected_type`) as
+/// `resolve_outside` reads it: `root::Name` when its path, once a `use`
+/// binding of its first name is followed, starts at a name that may lie
+/// outside the project (`vendor::Opts`, or `Opts` after `use vendor::Opts;`),
+/// and the bare name otherwise (`crate::a::Opts`, `Opts` with no `use`).
+pub(crate) fn expected_type_through<'b>(
+  ty: Option<String>,
+  binding: impl Fn(&str) -> Option<&'b ImportBinding>,
+) -> Option<String> {
+  let ty = ty?;
+  let path = ty.trim_start_matches("::");
+  let last = path.rsplit("::").next().unwrap_or(path).to_string();
+  let first = path.split("::").next().unwrap_or(path);
+  if !path.contains("::") && binding(first).is_none() {
+    return Some(last);
+  }
+  if matches!(first, "crate" | "self" | "super" | "Self") {
+    return Some(last);
+  }
+  match path_root_through(Some(first.to_string()), binding) {
+    Some(root) => Some(format!("{root}::{last}")),
+    None => Some(last),
+  }
+}
+
+/// Whether a Rust call goes through a path that starts outside the project
+/// (`CallEdge::path_root`): at no name `Scopes::rust_roots` holds, such as
+/// `std`, `Vec` or another crate's name. Such a call is not bound by name
+/// to a project `read` or `Config::new` (#145); `resolve_outside` decides
+/// it.
+pub(crate) fn path_outside(root: Option<&str>, scopes: &Scopes) -> bool {
+  root.is_some_and(|r| !scopes.rust_roots.contains(r))
+}
+
+/// The target of a call `path_outside` rules out: `External` with the path
+/// as written, `std::fs::read`.
+pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
+  CallTarget::External(format!("{}::{}", receiver.unwrap_or_default(), name))
+}
+
+/// Resolve a call through a Rust path outside the project
+/// (`path_outside`). Such a path can name a trait of std or another crate
+/// (`Default::default()`, `From::from(x)`), whose method the project
+/// implements for its own types. The call reaches the method of `name` in
+/// the type the syntax gives its value (`CallEdge::expected_type`), when
+/// the project declares one: `Exact` for one, pass C for several. Any
+/// other such call reaches no project function and is `External`, and so
+/// does one whose type starts outside the project (`vendor::Opts`; see
+/// [`expected_type_through`]).
+pub(crate) fn resolve_outside(
+  receiver: Option<&str>,
+  name: &str,
+  expected_type: Option<&str>,
+  scopes: &Scopes,
+  symbol_table: &HashMap<String, Vec<Qn>>,
+) -> Scoped {
+  let expected_type = expected_type.and_then(|t| match t.rsplit_once("::") {
+    Some((root, last)) => (!path_outside(Some(root), scopes)).then_some(last),
+    None => Some(t),
+  });
+  // A method sits under its type's name, or under `impl_Opts` when the
+  // `impl` is in another file than the type; generics do not count.
+  let in_type = |qn: &Qn| {
+    enclosing_parts(qn).last().is_some_and(|t| {
+      let t = t.strip_prefix("impl_").unwrap_or(t);
+      Some(t.split('<').next().unwrap_or(t)) == expected_type
+    })
+  };
+  let mut cands: Vec<Qn> = match expected_type {
+    Some(_) => symbol_table
+      .get(name)
+      .into_iter()
+      .flatten()
+      .filter(|qn| qn_lang(qn) == Some(Lang::Rust) && in_type(qn))
+      .cloned()
+      .collect(),
+    None => Vec::new(),
+  };
+  match cands.len() {
+    0 => Scoped::Done(outside_target(receiver, name), Confidence::Exact),
+    1 => Scoped::Done(CallTarget::Resolved(cands.remove(0)), Confidence::Exact),
+    _ => Scoped::Ambiguous(cands),
+  }
 }
 
 /// Qn parts as one path, with a dotted part split as pass A splits a

@@ -80,6 +80,7 @@ fn normalize(v: Value) -> Value {
   sort_list(&mut obj["namespaces"]);
   sort_list(&mut obj["tests"]);
   sort_list(&mut obj["external_modules"]);
+  sort_list(&mut obj["type_aliases"]);
   v
 }
 
@@ -583,6 +584,283 @@ fn an_import_edit_in_a_third_file() {
         r,
         "service.ts",
         "import { Cart } from './models';\nimport { Store } from './store';\nexport function make() { return new Cart(); }\nexport const s = Store;\n",
+      )
+    }],
+  );
+}
+
+#[test]
+fn a_rust_path_whose_first_name_the_project_gains_and_loses() {
+  // `Vec::new()` and `std::fs::read()` start outside the project and are
+  // `External`, until the project declares a `Vec` and a `std` module, with
+  // no edit to the caller (#145). Then they go back.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(
+      root,
+      "src/a.rs",
+      "pub struct Config;\nimpl Config {\n    pub fn new() -> Config { Config }\n}\npub fn read(p: &str) -> usize { p.len() }\n",
+    );
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Config;\n\
+       pub fn run() -> usize {\n    let v: Vec<u8> = Vec::new();\n    std::fs::read(\"p\").map(|b| b.len()).unwrap_or(0) + v.len()\n}\n\
+       pub fn make() -> Config { Config::new() }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/c.rs",
+          "pub struct Vec;\nimpl Vec {\n    pub fn new() -> Vec { Vec }\n}\n",
+        );
+        write(
+          r,
+          "src/std/fs.rs",
+          "pub fn read(p: &str) -> usize { p.len() }\n",
+        );
+      },
+      &|r| {
+        remove(r, "src/c.rs");
+        remove(r, "src/std/fs.rs");
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_rust_use_whose_crate_becomes_a_project_module_and_goes() {
+  // `WalkBuilder::new()` after `use ignore::WalkBuilder;` starts at
+  // `ignore`, outside the project, until the project has an `ignore`
+  // module (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(
+      root,
+      "src/a.rs",
+      "pub struct Config;\nimpl Config {\n    pub fn new() -> Config { Config }\n}\n",
+    );
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Config;\nuse ignore::WalkBuilder;\n\
+       pub fn walk() -> Config {\n    WalkBuilder::new();\n    Config::new()\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "src/ignore.rs", "pub fn helper() {}\n"),
+      &|r| remove(r, "src/ignore.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_type_alias_that_arrives_and_leaves() {
+  // `Settings::new()` starts outside the project until a file declares
+  // `type Settings`, with no edit to the caller (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(
+      root,
+      "src/a.rs",
+      "pub struct Config;\nimpl Config {\n    pub fn new() -> Config { Config }\n}\n",
+    );
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Config;\npub fn make() -> Config {\n    Settings::new()\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "src/c.rs", "pub type Settings = crate::a::Config;\n"),
+      &|r| remove(r, "src/c.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_workspace_member_that_arrives_and_leaves() {
+  // `foo_core::read()` starts outside the project until a member named
+  // `foo-core` has a library root, with no edit to the caller (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[workspace]\nmembers = [\"crates/core\", \"crates/app\"]\n",
+    );
+    write(
+      root,
+      "crates/core/Cargo.toml",
+      "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "crates/app/Cargo.toml",
+      "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "crates/app/src/lib.rs",
+      "pub fn read(p: &str) -> usize { p.len() }\npub fn run() -> usize {\n    foo_core::read(\"p\")\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "crates/core/src/lib.rs",
+          "pub fn read(p: &str) -> usize { p.len() }\n",
+        )
+      },
+      &|r| remove(r, "crates/core/src/lib.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_workspace_member_that_is_renamed() {
+  // `foo_core::read()` starts in the project while the member in
+  // `crates/core` is named `foo-core`, and outside it once the member is
+  // renamed: an edit to a member manifest alone, with no source edit, has
+  // to reach the cache (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[workspace]\nmembers = [\"crates/core\", \"crates/app\"]\n",
+    );
+    write(
+      root,
+      "crates/core/Cargo.toml",
+      "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "crates/core/src/lib.rs",
+      "pub fn read(p: &str) -> usize { p.len() }\n",
+    );
+    write(
+      root,
+      "crates/app/Cargo.toml",
+      "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "crates/app/src/main.rs",
+      "fn main() {\n    foo_core::read(\"p\");\n}\n",
+    );
+  };
+  let named = |name: &'static str| {
+    move |r: &Path| {
+      write(
+        r,
+        "crates/core/Cargo.toml",
+        &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+      )
+    }
+  };
+  incremental_matches_cold(&setup, &[&named("bar-core"), &named("foo-core")]);
+}
+
+#[test]
+fn a_rust_trait_call_whose_typed_impl_arrives_and_leaves() {
+  // `let o: Opts = Default::default();` reaches `Opts::default` while a
+  // file implements it, is `External` without it, and goes back to passes
+  // B and C when the project declares a `Default` of its own (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(root, "src/a.rs", "pub struct Opts {\n    pub a: u8,\n}\n");
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Opts;\npub fn make() -> u8 {\n    let o: Opts = Default::default();\n    o.a\n}\n\
+       pub fn literal() -> Opts {\n    Opts { ..Default::default() }\n}\n",
+    );
+  };
+  let with_impl = |r: &Path| {
+    write(
+      r,
+      "src/c.rs",
+      "use crate::a::Opts;\nimpl Default for Opts {\n    fn default() -> Self {\n        Opts { a: 1 }\n    }\n}\n",
+    )
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &with_impl,
+      &|r| write(r, "src/e.rs", "pub struct Default;\n"),
+      &|r| remove(r, "src/e.rs"),
+      &|r| {
+        write(
+          r,
+          "src/d.rs",
+          "use crate::a::Opts;\nimpl Opts {\n    pub fn default() -> Opts {\n        Opts { a: 2 }\n    }\n}\n",
+        )
+      },
+      &|r| {
+        remove(r, "src/c.rs");
+        remove(r, "src/d.rs");
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_rust_path_into_a_type_that_goes_and_returns() {
+  // `Holder::new()` binds the project's `Holder::new` while `Holder` is
+  // declared, and is `External` once the type and its module are gone
+  // (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod b;\npub mod holder;\n");
+    write(
+      root,
+      "src/holder.rs",
+      "pub struct Holder;\nimpl Holder {\n    pub fn new() -> Holder { Holder }\n}\n",
+    );
+    write(root, "src/b.rs", "pub fn make() {\n    Holder::new();\n}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| remove(r, "src/holder.rs"), &|r| {
+      write(
+        r,
+        "src/holder.rs",
+        "pub struct Holder;\nimpl Holder {\n    pub fn new() -> Holder { Holder }\n}\n",
       )
     }],
   );

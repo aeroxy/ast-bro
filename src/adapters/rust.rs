@@ -514,6 +514,24 @@ fn _function_to_decl<'a, D: Doc>(
   let mut calls = Vec::new();
   if let Some(body) = node.field("body") {
     _walk_calls_in_body(&body, src, &mut calls);
+    let local = _local_type_names(node, &body);
+    for cs in &mut calls {
+      if cs.path_root.as_ref().is_some_and(|r| local.contains(r)) {
+        cs.path_root = None;
+      }
+      if cs.expected_type.as_ref().is_some_and(|t| local.contains(t)) {
+        cs.expected_type = None;
+      }
+      // A path through a generic parameter or a local item (`T::Output`)
+      // starts at no module: only its last name counts.
+      if let Some(t) = cs.expected_type.as_mut() {
+        if let Some((first, _)) = t.split_once("::") {
+          if local.iter().any(|l| l == first) {
+            *t = t.rsplit("::").next().unwrap_or_default().to_string();
+          }
+        }
+      }
+    }
   }
 
   Declaration {
@@ -815,6 +833,10 @@ fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Ca
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: _path_root(&func, src),
+    expected_type: _path_names_type(&func)
+      .then(|| _expected_type(node, src))
+      .flatten(),
   })
 }
 
@@ -829,6 +851,8 @@ fn _call_site_from_struct<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    expected_type: None,
   })
 }
 
@@ -843,7 +867,188 @@ fn _call_site_from_macro<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<C
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: _path_root(&macro_name, src),
+    expected_type: None,
   })
+}
+
+/// The first segment of the path a callee is written through, for
+/// `CallSite::path_root`: `std` in `std::fs::read`, also written
+/// `::std::fs::read`, and `Vec` in `Vec::<u8>::new`. `None` for a callee
+/// that is no path, and for a path that starts at a keyword or at a
+/// qualified type (`<T as Trait>::f`). A generic parameter and an item the
+/// function declares are ruled out by the function (`_local_type_names`).
+fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
+  let callee = match callee.kind().as_ref() {
+    "generic_function" => callee.field("function")?,
+    _ => callee.clone(),
+  };
+  if callee.kind() != "scoped_identifier" {
+    return None;
+  }
+  let path = callee.field("path")?;
+  let text = String::from_utf8_lossy(&src[path.range()]);
+  let text = text.trim_start_matches("::");
+  let end = text
+    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+    .unwrap_or(text.len());
+  let head = &text[..end];
+  if head.is_empty() || matches!(head, "crate" | "self" | "super" | "Self") {
+    return None;
+  }
+  Some(head.to_string())
+}
+
+/// Whether a callee path ends in a type or a trait (`Default::default`,
+/// `std::default::Default::default`, `Vec::<u8>::new`) rather than a module
+/// (`std::mem::take`, `rand::random`). Only a function under a type can be
+/// the method a project type implements, so only then does the expected
+/// type count (`CallSite::expected_type`). The syntax writes both as plain
+/// identifiers; Rust's naming convention tells them apart, which rustc
+/// warns about when broken: types and traits are UpperCamelCase, modules
+/// snake_case. A primitive (`u8::from`) is a lowercase type, but no project
+/// method sits under it.
+fn _path_names_type<'a, D: Doc>(callee: &Node<'a, D>) -> bool {
+  let callee = match callee.kind().as_ref() {
+    "generic_function" => match callee.field("function") {
+      Some(f) => f,
+      None => return false,
+    },
+    _ => callee.clone(),
+  };
+  if callee.kind() != "scoped_identifier" {
+    return false;
+  }
+  let mut seg = callee.field("path");
+  while let Some(n) = seg.clone() {
+    seg = match n.kind().as_ref() {
+      "scoped_identifier" | "scoped_type_identifier" => n.field("name"),
+      "generic_type" => n.field("type"),
+      "identifier" | "type_identifier" => {
+        return n.text().starts_with(|c: char| c.is_ascii_uppercase());
+      }
+      _ => return false,
+    };
+  }
+  false
+}
+
+/// The type the syntax around a call gives its value, for
+/// `CallSite::expected_type`: the struct of a struct literal whose base the
+/// call is (`Opts { a: 5, ..Default::default() }`), the type of a `let` it
+/// initializes, or the return type of the function it is the tail or a
+/// `return` of. No inference: anything else gives `None`.
+fn _expected_type<'a, D: Doc>(call: &Node<'a, D>, src: &[u8]) -> Option<String> {
+  let parent = call.parent()?;
+  let ty = match parent.kind().as_ref() {
+    "base_field_initializer" => parent.parent()?.parent()?.field("name")?,
+    "let_declaration" if parent.field("value")?.range() == call.range() => parent.field("type")?,
+    "return_expression" => {
+      let mut n = parent.parent();
+      loop {
+        let cur = n?;
+        match cur.kind().as_ref() {
+          "function_item" => break cur.field("return_type")?,
+          "closure_expression" | "async_block" => return None,
+          _ => n = cur.parent(),
+        }
+      }
+    }
+    "block" => {
+      let func = parent.parent()?;
+      let is_body = func.kind() == "function_item"
+        && func
+          .field("body")
+          .is_some_and(|b| b.range() == parent.range());
+      let tail = parent
+        .children()
+        .filter(|c| c.is_named() && !c.kind().ends_with("comment"))
+        .last()
+        .is_some_and(|c| c.range() == call.range());
+      if !(is_body && tail) {
+        return None;
+      }
+      func.field("return_type")?
+    }
+    _ => return None,
+  };
+  _type_name(&ty, src, true)
+}
+
+/// A type as written without its generics: `Opts` for `Opts` and
+/// `Opts<u8>`, `crate::a::Opts` for `crate::a::Opts`, and for `Self` the
+/// type of the `impl` around it (`self_ok`). The path stays, so the
+/// resolver can tell `vendor::Opts` from the project's `Opts`. `None` for
+/// any other form (`&Opts`, a tuple).
+fn _type_name<'a, D: Doc>(ty: &Node<'a, D>, src: &[u8], self_ok: bool) -> Option<String> {
+  match ty.kind().as_ref() {
+    "type_identifier" | "self" if ty.text() == "Self" => {
+      if !self_ok {
+        return None;
+      }
+      let mut n = ty.parent();
+      loop {
+        let cur = n?;
+        if cur.kind() == "impl_item" {
+          return _type_name(&cur.field("type")?, src, false);
+        }
+        n = cur.parent();
+      }
+    }
+    "type_identifier" => Some(String::from_utf8_lossy(&src[ty.range()]).to_string()),
+    "scoped_type_identifier" => {
+      let text = String::from_utf8_lossy(&src[ty.range()]);
+      Some(text.chars().filter(|c| !c.is_whitespace()).collect())
+    }
+    "generic_type" => _type_name(&ty.field("type")?, src, false),
+    _ => None,
+  }
+}
+
+/// The type names a function declares for its own body: its generic
+/// parameters and those of the `impl` or `trait` around it (`T` in
+/// `impl<T> Wrapper<T>`), and the items declared inside the body (an
+/// `enum Step` in it). A path through one (`T::default()`,
+/// `Step::Visit(n)`) may name a project type that no declaration of the
+/// project gives, so the call is not taken for a call outside the project.
+fn _local_type_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut node = Some(func.clone());
+  while let Some(n) = node {
+    if matches!(
+      n.kind().as_ref(),
+      "function_item" | "impl_item" | "trait_item"
+    ) {
+      if let Some(params) = n.field("type_parameters") {
+        for p in params.children() {
+          let name = match p.kind().as_ref() {
+            "type_identifier" => Some(p.clone()),
+            "type_parameter" | "constrained_type_parameter" | "optional_type_parameter" => p
+              .field("name")
+              .or_else(|| p.field("left"))
+              .or_else(|| p.children().find(|c| c.kind() == "type_identifier")),
+            _ => None,
+          };
+          if let Some(name) = name {
+            out.push(name.text().to_string());
+          }
+        }
+      }
+    }
+    node = n.parent();
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    if matches!(
+      n.kind().as_ref(),
+      "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item" | "mod_item"
+    ) {
+      if let Some(name) = n.field("name") {
+        out.push(name.text().to_string());
+      }
+    }
+    true
+  });
+  out
 }
 
 fn _extract_callee_name<'a, D: Doc>(

@@ -980,6 +980,8 @@ impl<'s> Walker<'s> {
           receiver_scope: ReceiverScope::Absolute,
           imports: Vec::new(),
           arity: Some(arity),
+          path_root: None,
+          expected_type: None,
         });
       }
       return out;
@@ -1278,6 +1280,8 @@ impl<'s> Walker<'s> {
       receiver_scope,
       imports,
       arity,
+      path_root: None,
+      expected_type: None,
     }
   }
 

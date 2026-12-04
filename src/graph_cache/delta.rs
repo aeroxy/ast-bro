@@ -139,6 +139,7 @@ pub fn apply_delta_to_calls(
     .retain(|qn, _| !changed.contains(qn.file()));
   calls.types.retain(|qn, _| !changed.contains(qn.file()));
   calls.namespaces.retain(|qn| !changed.contains(qn.file()));
+  calls.type_aliases.retain(|qn| !changed.contains(qn.file()));
   calls.tests.retain(|qn| !changed.contains(qn.file()));
   calls
     .external_modules
@@ -194,6 +195,7 @@ pub fn apply_delta_to_calls(
   //    targets newly defined in this same delta are visible.
   for fp in &new_passes {
     calls.namespaces.extend(fp.namespaces.iter().cloned());
+    calls.type_aliases.extend(fp.type_aliases.iter().cloned());
     calls.tests.extend(fp.tests.iter().cloned());
     calls
       .external_modules
@@ -232,8 +234,13 @@ pub fn apply_delta_to_calls(
   //    demote.
   let table = calls.symbol_table.clone();
   let scopes = resolve::scope_paths(
+    root,
     calls.callable_meta.keys(),
-    calls.types.keys().chain(&calls.namespaces),
+    calls
+      .types
+      .keys()
+      .chain(&calls.namespaces)
+      .chain(&calls.type_aliases),
   );
   let marks = crate::test_marks::TestMarks::of(
     root,
@@ -444,6 +451,55 @@ pub fn apply_delta_to_calls(
           }
         };
         continue;
+      }
+      // A Rust path decides by the cold build's rule, on every edge: a
+      // delta can add or remove the name it starts at (#145). One that
+      // starts in the project again takes passes B and C, as on a cold
+      // build; pass A reads only the caller's own file, which has not
+      // changed.
+      if e.path_root.is_some() {
+        let receiver = e.receiver.clone().unwrap_or_default();
+        let name = match &e.target {
+          CallTarget::Resolved(qn) => qn.name().to_string(),
+          CallTarget::Bare(name) => name.clone(),
+          // `outside_target` writes `External("{receiver}::{name}")`.
+          CallTarget::External(raw) => raw
+            .strip_prefix(receiver.as_str())
+            .and_then(|rest| rest.strip_prefix("::"))
+            .unwrap_or(raw)
+            .to_string(),
+        };
+        if resolve::path_outside(e.path_root.as_deref(), &scopes) {
+          let src_file = root.join(&e.file);
+          (e.target, e.confidence, e.candidates) = match resolve::resolve_outside(
+            e.receiver.as_deref(),
+            &name,
+            e.expected_type.as_deref(),
+            &scopes,
+            &calls.symbol_table,
+          ) {
+            resolve::Scoped::Done(target, confidence) => (target, confidence, Vec::new()),
+            resolve::Scoped::Ambiguous(cands) => {
+              resolve::disambiguate(deps, root, &src_file, &name, &cands, &mut closures)
+            }
+          };
+          continue;
+        }
+        // Back in the project: passes B and C decide, as on a cold build.
+        // A target the expected type gave goes too. Pass A's target, in
+        // the caller's own file, ends in the path itself and stays: pass A
+        // is not repeated here.
+        let pass_a = |qn: &crate::calls::graph::Qn| {
+          let path = receiver.replace(['\\', '.'], "::");
+          qn.as_str().ends_with(&format!("::{path}::{name}"))
+        };
+        let typed =
+          e.expected_type.is_some() && matches!(&e.target, CallTarget::Resolved(qn) if !pass_a(qn));
+        if typed || matches!(e.target, CallTarget::External(_)) {
+          e.target = CallTarget::Bare(name);
+          e.confidence = crate::calls::graph::Confidence::Ambiguous;
+          e.candidates.clear();
+        }
       }
       // Elixir's other edges re-resolve by module; see `calls::elixir`.
       let tables = (

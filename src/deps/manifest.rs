@@ -146,7 +146,7 @@ pub fn parse_go_module(path: &Path) -> Option<String> {
 }
 
 /// Pull `[package].name` out of a Cargo.toml without depending on `toml`.
-fn parse_cargo_name(path: &Path) -> Option<String> {
+pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
   let s = crate::file_filter::read_regular_to_string(path).ok()?;
   let mut in_package = false;
   for line in s.lines() {
@@ -158,7 +158,12 @@ fn parse_cargo_name(path: &Path) -> Option<String> {
     if in_package {
       if let Some(rest) = t.strip_prefix("name") {
         if let Some(eq) = rest.find('=') {
-          let val = rest[eq + 1..].trim().trim_matches('"').trim_matches('\'');
+          // The quoted value only: TOML allows a comment after it.
+          let val = rest[eq + 1..].trim();
+          let val = match val.chars().next() {
+            Some(q @ ('"' | '\'')) => val[1..].split(q).next().unwrap_or(""),
+            _ => val,
+          };
           if !val.is_empty() {
             return Some(val.replace('-', "_"));
           }
