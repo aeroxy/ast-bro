@@ -31,7 +31,7 @@ use crate::deps::extract::extract;
 use crate::deps::graph::ImportKind;
 use crate::deps::manifest::{detect_aliases, ProjectAliases};
 use crate::deps::resolver::{
-  build_suffix_index, resolve, resolve_from_import, ResolveCtx, SuffixIndex,
+  build_suffix_index, resolve, resolve_from_import, resolve_mod, ResolveCtx, SuffixIndex,
 };
 
 /// Build a `DepGraph` from scratch by walking `root`, parsing every
@@ -80,12 +80,14 @@ pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &Pro
         path_aliases: &aliases.ts_path_aliases,
         base_url: aliases.ts_base_url.as_deref(),
         php_psr4: &aliases.php_psr4,
+        rust_crate_name: aliases.rust_crate_name.as_deref(),
       };
       let mut edges = Vec::new();
       let mut external = Vec::new();
       for ri in imports {
         let target = match ri.kind {
           ImportKind::From => resolve_from_import(&ri.spec, &ctx, idx),
+          ImportKind::Mod => resolve_mod(&ri.spec, &ctx, idx),
           _ => resolve(&ri.spec, &ctx, idx),
         };
         match target {

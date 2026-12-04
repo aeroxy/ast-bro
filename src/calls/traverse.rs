@@ -361,10 +361,11 @@ pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> 
         continue;
       }
       let hit = if e.candidates.is_empty() {
+        // Not a call whose receiver's type ruled every method out (#277).
         // Only a target the call's language can reach (issue #96), no
         // method for a call that reaches none without a receiver (#167),
         // and no other file's function with internal linkage (#172).
-        names.contains(name.as_str()) && {
+        names.contains(name.as_str()) && !e.ruled_out_by_type && {
           targets.iter().any(|t| {
             t.name() == name
               && crate::calls::resolve::can_reach(lang, t)
