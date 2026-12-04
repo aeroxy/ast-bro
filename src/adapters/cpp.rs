@@ -989,7 +989,7 @@ fn _function_to_decl<'a, D: Doc>(
     ""
   };
 
-  let calls = _extract_calls(node, src);
+  let calls = _extract_calls(node, src, inside_class);
   let range = node.range();
   Some(Declaration {
     kind,
@@ -1275,11 +1275,279 @@ fn _drill_function_declarator_qname<'a, D: Doc>(node: &Node<'a, D>) -> Option<St
 // Call-site extraction
 // ---------------------------------------------------------------------------
 
-fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
+fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], inside_class: bool) -> Vec<CallSite> {
   let mut out = Vec::new();
   let body = node.field("body").unwrap_or_else(|| node.clone());
   _walk_calls_in_body(&body, src, &mut out);
+  // Only a call with a receiver needs its type, and the lookup walks up
+  // the tree, which costs a deep node its depth.
+  if out.iter().any(|c| c.receiver.is_some()) {
+    _receiver_types(node, &body, inside_class).fill(&mut out);
+  }
   out
+}
+
+// ---------------------------------------------------------------------------
+// Receiver types (#277)
+// ---------------------------------------------------------------------------
+
+/// The types the syntax gives the names a function binds, for
+/// `CallSite::receiver_type`: its parameters and each local with a type
+/// (`Foo x;`, `Foo *p`, `const Foo &r`, `auto p = new Foo(…)`), `this` (the
+/// class around it, or the class an out-of-line definition names), and the
+/// fields that class declares in this file, as `this->f` and as `f`. Any
+/// other binding (`auto x = f()`, a lambda parameter, a range-`for`
+/// variable with `auto`) binds the name with no type.
+fn _receiver_types<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  inside_class: bool,
+) -> super::base::ReceiverTypes {
+  let mut out = super::base::ReceiverTypes::default();
+  // Only a method defined in its class looks up: `parent()` costs the
+  // node's depth. A free function's template parameter reads as a type the
+  // call graph may not see, which leaves its receivers without a type.
+  let parent = if inside_class { func.parent() } else { None };
+  let class = _cpp_enclosing_class(parent.clone());
+  let mut generics = _cpp_template_params(parent.as_ref());
+  if let Some(class) = &class {
+    generics.extend(_cpp_template_params(class.parent().as_ref()));
+  }
+  if let Some(params) = func.field("declarator").and_then(|d| _cpp_parameters(&d)) {
+    for p in params.children() {
+      if matches!(
+        p.kind().as_ref(),
+        "parameter_declaration" | "optional_parameter_declaration"
+      ) {
+        _cpp_bind_declaration(&mut out, &p, &generics, false);
+      }
+    }
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    match n.kind().as_ref() {
+      "class_specifier" | "struct_specifier" | "union_specifier" | "function_definition" => {
+        return false
+      }
+      "declaration" => _cpp_bind_declaration(&mut out, n, &generics, true),
+      "for_range_loop" => _cpp_bind_declaration(&mut out, n, &generics, false),
+      "lambda_expression" => {
+        crate::adapters::base::walk_preorder(n, |c| {
+          if c.kind() == "parameter_declaration" {
+            if let Some(name) = _cpp_declared_name(c) {
+              out.bind_in(n, &name, None);
+            }
+            return false;
+          }
+          c.kind() != "compound_statement"
+        });
+      }
+      _ => {}
+    }
+    true
+  });
+  if let Some(class) = class {
+    let name = class.field("name").and_then(|n| _cpp_type_name(&n, &[]));
+    out.bind_outer("this", name);
+    if let Some(body) = class.field("body") {
+      for f in body.children().filter(|c| c.kind() == "field_declaration") {
+        let t = f.field("type").and_then(|t| _cpp_type_name(&t, &generics));
+        let mut d = f.field("declarator");
+        // `Foo *p` and `Foo &r` hold a `Foo`; an array does not.
+        while let Some(cur) = d.clone() {
+          match cur.kind().as_ref() {
+            "pointer_declarator" | "reference_declarator" => {
+              d = cur
+                .field("declarator")
+                .or_else(|| cur.children().find(|c| c.is_named()))
+            }
+            _ => break,
+          }
+        }
+        if let Some(d) = d.filter(|d| d.kind() == "field_identifier") {
+          out.bind_outer(&format!("this->{}", d.text()), t.clone());
+          out.bind_outer(&d.text(), t.clone());
+        }
+      }
+    }
+  } else if let Some(owner) = _cpp_out_of_line_class(func) {
+    out.bind_outer("this", Some(owner));
+  }
+  out
+}
+
+/// The parameter list of a function declarator, past pointer and reference
+/// declarators around it.
+fn _cpp_parameters<'a, D: Doc>(declarator: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let mut d = declarator.clone();
+  loop {
+    if d.kind() == "function_declarator" {
+      return d.field("parameters");
+    }
+    d = d.field("declarator")?;
+  }
+}
+
+/// The class an out-of-line definition names: `Box` for `int Box::size()`.
+fn _cpp_out_of_line_class<'a, D: Doc>(func: &Node<'a, D>) -> Option<String> {
+  let mut d = func.field("declarator")?;
+  loop {
+    if d.kind() == "function_declarator" {
+      let q = d.field("declarator")?;
+      if q.kind() != "qualified_identifier" {
+        return None;
+      }
+      let scope = q.field("scope")?;
+      return _cpp_type_name(&scope, &[]).or_else(|| Some(scope.text().to_string()));
+    }
+    d = d.field("declarator")?;
+  }
+}
+
+/// Bind the names a declaration declares to its type. `local`: a local
+/// `auto p = new Foo(…)` takes `Foo`.
+fn _cpp_bind_declaration<'a, D: Doc>(
+  out: &mut super::base::ReceiverTypes,
+  decl: &Node<'a, D>,
+  generics: &[String],
+  local: bool,
+) {
+  let declared = decl
+    .field("type")
+    .and_then(|t| _cpp_type_name(&t, generics));
+  let declarators: Vec<Node<'a, D>> = if decl.kind() == "declaration" {
+    decl
+      .children()
+      .filter(|c| c.is_named() && Some(c.range()) != decl.field("type").map(|t| t.range()))
+      .filter(|c| {
+        !matches!(
+          c.kind().as_ref(),
+          "type_qualifier"
+            | "storage_class_specifier"
+            | "attribute_specifier"
+            | "attribute_declaration"
+        )
+      })
+      .collect()
+  } else {
+    decl.field("declarator").into_iter().collect()
+  };
+  for d in declarators {
+    let (name, array) = _cpp_name_and_shape(&d);
+    let Some(name) = name else { continue };
+    let mut t = if array {
+      Some("[]".to_string())
+    } else {
+      declared.clone()
+    };
+    if t.is_none() && local && d.kind() == "init_declarator" {
+      t = d
+        .field("value")
+        .filter(|v| v.kind() == "new_expression")
+        .and_then(|v| v.field("type"))
+        .and_then(|t| _cpp_type_name(&t, generics));
+    }
+    out.bind(&name, t);
+  }
+}
+
+/// The name a declarator declares, and whether it declares an array.
+fn _cpp_name_and_shape<'a, D: Doc>(d: &Node<'a, D>) -> (Option<String>, bool) {
+  let mut cur = d.clone();
+  let mut array = false;
+  loop {
+    match cur.kind().as_ref() {
+      "identifier" | "field_identifier" => return (Some(cur.text().to_string()), array),
+      "array_declarator" => array = true,
+      "pointer_declarator" | "reference_declarator" | "init_declarator" => {}
+      _ => return (None, array),
+    }
+    let next = cur
+      .field("declarator")
+      .or_else(|| cur.children().find(|c| c.is_named()));
+    match next {
+      Some(n) => cur = n,
+      None => return (None, array),
+    }
+  }
+}
+
+/// The name a parameter declares.
+fn _cpp_declared_name<'a, D: Doc>(p: &Node<'a, D>) -> Option<String> {
+  _cpp_name_and_shape(&p.field("declarator")?).0
+}
+
+/// How far a receiver type's lookup walks up from a function: to the class
+/// around it, past a `template` and a few `#if` levels.
+const ANCESTOR_HOPS: usize = 6;
+
+/// The class or struct around a function defined in its body, from the
+/// function's parent. A few levels at most, and none past a branch of an
+/// `#elif` chain: `parent()` costs the node's depth, and such a chain nests
+/// thousands deep.
+fn _cpp_enclosing_class<'a, D: Doc>(parent: Option<Node<'a, D>>) -> Option<Node<'a, D>> {
+  let mut n = parent;
+  for _ in 0..ANCESTOR_HOPS {
+    let cur = n?;
+    match cur.kind().as_ref() {
+      "class_specifier" | "struct_specifier" | "union_specifier" => return Some(cur),
+      "translation_unit"
+      | "lambda_expression"
+      | "preproc_elif"
+      | "preproc_else"
+      | "preproc_elifdef"
+      | "namespace_definition"
+      | "compound_statement" => return None,
+      _ => n = cur.parent(),
+    }
+  }
+  None
+}
+
+/// The template parameters `node` declares, when it is a `template`.
+fn _cpp_template_params<'a, D: Doc>(node: Option<&Node<'a, D>>) -> Vec<String> {
+  let mut out = Vec::new();
+  if let Some(params) = node
+    .filter(|n| n.kind() == "template_declaration")
+    .and_then(|n| n.field("parameters"))
+  {
+    crate::adapters::base::walk_preorder(&params, |c| {
+      if c.kind() == "type_identifier" {
+        out.push(c.text().to_string());
+      }
+      true
+    });
+  }
+  out
+}
+
+/// Wrappers that pass a call through `->` on to the value they hold.
+const CPP_WRAPPERS: &[&str] = &["shared_ptr", "unique_ptr", "weak_ptr", "optional"];
+
+/// A declared type as a name: `Foo` for `Foo`, `ns::Foo` and `Foo<T>`,
+/// `int` for a primitive. `None` for `auto`, a template parameter
+/// (`generics`), a smart pointer and any other form.
+fn _cpp_type_name<'a, D: Doc>(ty: &Node<'a, D>, generics: &[String]) -> Option<String> {
+  let name = match ty.kind().as_ref() {
+    "type_identifier" | "primitive_type" | "sized_type_specifier" => ty.text().to_string(),
+    // `std::vector`: a type the resolver knows is outside the project.
+    "qualified_identifier" => {
+      let name = _cpp_type_name(&ty.field("name")?, generics)?;
+      let std = ty.field("scope").is_some_and(|s| s.text() == "std");
+      return Some(if std { format!("std::{name}") } else { name });
+    }
+    "template_type" => {
+      let name = _cpp_type_name(&ty.field("name")?, generics)?;
+      if CPP_WRAPPERS.contains(&name.as_str()) {
+        return None;
+      }
+      name
+    }
+    "struct_specifier" | "class_specifier" | "union_specifier" if ty.field("body").is_none() => {
+      return _cpp_type_name(&ty.field("name")?, generics)
+    }
+    _ => return None,
+  };
+  (!generics.contains(&name)).then_some(name)
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
@@ -1320,6 +1588,11 @@ fn _call_site_from_call_cpp<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Optio
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    expected_type: None,
+    receiver_type: None,
+    through_path: false,
+    receiver_local: false,
   })
 }
 
@@ -1341,6 +1614,11 @@ fn _call_site_from_new_expression<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) ->
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    expected_type: None,
+    receiver_type: None,
+    through_path: false,
+    receiver_local: false,
   })
 }
 

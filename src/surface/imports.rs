@@ -34,6 +34,9 @@ pub struct UseItem {
   pub kind: UseSegmentKind,
   pub line: usize,
   pub statement: String,
+  /// The inline modules (`mod a { … }`) the `use` sits in, outermost
+  /// first. Empty at the top of the file.
+  pub inline: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +51,9 @@ pub struct ModRef {
   /// `#[path = "..."]` override, if present on the immediately-preceding
   /// attribute. `None` means standard resolution rules apply.
   pub path_attr: Option<String>,
+  /// The inline modules (`mod a { … }`) the declaration sits in,
+  /// outermost first. Empty at the top of the file.
+  pub inline: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -63,11 +69,11 @@ pub fn extract_rust_imports(src: &str) -> RustImports {
   };
   let root = ast.root();
   let mut out = RustImports::default();
-  _walk_rust(&root, src, &mut out);
+  _walk_rust(&root, src, &[], &mut out);
   out
 }
 
-fn _walk_rust<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut RustImports) {
+fn _walk_rust<'a, D: Doc>(node: &Node<'a, D>, src: &str, inline: &[String], out: &mut RustImports) {
   for child in node.children() {
     if !child.is_named() {
       continue;
@@ -75,12 +81,22 @@ fn _walk_rust<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut RustImports) 
     let kind = child.kind();
     let kind = kind.as_ref();
     if kind == "use_declaration" {
+      let first = out.uses.len();
       _consume_use(&child, src, out);
+      for u in &mut out.uses[first..] {
+        u.inline = inline.to_vec();
+      }
     } else if kind == "mod_item" {
+      let first = out.mods.len();
       _consume_mod(&child, src, out);
+      for m in &mut out.mods[first..] {
+        m.inline = inline.to_vec();
+      }
       // Inline `mod foo { pub use bar::*; }` — descend into body.
-      if let Some(body) = child.field("body") {
-        _walk_rust(&body, src, out);
+      if let (Some(body), Some(name)) = (child.field("body"), child.field("name")) {
+        let mut inner = inline.to_vec();
+        inner.push(name.text().into_owned());
+        _walk_rust(&body, src, &inner, out);
       }
     }
   }
@@ -153,6 +169,7 @@ fn _flatten_use_tree<'a, D: Doc>(
         kind: UseSegmentKind::Glob,
         line,
         statement: stmt.to_string(),
+        inline: Vec::new(),
       });
     }
     "use_as_clause" => {
@@ -173,6 +190,7 @@ fn _flatten_use_tree<'a, D: Doc>(
         kind: UseSegmentKind::Item,
         line,
         statement: stmt.to_string(),
+        inline: Vec::new(),
       });
     }
     "scoped_identifier" | "identifier" | "self" | "crate" | "super" => {
@@ -189,6 +207,7 @@ fn _flatten_use_tree<'a, D: Doc>(
         kind: UseSegmentKind::Item,
         line,
         statement: stmt.to_string(),
+        inline: Vec::new(),
       });
     }
     _ => {}
@@ -208,6 +227,7 @@ fn _consume_mod<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut RustImports
     is_external_file,
     line: node.start_pos().line() + 1,
     path_attr,
+    inline: Vec::new(),
   });
 }
 

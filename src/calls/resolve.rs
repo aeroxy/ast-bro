@@ -23,8 +23,11 @@
 //! Single survivor → `Inferred`; otherwise → `Ambiguous` with all
 //! candidates kept under `CallEdge::candidates`.
 
-use crate::calls::graph::{CallEdge, CallTarget, CallableMeta, Confidence, Qn};
+use crate::calls::graph::{
+  CallEdge, CallKindCompat, CallTarget, CallableMeta, Confidence, ModuleRef, Qn,
+};
 use crate::calls::pass::{file_rel, raw_to_edge, FilePass, RawEdge};
+use crate::calls::receiver::{self, Narrowed, TypeTables};
 use crate::core::{ImportBinding, ImportOnly, ReceiverScope};
 use crate::deps::graph::ImportKind;
 use crate::deps::manifest::detect_aliases;
@@ -67,13 +70,19 @@ pub fn run(
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
   marks: &crate::test_marks::TestMarks,
+  types: &TypeTables,
 ) -> Resolved {
   let symbol_table = build_symbol_table(&passes);
   let scopes = scope_paths(
+    root,
     passes.iter().flat_map(|fp| &fp.defined),
-    passes
-      .iter()
-      .flat_map(|fp| fp.types.iter().map(|(qn, _)| qn).chain(&fp.namespaces)),
+    passes.iter().flat_map(|fp| {
+      fp.types
+        .iter()
+        .map(|(qn, _)| qn)
+        .chain(&fp.namespaces)
+        .chain(&fp.type_aliases)
+    }),
   );
   run_with_table(
     root,
@@ -84,6 +93,7 @@ pub fn run(
     type_by_name,
     callable_meta,
     marks,
+    types,
   )
 }
 
@@ -104,6 +114,7 @@ pub fn run_with_table(
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
   marks: &crate::test_marks::TestMarks,
+  types: &TypeTables,
 ) -> Resolved {
   // ---------- Suffix index for import resolution (reused from deps). ----------
   let aliases = detect_aliases(root);
@@ -111,7 +122,7 @@ pub fn run_with_table(
 
   // ---------- Pass A + B per-file, then pass C with the dep graph. ----------
   let mut forward: HashMap<Qn, Vec<CallEdge>> = HashMap::new();
-  let mut ambiguous_buffer: Vec<(RawEdge, PathBuf, Vec<Qn>)> = Vec::new();
+  let mut ambiguous_buffer: Vec<(RawEdge, PathBuf, Vec<Qn>, bool)> = Vec::new();
 
   for fp in passes {
     // Pass A's lookups, built once per file rather than searched per call:
@@ -132,14 +143,13 @@ pub fn run_with_table(
     }
     let local = |want: String| defined_qns.contains(want.as_str()).then(|| Qn::new(want));
 
-    // Build a quick `local_name -> binding` lookup for pass A.
-    let import_lookup: HashMap<String, ImportBinding> = fp
-      .imports
-      .iter()
-      .map(|b| (b.local.clone(), b.clone()))
-      .collect();
-
     let lang = Lang::from_path(&fp.file);
+    // Build a quick `local_name -> binding` lookup for pass A, and one for
+    // the head of a receiver. Rust keeps a module and a function of one
+    // name apart (`use a::resolve::{self};` beside `use b::resolve;`): a
+    // call `resolve()` names the function, and the head of
+    // `resolve::run()` the module. Elsewhere the last binding wins.
+    let (import_lookup, head_lookup) = binding_lookups(&fp.imports, lang);
     // For pass B's builtin rule (`drop_builtin_namesakes`); the star
     // imports are read only for a call the rule applies to.
     let caller_file = file_rel(root, &fp.file);
@@ -149,7 +159,7 @@ pub fn run_with_table(
     // `pkg` in Python's `import pkg.sub`) is checked against the dep graph
     // when the candidates are dropped, so an update sees an import whose
     // package it adds, and an external package never counts.
-    let imports_name = |n: &str| import_lookup.contains_key(n);
+    let imports_name = |n: &str| head_lookup.contains_key(n);
     let resolved_alias = |n: &str| names_a_resolved_alias(deps, &fp.file, n);
     // `(object, property) -> name` for the file's module-level objects.
     let held_by: HashMap<(&str, &str), &str> = fp
@@ -157,6 +167,8 @@ pub fn run_with_table(
       .iter()
       .map(|p| ((p.object.as_str(), p.property.as_str()), p.value.as_str()))
       .collect();
+    // The file's namespaces, for the inline modules around a caller.
+    let namespaces: HashSet<&str> = fp.namespaces.iter().map(|q| q.as_str()).collect();
 
     for mut raw in fp.raw_edges {
       // A call through a property of a module-level object that holds an
@@ -173,6 +185,15 @@ pub fn run_with_table(
       if let Some(binding) = &held {
         raw.bare_name = binding.local.clone();
       }
+      // In Python and TS/JS a parameter or a local of the caller's shadows
+      // an import of the same name: `a.helper()` in `def f(a: Foo)` is on
+      // the value, whatever `import a` binds.
+      let shadowed = raw.receiver_local
+        && matches!(
+          lang,
+          Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
+        );
+      let imports_name = |n: &str| !shadowed && imports_name(n);
       raw.object_receiver =
         held.is_none() && receiver_is_object(raw.receiver.as_deref(), imports_name);
       // A receiver that is an object but for an import binding: the binding
@@ -181,11 +202,20 @@ pub fn run_with_table(
       // `api.get()` reaches no project function.
       raw.receiver_import = match raw.receiver.as_deref() {
         _ if held.is_some() => held.clone(),
-        Some(recv) if !raw.object_receiver && receiver_is_object(Some(recv), |_| false) => {
-          import_lookup.get(receiver_head(recv)).cloned()
+        Some(recv)
+          if !shadowed && !raw.object_receiver && receiver_is_object(Some(recv), |_| false) =>
+        {
+          head_lookup.get(receiver_head(recv)).cloned()
         }
         _ => None,
       };
+      // The binding of the receiver type's first name: a type imported
+      // from outside the project is no project type (#277).
+      raw.receiver_type_import = raw
+        .receiver_type
+        .as_deref()
+        .and_then(|t| import_lookup.get(receiver::type_head(t)))
+        .cloned();
       // -------- Scope receiver -------- //
       // The receiver says where the callee lives: the scope it names,
       // in this file or another, decides the target. The name-based
@@ -214,7 +244,56 @@ pub fn run_with_table(
             forward.entry(edge.source.clone()).or_default().push(edge);
           }
           Scoped::Ambiguous(cands) => {
-            ambiguous_buffer.push((raw, fp.file.clone(), cands));
+            ambiguous_buffer.push((raw, fp.file.clone(), cands, false));
+          }
+        }
+        continue;
+      }
+
+      // The module the receiver names, for the module lookup below. A held
+      // import is a call on an object, and a macro (`crate::foo!()`) is
+      // none of the functions a module declares.
+      let module_ref = if held.is_none() && !matches!(raw.kind, CallKindCompat::Macro) {
+        module_ref_of(
+          lang,
+          raw.receiver.as_deref(),
+          raw.path_root.is_some(),
+          raw.receiver_local,
+          &head_lookup,
+          &inline_modules(&raw.source, &namespaces),
+        )
+      } else {
+        None
+      };
+
+      // -------- Rust path outside the project -------- //
+      // `std::fs::read()` and `Vec::new()` name where the callee lives, and
+      // it is not the project: the name-based passes below would bind them
+      // to a project `read` or `Config::new` (#145). A trait call reaches
+      // the project's method only through the type the syntax gives it.
+      raw.path_root = path_root_through(raw.path_root.take(), |n| head_lookup.get(n));
+      if path_outside(raw.path_root.as_deref(), scopes) {
+        // A later update can bring the path back into the project, and
+        // then looks the name up in its module.
+        raw.module_ref = module_ref;
+        match resolve_outside(
+          raw.receiver.as_deref(),
+          &raw.bare_name,
+          raw.expected_type.as_deref(),
+          &symbol_table,
+        ) {
+          Scoped::Done(target, confidence) => {
+            let edge = raw_to_edge(
+              raw,
+              target,
+              confidence,
+              rel_path(root, &fp.file),
+              Vec::new(),
+            );
+            forward.entry(edge.source.clone()).or_default().push(edge);
+          }
+          Scoped::Ambiguous(cands) => {
+            ambiguous_buffer.push((raw, fp.file.clone(), cands, false));
           }
         }
         continue;
@@ -488,6 +567,39 @@ pub fn run_with_table(
         // through to pass B/C rather than mis-bind.
       }
 
+      // -------- Pass A (cont): the module the receiver names -------- //
+      // `crate::engine::compute()`, `util::helper()` after
+      // `use super::util;` and `utils.run()` after `import utils` name one
+      // module, so the call is to the declaration of its name there, not to
+      // whichever function of that name the caller's imports reach (#203,
+      // #228). A module that does not declare the name (a re-export) leaves
+      // the call to the passes below. The edge keeps the module either way,
+      // so the update looks the name up again.
+      if let Some(module) = module_ref {
+        let found = module_call(
+          &module,
+          &raw.bare_name,
+          &fp.file,
+          &aliases,
+          &suffix_idx,
+          root,
+          type_by_name,
+          callable_meta,
+        );
+        raw.module_ref = Some(module);
+        if let Some(qn) = found {
+          let edge = raw_to_edge(
+            raw,
+            CallTarget::Resolved(qn),
+            Confidence::Exact,
+            rel_path(root, &fp.file),
+            Vec::new(),
+          );
+          forward.entry(edge.source.clone()).or_default().push(edge);
+          continue;
+        }
+      }
+
       // -------- Pass A (cont): import resolution -------- //
       // Same gate: `obj.parse()` must not bind to an imported free
       // function `parse`. Scope-shifting receivers bypass imports too:
@@ -601,6 +713,55 @@ pub fn run_with_table(
         cands
       };
       let cands = drop_test_only(marks, &fp.file, &raw.source, cands);
+      // The receiver's type, or a builtin method name; see `calls::receiver`.
+      let call = receiver::Call {
+        lang,
+        name: &raw.bare_name,
+        receiver: raw.receiver.as_deref(),
+        receiver_type: raw.receiver_type.as_deref(),
+        on_value: raw.object_receiver && raw.receiver_import.is_none() && !held_import,
+        on_self: self_like && !scope_shifting && raw.receiver.is_some(),
+        path: raw.path_root.is_some() || raw.through_path,
+        type_origin: receiver::type_origin(
+          lang,
+          raw.receiver_type.as_deref(),
+          raw.receiver_type_import.as_ref(),
+          deps,
+          &fp.file,
+          scopes,
+        ),
+      };
+      let (cands, hold) = match receiver::narrow(&call, cands, types) {
+        Narrowed::Typed {
+          mut cands,
+          exact: true,
+        } => {
+          let edge = raw_to_edge(
+            raw.clone(),
+            CallTarget::Resolved(cands.remove(0)),
+            Confidence::Exact,
+            rel_path(root, &fp.file),
+            Vec::new(),
+          );
+          forward.entry(edge.source.clone()).or_default().push(edge);
+          continue;
+        }
+        Narrowed::Typed { cands, .. } if cands.is_empty() => {
+          // The receiver's type ruled every project method out.
+          let mut edge = raw_to_edge(
+            raw.clone(),
+            CallTarget::Bare(raw.bare_name.clone()),
+            Confidence::Ambiguous,
+            rel_path(root, &fp.file),
+            Vec::new(),
+          );
+          edge.ruled_out_by_type = true;
+          forward.entry(edge.source.clone()).or_default().push(edge);
+          continue;
+        }
+        Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => (cands, false),
+        Narrowed::Hold(cands) => (cands, true),
+      };
       if cands.len() == 1 && !has_receiver {
         let edge = raw_to_edge(
           raw.clone(),
@@ -613,7 +774,7 @@ pub fn run_with_table(
       } else if !cands.is_empty() {
         // Defer to pass C — either ambiguous (>1) or
         // receiver-bearing single match.
-        ambiguous_buffer.push((raw.clone(), fp.file.clone(), cands));
+        ambiguous_buffer.push((raw.clone(), fp.file.clone(), cands, hold));
       } else {
         // 0 candidates: keep as Bare. Could be external, could
         // be dynamically dispatched. We don't try to distinguish
@@ -639,9 +800,16 @@ pub fn run_with_table(
 
   // ---------- Pass C: dep-graph disambiguation for ambiguous bares. ----------
   let mut closures = ClosureCache::default();
-  for (raw, src_file, cands) in ambiguous_buffer {
-    let (target, confidence, candidates) =
-      disambiguate(deps, root, &src_file, &raw.bare_name, &cands, &mut closures);
+  for (raw, src_file, cands, hold) in ambiguous_buffer {
+    let (target, confidence, candidates) = disambiguate(
+      deps,
+      root,
+      &src_file,
+      &raw.bare_name,
+      &cands,
+      hold,
+      &mut closures,
+    );
     let edge = raw_to_edge(
       raw,
       target,
@@ -656,6 +824,37 @@ pub fn run_with_table(
     forward,
     symbol_table,
   }
+}
+
+/// The file's bindings by local name: one map for a call of the name
+/// (`resolve()`), one for the head of a receiver (`resolve::run()`). In
+/// Rust a module lives in another namespace than a function, so a binding
+/// of a whole module (`use a::resolve::{self};`) gives way to any other
+/// binding of its name in the first map, and takes its place in the
+/// second. Elsewhere both maps keep the last binding of each name.
+fn binding_lookups(
+  imports: &[ImportBinding],
+  lang: Option<Lang>,
+) -> (
+  HashMap<String, ImportBinding>,
+  HashMap<String, ImportBinding>,
+) {
+  let mut calls: HashMap<String, ImportBinding> = HashMap::new();
+  let mut heads: HashMap<String, ImportBinding> = HashMap::new();
+  let rust = lang == Some(Lang::Rust);
+  // A later binding replaces an earlier one, unless only the earlier one
+  // is of the kind the map is for.
+  let keep = |map: &mut HashMap<String, ImportBinding>, b: &ImportBinding, module: bool| {
+    let held_fits = map.get(&b.local).is_some_and(|k| k.whole_module == module);
+    if !rust || b.whole_module == module || !held_fits {
+      map.insert(b.local.clone(), b.clone());
+    }
+  };
+  for b in imports {
+    keep(&mut calls, b, false);
+    keep(&mut heads, b, true);
+  }
+  (calls, heads)
 }
 
 /// Pass B's test rule: a production caller does not reach a candidate that
@@ -816,7 +1015,7 @@ pub(crate) fn names_a_resolved_alias(deps: &DepGraph, file: &Path, head: &str) -
 /// The first name in a receiver: `this` in `this.socket`, `os` in
 /// `os.path`, `utils` in `(utils)` or `( utils )`; empty for `(a + b)` or
 /// `[a, b]`.
-fn receiver_head(recv: &str) -> &str {
+pub(crate) fn receiver_head(recv: &str) -> &str {
   let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
   // Parentheses around a name or a dotted name do not change it, and
   // neither does whitespace inside them: adapters keep the receiver as
@@ -1095,19 +1294,38 @@ pub struct Scopes {
   /// Each path without one or more leading segments (`Utils` for
   /// `Jekyll::Utils`): what a receiver may name through ancestors.
   tails: HashSet<(Option<Lang>, String)>,
+  /// The names a Rust path into the project can start with; see
+  /// `path_outside`.
+  rust_roots: HashSet<String>,
+}
+
+impl Scopes {
+  /// Whether the project declares a scope `path` in `lang`, at the top
+  /// level or inside another scope (`Utils` for `Jekyll::Utils`).
+  pub(crate) fn declares(&self, lang: Option<Lang>, path: &str) -> bool {
+    let key = (lang, path.to_string());
+    self.paths.contains(&key) || self.tails.contains(&key)
+  }
 }
 
 /// Every scope path the project declares, with the language that declares
 /// it: each declaration enclosing a callable or a scope, and each scope
 /// itself, a type or a namespace (`module Shop; class Cart` declares `Shop`
 /// and `Shop::Cart`). One dotted declaration is one scope: a declaration
-/// named `Shop.Cart` does not declare `Shop`.
+/// named `Shop.Cart` does not declare `Shop`. Also the names a Rust path
+/// into the project starts with: those `path_roots` gives for the Rust
+/// declarations and the crates under `root` (`rust_crate_names`), and the
+/// name of each Rust type, trait, type alias and module. An `impl` block
+/// names no type of its own: the project can implement its trait for `Vec`.
 pub(crate) fn scope_paths<'a>(
+  root: &Path,
   callables: impl Iterator<Item = &'a Qn>,
   scopes: impl Iterator<Item = &'a Qn>,
 ) -> Scopes {
   let mut out = Scopes::default();
-  let mut add = |qn: &Qn, drop: usize| {
+  let mut rust_files: Vec<&Qn> = Vec::new();
+  let mut rust_scopes: Vec<&Qn> = Vec::new();
+  let mut add = |qn: &'a Qn, drop: usize| {
     let lang = qn_lang(qn);
     let parts: Vec<&str> = qn.0.split("::").skip(1).collect();
     for end in 1..=parts.len().saturating_sub(drop) {
@@ -1117,6 +1335,12 @@ pub(crate) fn scope_paths<'a>(
       }
       out.paths.insert((lang, path.join("::")));
     }
+    if lang == Some(Lang::Rust) {
+      rust_files.push(qn);
+      if drop == 0 {
+        rust_scopes.push(qn);
+      }
+    }
   };
   for qn in callables {
     add(qn, 1);
@@ -1124,7 +1348,161 @@ pub(crate) fn scope_paths<'a>(
   for qn in scopes {
     add(qn, 0);
   }
+  let crates = rust_crate_names(root, rust_files.iter().copied());
+  out.rust_roots = path_roots(crates, rust_files.into_iter(), std::iter::empty());
+  out.rust_roots.extend(
+    rust_scopes
+      .into_iter()
+      .map(|qn| qn.name())
+      .filter(|name| !name.starts_with("impl_"))
+      .map(str::to_string),
+  );
   out
+}
+
+/// The name a file's module goes by at the start of a call path
+/// (`config::load()`): its stem, or its directory's name for a file that
+/// stands for its directory (`mod.rs`, `__init__.py`, `index.ts`).
+pub(crate) fn module_name(path: &str) -> String {
+  let p = Path::new(path);
+  let stem = p
+    .file_stem()
+    .map(|s| s.to_string_lossy().into_owned())
+    .unwrap_or_default();
+  if matches!(stem.as_str(), "mod" | "__init__" | "index") {
+    if let Some(dir) = p.parent().and_then(Path::file_name) {
+      return dir.to_string_lossy().into_owned();
+    }
+  }
+  stem
+}
+
+/// The names the project's Rust crates go by at the start of a path, with
+/// hyphens as underscores: the package at `root`, and the package of each
+/// crate whose library root (`src/lib.rs`) holds one of `qns`. A workspace
+/// member in `crates/core` can be named `foo-core`, which no directory
+/// gives.
+pub(crate) fn rust_crate_names<'a>(root: &Path, qns: impl Iterator<Item = &'a Qn>) -> Vec<String> {
+  use crate::deps::manifest::parse_cargo_name;
+  let libs: HashSet<&str> = qns
+    .map(Qn::file)
+    .filter(|f| *f == "src/lib.rs" || f.ends_with("/src/lib.rs"))
+    .collect();
+  let mut out: Vec<String> = parse_cargo_name(&root.join("Cargo.toml"))
+    .into_iter()
+    .collect();
+  for lib in libs {
+    let package = Path::new(lib).parent().and_then(Path::parent);
+    if let Some(name) = package.and_then(|p| parse_cargo_name(&root.join(p).join("Cargo.toml"))) {
+      out.push(name);
+    }
+  }
+  out.sort();
+  out.dedup();
+  out
+}
+
+/// The first segments a call path into the project can start with: the
+/// names of the project's crates (`crate_names`), every directory and
+/// module that holds one of `qns`, and every inline module among
+/// `namespaces`. `review` keeps a call through a path that starts here
+/// (#144), and the resolver makes a Rust call through any other path
+/// `External` (#145).
+pub(crate) fn path_roots<'a>(
+  crate_names: Vec<String>,
+  qns: impl Iterator<Item = &'a Qn>,
+  namespaces: impl Iterator<Item = &'a Qn>,
+) -> HashSet<String> {
+  let mut out: HashSet<String> = HashSet::new();
+  out.extend(crate_names);
+  let files: HashSet<&str> = qns
+    .filter_map(|q| q.as_str().split_once("::").map(|(f, _)| f))
+    .collect();
+  for f in files {
+    out.insert(module_name(f));
+    if let Some(dirs) = Path::new(f).parent() {
+      for d in dirs.iter() {
+        let d = d.to_string_lossy();
+        out.insert(d.replace('-', "_"));
+        out.insert(d.into_owned());
+      }
+    }
+  }
+  out.extend(namespaces.filter_map(|q| q.as_str().rsplit("::").next().map(str::to_string)));
+  out
+}
+
+/// Where a Rust path starts once a `use` binding of its first segment is
+/// followed (`CallEdge::path_root`): the first segment of the binding's
+/// module, so `WalkBuilder` after `use ignore::WalkBuilder;` starts at
+/// `ignore`. `None` for a path that starts at a keyword this way
+/// (`use crate::a::Config;`), which is always in the project.
+pub(crate) fn path_root_through<'b>(
+  root: Option<String>,
+  binding: impl Fn(&str) -> Option<&'b ImportBinding>,
+) -> Option<String> {
+  let root = root?;
+  let Some(b) = binding(&root) else {
+    return Some(root);
+  };
+  let first = b.module.trim_start_matches("::").split("::").next()?;
+  if first.is_empty() || matches!(first, "crate" | "self" | "super" | "Self") {
+    return None;
+  }
+  Some(first.to_string())
+}
+
+/// Whether a Rust call goes through a path that starts outside the project
+/// (`CallEdge::path_root`): at no name `Scopes::rust_roots` holds, such as
+/// `std`, `Vec` or another crate's name. Such a call is not bound by name
+/// to a project `read` or `Config::new` (#145); `resolve_outside` decides
+/// it.
+pub(crate) fn path_outside(root: Option<&str>, scopes: &Scopes) -> bool {
+  root.is_some_and(|r| !scopes.rust_roots.contains(r))
+}
+
+/// The target of a call `path_outside` rules out: `External` with the path
+/// as written, `std::fs::read`.
+pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
+  CallTarget::External(format!("{}::{}", receiver.unwrap_or_default(), name))
+}
+
+/// Resolve a call through a Rust path outside the project
+/// (`path_outside`). Such a path can name a trait of std or another crate
+/// (`Default::default()`, `From::from(x)`), whose method the project
+/// implements for its own types. The call reaches the method of `name` in
+/// the type the syntax gives its value (`CallEdge::expected_type`), when
+/// the project declares one: `Exact` for one, pass C for several. Any
+/// other such call reaches no project function and is `External`.
+pub(crate) fn resolve_outside(
+  receiver: Option<&str>,
+  name: &str,
+  expected_type: Option<&str>,
+  symbol_table: &HashMap<String, Vec<Qn>>,
+) -> Scoped {
+  // A method sits under its type's name, or under `impl_Opts` when the
+  // `impl` is in another file than the type; generics do not count.
+  let in_type = |qn: &Qn| {
+    enclosing_parts(qn).last().is_some_and(|t| {
+      let t = t.strip_prefix("impl_").unwrap_or(t);
+      Some(t.split('<').next().unwrap_or(t)) == expected_type
+    })
+  };
+  let mut cands: Vec<Qn> = match expected_type {
+    Some(_) => symbol_table
+      .get(name)
+      .into_iter()
+      .flatten()
+      .filter(|qn| qn_lang(qn) == Some(Lang::Rust) && in_type(qn))
+      .cloned()
+      .collect(),
+    None => Vec::new(),
+  };
+  match cands.len() {
+    0 => Scoped::Done(outside_target(receiver, name), Confidence::Exact),
+    1 => Scoped::Done(CallTarget::Resolved(cands.remove(0)), Confidence::Exact),
+    _ => Scoped::Ambiguous(cands),
+  }
 }
 
 /// Qn parts as one path, with a dotted part split as pass A splits a
@@ -1300,7 +1678,11 @@ pub(crate) fn on_object(
 /// the binding does (`vendor.client`, `vendor`), so the module tells apart
 /// the imports of one line (`import os, helpers`). A module the dep graph
 /// does not list is not external.
-fn names_an_external_import(deps: &DepGraph, file: &Path, binding: &ImportBinding) -> bool {
+pub(crate) fn names_an_external_import(
+  deps: &DepGraph,
+  file: &Path,
+  binding: &ImportBinding,
+) -> bool {
   deps
     .external
     .get(file)
@@ -1325,23 +1707,8 @@ pub(crate) fn resolve_via_imports(
   let Some(lang) = lang else {
     return Imported::Outside;
   };
-  let ctx = ResolveCtx {
-    from_file,
-    lang,
-    path_aliases: &aliases.ts_path_aliases,
-    base_url: aliases.ts_base_url.as_deref(),
-    php_psr4: &aliases.php_psr4,
-  };
-  // A Python relative binding keeps its leading dots (`.globals.helper`),
-  // while the resolver reads the `./` form the dep graph builds from the
-  // same import (#150): one conversion for both.
-  let module = match binding.module.strip_prefix('.') {
-    Some(_) if lang == Lang::Python => {
-      let dots = binding.module.len() - binding.module.trim_start_matches('.').len();
-      crate::deps::extract::normalise_python(&binding.module, dots)
-    }
-    _ => binding.module.clone(),
-  };
+  let ctx = resolve_ctx(from_file, lang, aliases);
+  let module = binding_module(binding, lang);
   // The name the module declares: `real` in `real as alias`. A binding of
   // a whole module or a default export has none, and goes by its local name.
   let name = binding.imported.as_deref().unwrap_or(&binding.local);
@@ -1409,6 +1776,243 @@ pub(crate) fn resolve_via_imports(
   }
 }
 
+/// The context the dep resolver reads an import of `from_file` in.
+fn resolve_ctx<'a>(
+  from_file: &'a Path,
+  lang: Lang,
+  aliases: &'a crate::deps::manifest::ProjectAliases,
+) -> ResolveCtx<'a> {
+  ResolveCtx {
+    from_file,
+    lang,
+    path_aliases: &aliases.ts_path_aliases,
+    base_url: aliases.ts_base_url.as_deref(),
+    php_psr4: &aliases.php_psr4,
+    rust_crate_name: aliases.rust_crate_name.as_deref(),
+  }
+}
+
+/// The module spec of `binding` as the dep resolver reads it. A Python
+/// relative binding keeps its leading dots (`.globals.helper`), while the
+/// resolver reads the `./` form the dep graph builds from the same import
+/// (#150): one conversion for both.
+fn binding_module(binding: &ImportBinding, lang: Lang) -> String {
+  match binding.module.strip_prefix('.') {
+    Some(_) if lang == Lang::Python => {
+      let dots = binding.module.len() - binding.module.trim_start_matches('.').len();
+      crate::deps::extract::normalise_python(&binding.module, dots)
+    }
+    _ => binding.module.clone(),
+  }
+}
+
+/// Whether `seg` can be one segment of a Rust path as the module walk
+/// reads it: a plain name, with no generic arguments or other syntax.
+fn plain_segment(seg: &str) -> bool {
+  !seg.is_empty() && seg.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// The inline modules (`mod tests { … }`) around `caller`, outermost
+/// first: the segments of its qn after the file that each name one of the
+/// file's namespaces. A type or a function ends them.
+pub(crate) fn inline_modules(caller: &Qn, namespaces: &HashSet<&str>) -> Vec<String> {
+  let file = caller.file();
+  let mut prefix = file.to_string();
+  let mut out = Vec::new();
+  let Some(rest) = caller
+    .as_str()
+    .strip_prefix(file)
+    .and_then(|r| r.strip_prefix("::"))
+  else {
+    return out;
+  };
+  for seg in rest.split("::") {
+    prefix = format!("{prefix}::{seg}");
+    if !namespaces.contains(prefix.as_str()) {
+      break;
+    }
+    out.push(seg.to_string());
+  }
+  out
+}
+
+/// The module a call's receiver names, for pass A's module lookup (#203,
+/// #228); see `ModuleRef`. `heads` holds the file's bindings by the name a
+/// receiver starts with, and `inline` the inline modules around the caller.
+///
+/// Rust: a receiver that is a plain path starting at `crate`, `self`,
+/// `super`, a `use` binding, or (at the top of the file) any other name,
+/// which can be the crate's own name or a child module. `Self` names a
+/// type. Python and TS/JS: a receiver that is one binding of a whole
+/// module, or Python's `from pkg import a`. Other languages bind no module
+/// a call can go through: Go binds a package directory, and the JVM
+/// languages bind types.
+///
+/// In Python and TS/JS a module and a value share one namespace, so a
+/// receiver the caller binds itself (`receiver_local`: a parameter, a
+/// local, a loop or `catch` variable) shadows the module binding and names
+/// no module.
+///
+/// A Rust method call (`config.load()`, `self.load()`) is on a value,
+/// which Rust looks up apart from modules, so only a path call counts:
+/// `path_call` says the callee is a path that starts at a name
+/// (`CallSite::path_root`), and a path that starts at a keyword shows its
+/// `::` in the receiver.
+pub(crate) fn module_ref_of(
+  lang: Option<Lang>,
+  receiver: Option<&str>,
+  path_call: bool,
+  receiver_local: bool,
+  heads: &HashMap<String, ImportBinding>,
+  inline: &[String],
+) -> Option<ModuleRef> {
+  let recv = receiver?;
+  match lang? {
+    Lang::Rust => {
+      let segs: Vec<&str> = recv.split("::").collect();
+      if !segs.iter().all(|s| plain_segment(s)) {
+        return None;
+      }
+      let path_ref = |path: String| {
+        let first = path.split("::").next().unwrap_or_default();
+        let bare = !matches!(first, "crate" | "self" | "super");
+        ModuleRef::RustPath { path, bare }
+      };
+      match segs[0] {
+        "Self" => None,
+        // `self.f()` is a method call; `self::f()` pass A matched in the
+        // caller's own file already.
+        "self" if segs.len() == 1 => None,
+        "crate" => Some(path_ref(recv.to_string())),
+        _ if segs.len() == 1 && !path_call && segs[0] != "super" => None,
+        "self" | "super" => Some(path_ref(crate::deps::extract::rust_path_from_file(
+          recv, inline,
+        ))),
+        head => {
+          if let Some(b) = heads.get(head) {
+            // A `use` sits at the top of the file, so its path starts at
+            // the file's module whatever module the call is in: a call in
+            // `mod tests` sees it through `use super::*`.
+            if !b.module.split("::").all(plain_segment) {
+              return None;
+            }
+            let mut path = b.module.clone();
+            for seg in &segs[1..] {
+              path.push_str("::");
+              path.push_str(seg);
+            }
+            return Some(path_ref(path));
+          }
+          // A bare name inside an inline module names a child of that
+          // module, which is rarely a file, or the crate's own name; it is
+          // not walked.
+          inline.is_empty().then(|| path_ref(recv.to_string()))
+        }
+      }
+    }
+    Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript => {
+      // A parameter or a local of the caller's named like the module is a
+      // value that shadows the binding: `a.helper()` calls its method.
+      if receiver_local {
+        return None;
+      }
+      let b = heads.get(recv)?;
+      let python_member = lang == Some(Lang::Python) && b.imported.is_some();
+      (b.whole_module || python_member).then(|| ModuleRef::Binding(b.clone()))
+    }
+    _ => None,
+  }
+}
+
+/// Look `name` up in the module `module` names (`CallEdge::module_ref`),
+/// for a call in `from_file`. The answer is the declaration of `name`
+/// there, which a cold build and the update both bind `Exact`. `None`
+/// when the module is not a project file, or does not declare the name:
+/// a re-export (`pub use`, a barrel, a name an `__init__.py` imports) is
+/// left to passes B and C.
+///
+/// Rust: the module walk (`resolve_rust_item`) gives the file and the
+/// items of the path inside it, and the declaration must sit under them:
+/// `crate::engine::Engine::new` is `src/engine.rs::Engine::new`. Python
+/// and TS/JS: a function or a type at the top of the file. Python's
+/// `from pkg import a` names a module only when `pkg` declares no `a`
+/// (Python takes the attribute first) and `pkg/a.py` or `pkg/a/` exists.
+#[allow(clippy::too_many_arguments)] // resolution context is genuinely wide
+pub(crate) fn module_call(
+  module: &ModuleRef,
+  name: &str,
+  from_file: &Path,
+  aliases: &crate::deps::manifest::ProjectAliases,
+  idx: &crate::deps::resolver::SuffixIndex,
+  root: &Path,
+  type_by_name: &HashMap<String, Vec<Qn>>,
+  callable_meta: &HashMap<Qn, CallableMeta>,
+) -> Option<Qn> {
+  let lang = Lang::from_path(from_file)?;
+  let ctx = resolve_ctx(from_file, lang, aliases);
+  let is_type = |qn: &Qn| {
+    type_by_name
+      .get(&crate::calls::graph::type_key(Some(lang), qn.name()))
+      .is_some_and(|qns| qns.contains(qn))
+  };
+  match module {
+    ModuleRef::RustPath { path, bare } => {
+      // A bare path starts at the crate's own name (the library root, or,
+      // inside the library, a child module of that name, which the walk
+      // decides), or else at a child module of the file's module, which
+      // the walk must then find a module file for: at the name or below it.
+      let (spec, head) = match path.split("::").next() {
+        Some(first) if *bare && Some(first) != ctx.rust_crate_name => (format!("self::{path}"), 1),
+        _ => (path.clone(), 0),
+      };
+      let (file, items) = crate::deps::resolver::resolve_rust_item(&spec, &ctx, idx)?;
+      let segs: Vec<&str> = spec.split("::").collect();
+      if segs.len() - 1 - items < head {
+        return None;
+      }
+      let mut want = file_rel(root, &file);
+      for seg in &segs[segs.len() - items..] {
+        want.push_str("::");
+        want.push_str(seg);
+      }
+      let qn = Qn::new(format!("{want}::{name}"));
+      (callable_meta.contains_key(&qn) || is_type(&qn)).then_some(qn)
+    }
+    ModuleRef::Binding(binding) => {
+      let spec = binding_module(binding, lang);
+      let top = |file: &Path, name: &str| {
+        let qn = Qn::new(format!("{}::{name}", file_rel(root, file)));
+        let function = callable_meta.get(&qn).is_some_and(|m| m.kind == "function");
+        (function || is_type(&qn)).then_some(qn)
+      };
+      let file = match binding.imported.as_deref() {
+        _ if binding.whole_module => resolve_spec(&spec, &ctx, idx)?,
+        Some(member) if lang == Lang::Python => {
+          let parent =
+            python_import_parent(&spec, member).and_then(|p| resolve_spec(&p, &ctx, idx));
+          if parent.is_some_and(|p| top(&p, member).is_some()) {
+            return None;
+          }
+          let file = resolve_spec(&spec, &ctx, idx)?;
+          let stem = file.file_stem().and_then(|s| s.to_str());
+          let module = match stem {
+            Some("__init__") => file
+              .parent()
+              .and_then(|d| d.file_name())
+              .and_then(|s| s.to_str()),
+            _ => stem,
+          };
+          if module != Some(member) {
+            return None;
+          }
+          file
+        }
+        _ => return None,
+      };
+      top(&file, name)
+    }
+  }
+}
 /// The module `from X import name` imports `name` from, given the binding's
 /// spec `X.name` (or `./name`, `../name` for a relative one): `X`, or the
 /// importer's own package (`./`) for `from . import name`.
@@ -1531,12 +2135,17 @@ impl ClosureCache {
 /// gave every `Vec::new()` in the project a candidate the dep filter had
 /// ruled out — inflating `callers CliError.new`'s unresolved-site count from
 /// 1023 to 1073 with no source change behind it.
+///
+/// `hold` keeps one survivor `Ambiguous`: a builtin method name on a value
+/// of unknown type has a candidate outside the project too
+/// (`receiver::Narrowed::Hold`, #277).
 pub(crate) fn disambiguate(
   deps: &DepGraph,
   root: &Path,
   src_file: &Path,
   bare_name: &str,
   cands: &[Qn],
+  hold: bool,
   closures: &mut ClosureCache,
 ) -> (CallTarget, Confidence, Vec<Qn>) {
   let closure = closures.get(deps, src_file);
@@ -1549,7 +2158,7 @@ pub(crate) fn disambiguate(
     .cloned()
     .collect();
 
-  if filtered.len() == 1 {
+  if filtered.len() == 1 && !hold {
     (
       CallTarget::Resolved(filtered[0].clone()),
       Confidence::Inferred,

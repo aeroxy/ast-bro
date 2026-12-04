@@ -564,7 +564,171 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
   let body = node.field("body").unwrap_or_else(|| node.clone());
   _walk_calls_in_body(&body, src, &mut out);
+  // Only a call with a receiver needs its type.
+  if out.iter().any(|c| c.receiver.is_some()) {
+    _receiver_types(node).fill(&mut out);
+  }
   out
+}
+
+// ---------------------------------------------------------------------------
+// Receiver types (#277)
+// ---------------------------------------------------------------------------
+
+/// The types the syntax gives the names a method binds, for
+/// `CallSite::receiver_type`: its parameters, each local with a type (or
+/// `var` with a `new Foo(…)`), an enhanced `for` variable, `this` (the
+/// class around it), and the fields that class declares, as `this.f` and
+/// as `f`. Any other binding (a lambda parameter, a `catch` variable) binds
+/// the name with no type.
+fn _receiver_types<'a, D: Doc>(func: &Node<'a, D>) -> super::base::ReceiverTypes {
+  let mut out = super::base::ReceiverTypes::default();
+  let generics = _java_generics(func);
+  let ty = |t: &Node<'a, D>| _java_type_name(t, &generics);
+  if let Some(params) = func.field("parameters") {
+    for p in params.children() {
+      if matches!(p.kind().as_ref(), "formal_parameter" | "spread_parameter") {
+        let t = p.field("type").and_then(|t| ty(&t));
+        let name = p
+          .field("name")
+          .or_else(|| p.children().find(|c| c.kind() == "variable_declarator"))
+          .map(|n| n.field("name").unwrap_or(n));
+        if let Some(name) = name {
+          out.bind(&name.text(), t);
+        }
+      }
+    }
+  }
+  if let Some(body) = func.field("body") {
+    crate::adapters::base::walk_preorder(&body, |n| {
+      match n.kind().as_ref() {
+        "class_declaration"
+        | "interface_declaration"
+        | "enum_declaration"
+        | "record_declaration"
+        | "class_body" => return false,
+        "local_variable_declaration" => {
+          let declared = n.field("type").and_then(|t| ty(&t));
+          for d in n.children().filter(|c| c.kind() == "variable_declarator") {
+            let t = declared
+              .clone()
+              .or_else(|| d.field("value").and_then(|v| _java_new_type(&v, &generics)));
+            if let Some(name) = d.field("name") {
+              out.bind(&name.text(), t);
+            }
+          }
+        }
+        "enhanced_for_statement" => {
+          if let Some(name) = n.field("name") {
+            out.bind(&name.text(), n.field("type").and_then(|t| ty(&t)));
+          }
+        }
+        "lambda_expression" => {
+          if let Some(p) = n.field("parameters") {
+            crate::adapters::base::walk_preorder(&p, |c| {
+              if c.kind() == "identifier" {
+                out.bind_in(n, &c.text(), None);
+              }
+              true
+            });
+          }
+        }
+        "catch_formal_parameter" => {
+          if let Some(name) = n.field("name") {
+            out.bind(&name.text(), None);
+          }
+        }
+        _ => {}
+      }
+      true
+    });
+  }
+  if let Some(class) = _java_enclosing_class(func) {
+    out.bind_outer("this", class.field("name").map(|n| n.text().to_string()));
+    let generics = _java_generics(&class);
+    if let Some(body) = class.field("body") {
+      for f in body.children().filter(|c| c.kind() == "field_declaration") {
+        let t = f.field("type").and_then(|t| _java_type_name(&t, &generics));
+        for d in f.children().filter(|c| c.kind() == "variable_declarator") {
+          if let Some(name) = d.field("name") {
+            let name = name.text();
+            out.bind_outer(&format!("this.{name}"), t.clone());
+            out.bind_outer(&name, t.clone());
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+/// The class, interface, enum or record around a method.
+fn _java_enclosing_class<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let mut n = func.parent();
+  while let Some(cur) = n {
+    match cur.kind().as_ref() {
+      "class_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration" => {
+        return Some(cur)
+      }
+      // An anonymous class: `this` is not the outer class.
+      "object_creation_expression" => return None,
+      _ => n = cur.parent(),
+    }
+  }
+  None
+}
+
+/// The generic parameters in scope at `node`.
+fn _java_generics<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut n = Some(node.clone());
+  while let Some(cur) = n {
+    if let Some(tp) = cur.field("type_parameters") {
+      for p in tp.children().filter(|c| c.kind() == "type_parameter") {
+        if let Some(name) = p.children().find(|c| c.kind() == "type_identifier") {
+          out.push(name.text().to_string());
+        }
+      }
+    }
+    n = cur.parent();
+  }
+  out
+}
+
+/// `Foo` for `new Foo(…)` and `new a.Foo<T>(…)`.
+fn _java_new_type<'a, D: Doc>(value: &Node<'a, D>, generics: &[String]) -> Option<String> {
+  if value.kind() != "object_creation_expression" || value.field("body").is_some() {
+    return None;
+  }
+  _java_type_name(&value.field("type")?, generics)
+}
+
+/// A declared type as a name: `Foo` for `Foo`, `a.Foo` and `Foo<T>`, `[]`
+/// for an array, `int` for a primitive. `None` for `var`, a generic
+/// parameter (`generics`), and any other form.
+fn _java_type_name<'a, D: Doc>(ty: &Node<'a, D>, generics: &[String]) -> Option<String> {
+  let name = match ty.kind().as_ref() {
+    "type_identifier" => ty.text().to_string(),
+    "scoped_type_identifier" => ty
+      .children()
+      .filter(|c| c.kind() == "type_identifier")
+      .last()?
+      .text()
+      .to_string(),
+    "generic_type" => {
+      let base = ty.children().find(|c| {
+        matches!(
+          c.kind().as_ref(),
+          "type_identifier" | "scoped_type_identifier"
+        )
+      })?;
+      return _java_type_name(&base, generics);
+    }
+    "array_type" => "[]".to_string(),
+    "integral_type" | "floating_point_type" | "boolean_type" => ty.text().to_string(),
+    _ => return None,
+  };
+  (name != "var" && !generics.contains(&name)).then_some(name)
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
@@ -618,6 +782,11 @@ fn _call_site_from_method_invocation<'a, D: Doc>(
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    expected_type: None,
+    receiver_type: None,
+    through_path: false,
+    receiver_local: false,
   })
 }
 
@@ -637,6 +806,11 @@ fn _call_site_from_object_creation<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    expected_type: None,
+    receiver_type: None,
+    through_path: false,
+    receiver_local: false,
   })
 }
 

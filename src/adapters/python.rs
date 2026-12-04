@@ -219,6 +219,7 @@ fn _function_to_decl<'a, D: Doc>(
   let mut calls = Vec::new();
   if let Some(b) = body.as_ref() {
     _walk_calls_in_body(b, src, &mut calls);
+    _receiver_types(node, b).fill(&mut calls);
   }
   Declaration {
     kind,
@@ -349,6 +350,238 @@ fn _visibility_for_name(name: &str) -> String {
 // Call-site extraction
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Receiver types (#277)
+// ---------------------------------------------------------------------------
+
+/// The types the syntax gives the names a function binds, for
+/// `CallSite::receiver_type`: a parameter or a local with an annotation, a
+/// local assigned a class call (`x = Foo()`, `x = mod.Foo()`), `self` in a
+/// method (its class), and `self.f` for an attribute the class annotates
+/// (`f: Foo` in its body) or assigns in a method (`self.f: Foo = …`,
+/// `self.f = Foo()`). Any other binding (a loop, `with` or `except` target,
+/// an assignment of another value) binds the name with no type.
+fn _receiver_types<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+) -> super::base::ReceiverTypes {
+  let mut out = super::base::ReceiverTypes::default();
+  let mut local_classes = Vec::new();
+  let class = _enclosing_class(func);
+  if let Some(params) = func.field("parameters") {
+    for (i, p) in params.children().filter(|c| c.is_named()).enumerate() {
+      let (name, ty) = match p.kind().as_ref() {
+        "identifier" => (Some(p.clone()), None),
+        "typed_parameter" => (
+          p.children().find(|c| c.kind() == "identifier"),
+          p.field("type").and_then(|t| _py_type_name(&t)),
+        ),
+        "default_parameter" => (p.field("name"), None),
+        "typed_default_parameter" => (
+          p.field("name"),
+          p.field("type").and_then(|t| _py_type_name(&t)),
+        ),
+        _ => (None, None),
+      };
+      let Some(name) = name else { continue };
+      let name = name.text().to_string();
+      // `self` is the class's instance.
+      let ty = match (&class, i, name.as_str()) {
+        (Some(c), 0, "self") => c.field("name").map(|n| n.text().to_string()),
+        _ => ty,
+      };
+      out.bind(&name, ty);
+    }
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    match n.kind().as_ref() {
+      "class_definition" => {
+        if let Some(name) = n.field("name") {
+          local_classes.push(name.text().to_string());
+        }
+        return false;
+      }
+      "function_definition" | "lambda" | "decorated_definition" => {
+        // A decorated class is a class of the body too.
+        if let Some(name) = n
+          .field("definition")
+          .filter(|d| d.kind() == "class_definition")
+          .and_then(|d| d.field("name"))
+        {
+          local_classes.push(name.text().to_string());
+        }
+        return false;
+      }
+      "assignment" => {
+        let ty = match n.field("type") {
+          Some(t) => _py_type_name(&t),
+          None => n.field("right").and_then(|r| _py_class_call(&r)),
+        };
+        if let Some(left) = n.field("left") {
+          _py_bind_target(&mut out, &left, ty);
+        }
+      }
+      "augmented_assignment" | "for_statement" | "for_in_clause" => {
+        if let Some(left) = n.field("left") {
+          _py_bind_target(&mut out, &left, None);
+        }
+      }
+      "as_pattern" | "named_expression" => {
+        if let Some(alias) = n.field("alias").or_else(|| n.field("name")) {
+          _py_bind_target(&mut out, &alias, None);
+        }
+      }
+      _ => {}
+    }
+    true
+  });
+  if let Some(class) = class {
+    for (attr, ty) in _class_attribute_types(&class) {
+      out.bind_outer(&format!("self.{attr}"), ty);
+    }
+  }
+  out.forget(&local_classes);
+  out
+}
+
+/// Bind the names an assignment target binds: `ty` for a plain name, none
+/// for each name of a tuple or list target.
+fn _py_bind_target<'a, D: Doc>(
+  out: &mut super::base::ReceiverTypes,
+  target: &Node<'a, D>,
+  ty: Option<String>,
+) {
+  match target.kind().as_ref() {
+    "identifier" => out.bind(&target.text(), ty),
+    "pattern_list" | "tuple_pattern" | "list_pattern" | "as_pattern_target" => {
+      for c in target.children().filter(|c| c.is_named()) {
+        _py_bind_target(out, &c, None);
+      }
+    }
+    _ => {}
+  }
+}
+
+/// The class around a method, past a decorator.
+fn _enclosing_class<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let mut n = func.parent();
+  while let Some(cur) = n {
+    match cur.kind().as_ref() {
+      "block" | "decorated_definition" => n = cur.parent(),
+      "class_definition" => return Some(cur),
+      _ => return None,
+    }
+  }
+  None
+}
+
+/// The attributes of `class` with their types: an annotation in its body
+/// (`f: Foo`), and an assignment to `self.f` in any of its methods. An
+/// attribute assigned twice with another type, or with none, has none.
+fn _class_attribute_types<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Option<String>)> {
+  let mut types = super::base::ReceiverTypes::default();
+  let mut names = Vec::new();
+  let Some(body) = class.field("body") else {
+    return Vec::new();
+  };
+  crate::adapters::base::walk_preorder(&body, |n| match n.kind().as_ref() {
+    "class_definition" | "lambda" => false,
+    "assignment" => {
+      let Some(left) = n.field("left") else {
+        return true;
+      };
+      let ty = match n.field("type") {
+        Some(t) => _py_type_name(&t),
+        None => n.field("right").and_then(|r| _py_class_call(&r)),
+      };
+      let attr = match left.kind().as_ref() {
+        // `f: Foo` in the class body itself.
+        "identifier" if n.field("type").is_some() && _directly_in(n, &body) => {
+          Some(left.text().to_string())
+        }
+        "attribute" if left.field("object").is_some_and(|o| o.text() == "self") => {
+          left.field("attribute").map(|a| a.text().to_string())
+        }
+        _ => None,
+      };
+      if let Some(attr) = attr {
+        types.bind(&attr, ty);
+        names.push(attr);
+      }
+      true
+    }
+    _ => true,
+  });
+  names.sort();
+  names.dedup();
+  names
+    .into_iter()
+    .map(|n| {
+      let t = types.get(&n).map(str::to_string);
+      (n, t)
+    })
+    .collect()
+}
+
+/// Whether the statement `n` sits directly in the class body `body`.
+fn _directly_in<'a, D: Doc>(n: &Node<'a, D>, body: &Node<'a, D>) -> bool {
+  n.parent()
+    .and_then(|p| p.parent())
+    .is_some_and(|b| b.range() == body.range())
+}
+
+/// The class a call constructs, by Python's naming convention: `Foo` for
+/// `Foo(…)` and `mod.Foo(…)`, a capitalised name that is not all capitals.
+fn _py_class_call<'a, D: Doc>(value: &Node<'a, D>) -> Option<String> {
+  if value.kind() != "call" {
+    return None;
+  }
+  let func = value.field("function")?;
+  let name = match func.kind().as_ref() {
+    "identifier" => func.text().to_string(),
+    "attribute" => func.field("attribute")?.text().to_string(),
+    _ => return None,
+  };
+  let capital = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+  let all_caps = !name.chars().any(|c| c.is_ascii_lowercase());
+  (capital && !all_caps).then_some(name)
+}
+
+/// Wrappers whose value may be another type than the one they name.
+const PY_WRAPPERS: &[&str] = &[
+  "Annotated",
+  "ClassVar",
+  "Final",
+  "Optional",
+  "Type",
+  "Union",
+  "type",
+];
+
+/// An annotation as a type name: `Foo` for `Foo`, `mod.Foo` and `Foo[int]`;
+/// `list` for `list[str]`. `None` for a string annotation, a union
+/// (`Foo | None`), `Optional[Foo]` and the other wrappers.
+fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
+  match ty.kind().as_ref() {
+    "type" => _py_type_name(&ty.children().find(|c| c.is_named())?),
+    "identifier" => {
+      let name = ty.text().to_string();
+      (!PY_WRAPPERS.contains(&name.as_str())).then_some(name)
+    }
+    "attribute" => {
+      let name = ty.field("attribute")?.text().to_string();
+      (!PY_WRAPPERS.contains(&name.as_str())).then_some(name)
+    }
+    "generic_type" | "subscript" => {
+      let base = ty
+        .field("value")
+        .or_else(|| ty.children().find(|c| c.is_named()))?;
+      _py_type_name(&base)
+    }
+    _ => None,
+  }
+}
+
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
   crate::adapters::base::walk_preorder(node, |node| {
     let kind = node.kind();
@@ -381,6 +614,11 @@ fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Ca
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    expected_type: None,
+    receiver_type: None,
+    through_path: false,
+    receiver_local: false,
   })
 }
 
@@ -448,12 +686,16 @@ fn _handle_import_statement<'a, D: Doc>(
     match k {
       "dotted_name" => {
         let module = String::from_utf8_lossy(&src[child.range()]).to_string();
+        // `import pkg.utils` binds `pkg`, not `utils`: only `import utils`
+        // binds the module under the name the binding records.
+        let whole_module = !module.contains('.');
         let local = module.split('.').next_back().unwrap_or(&module).to_string();
         out.push(ImportBinding {
           local,
           module,
           imported: None,
           line,
+          whole_module,
         });
       }
       "aliased_import" => {
@@ -467,6 +709,7 @@ fn _handle_import_statement<'a, D: Doc>(
             module,
             imported: None,
             line,
+            whole_module: true,
           });
         }
       }
@@ -523,6 +766,7 @@ fn _handle_import_from<'a, D: Doc>(
           local: bare,
           module,
           line,
+          whole_module: false,
         });
       }
       "aliased_import" => {
@@ -537,6 +781,7 @@ fn _handle_import_from<'a, D: Doc>(
             module,
             imported: Some(bare),
             line,
+            whole_module: false,
           });
         }
       }

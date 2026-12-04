@@ -424,7 +424,190 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
   let body = node.field("body").unwrap_or_else(|| node.clone());
   _walk_calls_in_body(&body, src, &mut out);
+  // Only a call with a receiver needs its type, and the lookup walks up
+  // the tree, which costs a deep node its depth.
+  if out.iter().any(|c| c.receiver.is_some()) {
+    _receiver_types(node, &body).fill(&mut out);
+  }
   out
+}
+
+// ---------------------------------------------------------------------------
+// Receiver types (#277)
+// ---------------------------------------------------------------------------
+
+/// The types the syntax gives the variables a method binds, for
+/// `CallSite::receiver_type`: its typed parameters, each `$x = new Foo()`,
+/// `$this` (the class around it), and `$this->f` for a property the class
+/// declares with a type or promotes from a typed constructor parameter.
+/// Any other binding (`$x = f()`, a `foreach` variable, a closure
+/// parameter) binds the variable with no type.
+fn _receiver_types<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+) -> super::base::ReceiverTypes {
+  let mut out = super::base::ReceiverTypes::default();
+  let class = _php_enclosing_class(func);
+  let class_name = class
+    .as_ref()
+    .and_then(|c| c.field("name"))
+    .map(|n| n.text().to_string());
+  let ty = |t: &Node<'a, D>| _php_type_name(t, class_name.as_deref());
+  if let Some(params) = func.field("parameters") {
+    _php_bind_params(&mut out, &params, &ty);
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    match n.kind().as_ref() {
+      "class_declaration" | "function_definition" | "method_declaration" => return false,
+      "assignment_expression" => {
+        if let Some(left) = n.field("left").filter(|l| l.kind() == "variable_name") {
+          let t = n
+            .field("right")
+            .filter(|r| r.kind() == "object_creation_expression")
+            .and_then(|r| {
+              r.children()
+                .find(|c| matches!(c.kind().as_ref(), "name" | "qualified_name"))
+            })
+            .and_then(|t| ty(&t));
+          out.bind(&left.text(), t);
+        }
+      }
+      "foreach_statement" => {
+        for v in n.children().filter(|c| c.kind() == "variable_name").skip(1) {
+          out.bind(&v.text(), None);
+        }
+        for p in n.children().filter(|c| c.kind() == "pair") {
+          for v in p.children().filter(|c| c.kind() == "variable_name") {
+            out.bind(&v.text(), None);
+          }
+        }
+      }
+      "anonymous_function" | "arrow_function" => {
+        if let Some(params) = n.field("parameters") {
+          for p in params.children() {
+            if let Some(v) = p
+              .field("name")
+              .or_else(|| p.children().find(|c| c.kind() == "variable_name"))
+            {
+              out.bind_in(n, &v.text(), None);
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+    true
+  });
+  if let Some(class) = class {
+    out.bind_outer("$this", class_name.clone());
+    if let Some(body) = class.field("body") {
+      for m in body.children() {
+        match m.kind().as_ref() {
+          "property_declaration" => {
+            let t = m
+              .children()
+              .find_map(|c| _php_type_name(&c, class_name.as_deref()));
+            for el in m.children().filter(|c| c.kind() == "property_element") {
+              if let Some(v) = el.children().find(|c| c.kind() == "variable_name") {
+                let name = v.text();
+                let name = name.trim_start_matches('$');
+                out.bind_outer(&format!("$this->{name}"), t.clone());
+              }
+            }
+          }
+          "method_declaration" if m.field("name").is_some_and(|n| n.text() == "__construct") => {
+            let Some(params) = m.field("parameters") else {
+              continue;
+            };
+            for p in params
+              .children()
+              .filter(|c| c.kind() == "property_promotion_parameter")
+            {
+              let t = p
+                .field("type")
+                .and_then(|t| _php_type_name(&t, class_name.as_deref()));
+              if let Some(v) = p
+                .field("name")
+                .or_else(|| p.children().find(|c| c.kind() == "variable_name"))
+              {
+                let name = v.text();
+                let name = name.trim_start_matches('$');
+                out.bind_outer(&format!("$this->{name}"), t);
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+  out
+}
+
+fn _php_bind_params<'a, D: Doc>(
+  out: &mut super::base::ReceiverTypes,
+  params: &Node<'a, D>,
+  ty: &dyn Fn(&Node<'a, D>) -> Option<String>,
+) {
+  for p in params.children() {
+    if !matches!(
+      p.kind().as_ref(),
+      "simple_parameter" | "property_promotion_parameter" | "variadic_parameter"
+    ) {
+      continue;
+    }
+    let t = if p.kind() == "variadic_parameter" {
+      None
+    } else {
+      p.field("type").and_then(|t| ty(&t))
+    };
+    if let Some(v) = p
+      .field("name")
+      .or_else(|| p.children().find(|c| c.kind() == "variable_name"))
+    {
+      out.bind(&v.text(), t);
+    }
+  }
+}
+
+/// The class, trait or enum around a method.
+fn _php_enclosing_class<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let mut n = func.parent();
+  while let Some(cur) = n {
+    match cur.kind().as_ref() {
+      "class_declaration" | "trait_declaration" | "enum_declaration" | "interface_declaration" => {
+        return Some(cur)
+      }
+      "program" => return None,
+      _ => n = cur.parent(),
+    }
+  }
+  None
+}
+
+/// A declared type as a name: `Foo` for `Foo`, `\A\Foo` and `?Foo`, the
+/// class for `self` and `static`, `array` and `string` for a primitive.
+/// `None` for a union, `mixed` and any other form.
+fn _php_type_name<'a, D: Doc>(ty: &Node<'a, D>, class: Option<&str>) -> Option<String> {
+  let name = match ty.kind().as_ref() {
+    "named_type" | "optional_type" => {
+      return _php_type_name(&ty.children().find(|c| c.is_named())?, class)
+    }
+    "name" => ty.text().to_string(),
+    "qualified_name" => ty
+      .children()
+      .filter(|c| c.kind() == "name")
+      .last()?
+      .text()
+      .to_string(),
+    "primitive_type" => ty.text().to_string(),
+    _ => return None,
+  };
+  match name.to_ascii_lowercase().as_str() {
+    "self" | "static" => class.map(str::to_string),
+    "mixed" | "object" | "callable" | "iterable" => None,
+    _ => Some(name),
+  }
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
@@ -487,6 +670,11 @@ fn _call_site_from_function_call_php<'a, D: Doc>(
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    expected_type: None,
+    receiver_type: None,
+    through_path: false,
+    receiver_local: false,
   })
 }
 
@@ -507,6 +695,11 @@ fn _call_site_from_member_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    expected_type: None,
+    receiver_type: None,
+    through_path: false,
+    receiver_local: false,
   })
 }
 
@@ -547,6 +740,11 @@ fn _call_site_from_scoped_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    expected_type: None,
+    receiver_type: None,
+    through_path: false,
+    receiver_local: false,
   })
 }
 
@@ -597,6 +795,11 @@ fn _call_site_from_object_creation_php<'a, D: Doc>(
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    expected_type: None,
+    receiver_type: None,
+    through_path: false,
+    receiver_local: false,
   })
 }
 

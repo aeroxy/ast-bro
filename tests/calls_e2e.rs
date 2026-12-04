@@ -5205,9 +5205,9 @@ fn callers_limit_bounds_the_unattributed_section_too() {
   write(
     &root.join("src/lib.rs"),
     "pub mod other;\npub struct T;\nimpl T { pub fn target(&self) {} }\n\
-         pub fn direct1(t: &T) { t.target(); }\n\
-         pub fn direct2(t: &T) { t.target(); }\n\
-         pub fn direct3(t: &T) { t.target(); }\n",
+         pub fn direct1<X>(t: &X) { t.target(); }\n\
+         pub fn direct2<X>(t: &X) { t.target(); }\n\
+         pub fn direct3<X>(t: &X) { t.target(); }\n",
   );
   write(
     &root.join("src/other.rs"),
@@ -5997,7 +5997,8 @@ fn crate_prefix_anchors_at_the_file_root_only() {
 // ---------------------------------------------------------------------------
 
 /// Five project types each declaring `close()`, plus call sites on receivers
-/// of unknowable type. The shape of `PgConnection.close` on pgjdbc (39
+/// of unknowable type (a generic parameter: `Object` is a type outside the
+/// project, which reaches no project method, #277). The shape of `PgConnection.close` on pgjdbc (39
 /// declarers, 1124 sites) and `CliError.new` in this repo (9, 1020).
 fn many_declarers_fixture(root: &std::path::Path) {
   write(&root.join("pom.xml"), "<project/>\n");
@@ -6009,9 +6010,9 @@ fn many_declarers_fixture(root: &std::path::Path) {
   }
   write(
     &root.join("src/Use.java"),
-    "public class Use {\n  void a(Object os) { os.close(); }\n  \
-         void b(Object lo) { lo.close(); }\n  \
-         void c(Object connection) { connection.close(); }\n}\n",
+    "public class Use {\n  <T> void a(T os) { os.close(); }\n  \
+         <T> void b(T lo) { lo.close(); }\n  \
+         <T> void c(T connection) { connection.close(); }\n}\n",
   );
 }
 
@@ -6065,7 +6066,7 @@ fn unattributed_rows_carry_the_receiver_when_the_name_is_specific() {
   );
   write(
     &root.join("src/Use.java"),
-    "public class Use { void a(Object cfg) { cfg.prefersJavaTime(); } }\n",
+    "public class Use { <T> void a(T cfg) { cfg.prefersJavaTime(); } }\n",
   );
 
   let (out, code) = run_in(root, &["callers", "prefersJavaTime", ".", "--rebuild"]);
@@ -6099,7 +6100,7 @@ fn unattributed_sample_is_capped_independently_of_limit() {
   );
   let mut body = String::from("public class Use {\n");
   for i in 0..40 {
-    body.push_str(&format!("  void m{i}(Object c) {{ c.forDate(); }}\n"));
+    body.push_str(&format!("  <T> void m{i}(T c) {{ c.forDate(); }}\n"));
   }
   body.push_str("}\n");
   write(&root.join("src/Use.java"), &body);
@@ -6340,7 +6341,7 @@ fn incremental_update_matches_a_cold_build_of_the_same_content() {
   write(
     &root.join("src/caller.rs"),
     "use crate::target;\nuse crate::other;\n\
-         pub fn calls(v: &Vec<u8>) { v.shared(); }\n\
+         pub fn calls<W>(v: &W) { v.shared(); }\n\
          pub fn touch(t: &target::T, u: &other::U) { let _ = (t, u); }\n",
   );
   write(&root.join("src/unrelated.rs"), "pub fn noop() {}\n");
@@ -6689,7 +6690,7 @@ fn unresolved_sites_count_declarers_in_the_targets_language_only() {
   );
   write(
     &root.join("src/stop.rs"),
-    "pub fn stop(x: &Thing) {\n    x.shutdown_now();\n}\n",
+    "pub fn stop<X>(x: &X) {\n    x.shutdown_now();\n}\n",
   );
   for n in ["a", "b", "c", "d"] {
     write(
@@ -7528,11 +7529,12 @@ fn typescript_a_call_on_an_object_is_not_a_call_to_a_free_function() {
   );
   assert_eq!(
     call_targets_on_line(root, 7),
-    vec![pair("src/math.ts::add", "Inferred")]
+    vec![pair("src/math.ts::add", "Exact")]
   );
+  // `scene: Scene` names the type, so the call is `Exact` (#277).
   assert_eq!(
     call_targets_on_line(root, 8),
-    vec![pair("src/scene.ts::Scene::mutate", "Inferred")]
+    vec![pair("src/scene.ts::Scene::mutate", "Exact")]
   );
 }
 
@@ -7554,7 +7556,7 @@ fn python_a_call_on_an_object_is_not_a_call_to_a_free_function() {
   for line in [6, 7] {
     assert_eq!(
       call_targets_on_line(root, line),
-      vec![pair("utils.py::helper", "Inferred")],
+      vec![pair("utils.py::helper", "Exact")],
       "line {line}"
     );
   }
@@ -7614,7 +7616,7 @@ fn rust_a_method_call_is_not_a_call_to_a_free_function() {
   );
   assert_eq!(
     call_targets_on_line(root, 6),
-    vec![pair("src/walk.rs::reverse", "Inferred")]
+    vec![pair("src/walk.rs::reverse", "Exact")]
   );
 }
 
@@ -7865,7 +7867,7 @@ fn python_a_value_from_an_external_module_is_an_object() {
   );
   assert_eq!(
     call_targets_on_line(root, 6),
-    vec![pair("helpers.py::get", "Inferred")]
+    vec![pair("helpers.py::get", "Exact")]
   );
 }
 
@@ -7992,7 +7994,7 @@ fn python_one_line_importing_an_external_and_a_project_module() {
   );
   assert_eq!(
     call_targets_on_line(root, 5),
-    vec![pair("helpers.py::get", "Inferred")]
+    vec![pair("helpers.py::get", "Exact")]
   );
 }
 

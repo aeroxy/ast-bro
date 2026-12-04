@@ -167,6 +167,87 @@ pub struct CallEdge {
   /// `resolve::on_object`). Same no-skip rule as `receiver`.
   #[serde(default)]
   pub receiver_import: Option<crate::core::ImportBinding>,
+  /// Where a Rust path the call goes through starts, once a `use` binding
+  /// of its first segment is followed: `std` for `std::fs::read()`,
+  /// `ignore` for `WalkBuilder::new()` after `use ignore::WalkBuilder;`.
+  /// `None` when the callee is no path, or the path starts at a keyword,
+  /// directly or through its binding (`use crate::a::Config;`). A path
+  /// that starts at no name the project declares reaches no project
+  /// function, so the call is `External` (see `resolve::path_outside`,
+  /// #145). The project can gain or lose that name without an edit to the
+  /// caller, so the update decides it again. Same no-skip rule as
+  /// `receiver`.
+  #[serde(default)]
+  pub path_root: Option<String>,
+  /// `CallSite::expected_type`: the type the syntax gives the call's value
+  /// (`Opts` for `let o: Opts = Default::default();`). A call through a path
+  /// outside the project reaches that type's method of its name, when the
+  /// project declares one (`resolve::resolve_outside`). The update decides
+  /// it again, as the type and its methods can come and go. Same no-skip
+  /// rule as `receiver`.
+  #[serde(default)]
+  pub expected_type: Option<String>,
+  /// The module the receiver names, when pass A looked the call's name up
+  /// there (#203, #228): `util` after `use super::util;`, `crate::engine`,
+  /// `utils` after `import utils`. The cold build sets it when pass A's
+  /// same-file match fails, and also on a Rust path it makes `External`,
+  /// which a later update can bring back into the project. The module can
+  /// gain or lose the name, or move to another file, with no edit to the
+  /// caller, so the update looks the name up again. Same no-skip rule as
+  /// `receiver`.
+  #[serde(default)]
+  pub module_ref: Option<ModuleRef>,
+  /// `CallSite::receiver_type`: the type the syntax gives the receiver
+  /// (`Vec` for `names.is_empty()` with `names: Vec<String>`). A call on a
+  /// value or on `self` reaches a method of that type or of its ancestors
+  /// only, and a type the project does not declare reaches no project
+  /// method (`calls::receiver`, #277). The update decides it again, as the
+  /// type, its bases and its methods can come and go. Same no-skip rule as
+  /// `receiver`.
+  #[serde(default)]
+  pub receiver_type: Option<String>,
+  /// The import binding of the receiver type's first name (`Error` after
+  /// `use std::io::Error;`, `Node` after `import { Node } from "lexical"`).
+  /// A type imported from outside the project is no project type of its
+  /// name, and whether the module is outside can change with the project,
+  /// so the update decides it again from the binding
+  /// (`receiver::type_origin`). Same no-skip rule as `receiver`.
+  #[serde(default)]
+  pub receiver_type_import: Option<crate::core::ImportBinding>,
+  /// `CallSite::through_path`: the callee is a Rust path (`T::parse()`),
+  /// not a method of a value, so the receiver rule leaves it alone even
+  /// where `path_root` is unset (`calls::receiver`, #277). Same no-skip
+  /// rule as `receiver`.
+  #[serde(default)]
+  pub through_path: bool,
+  /// The receiver's type ruled out every project method of the call's name
+  /// (`receiver::Narrowed::Typed` with none left), so `callers` does not
+  /// list the call among the unresolved sites that may reach one:
+  /// `names.is_empty()` on a `Vec` is no possible caller of a project
+  /// `is_empty`. Set where the edge is resolved, cold or in the update, so
+  /// the listing reads the decision the resolver made. Same no-skip rule
+  /// as `receiver`.
+  #[serde(default)]
+  pub ruled_out_by_type: bool,
+}
+
+/// How a call's receiver names a module (`CallEdge::module_ref`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ModuleRef {
+  /// A Rust path from the module of the caller's file. A `use` binding of
+  /// the receiver's first segment is replaced by the binding's path, and
+  /// the inline modules around the caller are written out:
+  /// `super::util` for `util::helper()` after `use super::util;`,
+  /// `self::b` for `super::helper()` in `mod tests` of `b`. `bare` says
+  /// that the path starts at a name, not at `crate`, `self` or `super`
+  /// (`engine::compute()`, `mycli::run()`): the lookup decides then whether
+  /// the name is the crate's own name or a child module, as the package
+  /// name can change with no edit to the caller.
+  RustPath { path: String, bare: bool },
+  /// An import binding of a whole module (`import utils`,
+  /// `import * as a from "./a"`), or Python's `from pkg import a`, where
+  /// `a` may be a module or a value.
+  Binding(crate::core::ImportBinding),
 }
 
 // `CallEdge::target.name_or_raw()` is the only consumer surface — kept on
@@ -238,6 +319,11 @@ pub struct CallableMeta {
   /// or in an unnamed namespace, which has internal linkage (#172).
   #[serde(default)]
   pub file_local: bool,
+  /// A C# extension method (`static int WordCount(this string s)`): called
+  /// on a value of the type its first parameter names, which its qn, in a
+  /// static class of its own, does not name (`calls::receiver`, #277).
+  #[serde(default)]
+  pub extension: bool,
 }
 
 /// The argument counts one definition accepts, `min..=max`, and whether an
@@ -344,6 +430,14 @@ pub struct CallGraph {
   /// another file, as an inline `mod x { … }` does not.
   #[serde(default)]
   pub external_modules: HashSet<Qn>,
+  /// Type aliases and the other declarations that name a type by another:
+  /// Rust's `type X = …;`, TypeScript's `type X = …`, Kotlin's and Scala's
+  /// `typealias`/`type`, Go's `type X Y`, C#'s `delegate`. A Rust path that
+  /// starts at one starts in the project (`resolve::path_outside`), as one
+  /// that starts at a type or a module does. A receiver of such a type has
+  /// no type whose methods are known (`calls::receiver`).
+  #[serde(default)]
+  pub type_aliases: HashSet<Qn>,
   /// Bare type-name → list of type qns. Lets `resolve_target_qns` find
   /// `LanguageAdapter` even though traits aren't in `symbol_table`.
   #[serde(default)]
@@ -369,6 +463,7 @@ impl CallGraph {
       namespaces: HashSet::new(),
       tests: HashSet::new(),
       external_modules: HashSet::new(),
+      type_aliases: HashSet::new(),
       type_by_name: HashMap::new(),
       implementors: HashMap::new(),
       root,

@@ -572,6 +572,13 @@ mod tests {
       import: None,
       object_receiver: false,
       receiver_import: None,
+      path_root: None,
+      expected_type: None,
+      module_ref: None,
+      receiver_type: None,
+      through_path: false,
+      receiver_type_import: None,
+      ruled_out_by_type: false,
     }
   }
 
