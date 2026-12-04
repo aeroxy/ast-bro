@@ -1264,21 +1264,28 @@ pub(crate) fn path_roots<'a>(
 /// Where a Rust path starts once a `use` binding of its first segment is
 /// followed (`CallEdge::path_root`): the first segment of the binding's
 /// module, so `WalkBuilder` after `use ignore::WalkBuilder;` starts at
-/// `ignore`. `None` for a path that starts at a keyword this way
-/// (`use crate::a::Config;`), which is always in the project.
+/// `ignore`. A binding whose module starts at another binding is followed
+/// on (`use crate::config as cfg; use cfg::Config;`). `None` for a path
+/// that starts at a keyword this way (`use crate::a::Config;`), which is
+/// always in the project.
 pub(crate) fn path_root_through<'b>(
   root: Option<String>,
   binding: impl Fn(&str) -> Option<&'b ImportBinding>,
 ) -> Option<String> {
-  let root = root?;
-  let Some(b) = binding(&root) else {
-    return Some(root);
-  };
-  let first = b.module.trim_start_matches("::").split("::").next()?;
-  if first.is_empty() || matches!(first, "crate" | "self" | "super" | "Self") {
-    return None;
+  let mut root = root?;
+  let mut seen: Vec<String> = Vec::new();
+  while let Some(b) = binding(&root) {
+    let first = b.module.trim_start_matches("::").split("::").next()?;
+    if first.is_empty() || matches!(first, "crate" | "self" | "super" | "Self") {
+      return None;
+    }
+    // A binding that names itself, or a cycle, ends the walk.
+    if first == root || seen.iter().any(|s| s == first) {
+      return Some(first.to_string());
+    }
+    seen.push(std::mem::replace(&mut root, first.to_string()));
   }
-  Some(first.to_string())
+  Some(root)
 }
 
 /// The type a Rust call's value has (`CallEdge::expected_type`) as
