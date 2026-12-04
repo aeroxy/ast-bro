@@ -606,7 +606,7 @@ fn walk_for(
   match rev {
     None => {
       let (paths, missing) = crate::resolve_paths_for_mcp(command, paths)?;
-      let results = crate::walk_and_parse(&paths, glob);
+      let results = crate::walk_map_files(&paths, glob);
       let single_dir = paths.len() == 1 && paths[0].is_dir();
       Ok(Walked {
         results,
@@ -619,7 +619,7 @@ fn walk_for(
     }
     Some(rev) => {
       let (tree, resolved) = crate::resolve_paths_for_mcp_at(command, rev, paths)?;
-      let mut results = crate::walk_and_parse(&resolved.mirrored, glob);
+      let mut results = crate::walk_map_files(&resolved.mirrored, glob);
       tree.remap(&mut results);
       results.sort_by(|a, b| a.path.cmp(&b.path));
       let note = (!resolved.missing.is_empty()).then(|| {
@@ -1194,14 +1194,15 @@ fn run_implements(args: Value) -> CallResult {
     Err(e) => return CallResult::Error(e),
   };
   let path_note = partial_note(&missing);
-  let results = crate::walk_and_parse(&paths, None);
+  let results = crate::walk_for_implements(&paths);
   let transitive = !a.direct;
-  let matches = core::find_implementations(&results, &a.target, transitive);
+  let report = crate::implements::find_implementations(&results, &a.target, transitive);
+  let matches = &report.matches;
 
   // Same gate as the CLI (#36): a 0-match answer is only reported for
   // types that exist — "no such type anywhere" is a rejected call, and
   // MCP's one error channel is `isError`.
-  if matches.is_empty() && !core::implements_target_exists(&results, &a.target) {
+  if matches.is_empty() && !crate::implements::target_exists(&results, &report, &a.target) {
     return CallResult::Error(format!(
       "no type named '{}' in the given path(s); check the spelling or widen the search path",
       a.target
@@ -1210,11 +1211,18 @@ fn run_implements(args: Value) -> CallResult {
 
   if a.json {
     CallResult::Text(with_missing_paths(
-      core::render_json_implements(&a.target, &matches, transitive, true),
+      crate::implements::render_json_implements(&a.target, &report, transitive, true),
       &missing,
     ))
   } else {
     let mut out = String::new();
+    // One channel here, so the caveats ride on the body (see `callers`).
+    for note in
+      crate::implements::implements_notes(&report, &a.target, crate::implements::NoteSurface::Mcp)
+    {
+      out.push_str(&note);
+      out.push('\n');
+    }
     out.push_str(&format!(
       "# {} match(es) for '{}'{}:\n",
       matches.len(),
@@ -1225,7 +1233,7 @@ fn run_implements(args: Value) -> CallResult {
         ""
       }
     ));
-    for m in &matches {
+    for m in matches {
       let via = if m.via.is_empty() {
         String::new()
       } else {

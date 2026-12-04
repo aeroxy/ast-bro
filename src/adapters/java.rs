@@ -1,5 +1,7 @@
 use super::base::{collapse_ws, count_parse_errors, field_text, walk_back, LanguageAdapter};
-use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
+use crate::core::{
+  CallKind, CallSite, Declaration, DeclarationKind, JavaImport, ParseResult, ReceiverScope,
+};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
 
@@ -12,7 +14,8 @@ impl LanguageAdapter for JavaAdapter {
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
-    _walk_top(&root, source, &mut decls);
+    let mut java_imports = Vec::new();
+    _walk_top(&root, source, &mut decls, &mut java_imports);
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -22,11 +25,20 @@ impl LanguageAdapter for JavaAdapter {
       error_count: count_parse_errors(root.clone()),
       imports: Vec::new(),
       object_properties: Vec::new(),
+      default_export: None,
+      hierarchy_imports: Default::default(),
+      java_imports,
+      type_parameter_counts: Default::default(),
     }
   }
 }
 
-fn _walk_top<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
+fn _walk_top<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  out: &mut Vec<Declaration>,
+  imports: &mut Vec<JavaImport>,
+) {
   let mut package_ns: Option<Declaration> = None;
   for child in node.children() {
     if !child.is_named() {
@@ -38,6 +50,8 @@ fn _walk_top<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declarati
       let ns = _package_to_decl(&child, src);
       out.push(ns);
       package_ns = Some(out.last().unwrap().clone());
+    } else if kind == "import_declaration" {
+      imports.extend(crate::deps::extract::java_import(&child));
     } else if _is_type_node(kind.as_ref()) {
       let type_decl = _type_to_decl(&child, src, None);
       if let Some(ns) = &mut package_ns {

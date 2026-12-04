@@ -30,6 +30,10 @@ impl LanguageAdapter for TypeScriptAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties,
+      default_export: crate::surface::imports::ts_local_default(&root),
+      hierarchy_imports: Default::default(),
+      java_imports: Vec::new(),
+      type_parameter_counts: Default::default(),
     }
   }
 }
@@ -158,7 +162,7 @@ fn _is_handled_top_level(kind: &str) -> bool {
 
 fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
-  let bases = _class_bases(node, src);
+  let bases = _class_bases(node);
   let attrs = _decorators(node, src);
   let docs = _collect_docs(node);
 
@@ -655,27 +659,48 @@ fn _strip_leading_decorators(text: &str) -> String {
   s.to_string()
 }
 
-fn _class_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
+/// The complete spelling of each superclass and implemented interface.
+fn _class_bases<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
   let mut out = Vec::new();
-  for child in node.children() {
-    if child.kind() == "class_heritage" {
-      for h in child.children() {
-        if !h.is_named() {
-          continue;
-        }
-        for inner in h.children() {
-          if !inner.is_named() {
-            continue;
+  for heritage in node.children().filter(|c| c.kind() == "class_heritage") {
+    for clause in heritage.children().filter(|c| c.is_named()) {
+      match clause.kind().as_ref() {
+        "extends_clause" => {
+          for value in clause.field_children("value") {
+            let mut base = collapse_ws(&value.text());
+            if base.is_empty() {
+              continue;
+            }
+            if let Some(arguments) = value
+              .next_all()
+              .find(|next| next.kind() != "comment")
+              .filter(|next| next.kind() == "type_arguments")
+            {
+              base.push_str(&collapse_ws(&arguments.text()));
+            }
+            out.push(base);
           }
-          let t = collapse_ws(&inner.text()).trim_end_matches(',').to_string();
-          if !t.is_empty() {
-            out.push(t);
+        }
+        "implements_clause" => {
+          for interface in clause.children().filter(|c| c.is_named()) {
+            _push_base(&mut out, &interface);
           }
         }
+        _ => _push_base(&mut out, &clause),
       }
     }
   }
   out
+}
+
+fn _push_base<'a, D: Doc>(out: &mut Vec<String>, node: &Node<'a, D>) {
+  if node.kind() == "comment" {
+    return;
+  }
+  let t = collapse_ws(&node.text()).trim_end_matches(',').to_string();
+  if !t.is_empty() {
+    out.push(t);
+  }
 }
 
 fn _interface_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
@@ -940,6 +965,7 @@ fn _handle_require_decl<'a, D: Doc>(
         module,
         imported: None,
         line,
+        is_default: false,
       }),
       "object_pattern" => {
         for prop in name.children() {
@@ -960,6 +986,7 @@ fn _handle_require_decl<'a, D: Doc>(
           out.push(ImportBinding {
             local,
             module: module.clone(),
+            is_default: imported == "default",
             imported: Some(imported),
             line,
           });
@@ -1001,6 +1028,7 @@ fn _handle_import_stmt<'a, D: Doc>(
           "identifier" => {
             let local = String::from_utf8_lossy(&src[inner.range()]).to_string();
             out.push(ImportBinding {
+              is_default: true,
               local,
               module: source.clone(),
               imported: None,
@@ -1013,6 +1041,7 @@ fn _handle_import_stmt<'a, D: Doc>(
               if matches!(ns.kind().as_ref(), "identifier") {
                 let local = String::from_utf8_lossy(&src[ns.range()]).to_string();
                 out.push(ImportBinding {
+                  is_default: false,
                   local,
                   module: source.clone(),
                   imported: None,
@@ -1036,21 +1065,19 @@ fn _handle_import_stmt<'a, D: Doc>(
                 // declared name to look up, as for `import x from`. A
                 // quoted name (`{ "real" as x }`, ES2022) is the name it
                 // quotes.
-                let imported = name
-                  .as_ref()
-                  .map(|n| {
-                    let text = String::from_utf8_lossy(&src[n.range()]).to_string();
-                    match text.get(1..text.len().saturating_sub(1)) {
-                      Some(inner) if n.kind().as_ref() as &str == "string" => inner.to_string(),
-                      _ => text,
-                    }
-                  })
-                  .filter(|n| n != "default");
+                let imported = name.as_ref().map(|n| {
+                  let text = String::from_utf8_lossy(&src[n.range()]).to_string();
+                  match text.get(1..text.len().saturating_sub(1)) {
+                    Some(inner) if n.kind().as_ref() as &str == "string" => inner.to_string(),
+                    _ => text,
+                  }
+                });
                 if let Some(local) = local {
                   out.push(ImportBinding {
+                    is_default: imported.as_deref() == Some("default"),
                     local,
                     module: source.clone(),
-                    imported,
+                    imported: imported.filter(|n| n != "default"),
                     line,
                   });
                 }

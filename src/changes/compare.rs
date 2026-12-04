@@ -217,11 +217,8 @@ fn level<'a>(
   decls
     .iter()
     .map(|d| {
-      // Each name the way its reader computes it, so a row's name can be
-      // handed to either: the call graph's scope as `calls::build::walk`
-      // builds it, from the enclosing scope, and `show`'s dotted trail as
-      // `core::_search_walk` builds it, from the enclosing trail. The two
-      // differ where a name holds a dot (an Elixir `defmodule A.B`).
+      // Cell names follow symbol lookup, while call graph queries need
+      // the scope that the graph records.
       let next_scope = crate::core::qualified_path(language, scope, d).unwrap_or_else(|| {
         let mut p = scope.to_vec();
         if !d.name.is_empty() {
@@ -229,32 +226,9 @@ fn level<'a>(
         }
         p
       });
-      let mut next_trail = trail.to_vec();
-      if let Some(path) = crate::core::qualified_path(language, trail, d) {
-        next_trail = path
-          .iter()
-          .flat_map(|p| p.split('.').filter(|s| !s.is_empty()))
-          .map(str::to_string)
-          .collect();
-      } else if d.kind == DeclarationKind::Heading {
-        if !d.name.is_empty() {
-          next_trail.push(d.name.clone());
-        }
-      } else {
-        let before = next_trail.len();
-        next_trail.extend(
-          d.name
-            .split('.')
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        );
-        if next_trail.len() == before && !d.name.is_empty() {
-          next_trail.push(d.name.clone());
-        }
-      }
       Located {
         decl: d,
-        trail: next_trail,
+        trail: crate::core::declaration_trail(language, trail, d),
         scope: next_scope,
         test: in_test || marks_test(d),
         parent,

@@ -4,6 +4,7 @@ use super::base::{
 };
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
+use std::collections::HashMap;
 use std::path::Path;
 
 pub struct CSharpAdapter;
@@ -15,7 +16,8 @@ impl LanguageAdapter for CSharpAdapter {
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
-    _walk_top(&root, source, &mut decls);
+    let mut type_parameter_counts = HashMap::new();
+    _walk_top(&root, source, &mut decls, &mut type_parameter_counts);
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -25,11 +27,20 @@ impl LanguageAdapter for CSharpAdapter {
       error_count: count_parse_errors(root.clone()),
       imports: Vec::new(),
       object_properties: Vec::new(),
+      default_export: None,
+      hierarchy_imports: Default::default(),
+      java_imports: Vec::new(),
+      type_parameter_counts,
     }
   }
 }
 
-fn _walk_top<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
+fn _walk_top<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  out: &mut Vec<Declaration>,
+  counts: &mut HashMap<usize, usize>,
+) {
   let mut file_scoped_ns: Option<Declaration> = None;
 
   for child in children_through_conditionals(node) {
@@ -39,14 +50,14 @@ fn _walk_top<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declarati
       if let Some(ns) = file_scoped_ns.take() {
         out.push(ns);
       }
-      out.push(_ns_to_decl(&child, src));
+      out.push(_ns_to_decl(&child, src, counts));
     } else if kind == "file_scoped_namespace_declaration" {
       if let Some(ns) = file_scoped_ns.take() {
         out.push(ns);
       }
-      file_scoped_ns = Some(_ns_to_decl(&child, src));
+      file_scoped_ns = Some(_ns_to_decl(&child, src, counts));
     } else if _is_type_node(kind.as_ref()) {
-      let type_decl = _type_to_decl(&child, src);
+      let type_decl = _type_to_decl(&child, src, counts);
       if let Some(ns) = &mut file_scoped_ns {
         ns.end_line = type_decl.end_line;
         ns.end_byte = type_decl.end_byte;
@@ -127,7 +138,11 @@ fn _member_node_kind(kind: &str) -> DeclarationKind {
   }
 }
 
-fn _ns_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
+fn _ns_to_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  counts: &mut HashMap<usize, usize>,
+) -> Declaration {
   let name = field_text(node, "name").unwrap_or_default();
   let mut children = Vec::new();
 
@@ -137,13 +152,13 @@ fn _ns_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
   for c in children_through_conditionals(scope) {
     let k = c.kind();
     if _is_type_node(k.as_ref()) {
-      children.push(_type_to_decl(&c, src));
+      children.push(_type_to_decl(&c, src, counts));
     } else if _is_member_node(k.as_ref()) {
       if let Some(m) = _member_to_decl(&c, src) {
         children.push(m);
       }
     } else if k == "namespace_declaration" || k == "file_scoped_namespace_declaration" {
-      children.push(_ns_to_decl(&c, src));
+      children.push(_ns_to_decl(&c, src, counts));
     }
   }
 
@@ -171,9 +186,22 @@ fn _ns_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
   }
 }
 
-fn _type_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
+fn _type_to_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  counts: &mut HashMap<usize, usize>,
+) -> Declaration {
   let kind = _type_node_kind(node.kind().as_ref());
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
+  if let Some(params) = node.children().find(|c| c.kind() == "type_parameter_list") {
+    counts.insert(
+      node.range().start,
+      params
+        .children()
+        .filter(|c| c.kind() == "type_parameter")
+        .count(),
+    );
+  }
   let bases = _base_types(node, src);
   let attrs = _attrs(node, src);
   let docs = _xml_docs(node);
@@ -185,7 +213,7 @@ fn _type_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
     for c in children_through_conditionals(&body) {
       let k = c.kind();
       if _is_type_node(k.as_ref()) {
-        children.push(_type_to_decl(&c, src));
+        children.push(_type_to_decl(&c, src, counts));
       } else if _is_member_node(k.as_ref()) {
         if let Some(m) = _member_to_decl(&c, src) {
           children.push(m);
@@ -465,6 +493,10 @@ fn _parent_type_kind<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
 }
 
 fn _base_types<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
+  // The colon clause of an enum specifies its storage type.
+  if node.kind() == "enum_declaration" {
+    return Vec::new();
+  }
   let base_list = node
     .field("bases")
     .or_else(|| node.children().find(|c| c.kind() == "base_list"));

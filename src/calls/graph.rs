@@ -431,7 +431,7 @@ pub(crate) fn type_key_of(type_qn: &Qn, kind: &str) -> String {
 }
 
 /// The key a type and a base are indexed by in `type_by_name` and
-/// `implementors`: [`crate::core::normalize_type_name`], the same rule
+/// `implementors`: [`crate::type_reference::normalize_type_name`], the same rule
 /// `implements` matches by, so `crate::base::LanguageAdapter`,
 /// `LanguageAdapter<T>`, and `LanguageAdapter` share one, and
 /// `Outer<String>.Inner` is `Inner`. An Elixir module keeps its full name:
@@ -441,5 +441,5 @@ pub(crate) fn type_key(lang: Option<Lang>, name: &str) -> String {
   if lang == Some(Lang::Elixir) {
     return name.trim().to_string();
   }
-  crate::core::normalize_type_name(name)
+  crate::type_reference::normalize_type_name(name)
 }

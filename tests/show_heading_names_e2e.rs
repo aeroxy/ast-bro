@@ -81,6 +81,36 @@ fn a_mistyped_path_is_still_rejected_as_a_path() {
 }
 
 #[test]
+fn a_missing_path_that_only_matches_heading_prose_is_a_path_error() {
+  let r = repo();
+  r.write("path.md", "# Configuration from src/config\n\nbody\n");
+  let args = ["show", "path.md", "src/config", "--json"];
+  let out = r.run(&args);
+  assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stdout(&out));
+  assert!(
+    stderr(&out).contains("path not found: src/config"),
+    "{}",
+    stderr(&out)
+  );
+  shows(
+    &r,
+    &["show", "path.md", "Configuration from src/config"],
+    " Configuration from src/config (heading)",
+    "body",
+  );
+}
+
+#[test]
+fn a_path_shaped_heading_is_recognized_when_rendering_is_capped() {
+  let r = repo();
+  r.write("path.md", "# Configuration\n\n## src/config\n\nbody\n");
+  let args = ["show", ".", "src/config", "--limit", "0"];
+  let out = r.run(&args);
+  assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+  assert!(stdout(&out).contains("1 match(es)"), "{}", stdout(&out));
+}
+
+#[test]
 fn a_heading_holding_a_dot_is_found_by_its_name() {
   let r = repo();
   shows(

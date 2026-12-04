@@ -39,9 +39,10 @@ pub fn walk_preorder<'r, D: Doc>(root: &Node<'r, D>, mut visit: impl FnMut(&Node
   }
 }
 
-/// [`walk_preorder`] for a C-family body, leaving out what a branch switched
-/// off with `#if 0` holds ([`is_switched_off`]) while still visiting its
-/// `#else` side, so a call in code that is never built is not recorded.
+/// Visits a C-family body in preorder, applying literal preprocessor rules.
+///
+/// An arm with a literal zero or `false` condition is skipped. A literal C#
+/// `true` condition excludes the following alternatives.
 pub fn walk_preorder_built<'r, D: Doc>(
   root: &Node<'r, D>,
   mut visit: impl FnMut(&Node<'r, D>) -> bool,
@@ -52,7 +53,15 @@ pub fn walk_preorder_built<'r, D: Doc>(
       stack.extend(node.field("alternative"));
     } else if visit(&node) {
       let first = stack.len();
-      stack.extend(node.children());
+      if let Some(alternative) = unreachable_alternative(&node) {
+        stack.extend(
+          node
+            .children()
+            .filter(|child| child.node_id() != alternative.node_id()),
+        );
+      } else {
+        stack.extend(node.children());
+      }
       stack[first..].reverse();
     }
   }
@@ -87,6 +96,29 @@ pub fn is_switched_off<'r, D: Doc>(node: &Node<'r, D>) -> bool {
   digits.starts_with('0') && digits.chars().all(|c| c == '0' || c == '\'')
 }
 
+fn unreachable_alternative<'r, D: Doc>(node: &Node<'r, D>) -> Option<Node<'r, D>> {
+  let alternative = node.field("alternative")?;
+  (matches!(node.kind().as_ref(), "preproc_if" | "preproc_elif")
+    && has_literal_true_condition(node))
+  .then_some(alternative)
+}
+
+fn has_literal_true_condition<D: Doc>(node: &Node<'_, D>) -> bool {
+  let Some(mut condition) = node.field("condition") else {
+    return false;
+  };
+  while condition.kind() == "parenthesized_expression" {
+    let Some(inner) = condition
+      .children()
+      .find(|c| c.is_named() && c.kind() != "comment")
+    else {
+      return false;
+    };
+    condition = inner;
+  }
+  condition.kind() == "boolean_literal" && condition.text() == "true"
+}
+
 /// The named children of `node`, with the contents of each preprocessor
 /// conditional (`#if`, `#ifdef`, `#elif`, `#else`) in its place (#182).
 ///
@@ -95,8 +127,9 @@ pub fn is_switched_off<'r, D: Doc>(node: &Node<'r, D>) -> bool {
 /// whole, every `#ifdef _WIN32` branch and a C# member under `#if DEBUG`.
 /// Every branch is read, since which one is built is not known, except one
 /// switched off with `#if 0` (`#if false` in C#), the idiom for code that is
-/// not built at all ([`is_switched_off`]). The directive's own condition or
-/// macro name is not returned. An `#elif` chain nests each branch inside the one before, so
+/// not built at all ([`is_switched_off`]). A literal C# `true` also excludes
+/// the following alternatives. The directive's own condition or macro name
+/// is not returned. An `#elif` chain nests each branch inside the one before, so
 /// they are unwrapped on a stack of their own rather than by recursion
 /// (#161).
 pub fn children_through_conditionals<'r, D: Doc>(node: &Node<'r, D>) -> Vec<Node<'r, D>> {
@@ -122,6 +155,7 @@ pub fn children_through_conditionals<'r, D: Doc>(node: &Node<'r, D>) -> Vec<Node
         .field("condition")
         .into_iter()
         .chain(n.field("name"))
+        .chain(unreachable_alternative(&n))
         .map(|c| c.range())
         .collect();
       stack.extend(n.children().filter(|c| !own.contains(&c.range())));

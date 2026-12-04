@@ -34,6 +34,45 @@ fn run_ok(args: &[&str]) -> String {
   stdout
 }
 
+#[test]
+fn csharp_deps_follows_the_using_in_the_live_else_branch() {
+  assert_csharp_branch_dependency(
+    "#if false\nusing Alias = Other.Base;\n#else\nusing Alias = Api.Base;\n#endif\npublic class Child : Alias {}",
+  );
+}
+
+#[test]
+fn csharp_deps_omits_using_directives_after_a_literal_true_branch() {
+  assert_csharp_branch_dependency(
+    "#if true\nusing Alias = Api.Base;\n#else\nusing Alias = Other.Base;\n#endif\npublic class Child : Alias {}",
+  );
+}
+
+fn assert_csharp_branch_dependency(source: &str) {
+  let d = tempfile::tempdir().unwrap();
+  write_in(
+    d.path(),
+    "Api/Base.cs",
+    "namespace Api { public class Base {} }",
+  );
+  write_in(
+    d.path(),
+    "Other/Base.cs",
+    "namespace Other { public class Base {} }",
+  );
+  write_in(d.path(), "Child.cs", source);
+  let (code, out, err) = run_in(d.path(), &["deps", "Child.cs", "--json", "--rebuild"]);
+  assert_eq!(code, 0, "{out}\n{err}");
+  let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+  let targets: Vec<_> = report["hits"]
+    .as_array()
+    .unwrap_or_else(|| panic!("expected dependency hits: {report}"))
+    .iter()
+    .map(|hit| hit["file"].as_str().unwrap())
+    .collect();
+  assert_eq!(targets, ["Api/Base.cs"], "{report}");
+}
+
 // ---- Rust ----
 
 #[test]
@@ -1890,4 +1929,21 @@ fn paths_keys_match_as_tsc_matches_them() {
       .count();
     assert_eq!(from, 0, "{importer}: {edges}");
   }
+}
+
+// ---- Kotlin ----
+
+/// A doc comment between an import and the declaration it documents is
+/// folded into the grammar's `import_header` node. The extractor used to
+/// take the header's raw text as the import path, so the edge pointed at
+/// `org.example.api.Widget\n\n/** … */` and resolved to nothing — every
+/// Kotlin file whose last import is followed by a comment lost that edge.
+#[test]
+fn kotlin_import_survives_a_following_comment() {
+  let s = run_ok(&[
+    "deps",
+    "tests/fixtures/deps/kotlin_comment_after_import/app/Main.kt",
+    "--rebuild",
+  ]);
+  assert!(s.contains("Widget.kt"), "expected the import edge:\n{s}");
 }

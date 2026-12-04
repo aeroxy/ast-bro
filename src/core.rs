@@ -444,6 +444,9 @@ pub struct ImportBinding {
   /// Module specifier as written: `crate::net::Bar`, `numpy.linalg`,
   /// `./helpers`, `com.foo.Bar`.
   pub module: String,
+  /// True for a JavaScript or TypeScript default import, including `{ default as Local }`.
+  #[serde(skip)]
+  pub is_default: bool,
   /// The name the module declares, when the binding is one of its
   /// declarations: `real` in `use a::real as alias`,
   /// `import { real as alias }` and `from a import real as alias`. `None`
@@ -453,6 +456,14 @@ pub struct ImportBinding {
   pub imported: Option<String>,
   /// 1-indexed line of the import statement.
   pub line: u32,
+}
+
+/// A Java compilation-unit import and the form in which it binds its target.
+#[derive(Debug, Clone)]
+pub struct JavaImport {
+  pub(crate) segments: Vec<String>,
+  pub(crate) is_static: bool,
+  pub(crate) on_demand: bool,
 }
 
 impl Declaration {
@@ -490,6 +501,18 @@ pub struct ParseResult {
   /// see `ObjectProperty`. Resolver input only.
   #[serde(skip)]
   pub object_properties: Vec<ObjectProperty>,
+  /// Binding syntax collected when preparing a hierarchy query.
+  #[serde(skip)]
+  pub(crate) hierarchy_imports: crate::deps::extract::HierarchyImports,
+  /// Syntax-level targets of Java compilation-unit imports.
+  #[serde(skip)]
+  pub java_imports: Vec<JavaImport>,
+  /// Generic C# types by declaration start byte, with their number of type parameters.
+  #[serde(skip)]
+  pub type_parameter_counts: std::collections::HashMap<usize, usize>,
+  /// Local declaration exported as the JavaScript or TypeScript module's default.
+  #[serde(skip)]
+  pub default_export: Option<String>,
 }
 
 /// A property of a module-level `const` object literal whose value is a
@@ -1621,10 +1644,14 @@ fn _flatten_types(
         .unwrap_or_default();
       let new_prefix = if let Some(path) = qualified_path(language, &parents, d) {
         format!("{}.", path.join("."))
-      } else if prefix.is_empty() {
-        format!("{}.", d.name)
       } else {
-        format!("{}{}.", prefix, d.name)
+        // PHP digest v1 retains the source spelling of a braced namespace.
+        let name = if language == "php" {
+          d.name.clone()
+        } else {
+          dotted(&d.name)
+        };
+        format!("{prefix}{name}.")
       };
       out.extend(_flatten_types(&d.children, &new_prefix, language, opts));
     } else if matches!(d.kind, Class | Struct | Interface | Record | Enum) {
@@ -1724,111 +1751,128 @@ pub struct SymbolMatch {
   pub start_line: usize,
   pub end_line: usize,
   pub source: String,
+  #[serde(skip)]
+  pub(crate) exact: bool,
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub ancestor_signatures: Vec<String>,
 }
 
-pub fn find_symbols(result: &ParseResult, symbol: &str) -> Vec<SymbolMatch> {
-  let parts: Vec<&str> = symbol.split('.').collect();
-  let mut matches = Vec::new();
-  _search_walk(
-    &result.declarations,
-    &result.source,
-    result.language,
-    Vec::new(),
-    Vec::new(),
-    &parts,
-    &mut matches,
-  );
-  matches
+/// Splits a namespace path on dotted, C++, and PHP separators.
+pub fn qualified_segments(name: &str) -> impl Iterator<Item = &str> {
+  name.split("::").flat_map(|s| s.split(['.', '\\']))
 }
 
-fn _search_walk(
-  decls: &[Declaration],
-  src: &[u8],
+/// Spells a qualified namespace path with dots. See [`qualified_segments`].
+pub fn dotted(name: &str) -> String {
+  qualified_segments(name).collect::<Vec<_>>().join(".")
+}
+
+/// Returns the declaration path shared by symbol lookup and revision history.
+pub(crate) fn declaration_trail(
   language: &str,
-  trail: Vec<String>,
-  ancestors: Vec<&Declaration>,
-  parts: &[&str],
-  out: &mut Vec<SymbolMatch>,
-) {
-  for d in decls {
-    let mut new_trail = trail.clone();
-    if let Some(path) = qualified_path(language, &trail, d) {
-      new_trail = path
-        .iter()
-        .flat_map(|p| p.split('.').filter(|s| !s.is_empty()))
-        .map(str::to_string)
-        .collect();
-    } else if d.kind == DeclarationKind::Heading {
-      // A heading is prose: `v1.2 Release` is one segment.
-      if !d.name.is_empty() {
-        new_trail.push(d.name.clone());
-      }
-    } else {
-      // A dotted declaration name (Elixir `defmodule Foo.Bar`, C#
-      // `namespace A.B`) is one segment per dot, the way the query is
-      // split — otherwise `Foo.Bar` and `Bar.baz` can never match it.
-      // A name that is nothing but dots (Elixir's `..` operator) stays
-      // whole, so it cannot collapse onto its parent's trail.
-      let before = new_trail.len();
-      new_trail.extend(
+  parents: &[String],
+  d: &Declaration,
+) -> Vec<String> {
+  if let Some(path) = qualified_path(language, parents, d) {
+    return path
+      .iter()
+      .flat_map(|p| p.split('.').filter(|s| !s.is_empty()))
+      .map(str::to_string)
+      .collect();
+  }
+
+  let mut trail = parents.to_vec();
+  match d.kind {
+    DeclarationKind::Namespace => trail.extend(
+      qualified_segments(&d.name)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string),
+    ),
+    DeclarationKind::Heading if !d.name.is_empty() => trail.push(d.name.clone()),
+    _ => {
+      // Dotted names such as SQL's schema-qualified tables provide several
+      // segments. An operator made of dots still occupies one segment.
+      trail.extend(
         d.name
           .split('.')
           .filter(|s| !s.is_empty())
           .map(str::to_string),
       );
-      if new_trail.len() == before && !d.name.is_empty() {
-        new_trail.push(d.name.clone());
+      if trail.len() == parents.len() && !d.name.is_empty() {
+        trail.push(d.name.clone());
       }
     }
+  }
+  trail
+}
 
-    // For markdown headings, fall back to case-insensitive substring
-    // per dotted part so `show README.md install` matches `## Installation`.
-    // Code symbols stay on exact suffix-equality — substring there would
-    // collide too easily (`new` matching `is_new`, `renew`, …).
-    let heading_relax = matches!(d.kind, DeclarationKind::Heading);
-    if !d.name.is_empty() && _trail_matches(&new_trail, parts, heading_relax) {
-      let start = if d.doc_start_byte > 0 {
-        std::cmp::max(d.doc_start_byte, d.start_byte)
-      } else {
-        d.start_byte
+enum SymbolQuery<'a> {
+  Markdown { name: &'a str, parts: Vec<&'a str> },
+  Code { name: &'a str, anchored: bool },
+}
+
+impl<'a> SymbolQuery<'a> {
+  fn new(language: &str, name: &'a str) -> Self {
+    if language == "markdown" {
+      return Self::Markdown {
+        name,
+        parts: name.split('.').collect(),
       };
-      let end = d.end_byte;
-      let source = String::from_utf8_lossy(&src[start..end]).to_string();
-
-      out.push(SymbolMatch {
-        qualified_name: new_trail.join("."),
-        kind: d.kind.to_string(),
-        start_line: d.start_line,
-        end_line: d.end_line,
-        source,
-        ancestor_signatures: ancestors.iter().map(|a| a.signature.clone()).collect(),
-      });
     }
 
-    if !d.children.is_empty() {
-      let mut new_ancestors = ancestors.clone();
-      new_ancestors.push(d);
-      _search_walk(
-        &d.children,
-        src,
-        language,
-        new_trail,
-        new_ancestors,
-        parts,
-        out,
-      );
+    let anchored = match language {
+      "cpp" => name.strip_prefix("::"),
+      "php" => name.strip_prefix('\\'),
+      _ => None,
+    };
+    Self::Code {
+      name: anchored.unwrap_or(name),
+      anchored: anchored.is_some(),
+    }
+  }
+
+  fn matches(&self, trail: &[String], kind: &DeclarationKind) -> bool {
+    match self {
+      Self::Markdown { parts, .. } => {
+        markdown_trail_matches(trail, parts, *kind == DeclarationKind::Heading)
+      }
+      Self::Code { name, anchored } => exact_trail_suffix(trail, name, *anchored, true),
+    }
+  }
+
+  fn exact(&self, trail: &[String]) -> bool {
+    match self {
+      Self::Markdown { name, .. } => exact_trail_suffix(trail, name, false, false),
+      Self::Code { .. } => true,
     }
   }
 }
 
-/// Do the query's dotted `parts` match the end of `trail`? Each segment
-/// takes one part, or several joined back with `.` when the segment itself
-/// holds a dot: a heading keeps its name whole (`Release 1.2`), while the
-/// query is split at every dot (`Release 1`, `2`), so the two only line up
-/// that way (#146). A code segment never holds a dot, so it takes one part.
-fn _trail_matches(trail: &[String], parts: &[&str], substring: bool) -> bool {
+fn exact_trail_suffix(trail: &[String], mut name: &str, anchored: bool, native: bool) -> bool {
+  for (index, segment) in trail.iter().enumerate().rev() {
+    let Some(prefix) = name.strip_suffix(segment) else {
+      return false;
+    };
+    if prefix.is_empty() {
+      return !anchored || index == 0;
+    }
+    let remaining = if native {
+      prefix
+        .strip_suffix("::")
+        .or_else(|| prefix.strip_suffix(['.', '\\']))
+    } else {
+      prefix.strip_suffix('.')
+    };
+    let Some(prefix) = remaining else {
+      return false;
+    };
+    name = prefix;
+  }
+  false
+}
+
+/// Match dotted query parts against the end of a Markdown declaration trail.
+fn markdown_trail_matches(trail: &[String], parts: &[&str], substring: bool) -> bool {
   // `memo[i][j]`: do `parts[..j]` match the end of `trail[..i]`? Memoized
   // because under substring matching a dotted segment can take several
   // groupings of the parts, and retrying them blindly grows combinatorially.
@@ -1878,179 +1922,66 @@ fn _trail_matches(trail: &[String], parts: &[&str], substring: bool) -> bool {
   go(trail, parts, trail.len(), parts.len(), substring, &mut memo)
 }
 
-/// Whether any *type* declaration in `results` matches `target` — the gate
-/// that distinguishes "this type has no implementations" (a real answer)
-/// from "no such type anywhere" (a rejected query, issue #36). Shared by
-/// the CLI and MCP `implements` surfaces so the two cannot drift. Only
-/// type-shaped kinds count as proof: a function named `helper` must not
-/// validate `implements helper` — and a C# `delegate` is a declared type,
-/// so a 0-match answer on one is legitimate.
-pub fn implements_target_exists(results: &[ParseResult], target: &str) -> bool {
-  results.iter().any(|r| {
-    find_symbols(r, target).iter().any(|m| {
-      matches!(
-        m.kind.as_str(),
-        "class" | "struct" | "interface" | "record" | "enum" | "delegate"
-      )
-    })
-  })
+pub fn find_symbols(result: &ParseResult, symbol: &str) -> Vec<SymbolMatch> {
+  let query = SymbolQuery::new(result.language, symbol);
+  let mut matches = Vec::new();
+  _search_walk(
+    &result.declarations,
+    &result.source,
+    result.language,
+    Vec::new(),
+    Vec::new(),
+    &query,
+    &mut matches,
+  );
+  matches
 }
 
-#[derive(Clone, Serialize)]
-pub struct ImplMatch {
-  pub path: String,
-  pub start_line: usize,
-  pub kind: String,
-  pub name: String,
-  #[serde(skip_serializing_if = "Vec::is_empty")]
-  pub via: Vec<String>,
-}
-
-pub fn find_implementations(
-  results: &[ParseResult],
-  type_name: &str,
-  transitive: bool,
-) -> Vec<ImplMatch> {
-  let target = normalize_type_name(type_name);
-  let mut all_types: Vec<(&std::path::Path, &Declaration)> = Vec::new();
-  for r in results {
-    _collect_candidate_types(&r.declarations, &r.path, &mut all_types);
-  }
-
-  let mut direct = Vec::new();
-  for (path, d) in &all_types {
-    for b in &d.bases {
-      if normalize_type_name(b) == target {
-        direct.push(_impl_match(path, d, Vec::new()));
-        break;
-      }
-    }
-  }
-
-  if !transitive {
-    return direct;
-  }
-
-  let mut out = direct.clone();
-  let mut seen: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
-  for m in &direct {
-    seen.insert((m.path.clone(), m.start_line));
-  }
-
-  let mut frontier = direct;
-  while !frontier.is_empty() {
-    let mut next_frontier = Vec::new();
-    for parent in frontier {
-      let parent_name = normalize_type_name(&parent.name);
-      for (path, d) in &all_types {
-        let key = (path.to_string_lossy().to_string(), d.start_line);
-        if seen.contains(&key) {
-          continue;
-        }
-        for b in &d.bases {
-          if normalize_type_name(b) == parent_name {
-            let mut chain = parent.via.clone();
-            chain.push(parent.name.clone());
-            let m = _impl_match(path, d, chain);
-            seen.insert(key.clone());
-            out.push(_impl_match(path, d, m.via.clone()));
-            next_frontier.push(m);
-            break;
-          }
-        }
-      }
-    }
-    frontier = next_frontier;
-  }
-  out
-}
-
-fn _collect_candidate_types<'a>(
-  decls: &'a [Declaration],
-  path: &'a std::path::Path,
-  out: &mut Vec<(&'a std::path::Path, &'a Declaration)>,
+fn _search_walk(
+  decls: &[Declaration],
+  src: &[u8],
+  language: &str,
+  trail: Vec<String>,
+  ancestors: Vec<&Declaration>,
+  query: &SymbolQuery<'_>,
+  out: &mut Vec<SymbolMatch>,
 ) {
-  use DeclarationKind::*;
   for d in decls {
-    if matches!(d.kind, Class | Struct | Interface | Record) {
-      out.push((path, d));
-    }
-    if !d.children.is_empty() {
-      _collect_candidate_types(&d.children, path, out);
-    }
-  }
-}
-
-fn _impl_match(path: &std::path::Path, d: &Declaration, via: Vec<String>) -> ImplMatch {
-  ImplMatch {
-    path: path.to_string_lossy().to_string(),
-    start_line: d.start_line,
-    kind: d.kind.to_string(),
-    name: d.name.clone(),
-    via,
-  }
-}
-
-/// The bare name a type reference names, which is what `implements` and the
-/// call graph match a base by: generic arguments dropped wherever they appear,
-/// then the last `.`, `::` or `#` segment. `Outer<String>.Inner` is `Inner`,
-/// `Box<int>::type` is `type` and `Map<K, List<V>>` is `Map` (#212). Cutting
-/// at the first `<` instead kept the outer type and lost the segment that
-/// names the base, so the base matched the wrong type.
-pub(crate) fn normalize_type_name(name: &str) -> String {
-  let mut flat = String::with_capacity(name.len());
-  // Inside the arguments, a `>` that ends an arrow (`fn() -> u32`, `Int =>
-  // Int`) closes nothing, and neither does a comparison in parentheses, which
-  // is how C++ writes one there (`Base<(N > 3)>`), nor anything in a quoted
-  // literal (`Box<'('>`). A `'` opens a character literal only where one
-  // follows (`'x'`, `'\''`); otherwise it is a Rust lifetime (`Ref<'a>`),
-  // which closes nothing.
-  let chars: Vec<char> = name.trim().chars().collect();
-  let mut depth = 0usize;
-  let mut parens = 0usize;
-  let mut prev = ' ';
-  let mut i = 0usize;
-  while i < chars.len() {
-    let c = chars[i];
-    let literal = depth > 0
-      && match c {
-        '"' => true,
-        '\'' => chars.get(i + 1) == Some(&'\\') || chars.get(i + 2) == Some(&'\''),
-        _ => false,
+    let new_trail = declaration_trail(language, &trail, d);
+    if !d.name.is_empty() && query.matches(&new_trail, &d.kind) {
+      let start = if d.doc_start_byte > 0 {
+        std::cmp::max(d.doc_start_byte, d.start_byte)
+      } else {
+        d.start_byte
       };
-    if literal {
-      // Skip to the closing quote, past any escaped character.
-      i += 1;
-      while i < chars.len() && chars[i] != c {
-        i += if chars[i] == '\\' { 2 } else { 1 };
-      }
-      i += 1;
-      prev = c;
-      continue;
+      let end = d.end_byte;
+      let source = String::from_utf8_lossy(&src[start..end]).to_string();
+
+      out.push(SymbolMatch {
+        qualified_name: new_trail.join("."),
+        kind: d.kind.to_string(),
+        start_line: d.start_line,
+        end_line: d.end_line,
+        source,
+        exact: query.exact(&new_trail),
+        ancestor_signatures: ancestors.iter().map(|a| a.signature.clone()).collect(),
+      });
     }
-    match c {
-      '(' if depth > 0 => parens += 1,
-      ')' if depth > 0 => parens = parens.saturating_sub(1),
-      '<' | '[' if parens == 0 => depth += 1,
-      '>' if parens == 0 && prev != '-' && prev != '=' => depth = depth.saturating_sub(1),
-      ']' if parens == 0 => depth = depth.saturating_sub(1),
-      _ if depth == 0 => flat.push(c),
-      _ => {}
+
+    if !d.children.is_empty() {
+      let mut new_ancestors = ancestors.clone();
+      new_ancestors.push(d);
+      _search_walk(
+        &d.children,
+        src,
+        language,
+        new_trail,
+        new_ancestors,
+        query,
+        out,
+      );
     }
-    prev = c;
-    i += 1;
   }
-  let flat = flat.trim();
-  let start = [
-    flat.rfind('.').map(|i| i + 1),
-    flat.rfind("::").map(|i| i + 2),
-    flat.rfind('#').map(|i| i + 1),
-  ]
-  .into_iter()
-  .flatten()
-  .max()
-  .unwrap_or(0);
-  flat[start..].trim().to_string()
 }
 
 fn _digest_markdown(
@@ -2217,14 +2148,6 @@ fn _is_zero(n: &usize) -> bool {
   *n == 0
 }
 
-#[derive(Serialize)]
-struct JsonImplementsDoc<'a> {
-  schema: &'static str,
-  target: &'a str,
-  transitive: bool,
-  matches: &'a [ImplMatch],
-}
-
 /// Render `map` (or `map --json`) — one entry per file.
 pub fn render_json_map(results: &[ParseResult], opts: &MapOptions, pretty: bool) -> String {
   let mut paths: Vec<String> = results
@@ -2341,23 +2264,7 @@ fn _strip_projected_keys(decls: &mut serde_json::Value, docs: bool, lines: bool,
   }
 }
 
-/// Render `implements --json`.
-pub fn render_json_implements(
-  target: &str,
-  matches: &[ImplMatch],
-  transitive: bool,
-  pretty: bool,
-) -> String {
-  let doc = JsonImplementsDoc {
-    schema: JSON_SCHEMA_IMPLEMENTS,
-    target,
-    transitive,
-    matches,
-  };
-  _to_json(&doc, pretty)
-}
-
-fn _to_json<T: Serialize>(value: &T, pretty: bool) -> String {
+pub(crate) fn _to_json<T: Serialize>(value: &T, pretty: bool) -> String {
   if pretty {
     serde_json::to_string_pretty(value)
   } else {
@@ -2427,39 +2334,5 @@ mod bounded_receiver_tests {
     assert!(b.contains('…'), "{b}");
     assert!(b.starts_with(&first), "{b}");
     assert!(b.ends_with(&format!(".{last}")), "{b}");
-  }
-}
-
-#[cfg(test)]
-mod normalize_type_name_tests {
-  #[test]
-  fn a_type_name_is_its_last_segment_past_every_generic_argument() {
-    for (written, bare) in [
-      ("LanguageAdapter", "LanguageAdapter"),
-      ("crate::base::LanguageAdapter", "LanguageAdapter"),
-      ("LanguageAdapter<T>", "LanguageAdapter"),
-      ("Map<K, List<V>>", "Map"),
-      ("Outer<String>.Inner", "Inner"),
-      ("Box<int>::type", "type"),
-      ("typing.List[int]", "List"),
-      ("Outer[Int]#Inner", "Inner"),
-      ("  ns::Shape  ", "Shape"),
-      // An arrow's `>` closes no argument list, nor does a comparison in
-      // parentheses.
-      ("Base<fn() -> u32>", "Base"),
-      ("Handler[Int => String]", "Handler"),
-      ("Box<(N > 3)>::type", "type"),
-      ("Box<(a < b)>::type", "type"),
-      // Nor does a bracket or a parenthesis in a quoted literal.
-      ("Box<'('>::type", "type"),
-      ("Box<'>'>::type", "type"),
-      ("Tag<\"a>(b\">::type", "type"),
-      ("Tag<'\\''>::type", "type"),
-      // A Rust lifetime opens no literal.
-      ("Ref<'a>::Target", "Target"),
-      ("Pair<'a, 'b, T>", "Pair"),
-    ] {
-      assert_eq!(super::normalize_type_name(written), bare, "{written}");
-    }
   }
 }
