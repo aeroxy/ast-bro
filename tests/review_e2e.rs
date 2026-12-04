@@ -311,6 +311,30 @@ fn a_function_removed_from_a_mod_rs_is_still_called_through_its_directory() {
 }
 
 #[test]
+fn a_call_into_a_removed_module_is_still_called_by_its_old_path() {
+  let r = Repo::new();
+  let app = "pub fn run() {\n  utilities::read();\n}\n\n\
+             pub fn other(p: &str) -> usize {\n  std::fs::read(p).map(|b| b.len()).unwrap_or(0)\n}\n";
+  r.write("src/lib.rs", &format!("mod utilities;\n\n{app}"));
+  r.write("src/utilities.rs", "pub fn read() {}\n");
+  r.commit("one");
+  // The module goes, its caller stays: `utilities::read()` now starts at
+  // no project module, and is still a call to the removed `read`.
+  std::fs::remove_file(r.path().join("src/utilities.rs")).unwrap();
+  r.write("src/lib.rs", app);
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("## still called by a name that is gone: 1\n"),
+    "{s}"
+  );
+  assert!(s.contains("src/lib.rs:2  run"), "{s}");
+  assert!(!s.contains("other"), "{s}");
+}
+
+#[test]
 fn a_call_through_another_crates_path_is_not_a_project_call() {
   let r = Repo::new();
   let lib = |work: &str| {
