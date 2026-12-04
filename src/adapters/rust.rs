@@ -522,6 +522,15 @@ fn _function_to_decl<'a, D: Doc>(
       if cs.expected_type.as_ref().is_some_and(|t| local.contains(t)) {
         cs.expected_type = None;
       }
+      // A path through a generic parameter or a local item (`T::Output`)
+      // starts at no module: only its last name counts.
+      if let Some(t) = cs.expected_type.as_mut() {
+        if let Some((first, _)) = t.split_once("::") {
+          if local.iter().any(|l| l == first) {
+            *t = t.rsplit("::").next().unwrap_or_default().to_string();
+          }
+        }
+      }
     }
   }
 
@@ -966,9 +975,11 @@ fn _expected_type<'a, D: Doc>(call: &Node<'a, D>, src: &[u8]) -> Option<String> 
   _type_name(&ty, src, true)
 }
 
-/// A type as the name the project would declare it by: `Opts` for `Opts`,
-/// `crate::a::Opts` and `Opts<u8>`, and for `Self` the type of the `impl`
-/// around it (`self_ok`). `None` for any other form (`&Opts`, a tuple).
+/// A type as written without its generics: `Opts` for `Opts` and
+/// `Opts<u8>`, `crate::a::Opts` for `crate::a::Opts`, and for `Self` the
+/// type of the `impl` around it (`self_ok`). The path stays, so the
+/// resolver can tell `vendor::Opts` from the project's `Opts`. `None` for
+/// any other form (`&Opts`, a tuple).
 fn _type_name<'a, D: Doc>(ty: &Node<'a, D>, src: &[u8], self_ok: bool) -> Option<String> {
   match ty.kind().as_ref() {
     "type_identifier" | "self" if ty.text() == "Self" => {
@@ -985,7 +996,10 @@ fn _type_name<'a, D: Doc>(ty: &Node<'a, D>, src: &[u8], self_ok: bool) -> Option
       }
     }
     "type_identifier" => Some(String::from_utf8_lossy(&src[ty.range()]).to_string()),
-    "scoped_type_identifier" => _type_name(&ty.field("name")?, src, false),
+    "scoped_type_identifier" => {
+      let text = String::from_utf8_lossy(&src[ty.range()]);
+      Some(text.chars().filter(|c| !c.is_whitespace()).collect())
+    }
     "generic_type" => _type_name(&ty.field("type")?, src, false),
     _ => None,
   }
