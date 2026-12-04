@@ -231,11 +231,13 @@ pub fn run_with_table(
       // to a project `read` or `Config::new` (#145). A trait call reaches
       // the project's method only through the type the syntax gives it.
       raw.path_root = path_root_through(raw.path_root.take(), |n| import_lookup.get(n));
+      raw.expected_type = expected_type_through(raw.expected_type.take(), |n| import_lookup.get(n));
       if path_outside(raw.path_root.as_deref(), scopes) {
         match resolve_outside(
           raw.receiver.as_deref(),
           &raw.bare_name,
           raw.expected_type.as_deref(),
+          scopes,
           &symbol_table,
         ) {
           Scoped::Done(target, confidence) => {
@@ -1279,6 +1281,31 @@ pub(crate) fn path_root_through<'b>(
   Some(first.to_string())
 }
 
+/// The type a Rust call's value has (`CallEdge::expected_type`) as
+/// `resolve_outside` reads it: `root::Name` when its path, once a `use`
+/// binding of its first name is followed, starts at a name that may lie
+/// outside the project (`vendor::Opts`, or `Opts` after `use vendor::Opts;`),
+/// and the bare name otherwise (`crate::a::Opts`, `Opts` with no `use`).
+pub(crate) fn expected_type_through<'b>(
+  ty: Option<String>,
+  binding: impl Fn(&str) -> Option<&'b ImportBinding>,
+) -> Option<String> {
+  let ty = ty?;
+  let path = ty.trim_start_matches("::");
+  let last = path.rsplit("::").next().unwrap_or(path).to_string();
+  let first = path.split("::").next().unwrap_or(path);
+  if !path.contains("::") && binding(first).is_none() {
+    return Some(last);
+  }
+  if matches!(first, "crate" | "self" | "super" | "Self") {
+    return Some(last);
+  }
+  match path_root_through(Some(first.to_string()), binding) {
+    Some(root) => Some(format!("{root}::{last}")),
+    None => Some(last),
+  }
+}
+
 /// Whether a Rust call goes through a path that starts outside the project
 /// (`CallEdge::path_root`): at no name `Scopes::rust_roots` holds, such as
 /// `std`, `Vec` or another crate's name. Such a call is not bound by name
@@ -1300,13 +1327,20 @@ pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
 /// implements for its own types. The call reaches the method of `name` in
 /// the type the syntax gives its value (`CallEdge::expected_type`), when
 /// the project declares one: `Exact` for one, pass C for several. Any
-/// other such call reaches no project function and is `External`.
+/// other such call reaches no project function and is `External`, and so
+/// does one whose type starts outside the project (`vendor::Opts`; see
+/// [`expected_type_through`]).
 pub(crate) fn resolve_outside(
   receiver: Option<&str>,
   name: &str,
   expected_type: Option<&str>,
+  scopes: &Scopes,
   symbol_table: &HashMap<String, Vec<Qn>>,
 ) -> Scoped {
+  let expected_type = expected_type.and_then(|t| match t.rsplit_once("::") {
+    Some((root, last)) => (!path_outside(Some(root), scopes)).then_some(last),
+    None => Some(t),
+  });
   // A method sits under its type's name, or under `impl_Opts` when the
   // `impl` is in another file than the type; generics do not count.
   let in_type = |qn: &Qn| {

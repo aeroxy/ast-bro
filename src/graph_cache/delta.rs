@@ -475,6 +475,7 @@ pub fn apply_delta_to_calls(
             e.receiver.as_deref(),
             &name,
             e.expected_type.as_deref(),
+            &scopes,
             &calls.symbol_table,
           ) {
             resolve::Scoped::Done(target, confidence) => (target, confidence, Vec::new()),
