@@ -43,10 +43,12 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   let mut namespaces: HashSet<Qn> = HashSet::new();
   let mut tests: HashSet<Qn> = HashSet::new();
   let mut external_modules: HashSet<Qn> = HashSet::new();
+  let mut type_aliases: HashSet<Qn> = HashSet::new();
   for fp in &passes {
     namespaces.extend(fp.namespaces.iter().cloned());
     tests.extend(fp.tests.iter().cloned());
     external_modules.extend(fp.external_modules.iter().cloned());
+    type_aliases.extend(fp.type_aliases.iter().cloned());
     for (qn, meta) in fp.defined.iter().zip(fp.callable_locations.iter()) {
       add_callable(&mut callable_meta, qn, meta);
     }
@@ -77,7 +79,22 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   // Callers and candidates are judged as test code the way `--tests` judges
   // them, from the marks gathered above (#177).
   let marks = crate::test_marks::TestMarks::of(root, &tests, &namespaces, &external_modules);
-  let resolved = resolve::run(root, deps, passes, &type_by_name, &callable_meta, &marks);
+  let tables = crate::calls::receiver::TypeTables::new(
+    &types,
+    &type_by_name,
+    &type_aliases,
+    &callable_meta,
+    &implementors,
+  );
+  let resolved = resolve::run(
+    root,
+    deps,
+    passes,
+    &type_by_name,
+    &callable_meta,
+    &marks,
+    &tables,
+  );
   let mut graph = CallGraph::empty(root.to_path_buf());
   graph.symbol_table = resolved.symbol_table;
   graph.forward = resolved.forward;
@@ -86,6 +103,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   graph.namespaces = namespaces;
   graph.tests = tests;
   graph.external_modules = external_modules;
+  graph.type_aliases = type_aliases;
   graph.type_by_name = type_by_name;
   graph.implementors = implementors;
   graph.rebuild_reverse();
@@ -153,6 +171,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     .cloned()
     .collect();
   let external_modules = marks.external_modules;
+  let type_aliases = marks.type_aliases;
 
   Some(FilePass {
     file: file.to_path_buf(),
@@ -165,6 +184,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     namespaces,
     tests,
     external_modules,
+    type_aliases,
   })
 }
 
@@ -191,6 +211,8 @@ struct Marks<'s> {
   production: Vec<Qn>,
   /// Rust `mod x;` declarations, which load their module from a file.
   external_modules: Vec<Qn>,
+  /// Rust `type X = …;` declarations.
+  type_aliases: Vec<Qn>,
 }
 
 /// Recursive walker collecting:
@@ -226,6 +248,18 @@ fn walk(
       path
     });
 
+    // A TypeScript `type X = …` is a field in the IR; its signature says so.
+    let ts_alias = language == "typescript"
+      && d.kind == DeclarationKind::Field
+      && parents.is_empty()
+      && d
+        .signature
+        .trim_start_matches("export ")
+        .trim_start_matches("declare ")
+        .starts_with("type ");
+    if (d.kind == DeclarationKind::Delegate || ts_alias) && !d.name.is_empty() {
+      marks.type_aliases.push(qn_from(rel_file, &next_parents));
+    }
     let named =
       (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace) && !d.name.is_empty();
     if named {
@@ -256,6 +290,7 @@ fn walk(
         file_local: language == "cpp"
           && d.kind == DeclarationKind::Function
           && d.visibility == "private",
+        extension: language == "csharp" && csharp_extension(&d.signature),
       });
       for cs in &d.calls {
         raw_edges.push(call_to_raw(qn.clone(), cs, nesting));
@@ -297,6 +332,14 @@ fn walk(
       );
     }
   }
+}
+
+/// Whether a C# method's signature declares an extension method: its first
+/// parameter is written `this T x`.
+fn csharp_extension(signature: &str) -> bool {
+  signature
+    .split_once('(')
+    .is_some_and(|(_, params)| params.trim_start().starts_with("this "))
 }
 
 /// Whether `d` is a node of the call graph.
@@ -343,5 +386,10 @@ fn call_to_raw(source: Qn, cs: &CallSite, nesting: &Nesting) -> RawEdge {
     import: None,
     object_receiver: false,
     receiver_import: None,
+    path_root: cs.path_root.clone(),
+    expected_type: cs.expected_type.clone(),
+    receiver_type: cs.receiver_type.clone(),
+    through_path: cs.through_path,
+    receiver_type_import: None,
   }
 }

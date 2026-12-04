@@ -838,6 +838,11 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
   let body = _callable_body(node).unwrap_or_else(|| node.clone());
   _walk_calls_in_body(&body, src, &mut out);
+  // Only a call with a receiver needs its type, and the lookup walks up
+  // the tree, which costs a deep node its depth.
+  if out.iter().any(|c| c.receiver.is_some()) {
+    _receiver_types(node, &body).fill(&mut out);
+  }
   out
 }
 
@@ -845,6 +850,192 @@ fn _callable_body<'a, D: Doc>(node: &Node<'a, D>) -> Option<Node<'a, D>> {
   node
     .children()
     .find(|c| c.kind() == "function_body" || c.kind() == "block")
+}
+
+// ---------------------------------------------------------------------------
+// Receiver types (#277)
+// ---------------------------------------------------------------------------
+
+/// The types the syntax gives the names a function binds, for
+/// `CallSite::receiver_type`: its parameters, each local with a type or
+/// a constructor call (`val x = Foo()`, a capitalised callee), `this` (the
+/// class around it), and the properties that class declares, as `this.f`
+/// and as `f`. Any other binding (a lambda parameter, `it`, a `for`
+/// variable) binds the name with no type.
+fn _receiver_types<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+) -> super::base::ReceiverTypes {
+  let mut out = super::base::ReceiverTypes::default();
+  let generics = _kt_generics(func);
+  let ty = |t: &Node<'a, D>| _kt_type_name(t, &generics);
+  if let Some(params) = func
+    .children()
+    .find(|c| c.kind() == "function_value_parameters")
+  {
+    for p in params.children().filter(|c| c.kind() == "parameter") {
+      let t = p.children().find_map(|c| ty(&c));
+      if let Some(name) = p.children().find(|c| c.kind() == "simple_identifier") {
+        out.bind(&name.text(), t);
+      }
+    }
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    match n.kind().as_ref() {
+      "function_declaration" | "class_declaration" | "object_declaration" => return false,
+      "property_declaration" => {
+        if let Some(v) = n.children().find(|c| c.kind() == "variable_declaration") {
+          let t = v
+            .children()
+            .find_map(|c| ty(&c))
+            .or_else(|| n.children().find_map(|c| _kt_constructed_type(&c)));
+          if let Some(name) = v.children().find(|c| c.kind() == "simple_identifier") {
+            out.bind(&name.text(), t);
+          }
+        }
+      }
+      "lambda_literal" => {
+        out.bind_in(n, "it", None);
+        for p in n.children().filter(|c| c.kind() == "lambda_parameters") {
+          crate::adapters::base::walk_preorder(&p, |c| {
+            if c.kind() == "simple_identifier" {
+              out.bind_in(n, &c.text(), None);
+            }
+            !matches!(c.kind().as_ref(), "user_type" | "nullable_type")
+          });
+        }
+      }
+      "for_statement" | "multi_variable_declaration" => {
+        for v in n.children().filter(|c| c.kind() == "variable_declaration") {
+          if let Some(name) = v.children().find(|c| c.kind() == "simple_identifier") {
+            out.bind(&name.text(), None);
+          }
+        }
+      }
+      _ => {}
+    }
+    true
+  });
+  if let Some(class) = _kt_enclosing_class(func) {
+    let name = class
+      .children()
+      .find(|c| c.kind() == "type_identifier")
+      .map(|n| n.text().to_string());
+    out.bind_outer("this", name);
+    let generics = _kt_generics(&class);
+    for (field, t) in _kt_properties(&class, &generics) {
+      out.bind_outer(&format!("this.{field}"), t.clone());
+      out.bind_outer(&field, t);
+    }
+  }
+  out
+}
+
+/// The class or object around a function.
+fn _kt_enclosing_class<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let mut n = func.parent();
+  while let Some(cur) = n {
+    match cur.kind().as_ref() {
+      "class_declaration" | "object_declaration" => return Some(cur),
+      "object_literal" | "lambda_literal" | "anonymous_function" => return None,
+      _ => n = cur.parent(),
+    }
+  }
+  None
+}
+
+/// The properties a class declares: its `val`/`var` constructor parameters
+/// and the properties of its body, with their types.
+fn _kt_properties<'a, D: Doc>(
+  class: &Node<'a, D>,
+  generics: &[String],
+) -> Vec<(String, Option<String>)> {
+  let mut out = Vec::new();
+  for ctor in class
+    .children()
+    .filter(|c| c.kind() == "primary_constructor")
+  {
+    for p in ctor.children().filter(|c| c.kind() == "class_parameter") {
+      if !p.children().any(|c| c.kind() == "binding_pattern_kind") {
+        continue;
+      }
+      let t = p.children().find_map(|c| _kt_type_name(&c, generics));
+      if let Some(name) = p.children().find(|c| c.kind() == "simple_identifier") {
+        out.push((name.text().to_string(), t));
+      }
+    }
+  }
+  for body in class.children().filter(|c| c.kind() == "class_body") {
+    for prop in body
+      .children()
+      .filter(|c| c.kind() == "property_declaration")
+    {
+      if let Some(v) = prop.children().find(|c| c.kind() == "variable_declaration") {
+        let t = v
+          .children()
+          .find_map(|c| _kt_type_name(&c, generics))
+          .or_else(|| prop.children().find_map(|c| _kt_constructed_type(&c)));
+        if let Some(name) = v.children().find(|c| c.kind() == "simple_identifier") {
+          out.push((name.text().to_string(), t));
+        }
+      }
+    }
+  }
+  out
+}
+
+/// The generic parameters in scope at `node`.
+fn _kt_generics<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut n = Some(node.clone());
+  while let Some(cur) = n {
+    for tp in cur.children().filter(|c| c.kind() == "type_parameters") {
+      for p in tp.children().filter(|c| c.kind() == "type_parameter") {
+        if let Some(name) = p.children().find(|c| c.kind() == "type_identifier") {
+          out.push(name.text().to_string());
+        }
+      }
+    }
+    n = cur.parent();
+  }
+  out
+}
+
+/// `Foo` for a call of a capitalised name, `Foo(…)`, Kotlin's way to
+/// construct a class.
+fn _kt_constructed_type<'a, D: Doc>(value: &Node<'a, D>) -> Option<String> {
+  if value.kind() != "call_expression" {
+    return None;
+  }
+  let callee = value.children().find(|c| c.is_named())?;
+  if callee.kind() != "simple_identifier" {
+    return None;
+  }
+  let name = callee.text().to_string();
+  let capital = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+  let all_caps = !name.chars().any(|c| c.is_ascii_lowercase());
+  (capital && !all_caps).then_some(name)
+}
+
+/// A declared type as a name: `Foo` for `Foo`, `a.Foo`, `Foo<T>` and
+/// `Foo?`. `None` for a generic parameter (`generics`), a function type
+/// and any node that is no type.
+fn _kt_type_name<'a, D: Doc>(ty: &Node<'a, D>, generics: &[String]) -> Option<String> {
+  match ty.kind().as_ref() {
+    "nullable_type" | "parenthesized_type" => {
+      _kt_type_name(&ty.children().find(|c| c.is_named())?, generics)
+    }
+    "user_type" => {
+      let name = ty
+        .children()
+        .filter(|c| c.kind() == "type_identifier")
+        .last()?
+        .text()
+        .to_string();
+      (!generics.contains(&name)).then_some(name)
+    }
+    _ => None,
+  }
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
@@ -892,6 +1083,10 @@ fn _call_site_from_call_kt<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    expected_type: None,
+    receiver_type: None,
+    through_path: false,
   })
 }
 
