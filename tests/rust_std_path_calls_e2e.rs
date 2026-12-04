@@ -206,6 +206,22 @@ fn the_crate_s_own_name_starts_in_the_project() {
 }
 
 #[test]
+fn a_comment_after_the_crate_s_name_is_not_part_of_it() {
+  let r = Repo::new();
+  project(&r, "");
+  r.write(
+    "Cargo.toml",
+    "[package]\nname = \"x\" # the crate\nversion = \"0.1.0\"\n",
+  );
+  r.write(
+    "tests/it.rs",
+    "#[test]\nfn reads() {\n    x::read(\"p\");\n}\n",
+  );
+  let out = callers(&r, "read");
+  assert!(out.contains("tests/it.rs::reads"), "{out}");
+}
+
+#[test]
 fn a_generic_parameter_is_not_taken_for_a_path_outside_the_project() {
   let r = Repo::new();
   r.write("Cargo.toml", CARGO);
