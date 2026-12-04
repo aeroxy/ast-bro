@@ -576,6 +576,10 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
 struct UnresolvedByName<'g> {
   by_name: HashMap<String, Vec<&'g CallEdge>>,
   by_receiver: HashMap<String, Vec<&'g CallEdge>>,
+  /// Rust calls through a path that starts outside the project at the
+  /// head (`CallEdge::path_root`), by name: `utilities::read()` once the
+  /// change removed `mod utilities;`.
+  outside: HashMap<String, Vec<&'g CallEdge>>,
 }
 
 impl<'g> UnresolvedByName<'g> {
@@ -586,12 +590,17 @@ impl<'g> UnresolvedByName<'g> {
     };
     let mut by_name: HashMap<String, Vec<&CallEdge>> = HashMap::new();
     let mut by_receiver: HashMap<String, Vec<&CallEdge>> = HashMap::new();
+    let mut outside: HashMap<String, Vec<&CallEdge>> = HashMap::new();
     for edges in calls.forward.values() {
       for e in edges {
         // An external target is resolved, to another package: it does not
         // name a project declaration, whatever its last segment says.
-        if let CallTarget::Bare(s) = &e.target {
-          by_name.entry(tail(s)).or_default().push(e);
+        match &e.target {
+          CallTarget::Bare(s) => by_name.entry(tail(s)).or_default().push(e),
+          CallTarget::External(s) if e.path_root.is_some() => {
+            outside.entry(tail(s)).or_default().push(e)
+          }
+          _ => {}
         }
         if let Some(r) = e.receiver.as_deref() {
           by_receiver.entry(tail(r)).or_default().push(e);
@@ -601,6 +610,7 @@ impl<'g> UnresolvedByName<'g> {
     UnresolvedByName {
       by_name,
       by_receiver,
+      outside,
     }
   }
 
@@ -641,6 +651,20 @@ impl<'g> UnresolvedByName<'g> {
       .filter(|e| admits(e))
       .map(|e| site(e))
       .collect();
+    // A free function of a removed module is still called through the
+    // module's name, which now starts outside the project; a path from
+    // another root (`std::fs::read`) is not such a call.
+    if owner.is_none() {
+      out.extend(
+        self
+          .outside
+          .get(name)
+          .into_iter()
+          .flatten()
+          .filter(|e| e.path_root.as_deref() == Some(module))
+          .map(|e| site(e)),
+      );
+    }
     if is_type {
       out.extend(
         self
