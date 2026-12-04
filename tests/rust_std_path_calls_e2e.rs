@@ -110,6 +110,19 @@ fn a_path_into_the_project_keeps_resolving() {
 }
 
 #[test]
+fn a_path_through_a_chain_of_uses_into_the_project_keeps_resolving() {
+  let r = Repo::new();
+  project(
+    &r,
+    "use crate::config as cfg;\nuse cfg::Config;\n\
+     pub fn build() {\n    let _c = Config::new();\n}\n",
+  );
+  let out = callees(&r, "build");
+  assert!(out.contains("src/config.rs::Config::new"), "{out}");
+  assert!(!out.contains("[external]"), "{out}");
+}
+
+#[test]
 fn a_project_type_and_self_keep_resolving() {
   let r = Repo::new();
   r.write("Cargo.toml", CARGO);
