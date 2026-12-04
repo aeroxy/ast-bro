@@ -380,6 +380,50 @@ fn a_std_trait_call_without_a_project_type_stays_external() {
 }
 
 #[test]
+fn a_type_from_outside_the_project_does_not_reach_a_project_type_of_its_name() {
+  let r = Repo::new();
+  trait_project(
+    &r,
+    "pub fn pathed() -> u8 {\n    let _o: vendor::Opts = Default::default();\n    0\n}\n",
+  );
+  r.write(
+    "src/lib.rs",
+    "pub mod opts;\npub mod other;\npub mod user;\npub mod imported;\n",
+  );
+  r.write(
+    "src/imported.rs",
+    "use vendor::Opts;\n\
+     pub fn bare() -> u8 {\n    let _o: Opts = Default::default();\n    0\n}\n",
+  );
+  let out = callers(&r, "Opts.default");
+  assert!(!out.contains("pathed"), "{out}");
+  assert!(!out.contains("bare"), "{out}");
+  for f in ["pathed", "bare"] {
+    let out = callees(&r, f);
+    assert!(out.contains("[external] Default::default"), "{f}: {out}");
+  }
+}
+
+#[test]
+fn a_project_type_through_a_module_path_reaches_its_method() {
+  let r = Repo::new();
+  trait_project(
+    &r,
+    "use crate::opts;\nuse crate::opts as o2;\n\
+     pub fn by_module() -> u8 {\n    let o: opts::Opts = Default::default();\n    o.a\n}\n\
+     pub fn by_alias() -> u8 {\n    let o: o2::Opts = Default::default();\n    o.a\n}\n\
+     pub fn by_crate() -> u8 {\n    let o: crate::opts::Opts = Default::default();\n    o.a\n}\n",
+  );
+  let out = callers(&r, "Opts.default");
+  for f in ["by_module", "by_alias", "by_crate"] {
+    assert!(
+      out.contains(&format!("src/user.rs::{f}  (Exact)")),
+      "{f}: {out}"
+    );
+  }
+}
+
+#[test]
 fn a_module_function_does_not_reach_the_expected_type_s_method() {
   let r = Repo::new();
   r.write("Cargo.toml", CARGO);
