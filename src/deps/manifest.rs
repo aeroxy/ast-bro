@@ -174,6 +174,49 @@ pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
   None
 }
 
+/// The names a `Cargo.toml` gives its dependencies at the start of a path,
+/// with hyphens as underscores: each key of a `[dependencies]` table, a
+/// `[dev-dependencies]` or `[build-dependencies]` one, their `[target.…]`
+/// forms, and `[dependencies.foo]`. A key is the name the code writes, also
+/// when `package = "…"` renames the crate.
+pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<String> {
+  let Ok(s) = crate::file_filter::read_regular_to_string(path) else {
+    return Vec::new();
+  };
+  let is_deps = |t: &str| {
+    matches!(
+      t.rsplit('.').next(),
+      Some("dependencies" | "dev-dependencies" | "build-dependencies")
+    )
+  };
+  let mut out = Vec::new();
+  let mut in_deps = false;
+  for line in s.lines() {
+    let t = line.trim();
+    if let Some(header) = t.strip_prefix('[') {
+      let header = header.split(']').next().unwrap_or("").trim();
+      in_deps = is_deps(header);
+      // `[dependencies.foo]` names one dependency.
+      if let Some((table, name)) = header.rsplit_once('.') {
+        if is_deps(table) {
+          out.push(name.trim_matches('"').replace('-', "_"));
+        }
+      }
+      continue;
+    }
+    if in_deps {
+      if let Some((key, _)) = t.split_once('=') {
+        // `foo.workspace = true` names `foo`.
+        let key = key.trim().split('.').next().unwrap_or("").trim_matches('"');
+        if !key.is_empty() && !key.starts_with('#') {
+          out.push(key.replace('-', "_"));
+        }
+      }
+    }
+  }
+  out
+}
+
 /// The TS resolver settings of a project: the root `tsconfig.json`, or
 /// `jsconfig.json` when there is none, merged with the configs it extends.
 #[derive(Debug, Default)]

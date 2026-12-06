@@ -1135,6 +1135,10 @@ pub struct Scopes {
   /// The names a Rust path into the project can start with; see
   /// `path_outside`.
   rust_roots: HashSet<String>,
+  /// The project's Rust dependencies, by the names their paths start with
+  /// (`parse_cargo_dependencies`), less the project's own crates: a
+  /// workspace member's dependency on another member.
+  rust_deps: HashSet<String>,
   /// The names of the project's own Rust crates (`rust_crate_names`).
   rust_crates: HashSet<String>,
 }
@@ -1180,6 +1184,11 @@ pub(crate) fn scope_paths<'a>(
     add(qn, 0);
   }
   let crates = rust_crate_names(root, rust_files.iter().copied());
+  out.rust_deps = rust_manifests(root, rust_files.iter().copied())
+    .iter()
+    .flat_map(|m| crate::deps::manifest::parse_cargo_dependencies(m))
+    .filter(|d| !crates.contains(d))
+    .collect();
   out.rust_crates = crates.iter().cloned().collect();
   out.rust_roots = path_roots(crates, rust_files.into_iter(), std::iter::empty());
   out.rust_roots.extend(
@@ -1215,22 +1224,28 @@ pub(crate) fn module_name(path: &str) -> String {
 /// member in `crates/core` can be named `foo-core`, which no directory
 /// gives.
 pub(crate) fn rust_crate_names<'a>(root: &Path, qns: impl Iterator<Item = &'a Qn>) -> Vec<String> {
-  use crate::deps::manifest::parse_cargo_name;
+  let mut out: Vec<String> = rust_manifests(root, qns)
+    .iter()
+    .filter_map(|m| crate::deps::manifest::parse_cargo_name(m))
+    .collect();
+  out.sort();
+  out.dedup();
+  out
+}
+
+/// The `Cargo.toml` at `root` and that of each crate whose library root
+/// (`src/lib.rs`) holds one of `qns`.
+fn rust_manifests<'a>(root: &Path, qns: impl Iterator<Item = &'a Qn>) -> Vec<PathBuf> {
   let libs: HashSet<&str> = qns
     .map(Qn::file)
     .filter(|f| *f == "src/lib.rs" || f.ends_with("/src/lib.rs"))
     .collect();
-  let mut out: Vec<String> = parse_cargo_name(&root.join("Cargo.toml"))
-    .into_iter()
-    .collect();
+  let mut out = vec![root.join("Cargo.toml")];
   for lib in libs {
-    let package = Path::new(lib).parent().and_then(Path::parent);
-    if let Some(name) = package.and_then(|p| parse_cargo_name(&root.join(p).join("Cargo.toml"))) {
-      out.push(name);
+    if let Some(package) = Path::new(lib).parent().and_then(Path::parent) {
+      out.push(root.join(package).join("Cargo.toml"));
     }
   }
-  out.sort();
-  out.dedup();
   out
 }
 
@@ -1383,9 +1398,12 @@ pub(crate) fn resolve_outside(
   let path: Vec<&str> = expected_type
     .map(|t| t.split("::").collect())
     .unwrap_or_default();
-  let outside = path.len() > 1
-    && !matches!(path[0], "crate" | "self" | "super" | "Self")
-    && path_outside(Some(path[0]), scopes);
+  let rooted = path.len() > 1 && !matches!(path[0], "crate" | "self" | "super" | "Self");
+  let outside = rooted && path_outside(Some(path[0]), scopes);
+  // A root that is both a dependency and a project module may name either:
+  // in a child module, `vendor::Opts` is the dependency's, and which module
+  // a file is in is not known here. Pass C decides such a call, as on main.
+  let unsure = rooted && !outside && scopes.rust_deps.contains(path[0]);
   let expected_type = path.last().copied().filter(|_| !outside);
   // A method sits under its type's name, or under `impl_Opts` when the
   // `impl` is in another file than the type; generics do not count.
@@ -1418,6 +1436,9 @@ pub(crate) fn resolve_outside(
       return Scoped::Ambiguous(other);
     }
     cands = kept;
+  }
+  if unsure && !cands.is_empty() {
+    return Scoped::Ambiguous(cands);
   }
   match cands.len() {
     0 => Scoped::Done(outside_target(receiver, name), Confidence::Exact),
