@@ -155,6 +155,7 @@ fn a_workspace_member_s_name_starts_in_the_project() {
     "crates/core/src/lib.rs",
     "pub struct Config;\n\
      impl Config {\n    pub fn new() -> Config {\n        Config\n    }\n}\n\
+     impl Default for Config {\n    fn default() -> Self {\n        Config\n    }\n}\n\
      pub fn read(p: &str) -> usize {\n    p.len()\n}\n",
   );
   r.write(
@@ -165,8 +166,11 @@ fn a_workspace_member_s_name_starts_in_the_project() {
     "crates/app/src/lib.rs",
     "use foo_core::Config;\n\
      pub fn by_path() -> usize {\n    foo_core::read(\"p\")\n}\n\
-     pub fn by_use() -> Config {\n    Config::new()\n}\n",
+     pub fn by_use() -> Config {\n    Config::new()\n}\n\
+     pub fn by_type() {\n    let _c: foo_core::Config = Default::default();\n}\n",
   );
+  let out = callees(&r, "by_type");
+  assert!(out.contains("Config::default  (Exact)"), "{out}");
   let out = callees(&r, "by_path");
   assert!(!out.contains("[external]"), "{out}");
   let out = callees(&r, "by_use");
@@ -434,6 +438,81 @@ fn a_project_type_through_a_module_path_reaches_its_method() {
       "{f}: {out}"
     );
   }
+}
+
+/// Two project modules that each declare an `Opts`, with the calls in
+/// `user` written in the crate root. `b`'s `Opts` implements `Default` by
+/// hand; `a`'s does so as `a_opts` gives it.
+fn two_opts_project(r: &Repo, a_opts: &str, user: &str) {
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    &format!("pub mod a;\npub mod b;\npub mod user;\n{user}"),
+  );
+  r.write("src/a.rs", a_opts);
+  r.write(
+    "src/b.rs",
+    "pub struct Opts;\n\
+     impl Default for Opts {\n    fn default() -> Self {\n        Opts\n    }\n}\n",
+  );
+}
+
+const BY_PATH: &str = "pub fn by_crate() {\n    let _o: crate::a::Opts = Default::default();\n}\n\
+   pub fn by_module() {\n    let _o: a::Opts = Default::default();\n}\n";
+
+const BY_USE: &str = "use crate::a::Opts;\n\
+   pub fn by_use() {\n    let _o: Opts = Default::default();\n}\n";
+
+#[test]
+fn a_type_s_module_path_picks_the_type_of_that_module() {
+  let r = Repo::new();
+  two_opts_project(
+    &r,
+    "pub struct Opts;\n\
+     impl Default for Opts {\n    fn default() -> Self {\n        Opts\n    }\n}\n",
+    BY_PATH,
+  );
+  r.write("src/user.rs", BY_USE);
+  let out = callers(&r, "src/a.rs::Opts::default");
+  for f in ["lib.rs::by_crate", "lib.rs::by_module", "user.rs::by_use"] {
+    assert!(out.contains(&format!("src/{f}  (Exact)")), "{f}: {out}");
+  }
+  let out = callers(&r, "src/b.rs::Opts::default");
+  for f in ["by_crate", "by_module", "by_use"] {
+    assert!(!out.contains(f), "{f}: {out}");
+  }
+}
+
+#[test]
+fn a_method_of_another_module_s_type_is_not_exact() {
+  // `a::Opts` derives `Default`, so its `default` is in no source file.
+  let r = Repo::new();
+  two_opts_project(&r, "#[derive(Default)]\npub struct Opts;\n", BY_PATH);
+  r.write("src/user.rs", BY_USE);
+  let out = callers(&r, "src/b.rs::Opts::default");
+  for f in ["by_crate", "by_module", "by_use"] {
+    assert!(!out.contains(&format!("{f}  (Exact)")), "{f}: {out}");
+  }
+}
+
+#[test]
+fn a_type_re_exported_by_its_module_path_keeps_its_method() {
+  let r = Repo::new();
+  two_opts_project(&r, "pub use crate::inner::Opts;\n", "pub mod inner;\n");
+  r.write(
+    "src/inner.rs",
+    "pub struct Opts;\n\
+     impl Default for Opts {\n    fn default() -> Self {\n        Opts\n    }\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "pub fn by_crate() {\n    let _o: crate::a::Opts = Default::default();\n}\n",
+  );
+  // `inner`'s `Opts` is not in module `a`, but the call is not ruled
+  // outside the project for that, and it is not given to `b`'s `Opts`.
+  let out = callees(&r, "by_crate");
+  assert!(!out.contains("[external]"), "{out}");
+  assert!(!out.contains("src/b.rs::Opts::default  (Exact)"), "{out}");
 }
 
 #[test]

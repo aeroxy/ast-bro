@@ -1135,6 +1135,8 @@ pub struct Scopes {
   /// The names a Rust path into the project can start with; see
   /// `path_outside`.
   rust_roots: HashSet<String>,
+  /// The names of the project's own Rust crates (`rust_crate_names`).
+  rust_crates: HashSet<String>,
 }
 
 /// Every scope path the project declares, with the language that declares
@@ -1178,6 +1180,7 @@ pub(crate) fn scope_paths<'a>(
     add(qn, 0);
   }
   let crates = rust_crate_names(root, rust_files.iter().copied());
+  out.rust_crates = crates.iter().cloned().collect();
   out.rust_roots = path_roots(crates, rust_files.into_iter(), std::iter::empty());
   out.rust_roots.extend(
     rust_scopes
@@ -1289,27 +1292,59 @@ pub(crate) fn path_root_through<'b>(
 }
 
 /// The type a Rust call's value has (`CallEdge::expected_type`) as
-/// `resolve_outside` reads it: `root::Name` when its path, once a `use`
-/// binding of its first name is followed, starts at a name that may lie
-/// outside the project (`vendor::Opts`, or `Opts` after `use vendor::Opts;`),
-/// and the bare name otherwise (`crate::a::Opts`, `Opts` with no `use`).
+/// `resolve_outside` reads it: its path, with a `use` binding of its first
+/// name written out (`crate::a::Opts` for `Opts` after
+/// `use crate::a::Opts;`), and the first name replaced by the name the path
+/// starts at once the bindings are followed (`vendor::Opts` for `Opts`
+/// after `use vendor::Opts;`). A path that starts at a keyword this way
+/// starts at `crate`. A single name with no binding stays as it is.
 pub(crate) fn expected_type_through<'b>(
   ty: Option<String>,
   binding: impl Fn(&str) -> Option<&'b ImportBinding>,
 ) -> Option<String> {
   let ty = ty?;
   let path = ty.trim_start_matches("::");
-  let last = path.rsplit("::").next().unwrap_or(path).to_string();
-  let first = path.split("::").next().unwrap_or(path);
-  if !path.contains("::") && binding(first).is_none() {
-    return Some(last);
-  }
+  let (first, rest) = match path.split_once("::") {
+    Some((first, rest)) => (first, Some(rest)),
+    None => (path, None),
+  };
+  let written = match (binding(first), rest) {
+    (None, None) => return Some(path.to_string()),
+    (Some(b), Some(rest)) => format!("{}::{rest}", b.module.trim_start_matches("::")),
+    (Some(b), None) => b.module.trim_start_matches("::").to_string(),
+    (None, Some(_)) => path.to_string(),
+  };
   if matches!(first, "crate" | "self" | "super" | "Self") {
-    return Some(last);
+    return Some(written);
   }
-  match path_root_through(Some(first.to_string()), binding) {
-    Some(root) => Some(format!("{root}::{last}")),
-    None => Some(last),
+  let root = path_root_through(Some(first.to_string()), binding).unwrap_or_else(|| "crate".into());
+  let after = written.split_once("::").map(|(_, r)| r).unwrap_or(&written);
+  Some(format!("{root}::{after}"))
+}
+
+/// The module of a Rust type's path (`a` in `crate::a::Opts` and in
+/// `a::Opts`), or `None` for a single name and for a path whose module is a
+/// keyword (`crate::Opts`, `super::Opts`) or a crate of the project
+/// (`foo_core::Config`): a crate's root module is its `lib.rs`, of no name.
+fn type_module(path: &[&str], scopes: &Scopes) -> Option<String> {
+  let m = *path.len().checked_sub(2).and_then(|i| path.get(i))?;
+  let root = matches!(m, "crate" | "self" | "super" | "Self") || scopes.rust_crates.contains(m);
+  (!root).then(|| m.to_string())
+}
+
+/// The module that declares a method's type: the inline module around the
+/// type, or else the type's file (`b` for `src/b.rs::Opts::default`).
+/// `None` for a method of an `impl` in another file than its type
+/// (`impl_Opts`), whose type's module the qn does not give.
+fn method_type_module(qn: &Qn) -> Option<String> {
+  let parts = enclosing_parts(qn);
+  let ty = parts.last()?;
+  if ty.starts_with("impl_") {
+    return None;
+  }
+  match parts.len().checked_sub(2) {
+    Some(i) => Some(parts[i].to_string()),
+    None => Some(module_name(qn.file())),
   }
 }
 
@@ -1336,7 +1371,8 @@ pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
 /// the project declares one: `Exact` for one, pass C for several. Any
 /// other such call reaches no project function and is `External`, and so
 /// does one whose type starts outside the project (`vendor::Opts`; see
-/// [`expected_type_through`]).
+/// [`expected_type_through`]). A type's module (`a` in `crate::a::Opts`)
+/// rules out a method of another module's type of the name.
 pub(crate) fn resolve_outside(
   receiver: Option<&str>,
   name: &str,
@@ -1344,10 +1380,13 @@ pub(crate) fn resolve_outside(
   scopes: &Scopes,
   symbol_table: &HashMap<String, Vec<Qn>>,
 ) -> Scoped {
-  let expected_type = expected_type.and_then(|t| match t.rsplit_once("::") {
-    Some((root, last)) => (!path_outside(Some(root), scopes)).then_some(last),
-    None => Some(t),
-  });
+  let path: Vec<&str> = expected_type
+    .map(|t| t.split("::").collect())
+    .unwrap_or_default();
+  let outside = path.len() > 1
+    && !matches!(path[0], "crate" | "self" | "super" | "Self")
+    && path_outside(Some(path[0]), scopes);
+  let expected_type = path.last().copied().filter(|_| !outside);
   // A method sits under its type's name, or under `impl_Opts` when the
   // `impl` is in another file than the type; generics do not count.
   let in_type = |qn: &Qn| {
@@ -1366,6 +1405,20 @@ pub(crate) fn resolve_outside(
       .collect(),
     None => Vec::new(),
   };
+  // The type's module rules out a method of another module's type of the
+  // name. When it rules out every one, the type may be re-exported from
+  // another module, or implement the method with a `derive`: pass C
+  // decides, as before the module was read.
+  if let Some(m) = type_module(&path, scopes) {
+    let (other, kept): (Vec<Qn>, Vec<Qn>) = cands
+      .iter()
+      .cloned()
+      .partition(|qn| method_type_module(qn).is_some_and(|tm| tm != m));
+    if kept.is_empty() && !other.is_empty() {
+      return Scoped::Ambiguous(other);
+    }
+    cands = kept;
+  }
   match cands.len() {
     0 => Scoped::Done(outside_target(receiver, name), Confidence::Exact),
     1 => Scoped::Done(CallTarget::Resolved(cands.remove(0)), Confidence::Exact),
