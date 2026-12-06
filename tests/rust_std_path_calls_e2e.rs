@@ -160,7 +160,8 @@ fn a_workspace_member_s_name_starts_in_the_project() {
   );
   r.write(
     "crates/app/Cargo.toml",
-    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+     [dependencies]\nfoo-core = { path = \"../core\" }\n",
   );
   r.write(
     "crates/app/src/lib.rs",
@@ -169,6 +170,7 @@ fn a_workspace_member_s_name_starts_in_the_project() {
      pub fn by_use() -> Config {\n    Config::new()\n}\n\
      pub fn by_type() {\n    let _c: foo_core::Config = Default::default();\n}\n",
   );
+  // A dependency on another member is a dependency on the project.
   let out = callees(&r, "by_type");
   assert!(out.contains("Config::default  (Exact)"), "{out}");
   let out = callees(&r, "by_path");
@@ -513,6 +515,46 @@ fn a_type_re_exported_by_its_module_path_keeps_its_method() {
   let out = callees(&r, "by_crate");
   assert!(!out.contains("[external]"), "{out}");
   assert!(!out.contains("src/b.rs::Opts::default  (Exact)"), "{out}");
+}
+
+#[test]
+fn a_type_through_a_dependency_named_like_a_project_module_is_not_exact() {
+  // In `x.rs`, `vendor::Opts` is the dependency's: the project's module is
+  // `crate::vendor`. Which one a path means needs the file's module, so a
+  // root that both name gives the call no `Exact` target.
+  let r = Repo::new();
+  r.write(
+    "Cargo.toml",
+    "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n\
+     [dependencies]\nvendor = { version = \"1\" } # outside\n",
+  );
+  r.write(
+    "src/lib.rs",
+    "pub mod vendor;\npub mod x;\n\
+     pub fn at_root() {\n    let _o: vendor::Opts = Default::default();\n}\n",
+  );
+  r.write(
+    "src/vendor.rs",
+    "pub struct Opts;\n\
+     impl Default for Opts {\n    fn default() -> Self {\n        Opts\n    }\n}\n",
+  );
+  r.write(
+    "src/x.rs",
+    "pub fn by_dependency() {\n    let _o: vendor::Opts = Default::default();\n}\n\
+     pub fn by_crate() {\n    let _o: crate::vendor::Opts = Default::default();\n}\n",
+  );
+  let out = callers(&r, "src/vendor.rs::Opts::default");
+  assert!(!out.contains("by_dependency  (Exact)"), "{out}");
+  assert!(out.contains("src/x.rs::by_crate  (Exact)"), "{out}");
+  // At the crate root the path names the project's module: pass C decides,
+  // as on main.
+  assert!(out.contains("src/lib.rs::at_root  (Inferred)"), "{out}");
+  // The update reads the manifests again, as a cold build does.
+  r.write("Cargo.toml", CARGO);
+  let updated = callers(&r, "src/vendor.rs::Opts::default");
+  let cold = r.run(&["callers", "src/vendor.rs::Opts::default", ".", "--rebuild"]);
+  assert_eq!(updated, stdout(&cold));
+  assert_ne!(updated, out);
 }
 
 #[test]
