@@ -702,8 +702,10 @@ fn a_project_receiver_type_reaches_no_method_of_an_unrelated_type() {
   );
   let out = callees(&r, "go");
   assert!(!out.contains("src/c.rs::C::serialize"), "{out}");
+  // The type cannot rule `C::serialize` out (a derive the call graph does
+  // not see), so the call stays a possible caller, never a resolved one.
   let out = callers(&r, "C.serialize");
-  assert!(!out.contains("src/a.rs"), "{out}");
+  assert!(out.starts_with("# 0 caller(s)"), "{out}");
 }
 
 #[test]
@@ -759,13 +761,12 @@ fn a_project_receiver_type_keeps_the_trait_methods_it_may_have() {
     Some("Inferred"),
     "{out}"
   );
+  // `Plain` has no `area`: a trait it may implement and another type both
+  // stay candidates, and neither is `Exact`.
   let out = callees(&r, "unnamed_trait");
-  assert_eq!(
-    edge(&out, "src/lib.rs::Shape::area"),
-    Some("Inferred"),
-    "{out}"
-  );
-  assert!(!out.contains("src/other.rs::Other::area"), "{out}");
+  assert_eq!(edge(&out, "[unresolved] area"), Some("Ambiguous"), "{out}");
+  let out = callers(&r, "Shape.area");
+  assert!(out.contains("src/lib.rs::unnamed_trait"), "{out}");
 }
 
 // ---------- A path call is no call on a value ----------
@@ -1044,4 +1045,79 @@ fn a_javascript_class_s_type_rules_out_no_method_a_base_or_subclass_may_define()
   assert!(out.contains("use.js::go"), "{out}");
   let out = callees(&r, "use.js:go");
   assert_eq!(edge(&out, "child.js::Child::own"), Some("Exact"), "{out}");
+}
+
+// ---------- A project type promotes a call, but removes no candidate ----------
+
+#[test]
+fn a_project_type_removes_no_candidate_it_cannot_rule_out() {
+  // A project type knows its declared bases and subtypes only. A mixin's
+  // `self` may sit in a class with another base, a class may match a TS
+  // interface or a Python `Protocol` with no `implements`, a Python
+  // `__getattr__` passes calls on, and a JavaScript base is not recorded:
+  // each call keeps its candidates, so `callers` still lists it.
+  let r = Repo::new();
+  r.write(
+    "base.py",
+    "class Base:\n    def save(self):\n        pass\n",
+  );
+  r.write(
+    "mixins.py",
+    "class SaveMixin:\n    def helper(self):\n        self.save()\n",
+  );
+  r.write(
+    "models.py",
+    "from base import Base\nfrom mixins import SaveMixin\n\n\nclass Model(SaveMixin, Base):\n    pass\n",
+  );
+  r.write(
+    "runner.ts",
+    "export interface Runner {\n  run(): void;\n}\n",
+  );
+  r.write("job.ts", "export class Job {\n  run() {}\n}\n");
+  r.write(
+    "go.ts",
+    "import { Runner } from \"./runner\";\nimport { Job } from \"./job\";\n\
+     export function go(r: Runner) {\n  r.run();\n}\nexport function main() {\n  go(new Job());\n}\n",
+  );
+  r.write(
+    "proto.py",
+    "from typing import Protocol\n\n\nclass Shape(Protocol):\n    def area(self) -> int: ...\n",
+  );
+  r.write(
+    "square.py",
+    "class Square:\n    def area(self) -> int:\n        return 4\n",
+  );
+  r.write(
+    "use_shape.py",
+    "from proto import Shape\nfrom square import Square\n\n\ndef total(s: Shape):\n    return s.area()\n",
+  );
+  r.write(
+    "inner.py",
+    "class Inner:\n    def poke(self):\n        pass\n",
+  );
+  r.write(
+    "wrap.py",
+    "from inner import Inner\n\n\nclass Wrapper:\n    def __init__(self, inner: Inner):\n        self._inner = inner\n\n\
+     \x20   def __getattr__(self, name):\n        return getattr(self._inner, name)\n\n\ndef go(w: Wrapper):\n    w.poke()\n",
+  );
+  r.write("jsbase.js", "export class JsBase {\n  run() {}\n}\n");
+  r.write(
+    "jsfoo.js",
+    "import { JsBase } from \"./jsbase.js\";\nexport class JsFoo extends JsBase {\n  stop() {}\n}\n",
+  );
+  r.write(
+    "mixed.ts",
+    "import { JsFoo } from \"./jsfoo.js\";\nimport { JsBase } from \"./jsbase.js\";\n\
+     export function mixed(x: JsFoo) {\n  x.run();\n}\n",
+  );
+  for (target, caller) in [
+    ("base.py:Base.save", "mixins.py::SaveMixin::helper"),
+    ("job.ts:Job.run", "go.ts::go"),
+    ("square.py:Square.area", "use_shape.py::total"),
+    ("inner.py:Inner.poke", "wrap.py::go"),
+    ("jsbase.js:JsBase.run", "mixed.ts::mixed"),
+  ] {
+    let out = callers(&r, target);
+    assert!(out.contains(caller), "{target}:\n{out}");
+  }
 }
