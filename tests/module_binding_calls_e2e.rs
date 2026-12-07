@@ -219,6 +219,27 @@ fn a_name_a_package_imports_is_not_its_submodule() {
 }
 
 #[test]
+fn a_variable_a_package_assigns_is_not_its_submodule() {
+  // `a = …` at the top of `pkg/__init__.py` is an attribute of `pkg`, which
+  // Python takes before the submodule `pkg/a.py`; so is an annotated `b`.
+  let r = Repo::new();
+  r.write("pkg/__init__.py", "a = object()\nb: object = object()\n");
+  r.write("pkg/a.py", "def run():\n    pass\n");
+  r.write("pkg/b.py", "def go():\n    pass\n");
+  r.write(
+    "main.py",
+    "from pkg import a\nfrom pkg import b\n\ndef go():\n    a.run()\n    b.go()\n",
+  );
+  let out = callees(&r, "main.py:go");
+  for (line, wrong) in [(5, "pkg/a.py::run  (Exact)"), (6, "pkg/b.py::go  (Exact)")] {
+    assert!(
+      !rows(&out, "main.py", line).contains(&wrong.to_string()),
+      "line {line}:\n{out}"
+    );
+  }
+}
+
+#[test]
 fn a_nested_function_is_not_what_a_module_exports() {
   // `run` in `utils.py` is a method of `Box`, not a module-level function.
   let r = Repo::new();

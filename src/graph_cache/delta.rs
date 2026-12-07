@@ -196,6 +196,9 @@ pub fn apply_delta_to_calls(
   calls
     .local_classes
     .retain(|qn, _| !changed.contains(qn.file()));
+  calls
+    .package_names
+    .retain(|qn| !changed.contains(qn.file()));
   calls.tests.retain(|qn| !changed.contains(qn.file()));
   calls
     .external_modules
@@ -269,6 +272,7 @@ pub fn apply_delta_to_calls(
         fp.local_classes.clone(),
       );
     }
+    calls.package_names.extend(fp.package_names.iter().cloned());
     calls.tests.extend(fp.tests.iter().cloned());
     calls
       .external_modules
@@ -337,6 +341,7 @@ pub fn apply_delta_to_calls(
     &scopes,
     &calls.type_by_name,
     &calls.callable_meta,
+    &calls.package_names,
     &marks,
     &tables,
   );
@@ -674,6 +679,7 @@ pub fn apply_delta_to_calls(
           root,
           &calls.type_by_name,
           &calls.callable_meta,
+          &calls.package_names,
           deps,
         ) {
           Some(qn) => {
