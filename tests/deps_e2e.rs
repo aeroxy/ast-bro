@@ -2275,6 +2275,31 @@ fn rust_use_through_the_lib_name_reaches_the_library() {
 }
 
 #[test]
+fn rust_a_file_in_src_that_no_crate_root_owns_is_no_crate_root() {
+  // `[lib] path` names a crate root the walk does not read, so no
+  // `lib.rs` or `main.rs` owns `src/`. A file there is a module of that
+  // root, not a root itself: `crate::top` in `src/y/z.rs` names no item of
+  // `src/y.rs`, and the path goes to the suffix lookup as before the walk.
+  let (_tmp, edges, external) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"x\"\n\n[lib]\npath = \"src/mylib.rs\"\n",
+    ),
+    ("src/mylib.rs", "mod x;\nmod y;\npub fn top() {}\n"),
+    ("src/x.rs", "pub fn f() {}\n"),
+    ("src/y.rs", "mod z;\npub fn yf() {}\n"),
+    ("src/y/z.rs", "use crate::top;\npub fn go() { top(); }\n"),
+  ]);
+  assert!(!has_edge(&edges, "src/y/z.rs", "src/y.rs"), "{edges}");
+  assert!(
+    externals_of(&external, "src/y/z.rs")
+      .iter()
+      .any(|s| s.as_str() == "crate::top"),
+    "{external}"
+  );
+}
+
+#[test]
 fn rust_a_path_through_a_child_module_starts_at_that_module() {
   // A first segment that names a child module of the file's module is
   // that module, as in rustc's 2018 paths; a file of the name elsewhere
