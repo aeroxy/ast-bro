@@ -55,7 +55,9 @@ pub struct ReceiverTypes {
 
 impl ReceiverTypes {
   /// Record that `name` is bound in the function, of type `ty` when the
-  /// syntax states one.
+  /// syntax states one: a parameter, a local, a field (`self.f`) or the
+  /// enclosing type (`this`). A name bound twice with another type, or
+  /// with none, has none.
   pub fn bind(&mut self, name: &str, ty: Option<String>) {
     use std::collections::hash_map::Entry;
     match self.outer.entry(name.to_string()) {
@@ -75,23 +77,6 @@ impl ReceiverTypes {
     let first = node.start_pos().line() as u32 + 1;
     let last = node.end_pos().line() as u32 + 1;
     self.scoped.push((name.to_string(), ty, first, last));
-  }
-
-  /// Record `name` as bound only where nothing else bound it: a field or
-  /// the enclosing type, which a local of the same name shadows.
-  pub fn bind_outer(&mut self, name: &str, ty: Option<String>) {
-    // A name bound twice with another type, or with none, has none (two
-    // structs of one name, one per platform, each with its own field type).
-    match self.outer.entry(name.to_string()) {
-      std::collections::hash_map::Entry::Vacant(v) => {
-        v.insert(ty);
-      }
-      std::collections::hash_map::Entry::Occupied(mut o) => {
-        if *o.get() != ty {
-          *o.get_mut() = None;
-        }
-      }
-    }
   }
 
   /// Forget the types a function declares in its own body (a class

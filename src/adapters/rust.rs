@@ -1002,7 +1002,7 @@ fn _receiver_types<'a, D: Doc>(
   // `self.f`: the struct of the `impl` around the function, in this file.
   if let Some(owner) = _self_type(func, src) {
     for (field, t) in _struct_fields(func, &owner, src, local) {
-      out.bind_outer(&format!("self.{field}"), t);
+      out.bind(&format!("self.{field}"), t);
     }
   }
   out
