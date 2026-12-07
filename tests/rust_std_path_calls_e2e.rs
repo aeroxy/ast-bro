@@ -814,3 +814,33 @@ fn a_path_outside_the_project_reaches_no_project_impl_by_its_last_name() {
     );
   }
 }
+
+#[test]
+fn a_type_through_a_keyword_path_is_decided_like_a_bare_name() {
+  // `crate::Opts`, `super::Opts` and `use crate::Opts;` name no module
+  // beside the crate root, so the call is decided as for a bare `Opts`:
+  // not `Exact` to another module's `Opts`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod b;\npub mod c;\n#[derive(Default)]\npub struct Opts {\n    pub n: u8,\n}\n",
+  );
+  r.write(
+    "src/b.rs",
+    "pub struct Opts {\n    pub n: u8,\n}\nimpl Default for Opts {\n    fn default() -> Self {\n        Opts { n: 1 }\n    }\n}\n",
+  );
+  r.write(
+    "src/c.rs",
+    "use crate::Opts;\npub fn via_use() -> Opts {\n    Default::default()\n}\n\
+     pub fn via_crate() -> u8 {\n    let o: crate::Opts = Default::default();\n    o.n\n}\n\
+     pub fn via_super() -> u8 {\n    let o: super::Opts = Default::default();\n    o.n\n}\n",
+  );
+  for caller in ["via_use", "via_crate", "via_super"] {
+    let out = callees(&r, caller);
+    assert!(
+      !out.contains("src/b.rs::Opts::default  (Exact)"),
+      "{caller}: {out}"
+    );
+  }
+}
