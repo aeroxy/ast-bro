@@ -240,6 +240,55 @@ fn a_variable_a_package_assigns_is_not_its_submodule() {
 }
 
 #[test]
+fn a_name_a_package_binds_in_any_module_level_statement_is_not_its_submodule() {
+  // Python runs every module-level statement of `__init__.py`, also inside
+  // `try`, `if`, `for` and `with`, and an assignment to several names binds
+  // each. Each such name is an attribute of the package, which Python takes
+  // before the submodule of that name.
+  let r = Repo::new();
+  let inits = [
+    (
+      "p1",
+      "try:\n    from .impl import a\nexcept ImportError:\n    a = None\n",
+    ),
+    (
+      "p2",
+      "import sys\nif sys.version_info >= (3, 8):\n    from .impl import a\n",
+    ),
+    ("p3", "a, b = 1, 2\n"),
+    ("p4", "for a in range(1):\n    pass\n"),
+    ("p5", "with open(__file__) as a:\n    pass\n"),
+    ("p6", "[a, *rest] = [1, 2]\n"),
+  ];
+  let mut main = String::new();
+  for (pkg, init) in inits {
+    r.write(&format!("{pkg}/__init__.py"), init);
+    r.write(
+      &format!("{pkg}/impl.py"),
+      "class a:\n    @staticmethod\n    def run():\n        pass\n",
+    );
+    r.write(&format!("{pkg}/a.py"), "def run():\n    pass\n");
+    main.push_str(&format!("from {pkg} import a as {pkg}a\n"));
+  }
+  main.push_str("\n\ndef go():\n");
+  for (pkg, _) in inits {
+    main.push_str(&format!("    {pkg}a.run()\n"));
+  }
+  r.write("main.py", &main);
+  let out = callees(&r, "main.py:go");
+  let first = inits.len() as u32 + 4;
+  let wrong: Vec<String> = inits
+    .iter()
+    .enumerate()
+    .filter(|(i, (pkg, _))| {
+      rows(&out, "main.py", first + *i as u32).contains(&format!("{pkg}/a.py::run  (Exact)"))
+    })
+    .map(|(_, (pkg, _))| pkg.to_string())
+    .collect();
+  assert!(wrong.is_empty(), "bound to the submodule: {wrong:?}\n{out}");
+}
+
+#[test]
 fn a_nested_function_is_not_what_a_module_exports() {
   // `run` in `utils.py` is a method of `Box`, not a module-level function.
   let r = Repo::new();
