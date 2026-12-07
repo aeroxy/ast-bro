@@ -824,12 +824,18 @@ fn _receiver_types<'a, D: Doc>(
       | "enum_declaration" => {
         if let Some(name) = n.field("name") {
           local_classes.push(name.text().to_string());
+          out.bind(&name.text(), None);
         }
         return false;
       }
-      "function_declaration" | "method_definition" | "class" | "module_declaration" => {
-        return false
+      // A local function binds its name in the body.
+      "function_declaration" => {
+        if let Some(name) = n.field("name") {
+          out.bind(&name.text(), None);
+        }
+        return false;
       }
+      "method_definition" | "class" | "module_declaration" => return false,
       "variable_declarator" => {
         let t = match n.field("type") {
           Some(t) => ty(&t),
