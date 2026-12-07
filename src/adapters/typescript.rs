@@ -854,6 +854,14 @@ fn _receiver_types<'a, D: Doc>(
           });
         }
       }
+      // A name assigned again is bound again (`x = other`), so a name of
+      // two types has none.
+      "assignment_expression" => {
+        if let Some(left) = n.field("left").filter(|l| l.kind() == "identifier") {
+          let t = n.field("right").and_then(|v| _ts_new_type(&v));
+          out.bind(&left.text(), t);
+        }
+      }
       "for_in_statement" => {
         if let Some(left) = n.field("left") {
           _ts_bind_pattern(&mut out, &left, None);
@@ -892,6 +900,16 @@ fn _ts_bind_params<'a, D: Doc>(
       let t = p.field("type").and_then(|t| ty(&t));
       if let Some(pat) = p.field("pattern") {
         _ts_bind_pattern(out, &pat, t);
+      }
+    } else if matches!(
+      p.kind().as_ref(),
+      "identifier" | "object_pattern" | "array_pattern" | "rest_pattern"
+    ) {
+      // JavaScript writes a parameter with no `required_parameter` around it.
+      _ts_bind_pattern(out, &p, None);
+    } else if p.kind() == "assignment_pattern" {
+      if let Some(left) = p.field("left") {
+        _ts_bind_pattern(out, &left, None);
       }
     }
   }
@@ -976,8 +994,9 @@ fn _ts_class_fields<'a, D: Doc>(
   };
   for m in body.children() {
     match m.kind().as_ref() {
-      "public_field_definition" => {
-        let Some(name) = m.field("name") else {
+      // JavaScript's field is a `field_definition` with a `property`.
+      "public_field_definition" | "field_definition" => {
+        let Some(name) = m.field("name").or_else(|| m.field("property")) else {
           continue;
         };
         let t = match m.field("type") {
