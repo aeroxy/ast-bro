@@ -59,13 +59,17 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// decides whether a Rust path starts in the project as a cold build does
 /// (#145); v17 adds `CallableMeta::cpp_member` and
 /// `CallableMeta::c_unreachable_external`, so a C call binds to no C++
-/// function it cannot reach.
+/// function it cannot reach; v18 adds `CallEdge::receiver_type`,
+/// `CallEdge::receiver_type_import`, `CallEdge::ruled_out_by_type` and
+/// `CallEdge::through_path`, with `CallGraph::type_aliases` holding
+/// TypeScript's aliases too, so an update decides a call on a value by its
+/// receiver's type as a cold build does (#277).
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
 /// extraction change reaches every file with the next release. Two builds
 /// of one version share a cache; `--rebuild` covers that during review.
-pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v17";
+pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v18";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy, Default)]
 pub enum DeclarationKind {
@@ -290,6 +294,28 @@ pub struct CallSite {
   /// the project reaches no project function (#145). Resolver input only.
   #[serde(skip)]
   pub path_root: Option<String>,
+  /// The type the syntax gives the receiver of a method call, by name:
+  /// the declared type of a parameter or a local (`names: Vec<String>`,
+  /// `x: Foo`), a construction assigned to a local (Rust's `Foo { .. }`,
+  /// TypeScript's `new Foo()`, Python's `x = Foo()`), the enclosing type
+  /// for `self` and `this`, and the declared type of a field that a class
+  /// body in the same file gives (`self.b` with `b: Boxx`). The return
+  /// type of a called function never counts (`Foo::new()`). `None` where
+  /// the syntax states no type, and where the type is no plain name: a
+  /// generic parameter, a wrapper that passes method calls on
+  /// (`Box<Foo>`), a name bound twice in the function. Rust, Python and
+  /// TypeScript record it; the other adapters leave it `None`. A value
+  /// call reaches a method of that type or of its ancestors only (#277).
+  /// Resolver input only.
+  #[serde(skip)]
+  pub receiver_type: Option<String>,
+  /// The callee is written through a Rust path (`T::parse()`,
+  /// `json::parse()`), so the call is on no value, though a one-segment
+  /// path reads as a receiver. `path_root` is `None` for a path through a
+  /// generic parameter or a keyword, which this still marks (#277).
+  /// Resolver input only.
+  #[serde(skip)]
+  pub through_path: bool,
 }
 
 /// A module named by an `import` in scope at a call site (Elixir).

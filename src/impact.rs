@@ -374,6 +374,10 @@ fn compute_impact(
             object_receiver: false,
             receiver_import: None,
             path_root: None,
+            receiver_type: None,
+            through_path: false,
+            receiver_type_import: None,
+            ruled_out_by_type: false,
           },
         });
       }
@@ -490,6 +494,10 @@ fn compute_impact(
               object_receiver: false,
               receiver_import: None,
               path_root: None,
+              receiver_type: None,
+              through_path: false,
+              receiver_type_import: None,
+              ruled_out_by_type: false,
             },
           });
         }
@@ -785,6 +793,10 @@ fn build_callers_section(
               object_receiver: false,
               receiver_import: None,
               path_root: None,
+              receiver_type: None,
+              through_path: false,
+              receiver_type_import: None,
+              ruled_out_by_type: false,
             },
           });
         }
