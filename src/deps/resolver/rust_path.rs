@@ -164,11 +164,15 @@ fn parent_module(module: &Module, idx: &SuffixIndex) -> Option<Module> {
 /// The module file that owns `folder`: `lib.rs` or `main.rs` in it (a
 /// crate root), `<folder>.rs` beside it, or `mod.rs` in it. A folder with
 /// none of them belongs to an inline module (`mod checks { mod x; }`), so
-/// the file one folder up owns it. Cargo's `src/bin/` holds crate roots,
-/// so the search stops there, and at the project root.
+/// the file one folder up owns it. Each file in a Cargo target folder is a
+/// crate root (`target_folder`), so no file owns one, and the search stops
+/// there, at a folder named `bin`, and at the project root.
 fn folder_owner(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
   let mut folder = folder;
   loop {
+    if target_folder(folder, idx) {
+      return None;
+    }
     let found = [
       Some(folder.join("lib.rs")),
       Some(folder.join("main.rs")),
@@ -185,6 +189,30 @@ fn folder_owner(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
       return None;
     }
     folder = folder.parent()?;
+  }
+}
+
+/// Whether `folder` is a Cargo target folder: `tests/`, `examples/` or
+/// `benches/` at a package root, or `src/bin/`. Each file in it is a crate
+/// root, also beside a `main.rs` (`tests/main.rs` is the test `main`). A
+/// folder of one of these names below a `src/` folder, or one that a module
+/// owns (`tests.rs` beside it, `tests/mod.rs`), is a module folder.
+fn target_folder(folder: &Path, idx: &SuffixIndex) -> bool {
+  let Some(parent) = folder.parent() else {
+    return false;
+  };
+  let has = |c: PathBuf| idx.by_file.contains_key(&c);
+  match folder.file_name().and_then(|n| n.to_str()) {
+    Some("bin") => parent.file_name().is_some_and(|n| n == "src"),
+    Some("tests" | "examples" | "benches") => {
+      let below_src = parent
+        .strip_prefix(&idx.root)
+        .unwrap_or(parent)
+        .components()
+        .any(|c| c.as_os_str() == "src");
+      !below_src && !beside(folder).is_some_and(has) && !has(folder.join("mod.rs"))
+    }
+    _ => false,
   }
 }
 
