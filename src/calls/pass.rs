@@ -51,6 +51,9 @@ pub struct FilePass {
   pub type_aliases: Vec<Qn>,
   /// See `CallGraph::local_classes`.
   pub local_classes: Vec<crate::core::LocalClass>,
+  /// The module-level names of a Python `__init__.py`; see
+  /// `CallGraph::package_names`.
+  pub package_names: Vec<Qn>,
 }
 
 #[derive(Debug, Clone)]

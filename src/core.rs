@@ -65,10 +65,10 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// declared inside a function as a cold build does (#277),
 /// `TypeMeta::base_imports` and `LocalClass::base_imports`, so an update
 /// reads which file a TypeScript base comes from as a cold build does
-/// (#277), and `CallEdge::module_ref` and `ImportBinding::whole_module`, so
-/// an update looks a call up again in the module its receiver names (#203,
-/// #228). No release wrote v16 before these fields, so they share its
-/// number.
+/// (#277), and `CallEdge::module_ref`, `ImportBinding::whole_module` and
+/// `CallGraph::package_names`, so an update looks a call up again in the
+/// module its receiver names (#203, #228). No release wrote v16 before
+/// these fields, so they share its number.
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
