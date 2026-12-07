@@ -2275,6 +2275,81 @@ fn rust_use_through_the_lib_name_reaches_the_library() {
 }
 
 #[test]
+fn rust_a_lib_path_in_the_manifest_is_the_crate_root() {
+  // `[lib] path` names the crate root (`src/mylib.rs`), so it owns `src/`:
+  // a file there is its module, not a root, and `crate::top` in `src/y/z.rs`
+  // names an item of `src/mylib.rs`, not of `src/y.rs`.
+  let (_tmp, edges, _) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"x\"\n\n[lib]\npath = \"src/mylib.rs\"\n",
+    ),
+    ("src/mylib.rs", "mod x;\nmod y;\npub fn top() {}\n"),
+    ("src/x.rs", "pub fn f() {}\n"),
+    ("src/y.rs", "mod z;\npub fn yf() {}\n"),
+    ("src/y/z.rs", "use crate::top;\npub fn go() { top(); }\n"),
+  ]);
+  assert!(!has_edge(&edges, "src/y/z.rs", "src/y.rs"), "{edges}");
+  assert!(has_edge(&edges, "src/y/z.rs", "src/mylib.rs"), "{edges}");
+  assert!(has_edge(&edges, "src/mylib.rs", "src/x.rs"), "{edges}");
+  assert!(has_edge(&edges, "src/y.rs", "src/y/z.rs"), "{edges}");
+}
+
+#[test]
+fn rust_a_bin_path_below_src_keeps_its_modules() {
+  // `[[bin]] path` names a crate root below `src/`, beside the library:
+  // its `mod x;` reaches `src/x.rs`.
+  let (_tmp, edges, _) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"x\"\n\n[[bin]]\nname = \"server\"\npath = \"src/server.rs\"\n",
+    ),
+    ("src/lib.rs", "pub fn lib_fn() {}\n"),
+    (
+      "src/server.rs",
+      "mod handlers;\nmod util;\nfn main() { handlers::h(); util::u(); }\n",
+    ),
+    ("src/handlers.rs", "pub fn h() {}\n"),
+    ("src/util.rs", "pub fn u() {}\n"),
+  ]);
+  assert!(
+    has_edge(&edges, "src/server.rs", "src/handlers.rs"),
+    "{edges}"
+  );
+  assert!(has_edge(&edges, "src/server.rs", "src/util.rs"), "{edges}");
+}
+
+#[test]
+fn rust_a_workspace_member_below_a_src_folder_keeps_its_target_roots() {
+  // A member at `src/tools/foo` (rust-lang's layout): its `tests/` and
+  // `build.rs` are crate roots of that package, whatever folder holds it.
+  let (_tmp, edges, _) = rust_crate(&[
+    ("Cargo.toml", "[workspace]\nmembers = [\"src/tools/foo\"]\n"),
+    ("src/tools/foo/Cargo.toml", "[package]\nname = \"foo\"\n"),
+    ("src/tools/foo/src/lib.rs", "pub fn help() {}\n"),
+    ("src/tools/foo/build.rs", "mod gen;\nfn main() {}\n"),
+    ("src/tools/foo/gen.rs", "pub fn g() {}\n"),
+    (
+      "src/tools/foo/tests/it.rs",
+      "mod common;\n#[test]\nfn t() { common::help(); }\n",
+    ),
+    ("src/tools/foo/tests/common/mod.rs", "pub fn help() {}\n"),
+  ]);
+  assert!(
+    has_edge(
+      &edges,
+      "src/tools/foo/tests/it.rs",
+      "src/tools/foo/tests/common/mod.rs"
+    ),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "src/tools/foo/build.rs", "src/tools/foo/gen.rs"),
+    "{edges}"
+  );
+}
+
+#[test]
 fn rust_a_path_through_a_child_module_starts_at_that_module() {
   // A first segment that names a child module of the file's module is
   // that module, as in rustc's 2018 paths; a file of the name elsewhere
