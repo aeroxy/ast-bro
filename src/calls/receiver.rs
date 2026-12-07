@@ -166,7 +166,8 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
       // A project type knows only its declared bases and subtypes. It makes
       // the call `Exact` when exactly one of its methods, its own or its
       // nearest ancestor's, has the name and no subtype overrides it. It
-      // removes no candidate otherwise: a mixin's `self` may sit in a class
+      // removes no candidate otherwise (it holds them when it has no method of
+      // the name): a mixin's `self` may sit in a class
       // with another base, a class may match a TS interface or a Python
       // `Protocol` without naming it, and a class may pass calls on
       // (`__getattr__`, `Deref`).
@@ -193,6 +194,14 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
               cands: vec![kept[0].clone()],
               exact: true,
             };
+          }
+          // Neither the type nor an ancestor has the name. A mixin's base,
+          // a derive or a proxy may still give it one (a `Deref` target's
+          // method is a real call, so pass C may bind it), so the candidates
+          // stay possible callees; but none is the type's, so pass C binds
+          // none of them.
+          if kept.is_empty() && !derefs(lang, &type_qns[0], tables) {
+            return Narrowed::Hold(cands);
           }
         }
       }
@@ -398,8 +407,6 @@ fn builtin_type(lang: Option<Lang>, name: &str, key: &str) -> bool {
   list.contains(&name) || list.contains(&key)
 }
 
-/// The Rust `impl` blocks the project writes for a type outside it, which
-/// sit apart from any type declaration under `impl_<Type>`: none when a
 /// Whether a type matches values by their shape, not by a declared base:
 /// a TypeScript interface, or a Python `Protocol`. Any class may then be
 /// one, so the type's own method decides nothing.
@@ -413,6 +420,17 @@ fn structural(qn: &Qn, tables: &TypeTables) -> bool {
   })
 }
 
+/// Whether a Rust type implements `Deref` or `DerefMut`: rustc then
+/// reaches its target's methods by autoderef (`w.poke()` on a wrapper of
+/// `Inner`), so a method the type lacks is still a real call.
+fn derefs(lang: Option<Lang>, qn: &Qn, tables: &TypeTables) -> bool {
+  lang == Some(Lang::Rust)
+    && own_bases(lang, qn, tables)
+      .any(|b| matches!(type_key(lang, b).as_str(), "Deref" | "DerefMut"))
+}
+
+/// The Rust `impl` blocks the project writes for a type outside it, which
+/// sit apart from any type declaration under `impl_<Type>`: none when a
 /// project type has the name, as then such a block is that type's.
 fn foreign_impls(lang: Option<Lang>, key: &str, tables: &TypeTables) -> Vec<Qn> {
   if lang != Some(Lang::Rust) || tables.type_by_name.contains_key(key) {
