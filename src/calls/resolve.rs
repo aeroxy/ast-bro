@@ -80,6 +80,9 @@ pub fn run(
         .chain(&fp.type_aliases)
     }),
     passes.iter().flat_map(|fp| &fp.type_aliases),
+    passes
+      .iter()
+      .flat_map(|fp| fp.types.iter().map(|(qn, meta)| (qn, meta))),
   );
   run_with_table(
     root,
@@ -1151,6 +1154,9 @@ pub struct Scopes {
   /// The names of the project's Rust type aliases (`type X = …;`), which
   /// the resolver does not follow to the type they name.
   rust_aliases: HashSet<String>,
+  /// The traits the project's Rust types implement, by name: each Rust
+  /// type's bases (`Default` for `impl Default for Config`).
+  rust_traits: HashSet<String>,
 }
 
 /// Every scope path the project declares, with the language that declares
@@ -1167,11 +1173,20 @@ pub(crate) fn scope_paths<'a>(
   callables: impl Iterator<Item = &'a Qn>,
   scopes: impl Iterator<Item = &'a Qn>,
   aliases: impl Iterator<Item = &'a Qn>,
+  types: impl Iterator<Item = (&'a Qn, &'a crate::calls::graph::TypeMeta)>,
 ) -> Scopes {
   let mut out = Scopes {
     rust_aliases: aliases
       .filter(|qn| qn_lang(qn) == Some(Lang::Rust))
       .map(|qn| qn.name().to_string())
+      .collect(),
+    rust_traits: types
+      .filter(|(qn, _)| qn_lang(qn) == Some(Lang::Rust))
+      .flat_map(|(_, meta)| &meta.bases)
+      .map(|b| {
+        let b = b.split('<').next().unwrap_or(b);
+        b.rsplit("::").next().unwrap_or(b).trim().to_string()
+      })
       .collect(),
     ..Scopes::default()
   };
@@ -1457,9 +1472,14 @@ pub(crate) fn resolve_outside(
   let unsure = rooted && !outside && scopes.rust_deps.contains(path[0]);
   let expected_type = path.last().copied().filter(|_| !outside);
   // An alias names a type the resolver does not follow, so it is no
-  // evidence that the call leaves the project: pass C decides among the
-  // project's methods of the name, as on main.
-  if expected_type.is_some_and(|t| scopes.rust_aliases.contains(t)) {
+  // evidence that the call leaves the project. Through a trait the project
+  // implements (`Default::default()`), pass C decides among the project's
+  // methods of the name, as on main. Through a type (`Vec::new()` for
+  // `type Bytes = Vec<u8>;`), the call is the type's own.
+  let through_trait = receiver
+    .and_then(|r| r.rsplit("::").next())
+    .is_some_and(|r| scopes.rust_traits.contains(r));
+  if through_trait && expected_type.is_some_and(|t| scopes.rust_aliases.contains(t)) {
     let cands: Vec<Qn> = symbol_table
       .get(name)
       .into_iter()

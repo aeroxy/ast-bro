@@ -844,3 +844,26 @@ fn a_type_through_a_keyword_path_is_decided_like_a_bare_name() {
     );
   }
 }
+
+#[test]
+fn an_alias_reads_the_expected_type_for_a_trait_call_only() {
+  // `Bytes` aliases `Vec<u8>`: `Vec::new()` is std's, as with `Vec<u8>`
+  // written out. Only a call through a trait the project implements
+  // (`Default::default()`) reads the alias as possibly a project type.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod config;\npub type Bytes = Vec<u8>;\n\
+     pub fn tail() -> Bytes {\n    Vec::new()\n}\n\
+     pub fn typed_let() -> usize {\n    let b: Bytes = Vec::new();\n    b.len()\n}\n",
+  );
+  r.write(
+    "src/config.rs",
+    "pub struct Config;\nimpl Config {\n    pub fn new() -> Self { Config }\n}\n",
+  );
+  for caller in ["tail", "typed_let"] {
+    let out = callees(&r, caller);
+    assert!(out.contains("[external] Vec::new"), "{caller}: {out}");
+  }
+}
