@@ -1192,3 +1192,28 @@ fn a_field_a_method_assigns_another_type_has_no_type() {
   let out = callers(&r, "bar.js:Bar.run");
   assert!(out.contains("svc.js::Svc::go"), "{out}");
 }
+
+#[test]
+fn a_project_type_with_no_method_of_the_name_holds_its_candidates() {
+  // `Thing` has no `serialize` the call graph sees (a derive), so the
+  // type cannot rule `C::serialize` out, nor make it the target. The call
+  // keeps it as a possible callee, but pass C does not bind it, though the
+  // file imports `c`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "mod a;\nmod c;\n");
+  r.write(
+    "src/a.rs",
+    "use crate::c;\nuse serde::Serialize;\n\n#[derive(Serialize)]\npub struct Thing;\n\n\
+     pub fn go<S: serde::Serializer>(t: &Thing, s: S) {\n    let _ = t.serialize(s);\n    let _ = c::C;\n}\n",
+  );
+  r.write(
+    "src/c.rs",
+    "pub struct C;\nimpl C {\n    pub fn serialize(&self) -> String {\n        String::new()\n    }\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(!out.contains("src/c.rs::C::serialize"), "{out}");
+  let out = callers(&r, "C.serialize");
+  assert!(out.starts_with("# 0 caller(s)"), "{out}");
+  assert!(out.contains("src/a.rs::go"), "{out}");
+}
