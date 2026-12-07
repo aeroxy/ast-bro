@@ -143,6 +143,26 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
   let lang = call.lang;
   if let Some(ty) = call.receiver_type {
     match classify(lang, ty, &call.type_origin, call.file, tables) {
+      // The call graph holds no base of a JavaScript class, so its type
+      // knows neither ancestors nor subtypes: `this` may be a subclass
+      // value, and a base's method is not among the class's own. Only a
+      // value's own method decides the call; the rest keep their
+      // candidates.
+      Kind::Project(type_qns) if lang == Some(Lang::JavaScript) => {
+        if call.on_value && type_qns.len() == 1 {
+          let own: Vec<Qn> = cands
+            .iter()
+            .filter(|qn| owner_type(qn).is_some_and(|o| o == type_qns[0].name()))
+            .cloned()
+            .collect();
+          if own.len() == 1 {
+            return Narrowed::Typed {
+              cands: own,
+              exact: true,
+            };
+          }
+        }
+      }
       Kind::Project(type_qns) => {
         let typed = cands.clone();
         let levels = ancestry(lang, &type_qns, tables);
