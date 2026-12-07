@@ -1144,6 +1144,9 @@ pub struct Scopes {
   /// The names of the project's own Rust crates (`rust_crate_names`), and
   /// the key of each `path` dependency.
   rust_crates: HashSet<String>,
+  /// The names two or more Rust types share. An `impl_Opts` in another
+  /// file than its type does not say which `Opts` it is for.
+  rust_shared_types: HashSet<String>,
 }
 
 /// Every scope path the project declares, with the language that declares
@@ -1205,13 +1208,17 @@ pub(crate) fn scope_paths<'a>(
     .collect();
   out.rust_crates = crates.iter().cloned().collect();
   out.rust_roots = path_roots(crates, rust_files.into_iter(), std::iter::empty());
-  out.rust_roots.extend(
-    rust_scopes
-      .into_iter()
-      .map(|qn| qn.name())
-      .filter(|name| !name.starts_with("impl_"))
-      .map(str::to_string),
-  );
+  let mut seen = HashSet::new();
+  for name in rust_scopes
+    .into_iter()
+    .map(|qn| qn.name())
+    .filter(|name| !name.starts_with("impl_"))
+  {
+    if !seen.insert(name) {
+      out.rust_shared_types.insert(name.to_string());
+    }
+  }
+  out.rust_roots.extend(seen.into_iter().map(str::to_string));
   out
 }
 
@@ -1476,14 +1483,16 @@ pub(crate) fn resolve_outside(
     return Scoped::Ambiguous(cands);
   }
   // The type's module rules out a method of another module's type of the
-  // name. When it rules out every one, the type may be re-exported from
-  // another module, or implement the method with a `derive`: pass C
-  // decides, as before the module was read.
+  // name, and an `impl_Opts` in another file when two types are named
+  // `Opts`, as it may be for either. When it rules out every one, the type
+  // may be re-exported from another module, or implement the method with a
+  // `derive`: pass C decides, as before the module was read.
   if let Some(m) = type_module(&path, scopes) {
+    let shared = expected_type.is_some_and(|t| scopes.rust_shared_types.contains(t));
     let (other, kept): (Vec<Qn>, Vec<Qn>) = cands
       .iter()
       .cloned()
-      .partition(|qn| method_type_module(qn).is_some_and(|tm| tm != m));
+      .partition(|qn| method_type_module(qn).map_or(shared, |tm| tm != m));
     if kept.is_empty() && !other.is_empty() {
       return Scoped::Ambiguous(other);
     }

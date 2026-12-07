@@ -732,3 +732,32 @@ fn a_path_dependency_is_a_crate_of_the_project() {
     assert!(!out.contains("[external]"), "{f}: {out}");
   }
 }
+
+#[test]
+fn an_impl_in_another_file_of_a_shared_type_name_is_not_exact() {
+  // `imp.rs` implements `Default` for `b::Opts`, but the qn
+  // `impl_Opts` does not say which `Opts`: with two types of the name,
+  // the call through `a::Opts` is not `Exact` to it. Main left it
+  // unresolved; pass C decides.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod a;\npub mod b;\npub mod imp;\n\
+     pub fn third_file_impl() -> u8 {\n    let o: crate::a::Opts = Default::default();\n    o.n\n}\n",
+  );
+  r.write(
+    "src/a.rs",
+    "#[derive(Default)]\npub struct Opts {\n    pub n: u8,\n}\n",
+  );
+  r.write("src/b.rs", "pub struct Opts {\n    pub n: u8,\n}\n");
+  r.write(
+    "src/imp.rs",
+    "use crate::b::Opts;\nimpl Default for Opts {\n    fn default() -> Self {\n        Opts { n: 1 }\n    }\n}\n",
+  );
+  let out = callees(&r, "third_file_impl");
+  assert!(
+    !out.contains("src/imp.rs::impl_Opts::default  (Exact)"),
+    "{out}"
+  );
+}
