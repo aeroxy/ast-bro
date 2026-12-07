@@ -963,3 +963,34 @@ fn a_python_or_typescript_type_no_import_brings_in_is_of_unknown_type() {
   let out = callees(&r, "use.ts:d");
   assert_eq!(edge(&out, "use.ts::Local::close"), Some("Exact"), "{out}");
 }
+
+// ---------- JavaScript ----------
+
+#[test]
+fn a_javascript_receiver_follows_the_rules_of_typescript() {
+  // A `.js` file goes through the TypeScript adapter. `new Scene()` and a
+  // class field give the type; a name bound again, or a parameter beside a
+  // block's `const` of its name, has none.
+  let r = Repo::new();
+  r.write(
+    "scene.js",
+    "export class Scene {\n  render() {}\n}\nexport class Other {\n  render() {}\n}\n",
+  );
+  r.write(
+    "use.js",
+    "import { Scene, Other } from \"./scene.js\";\n\
+     export function typed() {\n  const s = new Scene();\n  s.render();\n}\n\
+     export function rebound(other) {\n  let x = new Scene();\n  x = other;\n  x.render();\n}\n\
+     export function param(x) {\n  {\n    const x = new Scene();\n  }\n  x.render();\n}\n\
+     export class Holder {\n  scene = new Scene();\n  draw() { this.scene.render(); }\n}\n",
+  );
+  let target = "scene.js::Scene::render";
+  let out = callees(&r, "use.js:typed");
+  assert_eq!(edge(&out, target), Some("Exact"), "{out}");
+  let out = callees(&r, "use.js:Holder.draw");
+  assert_eq!(edge(&out, target), Some("Exact"), "{out}");
+  for caller in ["use.js:rebound", "use.js:param"] {
+    let out = callees(&r, caller);
+    assert_ne!(edge(&out, target), Some("Exact"), "{caller}: {out}");
+  }
+}
