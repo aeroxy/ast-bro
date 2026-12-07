@@ -18,10 +18,10 @@ use std::path::{Path, PathBuf};
 use super::build::SuffixIndex;
 use super::resolve::{pick_closest, ResolveCtx};
 
-/// A module: the file that defines it, if any, and the folder its child
-/// modules live in.
+/// A module: the file that defines it, and the folder its child modules
+/// live in.
 struct Module {
-  file: Option<PathBuf>,
+  file: PathBuf,
   dir: PathBuf,
 }
 
@@ -41,43 +41,41 @@ pub(super) fn resolve_rust(
     "crate" => match crate_root(from, idx) {
       Some(root) => (module_of(root, idx), &segs[1..]),
       // No crate root above the file: keep the suffix lookup.
-      None => return suffix_lookup(&segs[1..].join("/"), ctx, idx),
+      None => return suffix_lookup(&segs[1..], ctx, idx),
     },
-    "self" => (module_of(from.to_path_buf(), idx), &segs[1..]),
-    "super" => {
+    "self" | "super" => {
       let ups = segs.iter().take_while(|s| **s == "super").count();
       let mut module = module_of(from.to_path_buf(), idx);
       for _ in 0..ups {
         // `super` above a crate root names no module.
         module = parent_module(&module, idx)?;
       }
-      (module, &segs[ups..])
+      (module, &segs[ups.max(1)..])
     }
-    name if Some(name) == ctx.rust_crate_name => {
-      let lib = idx.root.join("src").join("lib.rs");
-      if !idx.by_file.contains_key(&lib) {
-        return suffix_lookup(&segs.join("/"), ctx, idx);
-      }
-      // Inside the library a first segment names an item in scope, a
-      // child module of the current module, before an extern crate: the
-      // crate's own name is an extern crate only to the package's other
-      // crates (`main.rs`, `src/bin/`, `tests/`).
+    name => {
+      // A first segment names a child module of the current module when
+      // one has the name (rustc's 2018 paths: `mod common; use
+      // common::x;`).
       let here = module_of(from.to_path_buf(), idx);
-      if child_module(&here, name, idx).is_some() && crate_root(from, idx).as_ref() == Some(&lib) {
+      let child = child_module(&here.dir, name, idx).is_some();
+      if Some(name) == ctx.rust_crate_name {
+        let lib = idx.root.join("src").join("lib.rs");
+        if !idx.by_file.contains_key(&lib) {
+          return suffix_lookup(&segs, ctx, idx);
+        }
+        // The crate's own name is an extern crate only to the package's
+        // other crates (`main.rs`, `src/bin/`, `tests/`): inside the
+        // library, a child module of the name comes first.
+        if child && crate_root(from, idx).as_ref() == Some(&lib) {
+          (here, &segs[..])
+        } else {
+          (module_of(lib, idx), &segs[1..])
+        }
+      } else if child {
         (here, &segs[..])
       } else {
-        (module_of(lib, idx), &segs[1..])
+        return suffix_lookup(&segs, ctx, idx);
       }
-    }
-    // Any other first segment names a child module of the current module
-    // when one has the name (rustc's 2018 paths: `mod common; use
-    // common::x;`); else it starts at no module of this crate.
-    name => {
-      let here = module_of(from.to_path_buf(), idx);
-      if child_module(&here, name, idx).is_none() {
-        return suffix_lookup(&segs.join("/"), ctx, idx);
-      }
-      (here, &segs[..])
     }
   };
   walk(start, rest, idx)
@@ -91,51 +89,35 @@ fn walk(start: Module, segs: &[&str], idx: &SuffixIndex) -> Option<(PathBuf, boo
   let Module { mut file, mut dir } = start;
   let mut last_is_file = false;
   for seg in segs {
-    let child = child_module(
-      &Module {
-        file: None,
-        dir: dir.clone(),
-      },
-      seg,
-      idx,
-    );
+    let child = child_module(&dir, seg, idx);
     dir = dir.join(seg);
     last_is_file = child.is_some();
-    if child.is_some() {
+    if let Some(child) = child {
       file = child;
     }
   }
-  file.map(|f| (f, last_is_file))
+  Some((file, last_is_file))
 }
 
-/// The file of `module`'s child module `seg`, `<dir>/<seg>.rs` or
-/// `<dir>/<seg>/mod.rs`, when the index holds one.
-fn child_module(module: &Module, seg: &str, idx: &SuffixIndex) -> Option<PathBuf> {
-  [
-    module.dir.join(format!("{seg}.rs")),
-    module.dir.join(seg).join("mod.rs"),
-  ]
-  .into_iter()
-  .find(|c| idx.by_file.contains_key(c))
+/// The file of the child module `seg` of the module whose children live
+/// in `dir`: `<dir>/<seg>.rs` or `<dir>/<seg>/mod.rs`, when the index
+/// holds one.
+fn child_module(dir: &Path, seg: &str, idx: &SuffixIndex) -> Option<PathBuf> {
+  [dir.join(format!("{seg}.rs")), dir.join(seg).join("mod.rs")]
+    .into_iter()
+    .find(|c| idx.by_file.contains_key(c))
 }
 
 /// The module `file` defines, and the folder of its child modules.
+/// `mod.rs` and a crate root keep their children beside themselves; any
+/// other `x.rs` keeps them in `x/` beside it.
 fn module_of(file: PathBuf, idx: &SuffixIndex) -> Module {
-  let dir = module_dir(&file, idx);
-  Module {
-    file: Some(file),
-    dir,
-  }
-}
-
-/// The folder of `file`'s child modules. `mod.rs` and a crate root keep
-/// them beside themselves; any other `x.rs` keeps them in `x/` beside it.
-fn module_dir(file: &Path, idx: &SuffixIndex) -> PathBuf {
   let parent = file.parent().unwrap_or(Path::new("")).to_path_buf();
-  match file.file_stem() {
-    Some(stem) if file_name(file) != "mod.rs" && !is_crate_root(file, idx) => parent.join(stem),
+  let dir = match file.file_stem() {
+    Some(stem) if file_name(&file) != "mod.rs" && !is_crate_root(&file, idx) => parent.join(stem),
     _ => parent,
-  }
+  };
+  Module { file, dir }
 }
 
 /// Whether `file` is a crate root. `lib.rs` and `main.rs` are, unless a
@@ -159,17 +141,12 @@ fn is_crate_root(file: &Path, idx: &SuffixIndex) -> bool {
 /// The module one above `module`, or `None` above a crate root or when
 /// no module file owns the folder above.
 fn parent_module(module: &Module, idx: &SuffixIndex) -> Option<Module> {
-  if let Some(file) = &module.file {
-    if file.parent() == Some(module.dir.as_path()) && is_crate_root(file, idx) {
-      return None;
-    }
+  if module.file.parent() == Some(module.dir.as_path()) && is_crate_root(&module.file, idx) {
+    return None;
   }
   let dir = module.dir.parent()?.to_path_buf();
   let file = folder_owner(&dir, idx)?;
-  Some(Module {
-    file: Some(file),
-    dir,
-  })
+  Some(Module { file, dir })
 }
 
 /// The module file that owns `folder`: `<folder>.rs` beside it, `mod.rs`
@@ -243,7 +220,7 @@ fn crate_root(file: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
   while let Some(parent) = parent_module(&module, idx) {
     module = parent;
   }
-  module.file.filter(|f| file_name(f) != "mod.rs")
+  (file_name(&module.file) != "mod.rs").then_some(module.file)
 }
 
 fn file_name(file: &Path) -> &str {
@@ -251,14 +228,14 @@ fn file_name(file: &Path) -> &str {
 }
 
 /// The suffix lookup for a path that starts at no module of this crate:
-/// the whole slash-joined key, then with trailing segments dropped.
-fn suffix_lookup(key: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<(PathBuf, bool)> {
-  let mut parts: Vec<&str> = key.split('/').collect();
-  while !parts.is_empty() {
-    if let Some(p) = pick_closest(idx.lookup(&parts.join("/")), ctx.from_file) {
-      return Some((p, false));
-    }
-    parts.pop();
-  }
-  None
+/// the whole slash-joined path, then with trailing segments dropped.
+fn suffix_lookup(
+  segs: &[&str],
+  ctx: &ResolveCtx<'_>,
+  idx: &SuffixIndex,
+) -> Option<(PathBuf, bool)> {
+  (1..=segs.len())
+    .rev()
+    .find_map(|n| pick_closest(idx.lookup(&segs[..n].join("/")), ctx.from_file))
+    .map(|p| (p, false))
 }
