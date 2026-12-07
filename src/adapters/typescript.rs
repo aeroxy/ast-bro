@@ -919,7 +919,8 @@ fn _ts_bind_pattern<'a, D: Doc>(
   });
 }
 
-/// `Foo` for `new Foo(…)` and `new mod.Foo(…)`.
+/// `Foo` for `new Foo(…)`, and `mod.Foo` for `new mod.Foo(…)`: the module
+/// stays, so its import decides the type.
 fn _ts_new_type<'a, D: Doc>(value: &Node<'a, D>) -> Option<String> {
   if value.kind() != "new_expression" {
     return None;
@@ -927,7 +928,7 @@ fn _ts_new_type<'a, D: Doc>(value: &Node<'a, D>) -> Option<String> {
   let c = value.field("constructor")?;
   match c.kind().as_ref() {
     "identifier" => Some(c.text().to_string()),
-    "member_expression" => Some(c.field("property")?.text().to_string()),
+    "member_expression" => Some(collapse_ws(&c.text()).to_string()),
     _ => None,
   }
 }
@@ -1025,7 +1026,7 @@ fn _ts_type_name<'a, D: Doc>(ty: &Node<'a, D>, generics: &[String]) -> Option<St
       return _ts_type_name(&ty.children().find(|c| c.is_named())?, generics)
     }
     "type_identifier" | "predefined_type" => ty.text().to_string(),
-    "nested_type_identifier" => ty.field("name")?.text().to_string(),
+    "nested_type_identifier" => collapse_ws(&ty.text()).to_string(),
     "generic_type" => return _ts_type_name(&ty.field("name")?, generics),
     "array_type" => "Array".to_string(),
     _ => return None,
