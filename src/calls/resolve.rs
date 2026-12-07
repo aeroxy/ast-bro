@@ -1396,7 +1396,8 @@ pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
 /// [`expected_type_through`]). A type's module (`a` in `crate::a::Opts`)
 /// rules out a method of another module's type of the name, and a type
 /// named by a single name is one of the caller's file (`caller`), or else
-/// pass C decides.
+/// pass C decides. A project `impl` for a type the project does not
+/// declare (`String`) is a possible callee only.
 pub(crate) fn resolve_outside(
   caller: &Qn,
   receiver: Option<&str>,
@@ -1415,15 +1416,24 @@ pub(crate) fn resolve_outside(
   // a file is in is not known here. Pass C decides such a call, as on main.
   let unsure = rooted && !outside && scopes.rust_deps.contains(path[0]);
   let expected_type = path.last().copied().filter(|_| !outside);
+  // With no expected type, a path through a type (`u8::from(k)`,
+  // `Vec::make()`) may still reach the project's `impl` for that type.
+  let through = receiver
+    .filter(|_| path.is_empty())
+    .and_then(|r| r.split("::").filter(|s| !s.starts_with('<')).last());
   // A method sits under its type's name, or under `impl_Opts` when the
   // `impl` is in another file than the type; generics do not count.
   let in_type = |qn: &Qn| {
     enclosing_parts(qn).last().is_some_and(|t| {
-      let t = t.strip_prefix("impl_").unwrap_or(t);
-      Some(t.split('<').next().unwrap_or(t)) == expected_type
+      let (bare, is_impl) = match t.strip_prefix("impl_") {
+        Some(rest) => (rest, true),
+        None => (*t, false),
+      };
+      let bare = Some(bare.split('<').next().unwrap_or(bare));
+      bare == expected_type || (is_impl && bare == through)
     })
   };
-  let mut cands: Vec<Qn> = match expected_type {
+  let mut cands: Vec<Qn> = match expected_type.or(through) {
     Some(_) => symbol_table
       .get(name)
       .into_iter()
@@ -1433,6 +1443,16 @@ pub(crate) fn resolve_outside(
       .collect(),
     None => Vec::new(),
   };
+  // A type the project does not declare (`String`, `u8`) has methods of
+  // its own: `String::from("abc")` takes std's `From<&str>`, not the
+  // project's `impl From<Kind> for String`. The project's method is a
+  // possible callee, and pass C decides.
+  let foreign = expected_type
+    .or(through)
+    .is_some_and(|t| !scopes.rust_roots.contains(t));
+  if foreign && !cands.is_empty() {
+    return Scoped::Ambiguous(cands);
+  }
   // The type's module rules out a method of another module's type of the
   // name. When it rules out every one, the type may be re-exported from
   // another module, or implement the method with a `derive`: pass C

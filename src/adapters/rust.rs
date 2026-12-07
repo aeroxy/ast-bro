@@ -906,8 +906,9 @@ fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
 /// type count (`CallSite::expected_type`). The syntax writes both as plain
 /// identifiers; Rust's naming convention tells them apart, which rustc
 /// warns about when broken: types and traits are UpperCamelCase, modules
-/// snake_case. A primitive (`u8::from`) is a lowercase type, but no project
-/// method sits under it.
+/// snake_case. A primitive (`u8::from`) is a lowercase type, so no
+/// expected type is read for it; `resolve_outside` reaches a project
+/// `impl` for it through the path itself.
 fn _path_names_type<'a, D: Doc>(callee: &Node<'a, D>) -> bool {
   let callee = match callee.kind().as_ref() {
     "generic_function" => match callee.field("function") {
