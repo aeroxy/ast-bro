@@ -2241,6 +2241,30 @@ fn rust_a_main_rs_beside_other_crate_roots_owns_none_of_them() {
 }
 
 #[test]
+fn rust_super_beside_a_declared_lib_rs_is_the_owning_module() {
+  // `src/feature.rs` declares `mod lib;`, so `src/feature/lib.rs` is a
+  // child module, and `super` in its siblings is `feature`.
+  let (_tmp, edges, external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"x\"\n"),
+    ("src/lib.rs", "mod feature;\n"),
+    ("src/feature.rs", "mod lib;\nmod sib;\npub fn feat() {}\n"),
+    ("src/feature/lib.rs", "use super::feat;\n"),
+    ("src/feature/sib.rs", "use super::feat;\n"),
+  ]);
+  for from in ["src/feature/sib.rs", "src/feature/lib.rs"] {
+    assert!(has_edge(&edges, from, "src/feature.rs"), "{from}: {edges}");
+    assert!(
+      externals_of(&external, from).is_empty(),
+      "{from}: {external}"
+    );
+  }
+  assert!(
+    !has_edge(&edges, "src/feature/sib.rs", "src/feature/lib.rs"),
+    "{edges}"
+  );
+}
+
+#[test]
 fn incremental_update_moves_a_rust_path_to_a_new_module_file() {
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path();
