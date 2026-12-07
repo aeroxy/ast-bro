@@ -2283,6 +2283,40 @@ fn rust_use_through_the_lib_name_reaches_the_library() {
 }
 
 #[test]
+fn rust_a_path_through_a_child_module_starts_at_that_module() {
+  // A first segment that names a child module of the file's module is
+  // that module, as in rustc's 2018 paths; a file of the name elsewhere
+  // in the project is no candidate.
+  let (_tmp, edges, external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"x\"\n"),
+    ("src/lib.rs", "mod installers;\nmod m;\nuse m::real;\n"),
+    ("src/installers.rs", "mod common;\n"),
+    ("src/installers/common.rs", "pub fn help() {}\n"),
+    ("src/m/mod.rs", "pub fn real() {}\n"),
+    ("tests/a_e2e.rs", "mod common;\nuse common::help;\n"),
+    ("tests/common/mod.rs", "pub fn help() {}\n"),
+  ]);
+  assert!(
+    has_use_edge(&edges, "src/lib.rs", "src/m/mod.rs"),
+    "{edges}"
+  );
+  assert!(
+    has_use_edge(&edges, "tests/a_e2e.rs", "tests/common/mod.rs"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "tests/a_e2e.rs", "src/installers/common.rs"),
+    "{edges}"
+  );
+  for from in ["src/lib.rs", "tests/a_e2e.rs"] {
+    assert!(
+      externals_of(&external, from).is_empty(),
+      "{from}: {external}"
+    );
+  }
+}
+
+#[test]
 fn incremental_update_moves_a_rust_path_to_a_new_module_file() {
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path();
