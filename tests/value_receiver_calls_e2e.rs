@@ -927,3 +927,39 @@ fn a_type_through_a_module_outside_the_project_reaches_no_project_class() {
     "{out}"
   );
 }
+
+#[test]
+fn a_python_or_typescript_type_no_import_brings_in_is_of_unknown_type() {
+  // With no import and no declaration in the file, `Notification` is a
+  // global (the DOM's), not the project's class of the name. A class the
+  // file declares is still its type.
+  let r = Repo::new();
+  r.write(
+    "note.ts",
+    "export class Notification {\n  close(): void {}\n}\nexport class Other {\n  close(): void {}\n}\n",
+  );
+  r.write(
+    "use.ts",
+    "export function c(n: Notification) {\n  n.close();\n}\n\
+     class Local {\n  close(): void {}\n}\nexport function d(l: Local) {\n  l.close();\n}\n",
+  );
+  r.write(
+    "note.py",
+    "class Notification:\n    def close(self):\n        return 1\n\n\nclass Other:\n    def close(self):\n        return 2\n",
+  );
+  r.write("use.py", "def c(n: Notification):\n    return n.close()\n");
+  let out = callees(&r, "use.ts:c");
+  assert_ne!(
+    edge(&out, "note.ts::Notification::close"),
+    Some("Exact"),
+    "{out}"
+  );
+  let out = callees(&r, "use.py:c");
+  assert_ne!(
+    edge(&out, "note.py::Notification::close"),
+    Some("Exact"),
+    "{out}"
+  );
+  let out = callees(&r, "use.ts:d");
+  assert_eq!(edge(&out, "use.ts::Local::close"), Some("Exact"), "{out}");
+}

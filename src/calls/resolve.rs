@@ -667,6 +667,7 @@ pub fn run_with_table(
           &fp.file,
           scopes,
         ),
+        file: &caller_file,
       };
       let (cands, hold) = match receiver::narrow(&call, cands, types) {
         Narrowed::Typed {
