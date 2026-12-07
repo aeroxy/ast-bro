@@ -5,7 +5,10 @@
 //! file's `ImportBinding`s, the import's module spec resolves to a project
 //! file via the existing `src/deps/resolver` suffix index, and that file
 //! declares the imported name. A name the file does not declare (a
-//! re-export) goes on to pass B/C under its declared name.
+//! re-export) goes on to pass B/C under its declared name. A call through
+//! a module path or a module binding (`crate::engine::compute()`,
+//! `utils.run()` after `import utils`) looks the name up in that module
+//! (`module_ref_of`, `module_call`).
 //!
 //! A call on a scope receiver (`CallSite::receiver_scope`) skips the
 //! name-based passes: only a candidate inside that scope can be its target,
