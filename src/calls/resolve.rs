@@ -159,7 +159,8 @@ pub fn run_with_table(
     // name apart (`use a::resolve::{self};` beside `use b::resolve;`): a
     // call `resolve()` names the function, and the head of
     // `resolve::run()` the module. Elsewhere the last binding wins.
-    let (import_lookup, head_lookup) = binding_lookups(&fp.imports, lang);
+    let (import_lookup, rust_heads) = binding_lookups(&fp.imports, lang);
+    let head_lookup = rust_heads.as_ref().unwrap_or(&import_lookup);
     // For pass B's builtin rule (`drop_builtin_namesakes`); the star
     // imports are read only for a call the rule applies to.
     let caller_file = file_rel(root, &fp.file);
@@ -277,7 +278,7 @@ pub fn run_with_table(
           raw.receiver.as_deref(),
           raw.path_root.is_some(),
           raw.receiver_local,
-          &head_lookup,
+          head_lookup,
           &inline_modules(&raw.source, &namespaces),
         )
       } else {
@@ -850,27 +851,28 @@ pub fn run_with_table(
 /// Rust a module lives in another namespace than a function, so a binding
 /// of a whole module (`use a::resolve::{self};`) never answers a call of
 /// its name, and in the second map no other binding of its name replaces
-/// it. Elsewhere both maps keep the last binding of each name.
+/// it. Elsewhere one map keeps the last binding of each name and serves
+/// both, so the second is `None`.
 fn binding_lookups(
   imports: &[ImportBinding],
   lang: Option<Lang>,
 ) -> (
   HashMap<String, ImportBinding>,
-  HashMap<String, ImportBinding>,
+  Option<HashMap<String, ImportBinding>>,
 ) {
+  let rust = lang == Some(Lang::Rust);
   let mut calls: HashMap<String, ImportBinding> = HashMap::new();
   let mut heads: HashMap<String, ImportBinding> = HashMap::new();
-  let rust = lang == Some(Lang::Rust);
   for b in imports {
     if !(rust && b.whole_module) {
       calls.insert(b.local.clone(), b.clone());
     }
     let held_module = heads.get(&b.local).is_some_and(|k| k.whole_module);
-    if !rust || b.whole_module || !held_module {
+    if rust && (b.whole_module || !held_module) {
       heads.insert(b.local.clone(), b.clone());
     }
   }
-  (calls, heads)
+  (calls, rust.then_some(heads))
 }
 
 /// Pass B's test rule: a production caller does not reach a candidate that
