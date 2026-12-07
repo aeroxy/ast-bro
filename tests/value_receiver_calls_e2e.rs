@@ -994,3 +994,19 @@ fn a_javascript_receiver_follows_the_rules_of_typescript() {
     assert_ne!(edge(&out, target), Some("Exact"), "{caller}: {out}");
   }
 }
+
+#[test]
+fn a_field_two_structs_of_one_name_type_apart_has_no_type() {
+  // `Handle` is declared twice, once per platform, with another type for
+  // `inner`, so `self.inner` has no one type.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub struct A;\nimpl A { pub fn go(&self) {} }\npub struct B;\nimpl B { pub fn go(&self) {} }\n\
+     #[cfg(unix)]\npub struct Handle { inner: A }\n#[cfg(windows)]\npub struct Handle { inner: B }\n\
+     impl Handle {\n    pub fn run(&self) { self.inner.go(); }\n}\n",
+  );
+  let out = callees(&r, "src/lib.rs:Handle.run");
+  assert_ne!(edge(&out, "src/lib.rs::A::go"), Some("Exact"), "{out}");
+}
