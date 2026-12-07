@@ -190,12 +190,20 @@ pub fn run_with_table(
       }
       // In Python and TS/JS a parameter or a local of the caller's shadows
       // an import of the same name: `a.helper()` in `def f(a: Foo)` is on
-      // the value, whatever `import a` binds.
+      // the value, whatever `import a` binds. In Rust a value never names
+      // a module, so a local shadows a binding of a whole module:
+      // `config.load()` in `fn f(config: &Config)` beside
+      // `use crate::config::{self, Config};`.
       let shadowed = raw.receiver_local
-        && matches!(
-          lang,
-          Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
-        );
+        && match lang {
+          Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript) => true,
+          Some(Lang::Rust) => raw
+            .receiver
+            .as_deref()
+            .and_then(|r| head_lookup.get(r))
+            .is_some_and(|b| b.whole_module),
+          _ => false,
+        };
       let imports_name = |n: &str| !shadowed && imports_name(n);
       raw.object_receiver =
         held.is_none() && receiver_is_object(raw.receiver.as_deref(), imports_name);
@@ -832,9 +840,9 @@ pub fn run_with_table(
 /// The file's bindings by local name: one map for a call of the name
 /// (`resolve()`), one for the head of a receiver (`resolve::run()`). In
 /// Rust a module lives in another namespace than a function, so a binding
-/// of a whole module (`use a::resolve::{self};`) gives way to any other
-/// binding of its name in the first map, and takes its place in the
-/// second. Elsewhere both maps keep the last binding of each name.
+/// of a whole module (`use a::resolve::{self};`) never answers a call of
+/// its name, and in the second map no other binding of its name replaces
+/// it. Elsewhere both maps keep the last binding of each name.
 fn binding_lookups(
   imports: &[ImportBinding],
   lang: Option<Lang>,
@@ -845,17 +853,14 @@ fn binding_lookups(
   let mut calls: HashMap<String, ImportBinding> = HashMap::new();
   let mut heads: HashMap<String, ImportBinding> = HashMap::new();
   let rust = lang == Some(Lang::Rust);
-  // A later binding replaces an earlier one, unless only the earlier one
-  // is of the kind the map is for.
-  let keep = |map: &mut HashMap<String, ImportBinding>, b: &ImportBinding, module: bool| {
-    let held_fits = map.get(&b.local).is_some_and(|k| k.whole_module == module);
-    if !rust || b.whole_module == module || !held_fits {
-      map.insert(b.local.clone(), b.clone());
-    }
-  };
   for b in imports {
-    keep(&mut calls, b, false);
-    keep(&mut heads, b, true);
+    if !(rust && b.whole_module) {
+      calls.insert(b.local.clone(), b.clone());
+    }
+    let held_module = heads.get(&b.local).is_some_and(|k| k.whole_module);
+    if !rust || b.whole_module || !held_module {
+      heads.insert(b.local.clone(), b.clone());
+    }
   }
   (calls, heads)
 }
