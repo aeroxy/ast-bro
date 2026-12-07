@@ -972,7 +972,7 @@ fn _receiver_types<'a, D: Doc>(
           None => n
             .field("value")
             .filter(|v| v.kind() == "struct_expression")
-            .and_then(|v| _receiver_type_name(&v.field("name")?, src, local)),
+            .and_then(|v| _receiver_type_name(&_struct_literal_type(v.field("name")?), src, local)),
         };
         if let Some(pat) = n.field("pattern") {
           _bind_pattern(&mut out, &pat, t);
@@ -1105,6 +1105,17 @@ const RUST_WRAPPERS: &[&str] = &[
 /// path as written for `crate::a::Foo` and `std::io::Error`; `str` and `u8` for a primitive; `[]` for an array or a
 /// slice. `None` for a generic parameter of the function (`local`), a
 /// wrapper (`Box<Foo>`), and any other form.
+/// The type a struct literal's name gives its value: the name itself, or
+/// for an enum variant (`Expr::Call { .. }`, a capitalised segment before
+/// the last) the enum.
+fn _struct_literal_type<'a, D: Doc>(name: Node<'a, D>) -> Node<'a, D> {
+  let variant_of = name.field("path").filter(|p| {
+    let last = p.text().rsplit("::").next().unwrap_or("").to_string();
+    last.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && last != "Self"
+  });
+  variant_of.unwrap_or(name)
+}
+
 fn _receiver_type_name<'a, D: Doc>(
   ty: &Node<'a, D>,
   src: &[u8],
