@@ -372,3 +372,41 @@ fn a_typescript_local_function_or_class_named_like_a_module_shadows_it() {
     );
   }
 }
+
+#[test]
+fn a_name_imported_from_a_module_is_not_that_module() {
+  // `from .utils import Helper` names `Helper` in `pkg/utils.py`, a value
+  // here, not a module: `Helper.run()` is no call to `utils.py::run`.
+  let r = Repo::new();
+  r.write("pkg/__init__.py", "");
+  r.write(
+    "pkg/utils.py",
+    "Helper = object()\n\n\ndef run():\n    pass\n",
+  );
+  r.write(
+    "pkg/main.py",
+    "from .utils import Helper\n\n\ndef go():\n    Helper.run()\n",
+  );
+  let got = rows_of(&r, "go", "pkg/main.py", 5);
+  assert!(
+    !got.contains(&"pkg/utils.py::run  (Exact)".to_string()),
+    "{got:?}"
+  );
+}
+
+#[test]
+fn a_dotted_import_binds_no_module_of_its_last_name() {
+  // `import pkg.utils` binds `pkg`; `utils` names nothing in the file.
+  let r = Repo::new();
+  r.write("pkg/__init__.py", "");
+  r.write("pkg/utils.py", "def helper():\n    pass\n");
+  r.write(
+    "main.py",
+    "import pkg.utils\n\n\ndef go():\n    utils.helper()\n",
+  );
+  let got = rows_of(&r, "go", "main.py", 5);
+  assert!(
+    !got.contains(&"pkg/utils.py::helper  (Exact)".to_string()),
+    "{got:?}"
+  );
+}

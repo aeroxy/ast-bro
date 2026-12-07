@@ -433,3 +433,42 @@ fn a_self_path_and_a_local_type_keep_resolving() {
     "{out}"
   );
 }
+
+#[test]
+fn a_bare_path_inside_an_inline_module_is_not_walked_from_the_file() {
+  // Inside `mod inner`, `util::helper()` names `inner::util`
+  // (`src/inner/util.rs`), not the file module `src/util.rs`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write(
+    "src/lib.rs",
+    "mod util;\npub mod inner {\n    pub mod util;\n\
+     \x20   pub fn go() {\n        util::helper();\n    }\n}\n",
+  );
+  r.write("src/util.rs", "pub fn helper() {}\n");
+  r.write("src/inner/util.rs", "pub fn helper() {}\n");
+  let out = callees(&r, "go");
+  assert!(
+    !rows(&out, "src/lib.rs", 5).contains(&"src/util.rs::helper  (Exact)".to_string()),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_tuple_struct_through_a_module_path_is_its_type() {
+  // `crate::engine::Wrap(1)` builds the type `Wrap` the path names.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write(
+    "src/lib.rs",
+    "mod engine;\nmod other;\npub fn go() {\n    let _ = crate::engine::Wrap(1);\n}\n",
+  );
+  r.write("src/engine.rs", "pub struct Wrap(pub u8);\n");
+  r.write("src/other.rs", "pub struct Wrap(pub u8);\n");
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/lib.rs", 4),
+    ["src/engine.rs::Wrap  (Exact)"],
+    "{out}"
+  );
+}
