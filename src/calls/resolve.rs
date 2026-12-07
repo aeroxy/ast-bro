@@ -1530,9 +1530,15 @@ pub(crate) fn resolve_outside(
     cands = kept;
   }
   // A single name with no `use` of it names a type of the caller's own
-  // module, or one a glob brings in: a method in the caller's file decides
-  // it, and pass C decides any other, as on main.
-  if path.len() == 1 {
+  // module, or one a glob brings in, and a keyword path (`crate::Opts`,
+  // `super::Opts`) names no module either: a method in the caller's file
+  // decides it, and pass C decides any other, as on main.
+  let no_module = match path.len() {
+    0 => false,
+    1 => true,
+    n => matches!(path[n - 2], "crate" | "self" | "super" | "Self"),
+  };
+  if no_module {
     let (own, other): (Vec<Qn>, Vec<Qn>) =
       cands.into_iter().partition(|qn| qn.file() == caller.file());
     if own.is_empty() && !other.is_empty() {
