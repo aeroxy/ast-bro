@@ -171,7 +171,17 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     .collect();
   let external_modules = marks.external_modules;
   let type_aliases = marks.type_aliases;
-  let package_names = marks.package_names;
+  // The names a package's `__init__.py` binds at module level, which
+  // Python takes before a submodule of the same name.
+  let package_names: Vec<Qn> =
+    if parse.language == "python" && rel.rsplit('/').next() == Some("__init__.py") {
+      crate::adapters::python::module_names(&parse.source)
+        .into_iter()
+        .map(|name| Qn::new(format!("{rel}::{name}")))
+        .collect()
+    } else {
+      Vec::new()
+    };
 
   Some(FilePass {
     file: file.to_path_buf(),
@@ -214,8 +224,6 @@ struct Marks<'s> {
   external_modules: Vec<Qn>,
   /// Rust `type X = …;` declarations.
   type_aliases: Vec<Qn>,
-  /// The module-level fields of a Python `__init__.py`.
-  package_names: Vec<Qn>,
 }
 
 /// Recursive walker collecting:
@@ -262,14 +270,6 @@ fn walk(
         .starts_with("type ");
     if ((marks.rust && d.kind == DeclarationKind::Delegate) || ts_alias) && !d.name.is_empty() {
       marks.type_aliases.push(qn_from(rel_file, &next_parents));
-    }
-    if language == "python"
-      && d.kind == DeclarationKind::Field
-      && parents.is_empty()
-      && !d.name.is_empty()
-      && rel_file.rsplit('/').next() == Some("__init__.py")
-    {
-      marks.package_names.push(qn_from(rel_file, &next_parents));
     }
     let named =
       (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace) && !d.name.is_empty();

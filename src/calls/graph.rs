@@ -425,11 +425,12 @@ pub struct CallGraph {
   /// (`calls::receiver`).
   #[serde(default)]
   pub type_aliases: HashSet<Qn>,
-  /// The module-level names of a Python package's `__init__.py` that are no
-  /// function or class (`a = …`, `b: int = …`). Python takes such an
-  /// attribute of the package before its submodule, so `from pkg import a`
-  /// names no module `pkg/a.py` when `pkg/__init__.py` assigns `a`
-  /// (`resolve::module_call`).
+  /// The names a Python package's `__init__.py` binds at module level, also
+  /// inside `if`, `try`, `for` and `with` (`adapters::python::module_names`):
+  /// imports, assignments, `def` and `class`, and `*` for a star import.
+  /// Python takes such an attribute of the package before its submodule, so
+  /// `from pkg import a` names no module `pkg/a.py` when `pkg/__init__.py`
+  /// binds `a` (`resolve::module_call`).
   #[serde(default)]
   pub package_names: HashSet<Qn>,
   /// Bare type-name → list of type qns. Lets `resolve_target_qns` find

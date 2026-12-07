@@ -603,7 +603,6 @@ pub fn run_with_table(
           type_by_name,
           callable_meta,
           package_names,
-          deps,
         );
         raw.module_ref = Some(module);
         if let Some(qn) = found {
@@ -2062,7 +2061,6 @@ pub(crate) fn module_call(
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
   package_names: &HashSet<Qn>,
-  deps: &DepGraph,
 ) -> Option<Qn> {
   let lang = Lang::from_path(from_file)?;
   let ctx = resolve_ctx(from_file, lang, aliases);
@@ -2106,11 +2104,17 @@ pub(crate) fn module_call(
         Some(member) if lang == Lang::Python => {
           let parent =
             python_import_parent(&spec, member).and_then(|p| resolve_spec(&p, &ctx, idx));
-          if parent.as_ref().is_some_and(|p| {
-            top(p, member).is_some()
-              || package_names.contains(&Qn::new(format!("{}::{member}", file_rel(root, p))))
-              || python_binds(deps, p, member)
-          }) {
+          // A name the package binds at module level (an import, an
+          // assignment, a `def`, also under `try` or `if`), or any name
+          // after a star import, is the package's attribute, which Python
+          // takes before the submodule.
+          let binds = |p: &Path, name: &str| {
+            package_names.contains(&Qn::new(format!("{}::{name}", file_rel(root, p))))
+          };
+          if parent
+            .as_ref()
+            .is_some_and(|p| top(p, member).is_some() || binds(p, member) || binds(p, "*"))
+          {
             return None;
           }
           let file = resolve_spec(&spec, &ctx, idx)?;
@@ -2133,23 +2137,6 @@ pub(crate) fn module_call(
     }
   }
 }
-/// Whether the Python file `file` binds `name` through an import: `from x
-/// import name`, `from x import y as name`, `import name`, `import y as
-/// name`, or a star import, which may bind any name. Python takes such a
-/// name before a submodule of the package, so `from pkg import name` names
-/// no module when `pkg/__init__.py` binds it.
-fn python_binds(deps: &DepGraph, file: &Path, name: &str) -> bool {
-  deps.imports.get(file).into_iter().flatten().any(|i| {
-    let raw = i.raw_path.as_deref().unwrap_or_default();
-    match i.kind {
-      ImportKind::StarFrom => true,
-      ImportKind::From => i.local_name.as_deref().or_else(|| raw.rsplit('.').next()) == Some(name),
-      ImportKind::Bare => i.local_name.as_deref().or_else(|| raw.split('.').next()) == Some(name),
-      _ => false,
-    }
-  })
-}
-
 /// The module `from X import name` imports `name` from, given the binding's
 /// spec `X.name` (or `./name`, `../name` for a relative one): `X`, or the
 /// importer's own package (`./`) for `from . import name`.

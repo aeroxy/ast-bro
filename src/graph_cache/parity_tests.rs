@@ -1120,6 +1120,14 @@ fn a_python_package_variable_named_like_a_submodule_comes_and_goes() {
       &|r| write(r, "pkg/__init__.py", "a = object()\n"),
       &|r| write(r, "pkg/__init__.py", "b = object()\n"),
       &|r| write(r, "pkg/__init__.py", "a: object = object()\n"),
+      &|r| {
+        write(
+          r,
+          "pkg/__init__.py",
+          "try:\n    from .impl import a\nexcept ImportError:\n    a = None\n",
+        )
+      },
+      &|r| write(r, "pkg/__init__.py", "x, y = 1, 2\n"),
       &|r| remove(r, "pkg/__init__.py"),
     ],
   );

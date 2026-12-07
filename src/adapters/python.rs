@@ -475,15 +475,118 @@ fn _py_bind_target<'a, D: Doc>(
   target: &Node<'a, D>,
   ty: Option<String>,
 ) {
+  if target.kind() == "identifier" {
+    out.bind(&target.text(), ty);
+  } else {
+    _py_target_names(target, &mut |name| out.bind(name, None));
+  }
+}
+
+/// Each name an assignment, `for`, `with` or `as` target binds: a plain
+/// name, and each name of a tuple or list target, also behind a `*`
+/// (`first, *rest = xs`) or in parentheses (`with f() as (a, b)`). An
+/// attribute or a subscript binds no name.
+fn _py_target_names<'a, D: Doc>(target: &Node<'a, D>, f: &mut impl FnMut(&str)) {
   match target.kind().as_ref() {
-    "identifier" => out.bind(&target.text(), ty),
-    "pattern_list" | "tuple_pattern" | "list_pattern" | "as_pattern_target" => {
+    "identifier" => f(&target.text()),
+    "pattern_list"
+    | "tuple_pattern"
+    | "list_pattern"
+    | "as_pattern_target"
+    | "tuple"
+    | "list"
+    | "list_splat_pattern"
+    | "list_splat"
+    | "parenthesized_expression" => {
       for c in target.children().filter(|c| c.is_named()) {
-        _py_bind_target(out, &c, None);
+        _py_target_names(&c, f);
       }
     }
     _ => {}
   }
+}
+
+/// The names the module-level statements of a Python source bind, also
+/// inside `if`, `try`, `for`, `while` and `with`: each import (`a` for
+/// `import a.b`), each assignment, `for`, `with`, `except` or walrus
+/// target, and each `def` and `class`, whose bodies are not walked. A star
+/// import, which may bind any name, gives `*`. `CallGraph::package_names`
+/// holds them for a package's `__init__.py`.
+pub fn module_names(source: &[u8]) -> Vec<String> {
+  let Ok(text) = std::str::from_utf8(source) else {
+    return Vec::new();
+  };
+  let Some(ast) = crate::parse::ast_grep(ast_grep_language::SupportLang::Python, text) else {
+    return Vec::new();
+  };
+  let mut out = Vec::new();
+  let mut add = |name: &str| out.push(name.to_string());
+  crate::adapters::base::walk_preorder(&ast.root(), |n| {
+    match n.kind().as_ref() {
+      "function_definition" | "class_definition" => {
+        if let Some(name) = n.field("name") {
+          add(&name.text());
+        }
+        return false;
+      }
+      "lambda" => return false,
+      "import_statement" => {
+        for c in n.children().filter(|c| c.is_named()) {
+          match c.kind().as_ref() {
+            "dotted_name" => {
+              if let Some(first) = c.children().find(|x| x.kind() == "identifier") {
+                add(&first.text());
+              }
+            }
+            "aliased_import" => {
+              if let Some(alias) = c.field("alias") {
+                add(&alias.text());
+              }
+            }
+            _ => {}
+          }
+        }
+        return false;
+      }
+      "import_from_statement" => {
+        let module = n.field("module_name");
+        for c in n.children().filter(|c| c.is_named()) {
+          if module.as_ref().is_some_and(|m| m.range() == c.range()) {
+            continue;
+          }
+          match c.kind().as_ref() {
+            "dotted_name" => add(&c.text()),
+            "aliased_import" => {
+              if let Some(alias) = c.field("alias") {
+                add(&alias.text());
+              }
+            }
+            "wildcard_import" => add("*"),
+            _ => {}
+          }
+        }
+        return false;
+      }
+      "assignment" | "augmented_assignment" | "for_statement" => {
+        if let Some(left) = n.field("left") {
+          _py_target_names(&left, &mut add);
+        }
+      }
+      "named_expression" => {
+        if let Some(name) = n.field("name") {
+          _py_target_names(&name, &mut add);
+        }
+      }
+      "as_pattern" => {
+        if let Some(alias) = n.field("alias") {
+          _py_target_names(&alias, &mut add);
+        }
+      }
+      _ => {}
+    }
+    true
+  });
+  out
 }
 
 /// The class around a method, past a decorator.
