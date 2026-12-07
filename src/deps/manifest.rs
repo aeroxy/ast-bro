@@ -196,6 +196,43 @@ pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
   lib.or(package)
 }
 
+/// The files a `Cargo.toml` names as crate roots: the `path` of its `[lib]`
+/// table and of each `[[bin]]` table, relative to the manifest's folder.
+/// A target without `path` takes Cargo's default file (`src/lib.rs`,
+/// `src/main.rs`, `src/bin/…`), which the module walk knows already.
+pub(crate) fn parse_cargo_target_paths(path: &Path) -> Vec<String> {
+  let Ok(s) = crate::file_filter::read_regular_to_string(path) else {
+    return Vec::new();
+  };
+  let mut section = String::new();
+  let mut out = Vec::new();
+  for line in s.lines() {
+    let t = line.trim();
+    if t.starts_with('[') {
+      section = t.to_string();
+      continue;
+    }
+    if !matches!(section.as_str(), "[lib]" | "[[bin]]") {
+      continue;
+    }
+    let Some(rest) = t.strip_prefix("path") else {
+      continue;
+    };
+    let Some(val) = rest.trim_start().strip_prefix('=') else {
+      continue;
+    };
+    // The quoted value only: TOML allows a comment after it.
+    let val = val.trim();
+    if let Some(q @ ('"' | '\'')) = val.chars().next() {
+      let v = val[1..].split(q).next().unwrap_or("");
+      if !v.is_empty() {
+        out.push(v.to_string());
+      }
+    }
+  }
+  out
+}
+
 /// The names a `Cargo.toml` gives its dependencies at the start of a path,
 /// with hyphens as underscores: each key of a `[dependencies]` table, a
 /// `[dev-dependencies]` or `[build-dependencies]` one, their `[target.…]`
@@ -711,6 +748,23 @@ mod tests {
     assert_eq!(
       cargo_name("[[bin]]\nname = \"tool\"\n[package]\nname = \"b\"\n").as_deref(),
       Some("b")
+    );
+  }
+
+  #[test]
+  fn the_lib_and_bin_tables_name_their_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(CARGO_TOML);
+    std::fs::write(
+      &path,
+      "[package]\nname = \"x\"\n[lib]\npath = \"src/mylib.rs\" # c\n\
+       [[bin]]\nname = \"s\"\npath = 'src/server.rs'\n[[bin]]\nname = \"t\"\n\
+       [[example]]\nname = \"e\"\npath = \"ex/e.rs\"\n[dependencies]\nfoo = { path = \"../foo\" }\n",
+    )
+    .unwrap();
+    assert_eq!(
+      parse_cargo_target_paths(&path),
+      vec!["src/mylib.rs".to_string(), "src/server.rs".to_string()]
     );
   }
 

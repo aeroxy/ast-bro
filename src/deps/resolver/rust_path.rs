@@ -125,6 +125,10 @@ fn module_of(file: PathBuf, idx: &SuffixIndex) -> Module {
 /// other file but `mod.rs` is one when no module owns its folder, as
 /// `src/bin/tool.rs` or `tests/it.rs`.
 fn is_crate_root(file: &Path, idx: &SuffixIndex) -> bool {
+  // A file `Cargo.toml` names by `path` (`[lib]`, `[[bin]]`) is a root.
+  if idx.rust_targets.contains(file) {
+    return true;
+  }
   let Some(folder) = file.parent() else {
     return false;
   };
@@ -150,7 +154,8 @@ fn parent_module(module: &Module, idx: &SuffixIndex) -> Option<Module> {
 }
 
 /// The module file that owns `folder`: `<folder>.rs` beside it, `mod.rs`
-/// in it, or `lib.rs` or `main.rs` in it (a crate root). A module comes
+/// in it, `lib.rs` or `main.rs` in it (a crate root), or a crate root
+/// `Cargo.toml` names in it by `path`. A module comes
 /// first: `src/feature.rs` with `mod lib;` owns `src/feature/`, and its
 /// `lib.rs` is a child module (`is_crate_root`). A folder with
 /// none of them belongs to an inline module (`mod checks { mod x; }`), so
@@ -171,7 +176,17 @@ fn folder_owner(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
     ]
     .into_iter()
     .flatten()
-    .find(|c| idx.by_file.contains_key(c));
+    .find(|c| idx.by_file.contains_key(c))
+    // Else a crate root `Cargo.toml` names in the folder (`[lib] path =
+    // "src/mylib.rs"`), the first by name.
+    .or_else(|| {
+      idx
+        .rust_targets
+        .iter()
+        .filter(|t| t.parent() == Some(folder) && idx.by_file.contains_key(*t))
+        .min()
+        .cloned()
+    });
     if found.is_some() {
       return found;
     }
