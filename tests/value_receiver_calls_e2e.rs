@@ -820,3 +820,58 @@ fn a_type_outside_the_project_reaches_the_methods_of_its_project_subtypes() {
   let out = callers(&r, "AppError.describe");
   assert!(out.contains("m.py::f"), "{out}");
 }
+
+// ---------- A project type and the methods of its project subtypes ----------
+
+#[test]
+fn a_method_only_a_subtype_defines_stays_a_possible_target() {
+  // A value of a project type may be a value of a project subtype, so
+  // `self.step()` in `Base` may reach `Child.step`. The declared type
+  // allows it, and no other type is inferred.
+  let r = Repo::new();
+  r.write(
+    "base.py",
+    "class Base:\n    def run(self):\n        self.step()\n",
+  );
+  r.write(
+    "child.py",
+    "from base import Base\n\n\nclass Child(Base):\n    def step(self):\n        return 1\n",
+  );
+  let out = callers(&r, "child.py:Child.step");
+  assert!(out.contains("base.py::Base::run"), "{out}");
+}
+
+#[test]
+fn a_method_a_subtype_overrides_is_no_exact_call_to_the_type_s_method() {
+  // `s.area()` on a `dyn Shape` or a TS `Shape` may reach each project
+  // implementation, so each stays a possible callee.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod circle;\npub trait Shape {\n    fn area(&self) -> u32 { 0 }\n}\n\
+     pub fn total(s: &dyn Shape) -> u32 {\n    s.area()\n}\n",
+  );
+  r.write(
+    "src/circle.rs",
+    "use crate::Shape;\npub struct Circle;\nimpl Shape for Circle {\n    fn area(&self) -> u32 { 1 }\n}\n",
+  );
+  r.write(
+    "shape.ts",
+    "export interface Shape {\n  area(): number;\n}\nexport function sum(s: Shape): number {\n  return s.area();\n}\n",
+  );
+  r.write(
+    "square.ts",
+    "import { Shape } from \"./shape\";\nexport class Square implements Shape {\n  area(): number { return 4; }\n}\n",
+  );
+  let out = callers(&r, "src/circle.rs:Circle.area");
+  assert!(out.contains("src/lib.rs::total"), "{out}");
+  // `shape.ts` imports no implementation, so pass C keeps the interface's
+  // method, but not as `Exact`.
+  let out = callees(&r, "shape.ts:sum");
+  assert_eq!(
+    edge(&out, "shape.ts::Shape::area"),
+    Some("Inferred"),
+    "{out}"
+  );
+}
