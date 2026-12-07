@@ -761,3 +761,23 @@ fn an_impl_in_another_file_of_a_shared_type_name_is_not_exact() {
     "{out}"
   );
 }
+
+#[test]
+fn a_type_alias_as_the_expected_type_leaves_the_call_to_pass_c() {
+  // `Settings` names `Config` through an alias, which the resolver does
+  // not follow. The alias is no evidence that the call leaves the
+  // project, so `Default::default()` keeps `Config::default` as a
+  // possible callee, as on main, and is not `External`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub struct Config;\nimpl Default for Config {\n    fn default() -> Self {\n        Config\n    }\n}\n\
+     pub type Settings = Config;\n\
+     pub fn through_alias() -> Settings {\n    Default::default()\n}\n",
+  );
+  let out = callees(&r, "through_alias");
+  assert!(!out.contains("[external] Default::default"), "{out}");
+  let out = callers(&r, "Config.default");
+  assert!(out.contains("through_alias"), "{out}");
+}

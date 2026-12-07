@@ -79,6 +79,7 @@ pub fn run(
         .chain(&fp.namespaces)
         .chain(&fp.type_aliases)
     }),
+    passes.iter().flat_map(|fp| &fp.type_aliases),
   );
   run_with_table(
     root,
@@ -1147,6 +1148,9 @@ pub struct Scopes {
   /// The names two or more Rust types share. An `impl_Opts` in another
   /// file than its type does not say which `Opts` it is for.
   rust_shared_types: HashSet<String>,
+  /// The names of the project's Rust type aliases (`type X = …;`), which
+  /// the resolver does not follow to the type they name.
+  rust_aliases: HashSet<String>,
 }
 
 /// Every scope path the project declares, with the language that declares
@@ -1162,8 +1166,15 @@ pub(crate) fn scope_paths<'a>(
   root: &Path,
   callables: impl Iterator<Item = &'a Qn>,
   scopes: impl Iterator<Item = &'a Qn>,
+  aliases: impl Iterator<Item = &'a Qn>,
 ) -> Scopes {
-  let mut out = Scopes::default();
+  let mut out = Scopes {
+    rust_aliases: aliases
+      .filter(|qn| qn_lang(qn) == Some(Lang::Rust))
+      .map(|qn| qn.name().to_string())
+      .collect(),
+    ..Scopes::default()
+  };
   let mut rust_files: Vec<&Qn> = Vec::new();
   let mut rust_scopes: Vec<&Qn> = Vec::new();
   let mut add = |qn: &'a Qn, drop: usize| {
@@ -1445,6 +1456,21 @@ pub(crate) fn resolve_outside(
   // a file is in is not known here. Pass C decides such a call, as on main.
   let unsure = rooted && !outside && scopes.rust_deps.contains(path[0]);
   let expected_type = path.last().copied().filter(|_| !outside);
+  // An alias names a type the resolver does not follow, so it is no
+  // evidence that the call leaves the project: pass C decides among the
+  // project's methods of the name, as on main.
+  if expected_type.is_some_and(|t| scopes.rust_aliases.contains(t)) {
+    let cands: Vec<Qn> = symbol_table
+      .get(name)
+      .into_iter()
+      .flatten()
+      .filter(|qn| qn_lang(qn) == Some(Lang::Rust))
+      .cloned()
+      .collect();
+    if !cands.is_empty() {
+      return Scoped::Ambiguous(cands);
+    }
+  }
   // With no expected type, a path through a type (`u8::from(k)`,
   // `Vec::make()`) may still reach the project's `impl` for that type.
   let through = receiver

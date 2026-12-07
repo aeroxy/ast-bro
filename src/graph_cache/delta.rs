@@ -241,6 +241,7 @@ pub fn apply_delta_to_calls(
       .keys()
       .chain(&calls.namespaces)
       .chain(&calls.type_aliases),
+    calls.type_aliases.iter(),
   );
   let marks = crate::test_marks::TestMarks::of(
     root,
