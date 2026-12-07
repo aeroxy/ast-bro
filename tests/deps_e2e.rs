@@ -2190,6 +2190,57 @@ fn rust_bin_and_test_files_are_crate_roots() {
 }
 
 #[test]
+fn rust_a_main_rs_beside_other_crate_roots_owns_none_of_them() {
+  // In `tests/`, `examples/` and `src/bin/` each file is a crate root,
+  // also beside a `main.rs`: `tests/main.rs` is the test crate `main`.
+  let (_tmp, edges, external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"x\"\n"),
+    ("src/lib.rs", "pub fn run() {}\n"),
+    ("tests/main.rs", "#[test]\nfn t() {}\n"),
+    ("tests/other.rs", "mod common;\n"),
+    ("tests/common/mod.rs", "pub fn help() {}\n"),
+    ("examples/main.rs", "fn main() {}\n"),
+    ("examples/demo.rs", "mod util;\nfn main() {}\n"),
+    ("examples/util.rs", "pub fn u() {}\n"),
+    ("src/bin/main.rs", "fn main() {}\n"),
+    ("src/bin/server.rs", "mod helper;\nfn main() {}\n"),
+    ("src/bin/helper.rs", "pub fn h() {}\n"),
+  ]);
+  assert!(
+    has_edge(&edges, "tests/other.rs", "tests/common/mod.rs"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "examples/demo.rs", "examples/util.rs"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "src/bin/server.rs", "src/bin/helper.rs"),
+    "{edges}"
+  );
+  for from in ["tests/other.rs", "examples/demo.rs", "src/bin/server.rs"] {
+    assert!(
+      externals_of(&external, from).is_empty(),
+      "{from}: {external}"
+    );
+  }
+  // The same beside a library at the package root (`[lib] path`).
+  let (_tmp, edges, _) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"x\"\n[lib]\npath = \"lib.rs\"\n",
+    ),
+    ("lib.rs", "pub fn run() {}\n"),
+    ("tests/it.rs", "mod common;\n"),
+    ("tests/common/mod.rs", "pub fn help() {}\n"),
+  ]);
+  assert!(
+    has_edge(&edges, "tests/it.rs", "tests/common/mod.rs"),
+    "{edges}"
+  );
+}
+
+#[test]
 fn incremental_update_moves_a_rust_path_to_a_new_module_file() {
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path();
