@@ -1961,11 +1961,7 @@ fn rust_file_module_owns_the_folder_of_its_name() {
 
 #[test]
 fn rust_file_module_calls_reach_the_folder_of_its_name() {
-  let tmp = tempfile::tempdir().unwrap();
-  std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
-  for (rel, body) in RUST_FILE_MODULE_WITH_FOLDER {
-    write_in(tmp.path(), rel, body);
-  }
+  let (tmp, _, _) = rust_crate(RUST_FILE_MODULE_WITH_FOLDER);
   let (code, out, err) = run_in(tmp.path(), &["callees", "go", "--rebuild"]);
   assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
   // `h2()` goes through its `use`, and `t()` reaches `lib.rs`.
@@ -2091,11 +2087,7 @@ fn rust_use_of_a_child_module_named_like_the_package_is_that_module() {
 
 #[test]
 fn rust_call_through_a_child_module_named_like_the_package_reaches_it() {
-  let tmp = tempfile::tempdir().unwrap();
-  std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
-  for (rel, body) in RUST_PACKAGE_NAMED_LIKE_A_CHILD {
-    write_in(tmp.path(), rel, body);
-  }
+  let (tmp, _, _) = rust_crate(RUST_PACKAGE_NAMED_LIKE_A_CHILD);
   let (code, out, err) = run_in(tmp.path(), &["callees", "go", "--rebuild"]);
   assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
   assert!(out.contains("src/engine.rs::run  (Exact)"), "`r()`:\n{out}");
@@ -2314,6 +2306,48 @@ fn rust_a_path_through_a_child_module_starts_at_that_module() {
       "{from}: {external}"
     );
   }
+}
+
+#[test]
+fn rust_a_path_from_no_crate_root_keeps_the_suffix_lookup() {
+  // `crate::` in a `mod.rs` no crate root declares, and the package name
+  // with no `src/lib.rs`, start at no module the walk knows: the suffix
+  // lookup still finds the file.
+  let (_tmp, edges, _) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"mycli\"\n"),
+    (
+      "src/main.rs",
+      "mod mycli;\nuse mycli::run;\nfn main() { run(); }\n",
+    ),
+    ("src/mycli.rs", "pub fn run() {}\n"),
+    ("tests/common/mod.rs", "use crate::common::x::f;\n"),
+    ("tests/common/x.rs", "pub fn f() {}\n"),
+  ]);
+  assert!(
+    has_use_edge(&edges, "src/main.rs", "src/mycli.rs"),
+    "{edges}"
+  );
+  assert!(
+    has_use_edge(&edges, "tests/common/mod.rs", "tests/common/x.rs"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn rust_super_above_a_crate_root_names_no_module() {
+  // rustc rejects `super` in a crate root, so the path stays external
+  // and does not fall back to the root's children.
+  let (_tmp, edges, external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"x\"\n"),
+    ("src/lib.rs", "mod a;\nuse super::a::f;\n"),
+    ("src/a.rs", "pub fn f() {}\n"),
+  ]);
+  assert!(!has_use_edge(&edges, "src/lib.rs", "src/a.rs"), "{edges}");
+  assert_eq!(
+    externals_of(&external, "src/lib.rs"),
+    ["super::a::f"],
+    "{external}"
+  );
 }
 
 #[test]
