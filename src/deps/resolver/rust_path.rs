@@ -3,8 +3,9 @@
 //!
 //! A path starts at a module: the crate root for `crate::` and for the
 //! package's own crate name (unless, inside the library, a child module of
-//! the file's module has that name), the file's own module for `self::` and
-//! `mod x;`, and one module up for each `super::`. Each next segment is a
+//! the file's module has that name), the file's own module for `self::`,
+//! `mod x;` and a first segment that names one of its child modules, and
+//! one module up for each `super::`. Each next segment is a
 //! child module, `<dir>/<seg>.rs` or `<dir>/<seg>/mod.rs`, and the rest of
 //! the path names an item in the last module file found.
 //!
@@ -27,7 +28,8 @@ struct Module {
 /// Resolve the Rust path `spec` (segments joined by `::`). Returns the
 /// file and whether the last segment named a module file: `mod x;` names
 /// a file, so it resolves only then. A path that starts at no module of
-/// this crate (`std::…`, another crate) goes to the suffix lookup.
+/// this crate (`std::…`, another crate, a first segment that names no
+/// child module) goes to the suffix lookup.
 pub(super) fn resolve_rust(
   spec: &str,
   ctx: &ResolveCtx<'_>,
@@ -67,7 +69,16 @@ pub(super) fn resolve_rust(
         (module_of(lib, idx), &segs[1..])
       }
     }
-    _ => return suffix_lookup(&segs.join("/"), ctx, idx),
+    // Any other first segment names a child module of the current module
+    // when one has the name (rustc's 2018 paths: `mod common; use
+    // common::x;`); else it starts at no module of this crate.
+    name => {
+      let here = module_of(from.to_path_buf(), idx);
+      if child_module(&here, name, idx).is_none() {
+        return suffix_lookup(&segs.join("/"), ctx, idx);
+      }
+      (here, &segs[..])
+    }
   };
   walk(start, rest, idx)
 }
