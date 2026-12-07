@@ -1010,3 +1010,38 @@ fn a_field_two_structs_of_one_name_type_apart_has_no_type() {
   let out = callees(&r, "src/lib.rs:Handle.run");
   assert_ne!(edge(&out, "src/lib.rs::A::go"), Some("Exact"), "{out}");
 }
+
+// ---------- A JavaScript class, whose bases the call graph does not hold ----------
+
+#[test]
+fn a_javascript_class_s_type_rules_out_no_method_a_base_or_subclass_may_define() {
+  // The adapter records no base of a JavaScript class, so its type knows
+  // neither ancestors nor subtypes. `this` may be a subclass value, and a
+  // method of a base is not among the class's own: those calls keep their
+  // candidates. A value the file constructs is of that class, so its own
+  // method stays `Exact`.
+  let r = Repo::new();
+  r.write(
+    "base.js",
+    "export class Base {\n  run() { this.step(); }\n  shared() { return 0; }\n}\n",
+  );
+  r.write(
+    "child.js",
+    "import { Base } from \"./base.js\";\nexport class Child extends Base {\n  step() { return 1; }\n  own() { return 2; }\n}\n",
+  );
+  r.write(
+    "other.js",
+    "export class Other {\n  shared() { return 3; }\n  own() { return 4; }\n}\n",
+  );
+  r.write(
+    "use.js",
+    "import { Child } from \"./child.js\";\nimport { Other } from \"./other.js\";\n\
+     export function go() {\n  const c = new Child();\n  c.shared();\n  c.own();\n  return Other;\n}\n",
+  );
+  let out = callers(&r, "child.js:Child.step");
+  assert!(out.contains("base.js::Base::run"), "{out}");
+  let out = callers(&r, "base.js:Base.shared");
+  assert!(out.contains("use.js::go"), "{out}");
+  let out = callees(&r, "use.js:go");
+  assert_eq!(edge(&out, "child.js::Child::own"), Some("Exact"), "{out}");
+}
