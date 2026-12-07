@@ -2265,6 +2265,24 @@ fn rust_super_beside_a_declared_lib_rs_is_the_owning_module() {
 }
 
 #[test]
+fn rust_use_through_the_lib_name_reaches_the_library() {
+  // `[lib] name` names the library crate; the package name does not.
+  let (_tmp, edges, external) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"my-pkg\"\n\n[lib]\nname = \"mylib\"\n",
+    ),
+    ("src/lib.rs", "pub fn run() {}\n"),
+    ("src/main.rs", "use mylib::run;\nfn main() { run(); }\n"),
+  ]);
+  assert!(has_edge(&edges, "src/main.rs", "src/lib.rs"), "{edges}");
+  assert!(
+    externals_of(&external, "src/main.rs").is_empty(),
+    "{external}"
+  );
+}
+
+#[test]
 fn incremental_update_moves_a_rust_path_to_a_new_module_file() {
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path();
