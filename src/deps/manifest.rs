@@ -222,10 +222,18 @@ pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<(String, bool)> {
         out[i].1 = true;
       }
     } else if in_deps {
-      // `foo.workspace = true` names `foo`.
-      let key = key.trim().split('.').next().unwrap_or("").trim_matches('"');
-      if !key.is_empty() && !key.starts_with('#') {
-        out.push((key.replace('-', "_"), is_path(value)));
+      // `foo.workspace = true` names `foo`, and `foo.path = "…"` makes it a
+      // path dependency. One dependency may take several dotted keys.
+      let mut parts = key.trim().splitn(2, '.');
+      let name = parts.next().unwrap_or("").trim_matches('"');
+      if name.is_empty() || name.starts_with('#') {
+        continue;
+      }
+      let path = is_path(value) || parts.next().is_some_and(|sub| sub.trim() == "path");
+      let name = name.replace('-', "_");
+      match out.iter_mut().find(|(n, _)| *n == name) {
+        Some(dep) => dep.1 |= path,
+        None => out.push((name, path)),
       }
     }
   }
@@ -624,6 +632,20 @@ mod tests {
     .into_iter()
     .map(|(n, p)| (n.to_string(), p))
     .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn a_dotted_path_key_names_a_path_dependency() {
+    let got = deps(
+      "[package]\nname = \"app\"\n\n[dependencies]\n\
+       dotted.path = \"../core\"\ndotted.package = \"foo-core\"\n\
+       other.version = \"1\"\n",
+    );
+    let want: Vec<(String, bool)> = [("dotted", true), ("other", false)]
+      .into_iter()
+      .map(|(n, p)| (n.to_string(), p))
+      .collect();
     assert_eq!(got, want);
   }
 
