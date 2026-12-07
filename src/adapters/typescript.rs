@@ -1025,6 +1025,32 @@ fn _ts_class_fields<'a, D: Doc>(
       _ => {}
     }
   }
+  // A method that assigns a typed field again (`this.conn = new Bar()`)
+  // binds it once more, so a field of two types has none. An assignment
+  // gives no field a type of its own.
+  let typed: Vec<String> = out.iter().map(|(n, _)| n.clone()).collect();
+  let mut again = Vec::new();
+  crate::adapters::base::walk_preorder(&body, |n| {
+    match n.kind().as_ref() {
+      "class" | "class_declaration" | "function_declaration" | "function_expression" => {
+        return n.range() == body.range();
+      }
+      "assignment_expression" => {
+        let field = n
+          .field("left")
+          .filter(|l| l.kind() == "member_expression")
+          .filter(|l| l.field("object").is_some_and(|o| o.kind() == "this"))
+          .and_then(|l| l.field("property"))
+          .map(|p| p.text().to_string());
+        if let Some(f) = field.filter(|f| typed.contains(f)) {
+          again.push((f, n.field("right").and_then(|v| _ts_new_type(&v))));
+        }
+      }
+      _ => {}
+    }
+    true
+  });
+  out.extend(again);
   out
 }
 
