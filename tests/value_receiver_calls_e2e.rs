@@ -1149,3 +1149,30 @@ fn a_class_called_through_a_value_gives_no_type() {
   let out = callers(&r, "other.ts:Other.close");
   assert!(out.contains("app.ts::go"), "{out}");
 }
+
+#[test]
+fn an_enum_variant_literal_is_a_value_of_the_enum() {
+  // `Expr::Call { .. }` builds an `Expr`, not a project `struct Call`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod call;\npub mod expr;\nuse crate::expr::Expr;\n\
+     pub fn go() -> usize {\n    let e = Expr::Call { args: 1 };\n    e.name().len()\n}\n",
+  );
+  r.write(
+    "src/call.rs",
+    "pub struct Call {\n    pub args: u32,\n}\nimpl Call {\n    pub fn name(&self) -> &str {\n        \"call\"\n    }\n}\n",
+  );
+  r.write(
+    "src/expr.rs",
+    "pub enum Expr {\n    Call { args: u32 },\n    Lit(u32),\n}\nimpl Expr {\n    pub fn name(&self) -> &str {\n        \"expr\"\n    }\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(
+    edge(&out, "src/expr.rs::Expr::name"),
+    Some("Exact"),
+    "{out}"
+  );
+  assert!(!out.contains("src/call.rs::Call::name"), "{out}");
+}
