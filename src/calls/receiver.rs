@@ -140,6 +140,16 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
       Kind::Project(type_qns) => {
         let typed = cands.clone();
         let levels = ancestry(lang, &type_qns, tables);
+        // A value of the type may be a value of a project subtype, so a
+        // method of a subtype stays a candidate: the declared type allows
+        // it (`self.step()` in a base class whose subclass defines `step`,
+        // `s.area()` on a `dyn Shape`).
+        let subtypes: HashSet<String> = type_qns
+          .iter()
+          .flat_map(|t| descendants(lang, &type_key(lang, t.name()), tables))
+          .collect();
+        let of_subtype =
+          |qn: &Qn| owner_type(qn).is_some_and(|o| subtypes.contains(&type_key(lang, o)));
         let mut kept = Vec::new();
         for level in &levels {
           kept = typed
@@ -152,18 +162,25 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
           }
         }
         if !kept.is_empty() {
-          let exact = type_qns.len() == 1 && kept.len() == 1;
+          let overrides: Vec<Qn> = typed
+            .iter()
+            .filter(|qn| of_subtype(qn) && !kept.contains(qn))
+            .cloned()
+            .collect();
+          let exact = type_qns.len() == 1 && kept.len() == 1 && overrides.is_empty();
+          kept.extend(overrides);
           return Narrowed::Typed { cands: kept, exact };
         }
         // No method of the type or of an ancestor has the name. A trait or
         // interface the call graph does not list among its bases may still
         // give it one (a derived trait, a trait implemented in a file the
-        // type's bases do not reach, a blanket `impl`), but another class
-        // does not, unless the type passes calls on to one.
+        // type's bases do not reach, a blanket `impl`), and so may a
+        // subtype, but another class does not, unless the type passes
+        // calls on to one.
         if !passes_calls_on(lang, &type_qns, tables) {
           let kept: Vec<Qn> = typed
             .into_iter()
-            .filter(|qn| !of_another_class(lang, qn, tables))
+            .filter(|qn| of_subtype(qn) || !of_another_class(lang, qn, tables))
             .collect();
           return Narrowed::Typed {
             cands: kept,
