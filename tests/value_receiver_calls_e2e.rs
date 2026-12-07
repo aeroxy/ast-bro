@@ -1121,3 +1121,31 @@ fn a_project_type_removes_no_candidate_it_cannot_rule_out() {
     assert!(out.contains(caller), "{target}:\n{out}");
   }
 }
+
+#[test]
+fn a_class_called_through_a_value_gives_no_type() {
+  // `db.Session()` and `new reg.Session()` call an attribute of a value,
+  // whose type is a return or field type, not a declared one. Only a bare
+  // class name or one through a module import gives a type.
+  let r = Repo::new();
+  r.write(
+    "other.py",
+    "class Other:\n    def close(self):\n        pass\n",
+  );
+  r.write(
+    "app.py",
+    "from other import Other\n\n\nclass Session:\n    def close(self):\n        pass\n\n\n\
+     class Factory:\n    def Session(self):\n        return Other()\n\n\n\
+     def go(db: Factory):\n    s = db.Session()\n    s.close()\n",
+  );
+  r.write("other.ts", "export class Other {\n  close() {}\n}\n");
+  r.write(
+    "app.ts",
+    "import { Other } from \"./other\";\nexport class Session {\n  close() {}\n}\n\
+     export function go(reg: any) {\n  const s = new reg.Session();\n  s.close();\n}\n",
+  );
+  let out = callers(&r, "other.py:Other.close");
+  assert!(out.contains("app.py::go"), "{out}");
+  let out = callers(&r, "other.ts:Other.close");
+  assert!(out.contains("app.ts::go"), "{out}");
+}

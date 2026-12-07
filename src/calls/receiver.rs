@@ -335,6 +335,12 @@ fn classify(
   file: &str,
   tables: &TypeTables,
 ) -> Kind {
+  // `db.Session()`, `new reg.Session()`: a dotted name whose head no import
+  // binds is an attribute of a value, and its type would be a return or
+  // field type, which the rule does not read.
+  if origin.unbound && ty.contains('.') {
+    return Kind::Unknown;
+  }
   let name = origin.declared.as_deref().unwrap_or(ty);
   let key = type_key(lang, name);
   if origin.origin == Origin::Outside {
