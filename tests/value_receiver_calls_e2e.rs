@@ -1176,3 +1176,19 @@ fn an_enum_variant_literal_is_a_value_of_the_enum() {
   );
   assert!(!out.contains("src/call.rs::Call::name"), "{out}");
 }
+
+#[test]
+fn a_field_a_method_assigns_another_type_has_no_type() {
+  // `conn = new Foo()` declares the field; `this.conn = new Bar()` in
+  // another method binds it again with another type, so it has none.
+  let r = Repo::new();
+  r.write("foo.js", "export class Foo {\n  run() {}\n}\n");
+  r.write("bar.js", "export class Bar {\n  run() {}\n}\n");
+  r.write(
+    "svc.js",
+    "import { Foo } from \"./foo.js\";\nimport { Bar } from \"./bar.js\";\n\
+     export class Svc {\n  conn = new Foo();\n  swap() {\n    this.conn = new Bar();\n  }\n  go() {\n    this.conn.run();\n  }\n}\n",
+  );
+  let out = callers(&r, "bar.js:Bar.run");
+  assert!(out.contains("svc.js::Svc::go"), "{out}");
+}
