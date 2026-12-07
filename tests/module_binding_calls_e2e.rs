@@ -180,6 +180,45 @@ fn a_python_name_from_a_package_is_not_a_module() {
 }
 
 #[test]
+fn a_name_a_package_imports_is_not_its_submodule() {
+  // `pkg/__init__.py` imports a name (`from .config import config`, or
+  // `from .impl import a` beside `pkg/a.py`, or a star import), which
+  // Python takes before the submodule: the call is not decided as a call
+  // into the submodule, and goes to passes B and C.
+  let r = Repo::new();
+  r.write(
+    "pkg/__init__.py",
+    "from .config import config\nfrom .impl import a\nfrom .stars import *\n",
+  );
+  r.write(
+    "pkg/config.py",
+    "class config:\n    @staticmethod\n    def load():\n        pass\n\ndef load():\n    pass\n",
+  );
+  r.write(
+    "pkg/impl.py",
+    "class a:\n    @staticmethod\n    def run():\n        pass\n",
+  );
+  r.write("pkg/a.py", "def run():\n    pass\n");
+  r.write("pkg/stars.py", "class b:\n    pass\n");
+  r.write("pkg/b.py", "def go():\n    pass\n");
+  r.write(
+    "main.py",
+    "from pkg import config\nfrom pkg import a\nfrom pkg import b\n\ndef go():\n    config.load()\n    a.run()\n    b.go()\n",
+  );
+  let out = callees(&r, "main.py:go");
+  for (line, wrong) in [
+    (6, "pkg/config.py::load  (Exact)"),
+    (7, "pkg/a.py::run  (Exact)"),
+    (8, "pkg/b.py::go  (Exact)"),
+  ] {
+    assert!(
+      !rows(&out, "main.py", line).contains(&wrong.to_string()),
+      "line {line}:\n{out}"
+    );
+  }
+}
+
+#[test]
 fn a_nested_function_is_not_what_a_module_exports() {
   // `run` in `utils.py` is a method of `Box`, not a module-level function.
   let r = Repo::new();

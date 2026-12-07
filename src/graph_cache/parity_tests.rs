@@ -1070,6 +1070,36 @@ fn a_python_module_binding_whose_module_comes_and_goes() {
 }
 
 #[test]
+fn a_python_package_that_gains_and_loses_an_import_of_the_name() {
+  // `a.run()` after `from pkg import a` names `pkg/a.py` until
+  // `pkg/__init__.py` imports an `a` (or holds a star import), which Python
+  // takes before the submodule, and again once the import goes.
+  let setup = |root: &Path| {
+    write(root, "pkg/__init__.py", "");
+    write(root, "pkg/a.py", "def run():\n    pass\n");
+    write(
+      root,
+      "pkg/impl.py",
+      "class a:\n    @staticmethod\n    def run():\n        pass\n",
+    );
+    write(
+      root,
+      "main.py",
+      "from pkg import a\n\ndef go():\n    a.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "pkg/__init__.py", "from .impl import a\n"),
+      &|r| write(r, "pkg/__init__.py", ""),
+      &|r| write(r, "pkg/__init__.py", "from .impl import *\n"),
+      &|r| remove(r, "pkg/__init__.py"),
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_namespace_import_whose_module_comes_and_goes() {
   let setup = |root: &Path| {
     write(root, "b.ts", "export function helper() {}\n");

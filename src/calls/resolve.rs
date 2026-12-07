@@ -598,6 +598,7 @@ pub fn run_with_table(
           root,
           type_by_name,
           callable_meta,
+          deps,
         );
         raw.module_ref = Some(module);
         if let Some(qn) = found {
@@ -2042,8 +2043,9 @@ pub(crate) fn module_ref_of(
 /// items of the path inside it, and the declaration must sit under them:
 /// `crate::engine::Engine::new` is `src/engine.rs::Engine::new`. Python
 /// and TS/JS: a function or a type at the top of the file. Python's
-/// `from pkg import a` names a module only when `pkg` declares no `a`
-/// (Python takes the attribute first) and `pkg/a.py` or `pkg/a/` exists.
+/// `from pkg import a` names a module only when `pkg` neither declares
+/// nor imports an `a` (Python takes the attribute first) and `pkg/a.py` or
+/// `pkg/a/` exists.
 #[allow(clippy::too_many_arguments)] // resolution context is genuinely wide
 pub(crate) fn module_call(
   module: &ModuleRef,
@@ -2054,6 +2056,7 @@ pub(crate) fn module_call(
   root: &Path,
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
+  deps: &DepGraph,
 ) -> Option<Qn> {
   let lang = Lang::from_path(from_file)?;
   let ctx = resolve_ctx(from_file, lang, aliases);
@@ -2097,7 +2100,10 @@ pub(crate) fn module_call(
         Some(member) if lang == Lang::Python => {
           let parent =
             python_import_parent(&spec, member).and_then(|p| resolve_spec(&p, &ctx, idx));
-          if parent.is_some_and(|p| top(&p, member).is_some()) {
+          if parent
+            .as_ref()
+            .is_some_and(|p| top(p, member).is_some() || python_binds(deps, p, member))
+          {
             return None;
           }
           let file = resolve_spec(&spec, &ctx, idx)?;
@@ -2120,6 +2126,23 @@ pub(crate) fn module_call(
     }
   }
 }
+/// Whether the Python file `file` binds `name` through an import: `from x
+/// import name`, `from x import y as name`, `import name`, `import y as
+/// name`, or a star import, which may bind any name. Python takes such a
+/// name before a submodule of the package, so `from pkg import name` names
+/// no module when `pkg/__init__.py` binds it.
+fn python_binds(deps: &DepGraph, file: &Path, name: &str) -> bool {
+  deps.imports.get(file).into_iter().flatten().any(|i| {
+    let raw = i.raw_path.as_deref().unwrap_or_default();
+    match i.kind {
+      ImportKind::StarFrom => true,
+      ImportKind::From => i.local_name.as_deref().or_else(|| raw.rsplit('.').next()) == Some(name),
+      ImportKind::Bare => i.local_name.as_deref().or_else(|| raw.split('.').next()) == Some(name),
+      _ => false,
+    }
+  })
+}
+
 /// The module `from X import name` imports `name` from, given the binding's
 /// spec `X.name` (or `./name`, `../name` for a relative one): `X`, or the
 /// importer's own package (`./`) for `from . import name`.
