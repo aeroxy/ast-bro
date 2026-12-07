@@ -681,3 +681,45 @@ fn a_project_impl_for_a_std_type_is_a_possible_callee_only() {
     assert!(!line.contains("(Exact)"), "{f}: {out}");
   }
 }
+#[test]
+fn a_path_dependency_is_a_crate_of_the_project() {
+  // `foo` is a facade crate whose `lib.rs` holds only `pub use`, and
+  // `kernel` renames `foo-core`: both are crates of the project, as their
+  // `path` says, so a call through them is not `External`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+  r.write(
+    "crates/core/Cargo.toml",
+    "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\n",
+  );
+  r.write(
+    "crates/core/src/lib.rs",
+    "pub struct Config;\n\
+     impl Config {\n    pub fn new() -> Config {\n        Config\n    }\n}\n\
+     pub fn read() {}\n",
+  );
+  r.write(
+    "crates/facade/Cargo.toml",
+    "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n\n\
+     [dependencies]\nfoo-core = { path = \"../core\" }\n",
+  );
+  r.write("crates/facade/src/lib.rs", "pub use foo_core::*;\n");
+  r.write(
+    "crates/app/Cargo.toml",
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+     [dependencies]\nfoo = { path = \"../facade\" }\n\
+     kernel = { package = \"foo-core\", path = \"../core\" }\n",
+  );
+  r.write(
+    "crates/app/src/main.rs",
+    "use foo::Config as Cfg;\n\
+     fn through_facade() {\n    foo::read();\n    foo::Config::new();\n}\n\
+     fn through_use() {\n    Cfg::new();\n}\n\
+     fn through_rename() {\n    kernel::read();\n}\n\
+     fn main() {}\n",
+  );
+  for f in ["through_facade", "through_use", "through_rename"] {
+    let out = callees(&r, f);
+    assert!(!out.contains("[external]"), "{f}: {out}");
+  }
+}
