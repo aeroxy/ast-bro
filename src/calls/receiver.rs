@@ -99,6 +99,8 @@ pub(crate) struct Call<'a> {
   /// Where the import of the receiver's type leads, and the name it
   /// renames; see [`type_origin`].
   pub type_origin: TypeOrigin,
+  /// The caller's file, as a qn starts with it.
+  pub file: &'a str,
 }
 
 /// Where the import of a receiver's type leads.
@@ -124,6 +126,10 @@ pub(crate) struct TypeOrigin {
   /// `Config` for `Cfg` after `use crate::a::Config as Cfg;`,
   /// `from a import Config as Cfg` or `import demo.a.Config as Cfg`.
   pub declared: Option<String>,
+  /// Python and TypeScript: no import binds the type's first name. Such a
+  /// name is a global unless the caller's file declares it (`Notification`
+  /// is the DOM's), so it is a project type only when that file does.
+  pub unbound: bool,
 }
 
 /// Narrow the candidates of `call` by its receiver; see the module docs.
@@ -136,7 +142,7 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
   }
   let lang = call.lang;
   if let Some(ty) = call.receiver_type {
-    match classify(lang, ty, &call.type_origin, tables) {
+    match classify(lang, ty, &call.type_origin, call.file, tables) {
       Kind::Project(type_qns) => {
         let typed = cands.clone();
         let levels = ancestry(lang, &type_qns, tables);
@@ -285,7 +291,11 @@ pub(crate) fn type_origin(
     } else {
       Origin::Project
     };
-    return TypeOrigin { origin, declared };
+    return TypeOrigin {
+      origin,
+      declared,
+      unbound: false,
+    };
   }
   // Python and TypeScript: the adapter records the import binding.
   let external = binding.is_some_and(|b| names_an_external_import(deps, file, b));
@@ -295,7 +305,11 @@ pub(crate) fn type_origin(
   } else {
     Origin::Project
   };
-  TypeOrigin { origin, declared }
+  TypeOrigin {
+    origin,
+    declared,
+    unbound: binding.is_none(),
+  }
 }
 
 enum Kind {
@@ -312,7 +326,13 @@ enum Kind {
 }
 
 /// What the receiver's type `ty` is, after the import that renames it.
-fn classify(lang: Option<Lang>, ty: &str, origin: &TypeOrigin, tables: &TypeTables) -> Kind {
+fn classify(
+  lang: Option<Lang>,
+  ty: &str,
+  origin: &TypeOrigin,
+  file: &str,
+  tables: &TypeTables,
+) -> Kind {
   let name = origin.declared.as_deref().unwrap_or(ty);
   let key = type_key(lang, name);
   if origin.origin == Origin::Outside {
@@ -334,6 +354,9 @@ fn classify(lang: Option<Lang>, ty: &str, origin: &TypeOrigin, tables: &TypeTabl
     .filter(|qn| same_family(lang, qn))
     .cloned()
     .collect();
+  if origin.unbound && !types.is_empty() && !types.iter().any(|t| t.file() == file) {
+    return Kind::Unknown;
+  }
   if !types.is_empty() {
     return match origin.origin {
       Origin::Unsure => Kind::Unknown,
