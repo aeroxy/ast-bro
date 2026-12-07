@@ -877,10 +877,10 @@ fn _receiver_types<'a, D: Doc>(
     true
   });
   if let Some(class) = _ts_enclosing_class(func) {
-    out.bind_outer("this", class.field("name").map(|n| n.text().to_string()));
+    out.bind("this", class.field("name").map(|n| n.text().to_string()));
     let class_generics = _ts_generics(&class);
     for (field, t) in _ts_class_fields(&class, &class_generics) {
-      out.bind_outer(&format!("this.{field}"), t);
+      out.bind(&format!("this.{field}"), t);
     }
   }
   out.forget(&local_classes);
