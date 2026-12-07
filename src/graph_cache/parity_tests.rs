@@ -1129,6 +1129,67 @@ fn a_rust_project_type_that_implements_a_std_trait_arrives_and_leaves() {
 }
 
 #[test]
+fn a_receiver_type_s_base_that_arrives_and_leaves() {
+  // `s.size()` with `s: Sub` reaches the `size` of `Sub`'s base, and
+  // nothing once `Sub` loses the base or the base loses `size` (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "base.py",
+      "class Base:\n    def size(self):\n        return 0\n",
+    );
+    write(
+      root,
+      "other.py",
+      "class Other:\n    def size(self):\n        return 1\n",
+    );
+    write(
+      root,
+      "sub.py",
+      "from base import Base\n\n\nclass Sub(Base):\n    def run(self):\n        return 1\n",
+    );
+    write(
+      root,
+      "caller.py",
+      "from sub import Sub\nfrom other import Other\n\n\ndef f(s: Sub):\n    return s.size()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "sub.py",
+          "from base import Base\n\n\nclass Sub:\n    def run(self):\n        return 1\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "sub.py",
+          "from base import Base\n\n\nclass Sub(Base):\n    def run(self):\n        return 1\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "sub.py",
+          "from base import Base\n\n\nclass Sub(Base):\n    def size(self):\n        return 3\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "base.py",
+          "class Base:\n    def other(self):\n        return 0\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
 fn a_rust_receiver_type_whose_crate_becomes_a_project_module_and_goes() {
   // `e.kind()` with `e: Error` after `use ext::Error;` reaches no project
   // method while `ext` is another crate, and `ext::Error::kind` once
@@ -1166,6 +1227,38 @@ fn a_rust_receiver_type_whose_crate_becomes_a_project_module_and_goes() {
         write(r, "src/lib.rs", "pub mod err;\npub mod u;\n");
         remove(r, "src/ext.rs");
       },
+    ],
+  );
+}
+
+#[test]
+fn a_python_receiver_type_whose_import_becomes_a_project_class_and_goes() {
+  // `d.get_time()` with `d: Date` after `from vendor import Date` keeps its
+  // candidates while the import is external, and reaches `vendor.Date`
+  // once the project declares it (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "model.py",
+      "class Date:\n    def get_time(self):\n        return 0\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from vendor import Date\n\n\ndef t(d: Date):\n    return d.get_time()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "vendor.py",
+          "class Date:\n    def get_time(self):\n        return 1\n",
+        )
+      },
+      &|r| remove(r, "vendor.py"),
     ],
   );
 }
