@@ -123,9 +123,7 @@ fn module_of(file: PathBuf, idx: &SuffixIndex) -> Module {
 /// Whether `file` is a crate root. `lib.rs` and `main.rs` are, unless a
 /// module file owns their folder (`src/feature.rs` with `mod lib;`). Any
 /// other file but `mod.rs` is one when no module owns its folder, as
-/// `src/bin/tool.rs`, `tests/it.rs` or `build.rs`, but not below `src/`
-/// outside a target folder: there a `[lib] path` the walk does not read
-/// names the root (`src/y.rs` beside `src/mylib.rs`).
+/// `src/bin/tool.rs` or `tests/it.rs`.
 fn is_crate_root(file: &Path, idx: &SuffixIndex) -> bool {
   let Some(folder) = file.parent() else {
     return false;
@@ -136,19 +134,8 @@ fn is_crate_root(file: &Path, idx: &SuffixIndex) -> bool {
       .into_iter()
       .flatten()
       .any(|c| idx.by_file.contains_key(&c)),
-    _ => {
-      folder_owner(folder, idx).is_none() && (target_folder(folder, idx) || !below_src(folder, idx))
-    }
+    _ => folder_owner(folder, idx).is_none(),
   }
-}
-
-/// Whether `folder` is `src/` or a folder below it, under the project root.
-fn below_src(folder: &Path, idx: &SuffixIndex) -> bool {
-  folder
-    .strip_prefix(&idx.root)
-    .unwrap_or(folder)
-    .components()
-    .any(|c| c.as_os_str() == "src")
 }
 
 /// The module one above `module`, or `None` above a crate root or when
@@ -208,7 +195,12 @@ fn target_folder(folder: &Path, idx: &SuffixIndex) -> bool {
   match folder.file_name().and_then(|n| n.to_str()) {
     Some("bin") => parent.file_name().is_some_and(|n| n == "src"),
     Some("tests" | "examples" | "benches") => {
-      !below_src(parent, idx) && !beside(folder).is_some_and(has) && !has(folder.join("mod.rs"))
+      let below_src = parent
+        .strip_prefix(&idx.root)
+        .unwrap_or(parent)
+        .components()
+        .any(|c| c.as_os_str() == "src");
+      !below_src && !beside(folder).is_some_and(has) && !has(folder.join("mod.rs"))
     }
     _ => false,
   }
@@ -222,14 +214,13 @@ fn beside(folder: &Path) -> Option<PathBuf> {
 }
 
 /// The crate root of `file`: its chain of parent modules ends there. A
-/// chain that ends at a file that is no crate root (a `mod.rs` no module
-/// declares, a module of a root the walk does not see) has no known root.
+/// chain that ends at a `mod.rs` no module declares has no known root.
 fn crate_root(file: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
   let mut module = module_of(file.to_path_buf(), idx);
   while let Some(parent) = parent_module(&module, idx) {
     module = parent;
   }
-  is_crate_root(&module.file, idx).then_some(module.file)
+  (file_name(&module.file) != "mod.rs").then_some(module.file)
 }
 
 fn file_name(file: &Path) -> &str {
