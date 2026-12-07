@@ -640,3 +640,44 @@ fn a_type_named_without_its_module_is_not_another_module_s_type() {
   let out = callees(&r, "same_file");
   assert!(out.contains("src/a.rs::Opts::default  (Exact)"), "{out}");
 }
+
+#[test]
+fn a_project_impl_for_a_std_type_is_a_possible_callee_only() {
+  // `String::from("abc")` takes std's own `From<&str>`, and
+  // `String::from(kind)` the project's `From<Kind>`: the syntax does not
+  // say which, so neither is `Exact` nor `External`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/kind.rs",
+    "pub struct Kind;\n\
+     impl From<Kind> for String {\n    fn from(_k: Kind) -> String {\n        String::new()\n    }\n}\n\
+     impl From<Kind> for u8 {\n    fn from(_k: Kind) -> u8 {\n        0\n    }\n}\n",
+  );
+  r.write(
+    "src/lib.rs",
+    "pub mod kind;\nuse kind::Kind;\n\
+     pub trait Make {\n    fn make() -> Self;\n}\n\
+     impl Make for Vec<u8> {\n    fn make() -> Vec<u8> {\n        Vec::new()\n    }\n}\n\
+     pub fn tail() -> String {\n    String::from(\"abc\")\n}\n\
+     pub fn typed_let() -> usize {\n    let s: String = String::from(\"abc\");\n    s.len()\n}\n\
+     pub fn argument(k: Kind) -> usize {\n    takes(String::from(k))\n}\n\
+     fn takes(s: String) -> usize {\n    s.len()\n}\n\
+     pub fn small(k: Kind) -> u8 {\n    u8::from(k)\n}\n\
+     pub fn untyped() -> usize {\n    let v = Vec::make();\n    v.len()\n}\n",
+  );
+  for (f, name) in [
+    ("tail", "from"),
+    ("typed_let", "from"),
+    ("argument", "from"),
+    ("small", "from"),
+    ("untyped", "make"),
+  ] {
+    let out = callees(&r, f);
+    let line = out
+      .lines()
+      .find(|l| l.contains(&format!("::{name}  (")) || l.contains(&format!("] {name}  (")))
+      .unwrap_or_else(|| panic!("{f}: no `{name}` call: {out}"));
+    assert!(!line.contains("(Exact)"), "{f}: {out}");
+  }
+}
