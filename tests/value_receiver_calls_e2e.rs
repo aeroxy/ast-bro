@@ -303,6 +303,43 @@ fn python_self_reaches_an_inherited_method() {
   assert_eq!(edge(&out, "other.py::Other::size"), Some("Exact"), "{out}");
 }
 
+// ---------- TypeScript ----------
+
+fn ts_project(r: &Repo, user: &str) {
+  r.write(
+    "boxx.ts",
+    "export class Boxx {\n  size(): number { return 0; }\n  get(): number { return 0; }\n}\n",
+  );
+  r.write(
+    "other.ts",
+    "export class Other {\n  size(): number { return 1; }\n}\n",
+  );
+  r.write(
+    "user.ts",
+    &format!("import {{ Boxx }} from \"./boxx\";\nimport {{ Other }} from \"./other\";\n{user}"),
+  );
+}
+
+#[test]
+fn a_typescript_typed_receiver_reaches_its_type_s_method() {
+  let r = Repo::new();
+  ts_project(
+    &r,
+    "export function onParam(b: Boxx): number { return b.size(); }\n\
+     export function onNew(): number { const o = new Other(); return o.size(); }\n\
+     export function onHelper(b: Boxx): number { return b.get(); }\n\
+     export class Holder {\n  b: Boxx = new Boxx();\n  viaField(): number { return this.b.size(); }\n}\n",
+  );
+  let out = callees(&r, "onParam");
+  assert_eq!(edge(&out, "boxx.ts::Boxx::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "onNew");
+  assert_eq!(edge(&out, "other.ts::Other::size"), Some("Exact"), "{out}");
+  let out = callees(&r, "onHelper");
+  assert_eq!(edge(&out, "boxx.ts::Boxx::get"), Some("Exact"), "{out}");
+  let out = callees(&r, "viaField");
+  assert_eq!(edge(&out, "boxx.ts::Boxx::size"), Some("Exact"), "{out}");
+}
+
 // ---------- Guards: what the receiver's type does not rule out ----------
 
 #[test]
@@ -347,6 +384,60 @@ fn a_rust_constructor_function_gives_no_type() {
     let out = callees(&r, f);
     assert_ne!(edge(&out, "Other::size"), Some("Exact"), "{f}: {out}");
   }
+}
+
+#[test]
+fn a_called_function_s_declared_return_type_gives_no_type() {
+  // Only a declared type counts: what a called function returns does not,
+  // even where its signature declares it.
+  let r = Repo::new();
+  py_project(
+    &r,
+    "def make() -> Other:\n    return Other()\n\n\n\
+     def on_call():\n    o = make()\n    return o.size()\n",
+  );
+  let out = callees(&r, "on_call");
+  assert_ne!(edge(&out, "other.py::Other::size"), Some("Exact"), "{out}");
+
+  let r = Repo::new();
+  ts_project(
+    &r,
+    "function make(): Other { return new Other(); }\n\
+     export function onCall(): number { const o = make(); return o.size(); }\n",
+  );
+  let out = callees(&r, "onCall");
+  assert_ne!(edge(&out, "other.ts::Other::size"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_name_bound_again_or_generic_has_no_type() {
+  // Flow does not count: a name bound twice with another type has none.
+  let r = Repo::new();
+  rust_project(
+    &r,
+    "pub fn rebound() -> usize {\n    let b: Boxx = Boxx;\n    let b = Other {};\n    b.size()\n}\n",
+  );
+  let out = callees(&r, "rebound");
+  assert_ne!(edge(&out, "Other::size"), Some("Exact"), "{out}");
+  assert_ne!(edge(&out, "Boxx::size"), Some("Exact"), "{out}");
+
+  let r = Repo::new();
+  py_project(
+    &r,
+    "def rebound(b: Boxx):\n    b = Other()\n    return b.size()\n",
+  );
+  let out = callees(&r, "rebound");
+  assert_ne!(edge(&out, "other.py::Other::size"), Some("Exact"), "{out}");
+  assert_ne!(edge(&out, "boxx.py::Boxx::size"), Some("Exact"), "{out}");
+
+  // Generics do not count.
+  let r = Repo::new();
+  ts_project(
+    &r,
+    "export function generic<T extends Other>(t: T): number { return t.size(); }\n",
+  );
+  let out = callees(&r, "generic");
+  assert_ne!(edge(&out, "other.ts::Other::size"), Some("Exact"), "{out}");
 }
 
 #[test]
@@ -423,7 +514,104 @@ fn a_rust_std_type_named_like_a_project_type_reaches_no_project_method() {
   );
 }
 
+#[test]
+fn a_typescript_type_imported_from_a_package_reaches_no_project_method() {
+  let r = Repo::new();
+  r.write(
+    "node.ts",
+    "export class Node {\n  getKey(): string { return \"\"; }\n}\n",
+  );
+  r.write(
+    "main.ts",
+    "import { Node } from \"lexical\";\nexport function key(n: Node): string { return n.getKey(); }\n",
+  );
+  let out = callees(&r, "key");
+  assert!(!out.contains("node.ts::Node::getKey"), "{out}");
+}
+
 // ---------- A type the project names otherwise, or does not declare ----------
+
+#[test]
+fn an_aliased_import_of_a_project_type_reaches_its_method() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod a;\npub mod user;\n");
+  r.write(
+    "src/a.rs",
+    "pub struct Config;\nimpl Config {\n    pub fn load(&self) {}\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::a::Config as Cfg;\npub fn f(c: &Cfg) {\n    c.load();\n}\n",
+  );
+  let out = callees(&r, "f");
+  assert_eq!(edge(&out, "src/a.rs::Config::load"), Some("Exact"), "{out}");
+  let out = callers(&r, "Config.load");
+  assert!(out.contains("depth=1 src/user.rs::f"), "{out}");
+
+  let r = Repo::new();
+  r.write("a.py", "class Config:\n    def load(self):\n        pass\n");
+  r.write(
+    "user.py",
+    "from a import Config as Cfg\n\n\ndef f(c: Cfg):\n    c.load()\n",
+  );
+  let out = callees(&r, "f");
+  assert_eq!(edge(&out, "a.py::Config::load"), Some("Exact"), "{out}");
+
+  let r = Repo::new();
+  r.write("node.ts", "export class Node {\n  run(): void {}\n}\n");
+  r.write(
+    "main.ts",
+    "import type { Node as Mine } from \"./node\";\nexport function b(n: Mine) {\n  n.run();\n}\n",
+  );
+  let out = callees(&r, "b");
+  assert_eq!(edge(&out, "node.ts::Node::run"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_type_name_the_project_does_not_declare_is_of_unknown_type() {
+  // A Python type variable, bound or not, names no type of its own.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "from typing import TypeVar, Generic\n\nclass Runner:\n    def run(self):\n        pass\n\n\
+     T = TypeVar(\"T\", bound=Runner)\n\n\
+     def generic(x: T):\n    x.run()\n\n\
+     def pep695[U: Runner](x: U):\n    x.run()\n\n\
+     class Box(Generic[T]):\n    def go(self, x: T):\n        x.run()\n",
+  );
+  let out = callers(&r, "Runner.run");
+  for f in ["m.py::generic", "m.py::pep695", "m.py::Box::go"] {
+    assert!(out.contains(f), "{f}: {out}");
+  }
+  // A Rust associated type of a generic parameter.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub trait Runner {\n    fn run(&self) {}\n}\n\
+     pub fn assoc<I: Iterator>(x: I::Item) where I::Item: Runner {\n    x.run();\n}\n",
+  );
+  let out = callees(&r, "assoc");
+  assert_eq!(
+    edge(&out, "src/lib.rs::Runner::run"),
+    Some("Inferred"),
+    "{out}"
+  );
+  // A TypeScript DOM type is no type of the language's own list.
+  let r = Repo::new();
+  r.write("view.ts", "export class View {\n  paint(): void {}\n}\n");
+  r.write(
+    "main.ts",
+    "import { View } from \"./view\";\nexport function f(el: HTMLElement, _v: View) {\n  el.paint();\n}\n",
+  );
+  let out = callees(&r, "f");
+  assert_eq!(
+    edge(&out, "view.ts::View::paint"),
+    Some("Inferred"),
+    "{out}"
+  );
+}
 
 #[test]
 fn a_project_trait_on_a_foreign_type_keeps_its_call() {
