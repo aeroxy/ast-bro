@@ -23,8 +23,8 @@
 
 use crate::calls::graph::{type_key, Qn, TypeMeta};
 use crate::calls::resolve::{
-  lang_family, names_an_external_import, path_outside, path_root_through, path_unsure, qn_lang,
-  receiver_head, Scopes,
+  can_reach, lang_family, names_an_external_import, path_outside, path_root_through, path_unsure,
+  qn_lang, receiver_head, Scopes,
 };
 use crate::core::ImportBinding;
 use crate::deps::resolver::Lang;
@@ -90,7 +90,7 @@ pub(crate) struct Call<'a> {
   /// A call on an object (`CallEdge::object_receiver`), not through an
   /// import binding.
   pub on_value: bool,
-  /// A call on `self`, `this` or `$this`.
+  /// A call on `self` or `this`.
   pub on_self: bool,
   /// A call through a Rust path (`CallEdge::path_root`,
   /// `CallEdge::through_path`: `json::parse()`, `T::parse()`): no call on
@@ -124,7 +124,7 @@ pub(crate) struct TypeOrigin {
   pub origin: Origin,
   /// The name the type is declared under, when the import renames it:
   /// `Config` for `Cfg` after `use crate::a::Config as Cfg;`,
-  /// `from a import Config as Cfg` or `import demo.a.Config as Cfg`.
+  /// or `from a import Config as Cfg`.
   pub declared: Option<String>,
   /// Python and TypeScript: no import binds the type's first name. Such a
   /// name is a global unless the caller's file declares it (`Notification`
@@ -220,7 +220,7 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
       Kind::Unknown => {}
     }
   }
-  if call.on_value && !call.path && builtin_method(lang, call.name) {
+  if call.on_value && builtin_method(lang, call.name) {
     // A receiver that names the candidate's own type is a call through it
     // (`Boxx.get()`), not on a value of unknown type.
     let head = call.receiver.map(receiver_head).unwrap_or_default();
@@ -351,7 +351,7 @@ fn classify(
     .get(&key)
     .into_iter()
     .flatten()
-    .filter(|qn| same_family(lang, qn))
+    .filter(|qn| can_reach(lang, qn))
     .cloned()
     .collect();
   if origin.unbound && !types.is_empty() && !types.iter().any(|t| t.file() == file) {
@@ -402,7 +402,7 @@ fn foreign_impls(lang: Option<Lang>, key: &str, tables: &TypeTables) -> Vec<Qn> 
     .get(&type_key(lang, &format!("impl_{key}")))
     .into_iter()
     .flatten()
-    .filter(|qn| same_family(lang, qn))
+    .filter(|qn| can_reach(lang, qn))
     .cloned()
     .collect()
 }
@@ -418,7 +418,7 @@ fn descendants(lang: Option<Lang>, key: &str, tables: &TypeTables) -> HashSet<St
     let mut next = Vec::new();
     for k in &frontier {
       for qn in tables.implementors.get(k).into_iter().flatten() {
-        if !same_family(lang, qn) {
+        if !can_reach(lang, qn) {
           continue;
         }
         let name = qn.name();
@@ -459,16 +459,14 @@ fn of_another_class(lang: Option<Lang>, qn: &Qn, tables: &TypeTables) -> bool {
     .get(&type_key(lang, owner))
     .into_iter()
     .flatten()
-    .filter(|t| same_family(lang, t))
+    .filter(|t| can_reach(lang, t))
     .collect();
   !types.is_empty()
     && types.iter().all(|t| {
-      tables.types.get(*t).is_none_or(|m| {
-        !matches!(
-          m.kind.as_str(),
-          "trait" | "interface" | "protocol" | "module" | "mixin"
-        )
-      })
+      tables
+        .types
+        .get(*t)
+        .is_none_or(|m| !matches!(m.kind.as_str(), "trait" | "interface"))
     })
 }
 
@@ -508,13 +506,6 @@ fn own_bases<'t>(
     .flat_map(|m| m.bases.iter())
 }
 
-fn same_family(lang: Option<Lang>, qn: &Qn) -> bool {
-  match (lang, qn_lang(qn)) {
-    (Some(a), Some(b)) => lang_family(a) == lang_family(b),
-    _ => true,
-  }
-}
-
 /// The type names of `types` and then of their ancestors, through
 /// [`own_bases`], one level at a time, nearest first, each name once.
 fn ancestry(lang: Option<Lang>, types: &[Qn], tables: &TypeTables) -> Vec<HashSet<String>> {
@@ -540,7 +531,7 @@ fn ancestry(lang: Option<Lang>, types: &[Qn], tables: &TypeTables) -> Vec<HashSe
           .into_iter()
           .flatten()
         {
-          if same_family(lang, b) {
+          if can_reach(lang, b) {
             next.push(b.clone());
           }
         }
@@ -815,7 +806,6 @@ const TS_BUILTIN_TYPES: &[&str] = &[
   "bigint",
   "boolean",
   "number",
-  "object",
   "string",
   "symbol",
 ];
