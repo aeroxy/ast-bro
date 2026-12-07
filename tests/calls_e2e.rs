@@ -5205,9 +5205,9 @@ fn callers_limit_bounds_the_unattributed_section_too() {
   write(
     &root.join("src/lib.rs"),
     "pub mod other;\npub struct T;\nimpl T { pub fn target(&self) {} }\n\
-         pub fn direct1(t: &T) { t.target(); }\n\
-         pub fn direct2(t: &T) { t.target(); }\n\
-         pub fn direct3(t: &T) { t.target(); }\n",
+         pub fn direct1<X>(t: &X) { t.target(); }\n\
+         pub fn direct2<X>(t: &X) { t.target(); }\n\
+         pub fn direct3<X>(t: &X) { t.target(); }\n",
   );
   write(
     &root.join("src/other.rs"),
@@ -6340,7 +6340,7 @@ fn incremental_update_matches_a_cold_build_of_the_same_content() {
   write(
     &root.join("src/caller.rs"),
     "use crate::target;\nuse crate::other;\n\
-         pub fn calls(v: &Vec<u8>) { v.shared(); }\n\
+         pub fn calls<W>(v: &W) { v.shared(); }\n\
          pub fn touch(t: &target::T, u: &other::U) { let _ = (t, u); }\n",
   );
   write(&root.join("src/unrelated.rs"), "pub fn noop() {}\n");

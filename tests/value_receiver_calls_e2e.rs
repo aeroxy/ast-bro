@@ -106,6 +106,91 @@ fn rust_project(r: &Repo, user: &str) {
 }
 
 #[test]
+fn a_rust_typed_receiver_reaches_its_type_s_method() {
+  let r = Repo::new();
+  rust_project(
+    &r,
+    "pub fn on_param(b: &Boxx) -> usize { b.size() }\n\
+     pub fn on_other(o: &mut Other) -> usize { o.size() }\n\
+     pub fn on_let() -> usize { let b: Boxx = Boxx; b.size() }\n\
+     pub fn on_new() -> usize { let o = Other {}; o.size() }\n\
+     pub fn on_helper(b: Boxx) -> usize { b.get() }\n\
+     pub fn past_a_closure(b: &Boxx, mut v: Vec<u8>) -> usize {\n    v.sort_by(|b, c| b.cmp(c));\n    b.size()\n}\n",
+  );
+  let out = callees(&r, "on_param");
+  assert_eq!(
+    edge(&out, "src/boxx.rs::Boxx::size"),
+    Some("Exact"),
+    "{out}"
+  );
+  let out = callees(&r, "on_other");
+  assert_eq!(
+    edge(&out, "src/other.rs::Other::size"),
+    Some("Exact"),
+    "{out}"
+  );
+  let out = callees(&r, "on_let");
+  assert_eq!(
+    edge(&out, "src/boxx.rs::Boxx::size"),
+    Some("Exact"),
+    "{out}"
+  );
+  let out = callees(&r, "on_new");
+  assert_eq!(
+    edge(&out, "src/other.rs::Other::size"),
+    Some("Exact"),
+    "{out}"
+  );
+  // A project method of a builtin name, on a value of its type.
+  let out = callees(&r, "on_helper");
+  assert_eq!(edge(&out, "src/boxx.rs::Boxx::get"), Some("Exact"), "{out}");
+  // A closure parameter of the same name binds in the closure only.
+  let out = callees(&r, "past_a_closure");
+  assert_eq!(
+    edge(&out, "src/boxx.rs::Boxx::size"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_rust_std_typed_receiver_reaches_no_project_method() {
+  let r = Repo::new();
+  rust_project(
+    &r,
+    "pub fn on_vec(xs: Vec<u8>) -> usize { xs.weigh() }\n\
+     pub fn on_str(s: &str) -> usize { s.weigh() }\n",
+  );
+  for f in ["on_vec", "on_str"] {
+    let out = callees(&r, f);
+    assert!(!out.contains("::weigh"), "{f}: {out}");
+  }
+}
+
+#[test]
+fn rust_self_and_a_field_reach_the_type_s_method() {
+  let r = Repo::new();
+  rust_project(
+    &r,
+    "pub struct Holder {\n    pub b: Boxx,\n}\n\
+     impl Holder {\n    pub fn via_field(&self) -> usize { self.b.size() }\n}\n\
+     impl Other {\n    pub fn via_self(&self) -> usize { self.size() }\n}\n",
+  );
+  let out = callees(&r, "via_field");
+  assert_eq!(
+    edge(&out, "src/boxx.rs::Boxx::size"),
+    Some("Exact"),
+    "{out}"
+  );
+  let out = callees(&r, "via_self");
+  assert_eq!(
+    edge(&out, "src/other.rs::Other::size"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+#[test]
 fn a_rust_receiver_of_unknown_type_keeps_a_project_name_and_holds_a_builtin_name() {
   let r = Repo::new();
   r.write("Cargo.toml", CARGO);
@@ -145,4 +230,304 @@ fn a_rust_box_or_generic_receiver_is_of_unknown_type() {
   // `size` is not: name-matched as before, two candidates.
   let out = callees(&r, "on_generic");
   assert_eq!(edge(&out, "[unresolved] size"), Some("Ambiguous"), "{out}");
+}
+
+#[test]
+fn rust_paths_and_import_bindings_keep_resolving() {
+  let r = Repo::new();
+  rust_project(
+    &r,
+    "pub fn on_path() -> usize { Boxx.get() + crate::boxx::Boxx.size() }\n",
+  );
+  r.write(
+    "src/lib.rs",
+    "pub mod boxx;\npub mod other;\npub mod user;\npub mod opts;\npub mod inst;\n",
+  );
+  r.write(
+    "src/opts.rs",
+    "#[derive(Debug)]\npub struct InstallOpts;\nimpl Default for InstallOpts {\n    fn default() -> Self { InstallOpts }\n}\n",
+  );
+  r.write(
+    "src/inst.rs",
+    "use crate::opts::InstallOpts;\npub fn make() -> InstallOpts { InstallOpts::default() }\n",
+  );
+  let out = callees(&r, "make");
+  assert!(out.contains("src/opts.rs::InstallOpts::default"), "{out}");
+}
+
+// ---------- Guards: what the receiver's type does not rule out ----------
+
+#[test]
+fn a_rust_constructor_function_gives_no_type() {
+  // `new`, `default` and `from` may return any type (`Result<Other, _>`,
+  // `Arc<Other>`): taking `Other` from them reads a return type, and only
+  // a declared type counts.
+  let r = Repo::new();
+  rust_project(
+    &r,
+    "impl Other {\n    pub fn new() -> Self { Other }\n}\n\
+     impl Default for Other {\n    fn default() -> Self { Other }\n}\n\
+     impl From<u8> for Other {\n    fn from(_: u8) -> Self { Other }\n}\n\
+     pub fn on_new() -> usize { let o = Other::new(); o.size() }\n\
+     pub fn on_default() -> usize { let o = Other::default(); o.size() }\n\
+     pub fn on_from() -> usize { let o = Other::from(1u8); o.size() }\n",
+  );
+  for f in ["on_new", "on_default", "on_from"] {
+    let out = callees(&r, f);
+    assert_ne!(edge(&out, "Other::size"), Some("Exact"), "{f}: {out}");
+  }
+}
+
+#[test]
+fn a_rust_type_through_a_dependency_named_like_a_project_module_is_not_exact() {
+  // In `x.rs`, `vendor::Opts` is the dependency's: the project's module is
+  // `crate::vendor`. Which one a path means needs the file's module, as for
+  // a path call (#278).
+  let r = Repo::new();
+  r.write(
+    "Cargo.toml",
+    "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n[dependencies]\nvendor = \"1\"\n",
+  );
+  r.write(
+    "src/lib.rs",
+    "pub mod vendor;\npub mod other;\npub mod x;\n",
+  );
+  r.write(
+    "src/vendor.rs",
+    "pub struct Opts;\nimpl Opts {\n    pub fn size(&self) -> usize { 0 }\n}\n",
+  );
+  r.write(
+    "src/other.rs",
+    "pub struct Other;\nimpl Other {\n    pub fn size(&self) -> usize { 1 }\n}\n",
+  );
+  r.write(
+    "src/x.rs",
+    "pub fn by_dependency(o: vendor::Opts) -> usize {\n    o.size()\n}\n\
+     pub fn by_crate(o: crate::vendor::Opts) -> usize {\n    o.size()\n}\n",
+  );
+  let out = callees(&r, "by_dependency");
+  assert_ne!(
+    edge(&out, "src/vendor.rs::Opts::size"),
+    Some("Exact"),
+    "{out}"
+  );
+  let out = callees(&r, "by_crate");
+  assert_eq!(
+    edge(&out, "src/vendor.rs::Opts::size"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+// ---------- A type imported from outside the project ----------
+
+#[test]
+fn a_rust_std_type_named_like_a_project_type_reaches_no_project_method() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod err;\npub mod u;\npub mod v;\n");
+  r.write(
+    "src/err.rs",
+    "pub struct Error;\nimpl Error {\n    pub fn kind(&self) -> u8 { 0 }\n}\n",
+  );
+  r.write(
+    "src/u.rs",
+    "use std::io::Error;\n\
+     pub fn used(e: Error) -> u8 { let _ = e.kind(); 0 }\n\
+     pub fn written(e: std::io::Error) { e.kind(); }\n",
+  );
+  r.write(
+    "src/v.rs",
+    "use crate::err::Error;\npub fn project(e: Error) -> u8 { e.kind() }\n",
+  );
+  for f in ["used", "written"] {
+    let out = callees(&r, f);
+    assert!(!out.contains("src/err.rs::Error::kind"), "{f}: {out}");
+  }
+  let out = callees(&r, "project");
+  assert_eq!(
+    edge(&out, "src/err.rs::Error::kind"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+// ---------- A type the project names otherwise, or does not declare ----------
+
+#[test]
+fn a_project_trait_on_a_foreign_type_keeps_its_call() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "mod ext;\nmod user;\n");
+  r.write(
+    "src/ext.rs",
+    "use std::path::Path;\n\
+     pub trait PathExt {\n    fn rel(&self) -> String;\n    fn dflt(&self) -> usize {\n        1\n    }\n}\n\
+     impl PathExt for Path {\n    fn rel(&self) -> String {\n        String::new()\n    }\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::ext::PathExt;\nuse std::path::Path;\n\n\
+     pub fn f(p: &Path) -> String {\n    p.dflt();\n    p.rel()\n}\n\n\
+     pub fn g(s: String) -> usize {\n    s.dflt2()\n}\n\n\
+     pub trait StrExt {\n    fn dflt2(&self) -> usize;\n}\n\
+     impl StrExt for String {\n    fn dflt2(&self) -> usize {\n        2\n    }\n}\n",
+  );
+  let out = callees(&r, "f");
+  assert_eq!(
+    edge(&out, "src/ext.rs::PathExt::dflt"),
+    Some("Inferred"),
+    "{out}"
+  );
+  let out = callers(&r, "impl_Path.rel");
+  assert!(out.contains("src/user.rs::f"), "{out}");
+  let out = callers(&r, "impl_String.dflt2");
+  assert!(out.contains("src/user.rs::g"), "{out}");
+}
+
+#[test]
+fn a_type_from_outside_the_project_leaves_no_possible_caller() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod thing;\npub mod user;\n");
+  r.write(
+    "src/thing.rs",
+    "pub struct Thing;\nimpl Thing {\n    pub fn close_it(&self) {}\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use tempfile::TempDir;\npub fn f(t: TempDir) {\n    t.close_it();\n}\n",
+  );
+  let out = callers(&r, "Thing.close_it");
+  assert!(!out.contains("src/user.rs"), "{out}");
+}
+
+#[test]
+fn a_type_from_outside_the_project_decides_a_call_an_earlier_rule_emptied() {
+  // A free function is no candidate of a call on a value, and test code is
+  // none of production code: the call has no candidates before the
+  // receiver rule, and its type still says it reaches no project method.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod w;\npub mod u;\n");
+  r.write(
+    "src/w.rs",
+    "pub fn weigh() -> usize { 0 }\n#[cfg(test)]\nmod tests {\n    pub struct T;\n    impl T {\n        pub fn tare(&self) {}\n    }\n}\n",
+  );
+  r.write(
+    "src/u.rs",
+    "pub fn f(xs: Vec<u8>) -> usize { xs.weigh() }\npub fn g(xs: Vec<u8>) { xs.tare() }\n",
+  );
+  for target in ["weigh", "tare"] {
+    let out = callers(&r, target);
+    assert!(!out.contains("recv=xs"), "{target}: {out}");
+  }
+}
+
+// ---------- A project type and methods of other project types ----------
+
+#[test]
+fn a_project_receiver_type_reaches_no_method_of_an_unrelated_type() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "mod a;\nmod b;\nmod c;\npub fn top() {}\n");
+  r.write(
+    "src/a.rs",
+    "use crate::b;\nuse crate::top;\nuse serde::Serialize;\n\n#[derive(Serialize)]\npub struct Thing;\n\n\
+     pub fn go<S: serde::Serializer>(t: &Thing, s: S) {\n    b::helper();\n    top();\n    let _ = t.serialize(s);\n}\n",
+  );
+  r.write("src/b.rs", "pub fn helper() {}\n");
+  r.write(
+    "src/c.rs",
+    "pub fn helper() {}\npub struct C;\nimpl C {\n    pub fn serialize(&self) -> String {\n        String::new()\n    }\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(!out.contains("src/c.rs::C::serialize"), "{out}");
+  let out = callers(&r, "C.serialize");
+  assert!(!out.contains("src/a.rs"), "{out}");
+}
+
+#[test]
+fn a_project_receiver_type_keeps_the_trait_methods_it_may_have() {
+  // A trait implemented in another file than the type.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod foo;\npub mod ext;\npub mod user;\n");
+  r.write(
+    "src/foo.rs",
+    "pub trait A {\n    fn a(&self) {}\n}\npub struct Foo;\nimpl A for Foo {}\n",
+  );
+  r.write(
+    "src/ext.rs",
+    "use crate::foo::Foo;\npub trait B {\n    fn b_default(&self) {}\n}\nimpl B for Foo {}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::ext::B;\nuse crate::foo::{Foo, A};\npub fn go(f: &Foo) {\n    f.a();\n}\npub fn go_b(f: &Foo) {\n    f.b_default();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "src/foo.rs::A::a"), Some("Exact"), "{out}");
+  let out = callees(&r, "go_b");
+  assert_eq!(
+    edge(&out, "src/ext.rs::B::b_default"),
+    Some("Exact"),
+    "{out}"
+  );
+
+  // A trait that no base of the type names, and a `Deref` target's method.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod inner;\npub mod other;\nuse inner::Inner;\nuse std::ops::Deref;\n\
+     pub trait Shape {\n    fn area(&self) -> u8 {\n        0\n    }\n}\n\
+     pub struct Wrapper(Inner);\nimpl Deref for Wrapper {\n    type Target = Inner;\n    fn deref(&self) -> &Inner {\n        &self.0\n    }\n}\n\
+     pub fn through_deref(w: Wrapper) {\n    w.poke();\n}\n\
+     pub struct Plain;\n\
+     pub fn unnamed_trait(p: Plain) -> u8 {\n    p.area()\n}\n",
+  );
+  r.write(
+    "src/inner.rs",
+    "pub struct Inner;\nimpl Inner {\n    pub fn poke(&self) {}\n}\n",
+  );
+  r.write(
+    "src/other.rs",
+    "pub struct Other;\nimpl Other {\n    pub fn area(&self) -> u8 {\n        1\n    }\n}\n",
+  );
+  let out = callees(&r, "through_deref");
+  assert_eq!(
+    edge(&out, "src/inner.rs::Inner::poke"),
+    Some("Inferred"),
+    "{out}"
+  );
+  let out = callees(&r, "unnamed_trait");
+  assert_eq!(
+    edge(&out, "src/lib.rs::Shape::area"),
+    Some("Inferred"),
+    "{out}"
+  );
+  assert!(!out.contains("src/other.rs::Other::area"), "{out}");
+}
+
+// ---------- A path call is no call on a value ----------
+
+#[test]
+fn a_path_through_a_generic_parameter_is_no_value_call() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod t;\npub mod user;\n");
+  r.write(
+    "src/t.rs",
+    "pub trait Make {\n    fn parse(s: &str) -> Self;\n    fn build(s: &str) -> Self;\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::t::Make;\npub fn generic<T: Make>(s: &str) -> T {\n    T::parse(s)\n}\n",
+  );
+  let out = callees(&r, "generic");
+  assert_eq!(
+    edge(&out, "src/t.rs::Make::parse"),
+    Some("Inferred"),
+    "{out}"
+  );
 }

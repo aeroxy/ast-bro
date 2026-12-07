@@ -905,3 +905,267 @@ fn a_rust_path_into_a_type_that_goes_and_returns() {
     }],
   );
 }
+
+#[test]
+fn a_rust_receiver_type_that_arrives_and_leaves() {
+  // `b.size()` with `b: &Boxx` reaches `Boxx::size` while the project
+  // declares `Boxx`, and no project method while it does not (#277). A
+  // trait it stops implementing, a second `Boxx`, a method its `impl` in
+  // another file adds, and an alias of the name each change the answer
+  // with no edit to the caller.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod boxx;\npub mod extra;\npub mod other;\npub mod u;\n",
+    );
+    write(
+      root,
+      "src/other.rs",
+      "pub trait Shape {\n    fn area(&self) -> usize { 0 }\n}\n\
+       pub struct Other;\nimpl Other {\n    pub fn size(&self) -> usize { 1 }\n    pub fn more(&self) -> usize { 1 }\n    pub fn area(&self) -> usize { 1 }\n}\n",
+    );
+    write(
+      root,
+      "src/u.rs",
+      "use crate::boxx::Boxx;\nuse crate::other::Other;\n\
+       pub fn f(b: &Boxx, o: &Other) -> usize {\n    b.size() + b.more() + b.area() + o.size() + b.len()\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/boxx.rs",
+          "pub struct Boxx;\nimpl Boxx {\n    pub fn size(&self) -> usize { 0 }\n}\n\
+           impl crate::other::Shape for Boxx {}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/boxx.rs",
+          "pub struct Boxx;\nimpl Boxx {\n    pub fn size(&self) -> usize { 0 }\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/extra.rs",
+          "use crate::boxx::Boxx;\nimpl Boxx {\n    pub fn more(&self) -> usize { 0 }\n}\n",
+        )
+      },
+      &|r| remove(r, "src/extra.rs"),
+      &|r| {
+        write(
+          r,
+          "src/extra.rs",
+          "pub struct Boxx;\nimpl Boxx {\n    pub fn size(&self) -> usize { 2 }\n}\n",
+        )
+      },
+      &|r| write(r, "src/boxx.rs", "pub type Boxx = crate::other::Other;\n"),
+      &|r| {
+        remove(r, "src/boxx.rs");
+        remove(r, "src/extra.rs");
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_rust_receiver_type_imported_under_another_name_that_arrives_and_leaves() {
+  // `c.load()` with `c: &Cfg` after `use crate::a::Config as Cfg;` reaches
+  // `Config::load` while the project declares it, and `t.load()` with
+  // `t: TempDir` from outside the project is ruled out by its type while a
+  // project `load` exists, which `callers` reads off the edge (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod u;\n");
+    write(
+      root,
+      "src/u.rs",
+      "use crate::a::Config as Cfg;\nuse tempfile::TempDir;\n\
+       pub fn f(c: &Cfg, t: TempDir) {\n    c.load();\n    t.load();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/a.rs",
+          "pub struct Config;\nimpl Config {\n    pub fn load(&self) {}\n}\n",
+        )
+      },
+      &|r| write(r, "src/a.rs", "pub struct Config;\n"),
+      &|r| {
+        write(
+          r,
+          "src/a.rs",
+          "pub struct Config;\nimpl Config {\n    pub fn load(&self) {}\n}\n",
+        )
+      },
+      &|r| remove(r, "src/a.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_receiver_type_s_trait_impl_and_another_type_s_method() {
+  // `f.b_default()` with `f: &Foo` reaches the default method of a trait
+  // that an `impl` in another file gives `Foo`, and `f.go()` reaches no
+  // method of another struct but one of a trait (#277). Each changes with
+  // no edit to the caller.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod c;\npub mod ext;\npub mod foo;\npub mod u;\n",
+    );
+    write(root, "src/foo.rs", "pub struct Foo;\n");
+    write(
+      root,
+      "src/ext.rs",
+      "pub trait B {\n    fn b_default(&self) {}\n}\n",
+    );
+    write(
+      root,
+      "src/c.rs",
+      "pub struct C;\nimpl C {\n    pub fn go(&self) {}\n}\n",
+    );
+    write(
+      root,
+      "src/u.rs",
+      "use crate::ext::B;\nuse crate::foo::Foo;\n\
+       pub fn f(f: &Foo) {\n    f.b_default();\n    f.go();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/ext.rs",
+          "use crate::foo::Foo;\npub trait B {\n    fn b_default(&self) {}\n}\nimpl B for Foo {}\n",
+        )
+      },
+      &|r| write(r, "src/c.rs", "pub trait C {\n    fn go(&self) {}\n}\n"),
+      &|r| {
+        write(
+          r,
+          "src/ext.rs",
+          "pub trait B {\n    fn b_default(&self) {}\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/c.rs",
+          "pub struct C;\nimpl C {\n    pub fn go(&self) {}\n}\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_rust_project_type_that_implements_a_std_trait_arrives_and_leaves() {
+  // `w.flush()` with `w: &mut dyn Write` reaches the `flush` of a project
+  // type that implements `Write`, and no project method once `Sink` holds
+  // the same method but implements no `Write` (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod s;\npub mod u;\n");
+    write(root, "src/s.rs", "pub struct Sink;\n");
+    write(
+      root,
+      "src/u.rs",
+      "use crate::s::Sink;\nuse std::io::Write;\n\
+       pub fn emit(w: &mut dyn Write, _s: Sink) {\n    let _ = w.flush();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/s.rs",
+          "pub struct Sink;\nimpl std::io::Write for Sink {\n    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) }\n    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/s.rs",
+          "pub struct Sink;\nimpl Sink {\n    pub fn flush(&mut self) {}\n}\n",
+        )
+      },
+      &|r| write(r, "src/s.rs", "pub struct Sink;\n"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_receiver_type_whose_crate_becomes_a_project_module_and_goes() {
+  // `e.kind()` with `e: Error` after `use ext::Error;` reaches no project
+  // method while `ext` is another crate, and `ext::Error::kind` once
+  // `src/ext.rs` declares it (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod err;\npub mod u;\n");
+    write(
+      root,
+      "src/err.rs",
+      "pub struct Error;\nimpl Error {\n    pub fn kind(&self) -> u8 { 0 }\n}\n",
+    );
+    write(
+      root,
+      "src/u.rs",
+      "use ext::Error;\npub fn f(e: Error) -> u8 {\n    e.kind()\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(r, "src/lib.rs", "pub mod err;\npub mod ext;\npub mod u;\n");
+        write(
+          r,
+          "src/ext.rs",
+          "pub struct Error;\nimpl Error {\n    pub fn kind(&self) -> u8 { 1 }\n}\n",
+        );
+      },
+      &|r| {
+        write(r, "src/lib.rs", "pub mod err;\npub mod u;\n");
+        remove(r, "src/ext.rs");
+      },
+    ],
+  );
+}

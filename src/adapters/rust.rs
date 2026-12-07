@@ -520,6 +520,12 @@ fn _function_to_decl<'a, D: Doc>(
         cs.path_root = None;
       }
     }
+    // A path (`json::parse()`, `T::parse()`) is no value, whatever a local
+    // is called.
+    let types = _receiver_types(node, &body, src, &local);
+    for cs in calls.iter_mut().filter(|cs| !cs.through_path) {
+      types.fill(std::slice::from_mut(cs));
+    }
   }
 
   Declaration {
@@ -896,6 +902,263 @@ fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
     return None;
   }
   Some(head.to_string())
+}
+
+/// A type as written without its generics: `Opts` for `Opts` and
+/// `Opts<u8>`, `crate::a::Opts` for `crate::a::Opts`, and for `Self` the
+/// type of the `impl` around it (`self_ok`). The path stays, so the
+/// resolver can tell `vendor::Opts` from the project's `Opts`. `None` for
+/// any other form (`&Opts`, a tuple).
+fn _type_name<'a, D: Doc>(ty: &Node<'a, D>, src: &[u8], self_ok: bool) -> Option<String> {
+  match ty.kind().as_ref() {
+    "type_identifier" | "self" if ty.text() == "Self" => {
+      if !self_ok {
+        return None;
+      }
+      let mut n = ty.parent();
+      loop {
+        let cur = n?;
+        if cur.kind() == "impl_item" {
+          return _type_name(&cur.field("type")?, src, false);
+        }
+        n = cur.parent();
+      }
+    }
+    "type_identifier" => Some(String::from_utf8_lossy(&src[ty.range()]).to_string()),
+    "scoped_type_identifier" => {
+      let text = String::from_utf8_lossy(&src[ty.range()]);
+      Some(text.chars().filter(|c| !c.is_whitespace()).collect())
+    }
+    "generic_type" => _type_name(&ty.field("type")?, src, false),
+    _ => None,
+  }
+}
+
+/// The types the syntax gives the names a function binds, for
+/// `CallSite::receiver_type` (#277): its parameters, `self` (the type of
+/// the `impl` or `trait` around it), each `let` with a type or a struct
+/// literal (`T { .. }`), and `self.f`
+/// for a field the struct declares in this file. Any other binding (a
+/// closure parameter, a `for` or `match` pattern, a `let` of another
+/// value) binds the name with no type.
+fn _receiver_types<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  src: &[u8],
+  local: &[String],
+) -> super::base::ReceiverTypes {
+  let mut out = super::base::ReceiverTypes::default();
+  let ty = |t: &Node<'a, D>| _receiver_type_name(t, src, local);
+  if let Some(params) = func.field("parameters") {
+    for p in params.children() {
+      match p.kind().as_ref() {
+        "parameter" => {
+          let t = p.field("type").and_then(|t| ty(&t));
+          if let Some(pat) = p.field("pattern") {
+            _bind_pattern(&mut out, &pat, t);
+          }
+        }
+        "self_parameter" => {
+          out.bind("self", _self_type(func, src));
+        }
+        _ => {}
+      }
+    }
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    match n.kind().as_ref() {
+      // Named scopes of their own; see `_walk_calls`.
+      "function_item" | "impl_item" | "trait_item" | "mod_item" => return false,
+      "let_declaration" => {
+        let t = match n.field("type") {
+          Some(t) => ty(&t),
+          None => n
+            .field("value")
+            .and_then(|v| _constructed_type(&v, src, local)),
+        };
+        if let Some(pat) = n.field("pattern") {
+          _bind_pattern(&mut out, &pat, t);
+        }
+      }
+      "closure_parameters" => {
+        let closure = n.parent().unwrap_or_else(|| n.clone());
+        crate::adapters::base::walk_preorder(n, |c| {
+          if c.kind() == "identifier" {
+            out.bind_in(&closure, &c.text(), None);
+          }
+          !matches!(
+            c.kind().as_ref(),
+            "scoped_identifier" | "scoped_type_identifier" | "type_identifier"
+          )
+        });
+      }
+      "for_expression" | "match_arm" | "let_condition" => {
+        if let Some(pat) = n.field("pattern") {
+          _bind_pattern(&mut out, &pat, None);
+        }
+      }
+      _ => {}
+    }
+    true
+  });
+  // `self.f`: the struct of the `impl` around the function, in this file.
+  if let Some(owner) = _self_type(func, src) {
+    for (field, t) in _struct_fields(func, &owner, src, local) {
+      out.bind_outer(&format!("self.{field}"), t);
+    }
+  }
+  out
+}
+
+/// Bind every name a pattern binds: `t` for a plain name, none for the
+/// names of a destructuring pattern.
+fn _bind_pattern<'a, D: Doc>(
+  out: &mut super::base::ReceiverTypes,
+  pat: &Node<'a, D>,
+  t: Option<String>,
+) {
+  let plain = match pat.kind().as_ref() {
+    "identifier" => Some(pat.clone()),
+    "mut_pattern" | "ref_pattern" => pat.children().find(|c| c.kind() == "identifier"),
+    _ => None,
+  };
+  if let Some(name) = plain {
+    out.bind(&name.text(), t);
+    return;
+  }
+  crate::adapters::base::walk_preorder(pat, |n| {
+    if n.kind() == "identifier" {
+      out.bind(&n.text(), None);
+    }
+    // A path in a pattern (`Some(x)`, `Foo { a }`) names no binding.
+    !matches!(
+      n.kind().as_ref(),
+      "scoped_identifier" | "scoped_type_identifier" | "type_identifier"
+    )
+  });
+}
+
+/// The type a struct literal gives a `let`: `T` for `T { .. }`. A call
+/// (`T::new(..)`, `T::default()`) gives none: its function may return any
+/// type, and only a declared type counts.
+fn _constructed_type<'a, D: Doc>(
+  value: &Node<'a, D>,
+  src: &[u8],
+  local: &[String],
+) -> Option<String> {
+  match value.kind().as_ref() {
+    "struct_expression" => _receiver_type_name(&value.field("name")?, src, local),
+    _ => None,
+  }
+}
+
+/// The type `self` has in `func`: that of the `impl` around it, or the
+/// trait around it.
+fn _self_type<'a, D: Doc>(func: &Node<'a, D>, src: &[u8]) -> Option<String> {
+  let mut n = func.parent();
+  while let Some(cur) = n {
+    match cur.kind().as_ref() {
+      "impl_item" => return _type_name(&cur.field("type")?, src, false),
+      "trait_item" => return Some(cur.field("name")?.text().to_string()),
+      "function_item" => return None,
+      _ => n = cur.parent(),
+    }
+  }
+  None
+}
+
+/// The fields of the struct `owner` declares in the file of `func`, with
+/// their types.
+fn _struct_fields<'a, D: Doc>(
+  func: &Node<'a, D>,
+  owner: &str,
+  src: &[u8],
+  local: &[String],
+) -> Vec<(String, Option<String>)> {
+  let mut root = func.clone();
+  while let Some(p) = root.parent() {
+    root = p;
+  }
+  let mut out = Vec::new();
+  crate::adapters::base::walk_preorder(&root, |n| match n.kind().as_ref() {
+    "struct_item" if n.field("name").is_some_and(|name| name.text() == owner) => {
+      if let Some(body) = n.field("body") {
+        for f in body.children().filter(|c| c.kind() == "field_declaration") {
+          if let Some(name) = f.field("name") {
+            let t = f
+              .field("type")
+              .and_then(|t| _receiver_type_name(&t, src, local));
+            out.push((name.text().to_string(), t));
+          }
+        }
+      }
+      false
+    }
+    "function_item" | "impl_item" | "trait_item" => false,
+    _ => true,
+  });
+  out
+}
+
+/// Wrappers that pass a method call on to the value they hold: a call on
+/// one may reach either type, so it has no type here.
+const RUST_WRAPPERS: &[&str] = &[
+  "Arc",
+  "Box",
+  "Cow",
+  "ManuallyDrop",
+  "MutexGuard",
+  "Pin",
+  "Rc",
+  "Ref",
+  "RefMut",
+  "RwLockReadGuard",
+  "RwLockWriteGuard",
+];
+
+/// A receiver's type as a name, for `CallSite::receiver_type`: `Foo` for
+/// `Foo`, `&Foo`, `&mut Foo`, `Foo<u8>`, `dyn Foo` and `impl Foo`, and the
+/// path as written for `crate::a::Foo` and `std::io::Error`; `str` and `u8` for a primitive; `[]` for an array or a
+/// slice. `None` for a generic parameter of the function (`local`), a
+/// wrapper (`Box<Foo>`), and any other form.
+fn _receiver_type_name<'a, D: Doc>(
+  ty: &Node<'a, D>,
+  src: &[u8],
+  local: &[String],
+) -> Option<String> {
+  match ty.kind().as_ref() {
+    "reference_type" => _receiver_type_name(&ty.field("type")?, src, local),
+    "dynamic_type" | "abstract_type" => {
+      let t = ty.field("trait")?;
+      let t = if t.kind() == "generic_type" {
+        t.field("type")?
+      } else {
+        t
+      };
+      _receiver_type_name(&t, src, local)
+    }
+    "primitive_type" => Some(ty.text().to_string()),
+    "array_type" | "slice_type" => Some("[]".to_string()),
+    "generic_type" => {
+      let name = _receiver_type_name(&ty.field("type")?, src, local)?;
+      let last = name.rsplit("::").next().unwrap_or(&name);
+      (!RUST_WRAPPERS.contains(&last)).then_some(name)
+    }
+    "type_identifier" if local.iter().any(|l| *l == ty.text()) => None,
+    "type_identifier" => _type_name(ty, src, true),
+    // A path keeps its first name, which says whether the type is the
+    // project's (`std::io::Error`, `crate::a::Foo`); also in a constructor
+    // (`a::Foo::new`). One through a generic parameter (`I::Item`) names
+    // an associated type, which no declaration gives.
+    "scoped_type_identifier" | "scoped_identifier" => {
+      let text = ty.text().to_string();
+      let head = text.split("::").next().unwrap_or_default();
+      (!local.iter().any(|l| l == head)).then_some(text)
+    }
+    "identifier" if local.iter().any(|l| *l == ty.text()) => None,
+    "identifier" => Some(ty.text().to_string()),
+    _ => None,
+  }
 }
 
 /// The type names a function declares for its own body: its generic
