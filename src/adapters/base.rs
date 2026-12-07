@@ -135,10 +135,11 @@ impl ReceiverTypes {
   }
 
   /// Fill `receiver_type` of each call whose receiver is a name with a
-  /// known type.
+  /// known type. A path (`json::parse()`, `T::parse()`) is no value,
+  /// whatever a local is called.
   pub fn fill(&self, calls: &mut [crate::core::CallSite]) {
     for cs in calls {
-      if cs.receiver_type.is_none() {
+      if !cs.through_path {
         cs.receiver_type = cs
           .receiver
           .as_deref()

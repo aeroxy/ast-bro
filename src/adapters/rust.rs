@@ -520,12 +520,7 @@ fn _function_to_decl<'a, D: Doc>(
         cs.path_root = None;
       }
     }
-    // A path (`json::parse()`, `T::parse()`) is no value, whatever a local
-    // is called.
-    let types = _receiver_types(node, &body, src, &local);
-    for cs in calls.iter_mut().filter(|cs| !cs.through_path) {
-      types.fill(std::slice::from_mut(cs));
-    }
+    _receiver_types(node, &body, src, &local).fill(&mut calls);
   }
 
   Declaration {
@@ -972,9 +967,12 @@ fn _receiver_types<'a, D: Doc>(
       "let_declaration" => {
         let t = match n.field("type") {
           Some(t) => ty(&t),
+          // A struct literal (`T { .. }`). A call (`T::new(..)`) gives
+          // none: its function may return any type.
           None => n
             .field("value")
-            .and_then(|v| _constructed_type(&v, src, local)),
+            .filter(|v| v.kind() == "struct_expression")
+            .and_then(|v| _receiver_type_name(&v.field("name")?, src, local)),
         };
         if let Some(pat) = n.field("pattern") {
           _bind_pattern(&mut out, &pat, t);
@@ -1036,20 +1034,6 @@ fn _bind_pattern<'a, D: Doc>(
       "scoped_identifier" | "scoped_type_identifier" | "type_identifier"
     )
   });
-}
-
-/// The type a struct literal gives a `let`: `T` for `T { .. }`. A call
-/// (`T::new(..)`, `T::default()`) gives none: its function may return any
-/// type, and only a declared type counts.
-fn _constructed_type<'a, D: Doc>(
-  value: &Node<'a, D>,
-  src: &[u8],
-  local: &[String],
-) -> Option<String> {
-  match value.kind().as_ref() {
-    "struct_expression" => _receiver_type_name(&value.field("name")?, src, local),
-    _ => None,
-  }
 }
 
 /// The type `self` has in `func`: that of the `impl` around it, or the
@@ -1147,8 +1131,8 @@ fn _receiver_type_name<'a, D: Doc>(
     "type_identifier" if local.iter().any(|l| *l == ty.text()) => None,
     "type_identifier" => _type_name(ty, src, true),
     // A path keeps its first name, which says whether the type is the
-    // project's (`std::io::Error`, `crate::a::Foo`); also in a constructor
-    // (`a::Foo::new`). One through a generic parameter (`I::Item`) names
+    // project's (`std::io::Error`, `crate::a::Foo`). One through a generic
+    // parameter (`I::Item`) names
     // an associated type, which no declaration gives.
     "scoped_type_identifier" | "scoped_identifier" => {
       let text = ty.text().to_string();
