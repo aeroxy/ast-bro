@@ -30,6 +30,7 @@ use rayon::prelude::*;
 use crate::calls::build::extract_file;
 use crate::calls::graph::{add_callable, type_key, type_key_of, CallGraph, CallTarget};
 use crate::calls::pass::{file_rel, FilePass};
+use crate::calls::receiver::Narrowed;
 use crate::calls::resolve;
 use crate::deps::extract::{extract, RawImport};
 use crate::deps::manifest::{detect_aliases, ProjectAliases};
@@ -294,6 +295,7 @@ pub fn apply_delta_to_calls(
     &calls.namespaces,
     &calls.external_modules,
   );
+  let tables = resolve_tables(calls);
   let resolved = resolve::run_with_table(
     root,
     deps,
@@ -303,6 +305,7 @@ pub fn apply_delta_to_calls(
     &calls.type_by_name,
     &calls.callable_meta,
     &marks,
+    &tables,
   );
   for (qn, edges) in resolved.forward {
     calls.forward.entry(qn).or_default().extend(edges);
@@ -436,6 +439,16 @@ pub fn apply_delta_to_calls(
             || (Path::new(qn.file()) != e.file
               && !step8_marks.is_test(&e.file, &e.source)
               && step8_marks.is_test(Path::new(qn.file()), qn))
+            // A call whose receiver has a type: the type, its bases and its
+            // methods can come and go with no edit to the caller, which
+            // changes what a cold build sees (#277). Step 9 resolves it
+            // again by the cold rules. Pass A's match on `self` in the
+            // caller's own file stays: step 9 does not repeat pass A.
+            || (e.receiver_type.is_some()
+              && e.receiver_scope == crate::core::ReceiverScope::None
+              && !(e.confidence == crate::calls::graph::Confidence::Exact
+                && Path::new(qn.file()) == e.file
+                && resolve::receiver_is_self_like(e.receiver.as_deref())))
             // A call whose receiver names an import binding: whether the
             // binding's module is external can change with this update
             // (`vendor.py` added or removed), and so can the candidates a
@@ -487,6 +500,12 @@ pub fn apply_delta_to_calls(
   //    entry here instead (what this used to do) handed every bare edge in
   //    the project candidates the dep filter had ruled out, so one
   //    unrelated file edit changed answers everywhere.
+  let receiver_tables = crate::calls::receiver::TypeTables::new(
+    &calls.types,
+    &calls.type_by_name,
+    &calls.type_aliases,
+    &calls.implementors,
+  );
   let marks = crate::test_marks::TestMarks::of(
     root,
     &calls.tests,
@@ -530,6 +549,7 @@ pub fn apply_delta_to_calls(
             e.receiver.as_deref(),
             &name,
             &cands,
+            false,
             &mut closures,
           ),
         };
@@ -570,6 +590,7 @@ pub fn apply_delta_to_calls(
               e.receiver.as_deref(),
               &name,
               &cands,
+              false,
               &mut closures,
             ),
           };
@@ -637,6 +658,8 @@ pub fn apply_delta_to_calls(
       let CallTarget::Bare(name) = &e.target else {
         continue;
       };
+      // Decided again below, as the cold build decides it.
+      e.ruled_out_by_type = false;
       // Pass B's language rule: only a function the caller's language
       // can call is a candidate (issue #96).
       let lang = crate::deps::resolver::Lang::from_path(&e.file);
@@ -694,6 +717,44 @@ pub fn apply_delta_to_calls(
         cands
       };
       let cands = crate::calls::resolve::drop_test_only(&marks, &e.file, &e.source, cands);
+      // The cold build's receiver rule; see `calls::receiver`.
+      let recv = e.receiver.as_deref();
+      let call = crate::calls::receiver::Call {
+        lang,
+        name,
+        receiver: recv,
+        receiver_type: e.receiver_type.as_deref(),
+        on_value: e.object_receiver && e.receiver_import.is_none() && !held_import,
+        on_self: recv.is_some()
+          && crate::calls::resolve::receiver_is_self_like(recv)
+          && !crate::calls::resolve::receiver_is_scope_shifting(recv),
+        path: e.path_root.is_some() || e.through_path,
+        type_origin: crate::calls::receiver::type_origin(
+          lang,
+          e.receiver_type.as_deref(),
+          e.receiver_type_import.as_ref(),
+          deps,
+          &root.join(&e.file),
+          &scopes,
+        ),
+      };
+      let (cands, hold) = match crate::calls::receiver::narrow(&call, cands, &receiver_tables) {
+        Narrowed::Typed { cands, .. } if cands.is_empty() => {
+          // What a cold build leaves: bare, with no candidates, ruled out.
+          e.confidence = crate::calls::graph::Confidence::Ambiguous;
+          e.candidates.clear();
+          e.ruled_out_by_type = true;
+          continue;
+        }
+        Narrowed::Typed { cands, exact: true } => {
+          e.target = CallTarget::Resolved(cands[0].clone());
+          e.confidence = crate::calls::graph::Confidence::Exact;
+          e.candidates.clear();
+          continue;
+        }
+        Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => (cands, false),
+        Narrowed::Hold(cands) => (cands, true),
+      };
       if cands.is_empty() {
         // What a cold build leaves: bare, with no candidates. Leaving
         // the edge as it was would keep candidates that may since
@@ -728,6 +789,7 @@ pub fn apply_delta_to_calls(
         e.receiver.as_deref(),
         name,
         &cands,
+        hold,
         &mut closures,
       );
       e.target = target;
@@ -739,6 +801,16 @@ pub fn apply_delta_to_calls(
   // 10. Reverse adjacency + stats are derived; rebuild fresh.
   calls.rebuild_reverse();
   recompute_call_stats(calls);
+}
+
+/// The project's types as `calls` holds them, for the receiver rule.
+fn resolve_tables(calls: &CallGraph) -> crate::calls::receiver::TypeTables<'_> {
+  crate::calls::receiver::TypeTables::new(
+    &calls.types,
+    &calls.type_by_name,
+    &calls.type_aliases,
+    &calls.implementors,
+  )
 }
 
 /// The definitions in `qns` by name.
