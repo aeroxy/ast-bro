@@ -437,7 +437,7 @@ fn _receiver_types<'a, D: Doc>(
   });
   if let Some(class) = class {
     for (attr, ty) in _class_attribute_types(&class) {
-      out.bind_outer(&format!("self.{attr}"), ty);
+      out.bind(&format!("self.{attr}"), ty);
     }
   }
   out.forget(&local_classes);
