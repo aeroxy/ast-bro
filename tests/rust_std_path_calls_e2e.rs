@@ -50,6 +50,7 @@ fn a_std_path_does_not_reach_a_project_function() {
   assert!(!out.contains("uses_std"), "{out}");
   let out = callees(&r, "uses_std");
   assert!(!out.contains("src/lib.rs::read"), "{out}");
+  assert!(out.contains("[external] std::fs::read"), "{out}");
 }
 
 #[test]
@@ -65,6 +66,8 @@ fn a_std_type_does_not_reach_a_project_method() {
   assert!(!out.contains("uses_vec"), "{out}");
   assert!(!out.contains("uses_turbofish"), "{out}");
   assert!(!out.contains("uses_absolute"), "{out}");
+  let out = callees(&r, "uses_vec");
+  assert!(out.contains("[external] Vec::new"), "{out}");
 }
 
 #[test]
@@ -79,6 +82,10 @@ fn an_external_crate_path_does_not_reach_a_project_method() {
   let out = callers(&r, "Config.new");
   assert!(!out.contains("walk_full"), "{out}");
   assert!(!out.contains("walk_used"), "{out}");
+  let out = callees(&r, "walk_full");
+  assert!(out.contains("[external] ignore::WalkBuilder::new"), "{out}");
+  let out = callees(&r, "walk_used");
+  assert!(out.contains("[external] WalkBuilder::new"), "{out}");
 }
 
 #[test]
@@ -87,6 +94,8 @@ fn an_external_macro_path_does_not_reach_a_project_function() {
   project(&r, "pub fn logs() {\n    log::read!(\"x\");\n}\n");
   let out = callers(&r, "read");
   assert!(!out.contains("logs"), "{out}");
+  let out = callees(&r, "logs");
+  assert!(out.contains("[external] log::read"), "{out}");
 }
 
 #[test]

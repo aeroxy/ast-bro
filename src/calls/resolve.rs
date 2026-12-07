@@ -1186,11 +1186,12 @@ pub(crate) fn scope_paths<'a>(
   for qn in scopes {
     add(qn, 0);
   }
-  let mut crates = rust_crate_names(root, rust_files.iter().copied());
+  let manifests = rust_manifests(root, rust_files.iter().copied());
+  let mut crates = crate_names_of(&manifests);
   // A `path` dependency is a crate in the project's own tree, also one
   // whose `lib.rs` only re-exports (`pub use foo_core::*;`) and one the
   // key renames (`kernel = { package = "foo-core", path = … }`).
-  let deps: Vec<(String, bool)> = rust_manifests(root, rust_files.iter().copied())
+  let deps: Vec<(String, bool)> = manifests
     .iter()
     .flat_map(|m| crate::deps::manifest::parse_cargo_dependencies(m))
     .collect();
@@ -1236,7 +1237,12 @@ pub(crate) fn module_name(path: &str) -> String {
 /// crate that holds one of `qns`. A workspace member in `crates/core` can
 /// be named `foo-core`, which no directory gives.
 pub(crate) fn rust_crate_names<'a>(root: &Path, qns: impl Iterator<Item = &'a Qn>) -> Vec<String> {
-  let mut out: Vec<String> = rust_manifests(root, qns)
+  crate_names_of(&rust_manifests(root, qns))
+}
+
+/// The package names of `manifests`, sorted, once each.
+fn crate_names_of(manifests: &[PathBuf]) -> Vec<String> {
+  let mut out: Vec<String> = manifests
     .iter()
     .filter_map(|m| crate::deps::manifest::parse_cargo_name(m))
     .collect();
