@@ -618,6 +618,7 @@ pub fn apply_delta_to_calls(
       let cands = crate::calls::resolve::drop_test_only(&marks, &e.file, &e.source, cands);
       // The cold build's receiver rule; see `calls::receiver`.
       let recv = e.receiver.as_deref();
+      let caller_file = crate::calls::pass::file_rel(root, &root.join(&e.file));
       let call = crate::calls::receiver::Call {
         lang,
         name,
@@ -636,6 +637,7 @@ pub fn apply_delta_to_calls(
           &root.join(&e.file),
           &scopes,
         ),
+        file: &caller_file,
       };
       let (cands, hold) = match crate::calls::receiver::narrow(&call, cands, &receiver_tables) {
         Narrowed::Typed { cands, .. } if cands.is_empty() => {
