@@ -178,8 +178,9 @@ pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
 /// with hyphens as underscores: each key of a `[dependencies]` table, a
 /// `[dev-dependencies]` or `[build-dependencies]` one, their `[target.…]`
 /// forms, and `[dependencies.foo]`. A key is the name the code writes, also
-/// when `package = "…"` renames the crate.
-pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<String> {
+/// when `package = "…"` renames the crate. `true` beside a name marks a
+/// `path` dependency, a crate in the project's own tree.
+pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<(String, bool)> {
   let Ok(s) = crate::file_filter::read_regular_to_string(path) else {
     return Vec::new();
   };
@@ -189,28 +190,42 @@ pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<String> {
       Some("dependencies" | "dev-dependencies" | "build-dependencies")
     )
   };
-  let mut out = Vec::new();
+  let is_path = |v: &str| {
+    v.trim_start_matches(['{', ' '])
+      .split(',')
+      .any(|kv| kv.split('=').next().is_some_and(|k| k.trim() == "path"))
+  };
+  let mut out: Vec<(String, bool)> = Vec::new();
   let mut in_deps = false;
+  // The index in `out` of a `[dependencies.foo]` table's dependency.
+  let mut table: Option<usize> = None;
   for line in s.lines() {
     let t = line.trim();
     if let Some(header) = t.strip_prefix('[') {
       let header = header.split(']').next().unwrap_or("").trim();
       in_deps = is_deps(header);
+      table = None;
       // `[dependencies.foo]` names one dependency.
-      if let Some((table, name)) = header.rsplit_once('.') {
-        if is_deps(table) {
-          out.push(name.trim_matches('"').replace('-', "_"));
+      if let Some((name_table, name)) = header.rsplit_once('.') {
+        if is_deps(name_table) {
+          out.push((name.trim_matches('"').replace('-', "_"), false));
+          table = Some(out.len() - 1);
         }
       }
       continue;
     }
-    if in_deps {
-      if let Some((key, _)) = t.split_once('=') {
-        // `foo.workspace = true` names `foo`.
-        let key = key.trim().split('.').next().unwrap_or("").trim_matches('"');
-        if !key.is_empty() && !key.starts_with('#') {
-          out.push(key.replace('-', "_"));
-        }
+    let Some((key, value)) = t.split_once('=') else {
+      continue;
+    };
+    if let Some(i) = table {
+      if key.trim() == "path" {
+        out[i].1 = true;
+      }
+    } else if in_deps {
+      // `foo.workspace = true` names `foo`.
+      let key = key.trim().split('.').next().unwrap_or("").trim_matches('"');
+      if !key.is_empty() && !key.starts_with('#') {
+        out.push((key.replace('-', "_"), is_path(value)));
       }
     }
   }
@@ -572,6 +587,45 @@ pub fn cargo_workspace_members(root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn deps(toml: &str) -> Vec<(String, bool)> {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("Cargo.toml");
+    std::fs::write(&path, toml).unwrap();
+    parse_cargo_dependencies(&path)
+  }
+
+  #[test]
+  fn every_dependency_table_names_its_dependencies() {
+    let got = deps(
+      "[package]\nname = \"app\"\n\n\
+       [dependencies]\nserde = \"1\"\nfoo-core = { path = \"../core\" }\n\
+       kernel = { package = \"foo-core\", path = \"../core\" }\n\
+       anyhow.workspace = true\n\
+       # a comment = no key\n\n\
+       [dev-dependencies]\ntempfile = \"3\"\n\n\
+       [build-dependencies]\ncc = { version = \"1\" }\n\n\
+       [target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n\n\
+       [dependencies.local]\npath = \"../local\"\n\n\
+       [dependencies.remote]\nversion = \"1\"\n\n\
+       [features]\ndefault = []\n",
+    );
+    let want: Vec<(String, bool)> = [
+      ("serde", false),
+      ("foo_core", true),
+      ("kernel", true),
+      ("anyhow", false),
+      ("tempfile", false),
+      ("cc", false),
+      ("libc", false),
+      ("local", true),
+      ("remote", false),
+    ]
+    .into_iter()
+    .map(|(n, p)| (n.to_string(), p))
+    .collect();
+    assert_eq!(got, want);
+  }
 
   fn base_url(json: &str) -> Option<String> {
     let tmp = tempfile::tempdir().unwrap();

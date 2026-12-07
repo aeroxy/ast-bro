@@ -1138,9 +1138,11 @@ pub struct Scopes {
   rust_roots: HashSet<String>,
   /// The project's Rust dependencies, by the names their paths start with
   /// (`parse_cargo_dependencies`), less the project's own crates: a
-  /// workspace member's dependency on another member.
+  /// workspace member's dependency on another member, and any `path`
+  /// dependency.
   rust_deps: HashSet<String>,
-  /// The names of the project's own Rust crates (`rust_crate_names`).
+  /// The names of the project's own Rust crates (`rust_crate_names`), and
+  /// the key of each `path` dependency.
   rust_crates: HashSet<String>,
 }
 
@@ -1184,10 +1186,20 @@ pub(crate) fn scope_paths<'a>(
   for qn in scopes {
     add(qn, 0);
   }
-  let crates = rust_crate_names(root, rust_files.iter().copied());
-  out.rust_deps = rust_manifests(root, rust_files.iter().copied())
+  let mut crates = rust_crate_names(root, rust_files.iter().copied());
+  // A `path` dependency is a crate in the project's own tree, also one
+  // whose `lib.rs` only re-exports (`pub use foo_core::*;`) and one the
+  // key renames (`kernel = { package = "foo-core", path = … }`).
+  let deps: Vec<(String, bool)> = rust_manifests(root, rust_files.iter().copied())
     .iter()
     .flat_map(|m| crate::deps::manifest::parse_cargo_dependencies(m))
+    .collect();
+  crates.extend(deps.iter().filter(|(_, p)| *p).map(|(d, _)| d.clone()));
+  crates.sort();
+  crates.dedup();
+  out.rust_deps = deps
+    .into_iter()
+    .map(|(d, _)| d)
     .filter(|d| !crates.contains(d))
     .collect();
   out.rust_crates = crates.iter().cloned().collect();
@@ -1221,9 +1233,8 @@ pub(crate) fn module_name(path: &str) -> String {
 
 /// The names the project's Rust crates go by at the start of a path, with
 /// hyphens as underscores: the package at `root`, and the package of each
-/// crate whose library root (`src/lib.rs`) holds one of `qns`. A workspace
-/// member in `crates/core` can be named `foo-core`, which no directory
-/// gives.
+/// crate that holds one of `qns`. A workspace member in `crates/core` can
+/// be named `foo-core`, which no directory gives.
 pub(crate) fn rust_crate_names<'a>(root: &Path, qns: impl Iterator<Item = &'a Qn>) -> Vec<String> {
   let mut out: Vec<String> = rust_manifests(root, qns)
     .iter()
@@ -1234,17 +1245,22 @@ pub(crate) fn rust_crate_names<'a>(root: &Path, qns: impl Iterator<Item = &'a Qn
   out
 }
 
-/// The `Cargo.toml` at `root` and that of each crate whose library root
-/// (`src/lib.rs`) holds one of `qns`.
+/// The `Cargo.toml` at `root` and the nearest one above each file of
+/// `qns`, once each: a library, a binary, a test or an example crate.
 fn rust_manifests<'a>(root: &Path, qns: impl Iterator<Item = &'a Qn>) -> Vec<PathBuf> {
-  let libs: HashSet<&str> = qns
-    .map(Qn::file)
-    .filter(|f| *f == "src/lib.rs" || f.ends_with("/src/lib.rs"))
-    .collect();
+  let dirs: HashSet<&Path> = qns.filter_map(|q| Path::new(q.file()).parent()).collect();
   let mut out = vec![root.join("Cargo.toml")];
-  for lib in libs {
-    if let Some(package) = Path::new(lib).parent().and_then(Path::parent) {
-      out.push(root.join(package).join("Cargo.toml"));
+  let mut seen: HashSet<PathBuf> = HashSet::new();
+  for dir in dirs {
+    for d in dir.ancestors() {
+      if d.as_os_str().is_empty() || !seen.insert(d.to_path_buf()) {
+        break;
+      }
+      let manifest = root.join(d).join("Cargo.toml");
+      if manifest.is_file() {
+        out.push(manifest);
+        break;
+      }
     }
   }
   out
