@@ -602,3 +602,41 @@ fn a_trait_through_a_module_path_reaches_the_expected_type_s_method() {
   let out = callers(&r, "Opts.from");
   assert!(out.contains("src/user.rs::rooted  (Exact)"), "{out}");
 }
+
+#[test]
+fn a_type_named_without_its_module_is_not_another_module_s_type() {
+  // `a::Opts` derives `Default`, so its `default` is in no source file,
+  // and `b::Opts` has one. A single name with no `use` of it names a type
+  // of the caller's own module, or one a glob brings in.
+  let r = Repo::new();
+  two_opts_project(
+    &r,
+    "#[derive(Default)]\npub struct Opts {\n    pub n: u8,\n}\n\
+     pub fn same_file() -> Opts {\n    let o: Opts = Default::default();\n    o\n}\n\
+     impl Opts {\n    pub fn fresh() -> Self {\n        Self { ..Default::default() }\n    }\n}\n",
+    "pub mod glob;\npub mod two_hop;\n",
+  );
+  r.write(
+    "src/glob.rs",
+    "use crate::a::*;\n\
+     pub fn globbed() -> u8 {\n    let o: Opts = Default::default();\n    o.n\n}\n",
+  );
+  r.write(
+    "src/two_hop.rs",
+    "use crate::a as x;\nuse x::Opts;\n\
+     pub fn two_hop() -> u8 {\n    let o: Opts = Default::default();\n    o.n\n}\n",
+  );
+  let out = callers(&r, "src/b.rs::Opts::default");
+  for f in ["same_file", "fresh", "globbed", "two_hop"] {
+    assert!(!out.contains(&format!("{f}  (Exact)")), "{f}: {out}");
+  }
+  // A type of the caller's own file with its own `impl` keeps its method.
+  r.write(
+    "src/a.rs",
+    "pub struct Opts;\n\
+     impl Default for Opts {\n    fn default() -> Self {\n        Opts\n    }\n}\n\
+     pub fn same_file() -> Opts {\n    let o: Opts = Default::default();\n    o\n}\n",
+  );
+  let out = callees(&r, "same_file");
+  assert!(out.contains("src/a.rs::Opts::default  (Exact)"), "{out}");
+}

@@ -472,6 +472,7 @@ pub fn apply_delta_to_calls(
         if resolve::path_outside(e.path_root.as_deref(), &scopes) {
           let src_file = root.join(&e.file);
           (e.target, e.confidence, e.candidates) = match resolve::resolve_outside(
+            &e.source,
             e.receiver.as_deref(),
             &name,
             e.expected_type.as_deref(),

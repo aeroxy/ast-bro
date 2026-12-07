@@ -234,6 +234,7 @@ pub fn run_with_table(
       raw.expected_type = expected_type_through(raw.expected_type.take(), |n| import_lookup.get(n));
       if path_outside(raw.path_root.as_deref(), scopes) {
         match resolve_outside(
+          &raw.source,
           raw.receiver.as_deref(),
           &raw.bare_name,
           raw.expected_type.as_deref(),
@@ -1307,34 +1308,40 @@ pub(crate) fn path_root_through<'b>(
 }
 
 /// The type a Rust call's value has (`CallEdge::expected_type`) as
-/// `resolve_outside` reads it: its path, with a `use` binding of its first
-/// name written out (`crate::a::Opts` for `Opts` after
-/// `use crate::a::Opts;`), and the first name replaced by the name the path
-/// starts at once the bindings are followed (`vendor::Opts` for `Opts`
-/// after `use vendor::Opts;`). A path that starts at a keyword this way
-/// starts at `crate`. A single name with no binding stays as it is.
+/// `resolve_outside` reads it: its path, with each `use` binding of its
+/// first name written out until the path starts at a keyword or at a name
+/// with no binding (`crate::a::Opts` for `Opts` after `use crate::a::Opts;`,
+/// also after `use crate::a as x; use x::Opts;`; `vendor::Opts` for `Opts`
+/// after `use vendor::Opts;`). A single name with no binding stays as it
+/// is.
 pub(crate) fn expected_type_through<'b>(
   ty: Option<String>,
   binding: impl Fn(&str) -> Option<&'b ImportBinding>,
 ) -> Option<String> {
-  let ty = ty?;
-  let path = ty.trim_start_matches("::");
-  let (first, rest) = match path.split_once("::") {
-    Some((first, rest)) => (first, Some(rest)),
-    None => (path, None),
-  };
-  let written = match (binding(first), rest) {
-    (None, None) => return Some(path.to_string()),
-    (Some(b), Some(rest)) => format!("{}::{rest}", b.module.trim_start_matches("::")),
-    (Some(b), None) => b.module.trim_start_matches("::").to_string(),
-    (None, Some(_)) => path.to_string(),
-  };
-  if matches!(first, "crate" | "self" | "super" | "Self") {
-    return Some(written);
+  let mut path = ty?.trim_start_matches("::").to_string();
+  let mut seen: Vec<String> = Vec::new();
+  loop {
+    let (first, rest) = match path.split_once("::") {
+      Some((first, rest)) => (first.to_string(), Some(rest.to_string())),
+      None => (path.clone(), None),
+    };
+    if matches!(first.as_str(), "crate" | "self" | "super" | "Self") {
+      return Some(path);
+    }
+    // A binding that names itself, or a cycle, ends the walk.
+    let Some(b) = binding(&first).filter(|_| !seen.contains(&first)) else {
+      return Some(path);
+    };
+    let module = b.module.trim_start_matches("::");
+    if module == path {
+      return Some(path);
+    }
+    seen.push(first);
+    path = match rest {
+      Some(rest) => format!("{module}::{rest}"),
+      None => module.to_string(),
+    };
   }
-  let root = path_root_through(Some(first.to_string()), binding).unwrap_or_else(|| "crate".into());
-  let after = written.split_once("::").map(|(_, r)| r).unwrap_or(&written);
-  Some(format!("{root}::{after}"))
 }
 
 /// The module of a Rust type's path (`a` in `crate::a::Opts` and in
@@ -1387,8 +1394,11 @@ pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
 /// other such call reaches no project function and is `External`, and so
 /// does one whose type starts outside the project (`vendor::Opts`; see
 /// [`expected_type_through`]). A type's module (`a` in `crate::a::Opts`)
-/// rules out a method of another module's type of the name.
+/// rules out a method of another module's type of the name, and a type
+/// named by a single name is one of the caller's file (`caller`), or else
+/// pass C decides.
 pub(crate) fn resolve_outside(
+  caller: &Qn,
   receiver: Option<&str>,
   name: &str,
   expected_type: Option<&str>,
@@ -1436,6 +1446,17 @@ pub(crate) fn resolve_outside(
       return Scoped::Ambiguous(other);
     }
     cands = kept;
+  }
+  // A single name with no `use` of it names a type of the caller's own
+  // module, or one a glob brings in: a method in the caller's file decides
+  // it, and pass C decides any other, as on main.
+  if path.len() == 1 {
+    let (own, other): (Vec<Qn>, Vec<Qn>) =
+      cands.into_iter().partition(|qn| qn.file() == caller.file());
+    if own.is_empty() && !other.is_empty() {
+      return Scoped::Ambiguous(other);
+    }
+    cands = own;
   }
   if unsure && !cands.is_empty() {
     return Scoped::Ambiguous(cands);
