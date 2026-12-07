@@ -288,14 +288,14 @@ pub struct CallSite {
   /// the project reaches no project function (#145). Resolver input only.
   #[serde(skip)]
   pub path_root: Option<String>,
-  /// The type the syntax around a Rust call gives its value, by name:
-  /// `Opts` for the base of `Opts { a: 5, ..Default::default() }`, for
+  /// The type the syntax around a Rust call gives its value, as written
+  /// (`Opts`, or a path such as `crate::a::Opts`): `Opts` for the base of `Opts { a: 5, ..Default::default() }`, for
   /// `let o: Opts = Default::default();`, and for the tail or a `return` of
   /// a function that returns `Opts`. `Self` reads as the type of the `impl`
   /// around it. `None` where no such syntax is, for a type that is no
   /// plain name (`&T`, a tuple), and for a call whose path ends in a module
-  /// rather than a type or trait (`std::mem::take`, `rand::random`). A call through a path outside the project
-  /// (`Default::default()`) reaches that type's method of its name when the
+  /// rather than a type or trait (`std::mem::take`, `rand::random`). A call
+  /// through a path outside the project (`Default::default()`) reaches that type's method of its name when the
   /// project declares one (#145). Resolver input only.
   #[serde(skip)]
   pub expected_type: Option<String>,

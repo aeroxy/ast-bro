@@ -364,7 +364,8 @@ pub struct CallGraph {
   /// another file, as an inline `mod x { … }` does not.
   #[serde(default)]
   pub external_modules: HashSet<Qn>,
-  /// Rust `type X = …;` declarations. A Rust path that starts at one starts
+  /// Rust `type X = …;` declarations, and `macro_rules!` names, which the
+  /// adapter also emits as `Delegate`. A Rust path that starts at one starts
   /// in the project (`resolve::path_outside`), as one that starts at a type
   /// or a module does.
   #[serde(default)]
