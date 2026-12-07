@@ -302,11 +302,6 @@ pub fn apply_delta_to_calls(
       {
         continue;
       }
-      // Step 9 looks the name up again in the module the receiver names,
-      // on every such edge: pass A's module lookup reads other files.
-      if e.module_ref.is_some() {
-        continue;
-      }
       if let Some(binding) = &e.import {
         let from_file = root.join(&e.file);
         let resolved = resolve::resolve_via_imports(
