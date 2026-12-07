@@ -163,55 +163,37 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
           }
         }
       }
+      // A project type knows only its declared bases and subtypes. It makes
+      // the call `Exact` when exactly one of its methods, its own or its
+      // nearest ancestor's, has the name and no subtype overrides it. It
+      // removes no candidate otherwise: a mixin's `self` may sit in a class
+      // with another base, a class may match a TS interface or a Python
+      // `Protocol` without naming it, and a class may pass calls on
+      // (`__getattr__`, `Deref`).
       Kind::Project(type_qns) => {
-        let typed = cands.clone();
-        let levels = ancestry(lang, &type_qns, tables);
-        // A value of the type may be a value of a project subtype, so a
-        // method of a subtype stays a candidate: the declared type allows
-        // it (`self.step()` in a base class whose subclass defines `step`,
-        // `s.area()` on a `dyn Shape`).
-        let subtypes: HashSet<String> = type_qns
-          .iter()
-          .flat_map(|t| descendants(lang, &type_key(lang, t.name()), tables))
-          .collect();
-        let of_subtype =
-          |qn: &Qn| owner_type(qn).is_some_and(|o| subtypes.contains(&type_key(lang, o)));
-        let mut kept = Vec::new();
-        for level in &levels {
-          kept = typed
-            .iter()
-            .filter(|qn| owner_type(qn).is_some_and(|o| level.contains(&type_key(lang, o))))
-            .cloned()
-            .collect();
-          if !kept.is_empty() {
-            break;
-          }
-        }
-        if !kept.is_empty() {
-          let overrides: Vec<Qn> = typed
-            .iter()
-            .filter(|qn| of_subtype(qn) && !kept.contains(qn))
-            .cloned()
-            .collect();
-          let exact = type_qns.len() == 1 && kept.len() == 1 && overrides.is_empty();
-          kept.extend(overrides);
-          return Narrowed::Typed { cands: kept, exact };
-        }
-        // No method of the type or of an ancestor has the name. A trait or
-        // interface the call graph does not list among its bases may still
-        // give it one (a derived trait, a trait implemented in a file the
-        // type's bases do not reach, a blanket `impl`), and so may a
-        // subtype, but another class does not, unless the type passes
-        // calls on to one.
-        if !passes_calls_on(lang, &type_qns, tables) {
-          let kept: Vec<Qn> = typed
-            .into_iter()
-            .filter(|qn| of_subtype(qn) || !of_another_class(lang, qn, tables))
-            .collect();
-          return Narrowed::Typed {
-            cands: kept,
-            exact: false,
+        if type_qns.len() == 1 && !structural(&type_qns[0], tables) {
+          let levels = ancestry(lang, &type_qns, tables);
+          let subtypes = descendants(lang, &type_key(lang, type_qns[0].name()), tables);
+          let owned_by = |qn: &Qn, keys: &HashSet<String>| {
+            owner_type(qn).is_some_and(|o| keys.contains(&type_key(lang, o)))
           };
+          let kept: Vec<&Qn> = levels
+            .iter()
+            .map(|level| {
+              cands
+                .iter()
+                .filter(|qn| owned_by(qn, level))
+                .collect::<Vec<_>>()
+            })
+            .find(|kept| !kept.is_empty())
+            .unwrap_or_default();
+          let overridden = cands.iter().any(|qn| owned_by(qn, &subtypes));
+          if kept.len() == 1 && !overridden {
+            return Narrowed::Typed {
+              cands: vec![kept[0].clone()],
+              exact: true,
+            };
+          }
         }
       }
       Kind::Outside(key) => {
@@ -412,6 +394,19 @@ fn builtin_type(lang: Option<Lang>, name: &str, key: &str) -> bool {
 
 /// The Rust `impl` blocks the project writes for a type outside it, which
 /// sit apart from any type declaration under `impl_<Type>`: none when a
+/// Whether a type matches values by their shape, not by a declared base:
+/// a TypeScript interface, or a Python `Protocol`. Any class may then be
+/// one, so the type's own method decides nothing.
+fn structural(qn: &Qn, tables: &TypeTables) -> bool {
+  tables.types.get(qn).is_some_and(|m| {
+    m.kind == "interface"
+      || m
+        .bases
+        .iter()
+        .any(|b| b == "Protocol" || b.ends_with(".Protocol") || b.starts_with("Protocol["))
+  })
+}
+
 /// project type has the name, as then such a block is that type's.
 fn foreign_impls(lang: Option<Lang>, key: &str, tables: &TypeTables) -> Vec<Qn> {
   if lang != Some(Lang::Rust) || tables.type_by_name.contains_key(key) {
@@ -464,44 +459,6 @@ fn impl_owner(qn: &Qn) -> Option<&str> {
   let owner = *parts.get(parts.len().checked_sub(2)?)?;
   let owner = owner.strip_prefix("impl_")?;
   Some(owner.split('<').next().unwrap_or(owner))
-}
-
-/// Whether a method sits in a concrete project type: a class or struct,
-/// not a trait, interface or module, which any type may take its methods
-/// from. A Rust `impl` for a type outside the project, or a blanket one
-/// (`impl<T: Shape> Describe for T`), names no project type and stays.
-fn of_another_class(lang: Option<Lang>, qn: &Qn, tables: &TypeTables) -> bool {
-  let Some(owner) = owner_type(qn) else {
-    return false;
-  };
-  let types: Vec<&Qn> = tables
-    .type_by_name
-    .get(&type_key(lang, owner))
-    .into_iter()
-    .flatten()
-    .filter(|t| can_reach(lang, t))
-    .collect();
-  !types.is_empty()
-    && types.iter().all(|t| {
-      tables
-        .types
-        .get(*t)
-        .is_none_or(|m| !matches!(m.kind.as_str(), "trait" | "interface"))
-    })
-}
-
-/// Whether a value of the project type may reach a method of a class that
-/// is not its ancestor. A Rust type that implements `Deref` takes the
-/// methods of its target too, which rustc reaches by autoderef
-/// (`w.poke()` on a wrapper of `Inner`).
-fn passes_calls_on(lang: Option<Lang>, type_qns: &[Qn], tables: &TypeTables) -> bool {
-  match lang {
-    Some(Lang::Rust) => type_qns.iter().any(|qn| {
-      own_bases(lang, qn, tables)
-        .any(|b| matches!(type_key(lang, b).as_str(), "Deref" | "DerefMut"))
-    }),
-    _ => false,
-  }
 }
 
 /// The bases of a type as written, and in Rust those of the `impl` blocks
