@@ -166,6 +166,49 @@ pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
   name("lib").or_else(|| name("package"))
 }
 
+/// The files a `Cargo.toml` names as crate roots: the `path` of its `[lib]`
+/// table and of each `[[bin]]` table, relative to the manifest's folder.
+/// A target without `path` takes Cargo's default file (`src/lib.rs`,
+/// `src/main.rs`, `src/bin/…`), which the module walk knows already. A
+/// manifest `read_cargo_manifest` cannot read names no path.
+pub(crate) fn parse_cargo_target_paths(path: &Path) -> Vec<String> {
+  let Some(doc) = read_cargo_manifest(path) else {
+    return Vec::new();
+  };
+  let mut out = Vec::new();
+  if let Some(lib) = doc.get("lib").and_then(|l| l.as_table_like()) {
+    out.extend(target_path(lib));
+  }
+  if let Some(bins) = doc.get("bin") {
+    out.extend(target_list(bins).into_iter().filter_map(target_path));
+  }
+  out
+}
+
+/// The tables of an array of target tables: `[[bin]]` tables, or the
+/// inline tables of `bin = [{ … }]`.
+fn target_list(item: &toml_edit::Item) -> Vec<&dyn toml_edit::TableLike> {
+  if let Some(tables) = item.as_array_of_tables() {
+    return tables
+      .iter()
+      .map(|t| t as &dyn toml_edit::TableLike)
+      .collect();
+  }
+  item
+    .as_array()
+    .into_iter()
+    .flat_map(|a| a.iter())
+    .filter_map(|v| v.as_inline_table())
+    .map(|t| t as &dyn toml_edit::TableLike)
+    .collect()
+}
+
+/// The non-empty `path` string of one target table.
+fn target_path(target: &dyn toml_edit::TableLike) -> Option<String> {
+  let path = target.get("path")?.as_str()?;
+  (!path.is_empty()).then(|| path.to_string())
+}
+
 /// The names a `Cargo.toml` gives its dependencies at the start of a path,
 /// with hyphens as underscores, in file order, once each: each key of a
 /// `[dependencies]` table, a `[dev-dependencies]` or `[build-dependencies]`
@@ -828,6 +871,23 @@ mod tests {
       );
       assert_eq!(cargo_name(&toml).as_deref(), Some("lib_name"), "{toml}");
     }
+  }
+
+  #[test]
+  fn the_lib_and_bin_tables_name_their_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(CARGO_TOML);
+    std::fs::write(
+      &path,
+      "[package]\nname = \"x\"\n[lib]\npath = \"src/mylib.rs\" # c\n\
+       [[bin]]\nname = \"s\"\npath = 'src/server.rs'\n[[bin]]\nname = \"t\"\n\
+       [[example]]\nname = \"e\"\npath = \"ex/e.rs\"\n[dependencies]\nfoo = { path = \"../foo\" }\n",
+    )
+    .unwrap();
+    assert_eq!(
+      parse_cargo_target_paths(&path),
+      vec!["src/mylib.rs".to_string(), "src/server.rs".to_string()]
+    );
   }
 
   fn base_url(json: &str) -> Option<String> {
