@@ -161,8 +161,10 @@ fn parent_module(module: &Module, idx: &SuffixIndex) -> Option<Module> {
   })
 }
 
-/// The module file that owns `folder`: `lib.rs` or `main.rs` in it (a
-/// crate root), `<folder>.rs` beside it, or `mod.rs` in it. A folder with
+/// The module file that owns `folder`: `<folder>.rs` beside it, `mod.rs`
+/// in it, or `lib.rs` or `main.rs` in it (a crate root). A module comes
+/// first: `src/feature.rs` with `mod lib;` owns `src/feature/`, and its
+/// `lib.rs` is a child module (`is_crate_root`). A folder with
 /// none of them belongs to an inline module (`mod checks { mod x; }`), so
 /// the file one folder up owns it. Each file in a Cargo target folder is a
 /// crate root (`target_folder`), so no file owns one, and the search stops
@@ -174,10 +176,10 @@ fn folder_owner(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
       return None;
     }
     let found = [
-      Some(folder.join("lib.rs")),
-      Some(folder.join("main.rs")),
       beside(folder),
       Some(folder.join("mod.rs")),
+      Some(folder.join("lib.rs")),
+      Some(folder.join("main.rs")),
     ]
     .into_iter()
     .flatten()
