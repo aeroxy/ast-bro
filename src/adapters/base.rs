@@ -83,6 +83,22 @@ impl ReceiverTypes {
     self.outer.entry(name.to_string()).or_insert(ty);
   }
 
+  /// Forget the types a function declares in its own body (a class
+  /// written in a test): the call graph does not hold them, so a receiver
+  /// of one would read as a type outside the project.
+  pub fn forget(&mut self, local_types: &[String]) {
+    for ty in self.outer.values_mut() {
+      if ty.as_ref().is_some_and(|t| local_types.contains(t)) {
+        *ty = None;
+      }
+    }
+    for (_, ty, ..) in &mut self.scoped {
+      if ty.as_ref().is_some_and(|t| local_types.contains(t)) {
+        *ty = None;
+      }
+    }
+  }
+
   /// The type of `name` in the function's own scope, when exactly one
   /// type is known for it.
   pub fn get(&self, name: &str) -> Option<&str> {
