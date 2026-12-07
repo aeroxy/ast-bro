@@ -875,3 +875,55 @@ fn a_method_a_subtype_overrides_is_no_exact_call_to_the_type_s_method() {
     "{out}"
   );
 }
+
+// ---------- A type written through a module, or with no import ----------
+
+#[test]
+fn a_type_through_a_module_outside_the_project_reaches_no_project_class() {
+  // `requests.Session` is the package's `Session`, not the project's, and
+  // `THREE.Scene` is the package's `Scene`. A type through a project module
+  // (`models.Foo`) still reaches its class.
+  let r = Repo::new();
+  r.write(
+    "sess.py",
+    "class Session:\n    def fetch_all(self):\n        return 1\n\n\nclass Other:\n    def fetch_all(self):\n        return 2\n",
+  );
+  r.write(
+    "models.py",
+    "class Foo:\n    def weigh(self):\n        return 1\n\n\nclass Bar:\n    def weigh(self):\n        return 2\n",
+  );
+  r.write(
+    "use.py",
+    "import requests\nimport models\n\n\ndef b(s: requests.Session):\n    return s.fetch_all()\n\n\n\
+     def c():\n    s = requests.Session()\n    return s.fetch_all()\n\n\n\
+     def d(f: models.Foo):\n    return f.weigh()\n",
+  );
+  r.write(
+    "scene.ts",
+    "export class Scene {\n  render(): void {}\n}\nexport class Other {\n  render(): void {}\n}\n",
+  );
+  r.write(
+    "use.ts",
+    "import * as THREE from \"three\";\nimport * as m from \"./scene\";\n\
+     export function a(s: THREE.Scene) { s.render(); }\n\
+     export function b() { const s = new THREE.Scene(); s.render(); }\n\
+     export function c(s: m.Scene) { s.render(); }\n",
+  );
+  for (caller, target) in [
+    ("use.py:b", "sess.py::Session::fetch_all"),
+    ("use.py:c", "sess.py::Session::fetch_all"),
+    ("use.ts:a", "scene.ts::Scene::render"),
+    ("use.ts:b", "scene.ts::Scene::render"),
+  ] {
+    let out = callees(&r, caller);
+    assert_ne!(edge(&out, target), Some("Exact"), "{caller}: {out}");
+  }
+  let out = callees(&r, "use.py:d");
+  assert_eq!(edge(&out, "models.py::Foo::weigh"), Some("Exact"), "{out}");
+  let out = callees(&r, "use.ts:c");
+  assert_eq!(
+    edge(&out, "scene.ts::Scene::render"),
+    Some("Exact"),
+    "{out}"
+  );
+}

@@ -531,7 +531,8 @@ fn _directly_in<'a, D: Doc>(n: &Node<'a, D>, body: &Node<'a, D>) -> bool {
 }
 
 /// The class a call constructs, by Python's naming convention: `Foo` for
-/// `Foo(…)` and `mod.Foo(…)`, a capitalised name that is not all capitals.
+/// `Foo(…)` and `mod.Foo` for `mod.Foo(…)`, a capitalised name that is not
+/// all capitals. The module stays, so its import decides the type.
 fn _py_class_call<'a, D: Doc>(value: &Node<'a, D>) -> Option<String> {
   if value.kind() != "call" {
     return None;
@@ -544,7 +545,7 @@ fn _py_class_call<'a, D: Doc>(value: &Node<'a, D>) -> Option<String> {
   };
   let capital = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
   let all_caps = !name.chars().any(|c| c.is_ascii_lowercase());
-  (capital && !all_caps).then_some(name)
+  (capital && !all_caps).then(|| func.text().to_string())
 }
 
 /// Wrappers whose value may be another type than the one they name.
@@ -558,7 +559,8 @@ const PY_WRAPPERS: &[&str] = &[
   "type",
 ];
 
-/// An annotation as a type name: `Foo` for `Foo`, `mod.Foo` and `Foo[int]`;
+/// An annotation as a type name: `Foo` for `Foo` and `Foo[int]`, `mod.Foo`
+/// for `mod.Foo` (the module's import decides the type);
 /// `list` for `list[str]`. `None` for a string annotation, a union
 /// (`Foo | None`), `Optional[Foo]` and the other wrappers.
 fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
@@ -570,7 +572,7 @@ fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
     }
     "attribute" => {
       let name = ty.field("attribute")?.text().to_string();
-      (!PY_WRAPPERS.contains(&name.as_str())).then_some(name)
+      (!PY_WRAPPERS.contains(&name.as_str())).then(|| ty.text().to_string())
     }
     "generic_type" | "subscript" => {
       let base = ty
