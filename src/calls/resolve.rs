@@ -25,6 +25,7 @@
 
 use crate::calls::graph::{CallEdge, CallTarget, CallableMeta, Confidence, Qn};
 use crate::calls::pass::{file_rel, raw_to_edge, FilePass, RawEdge};
+use crate::calls::receiver::{self, Narrowed, TypeTables};
 use crate::core::{ImportBinding, ImportOnly, ReceiverScope};
 use crate::deps::graph::ImportKind;
 use crate::deps::manifest::detect_aliases;
@@ -67,6 +68,7 @@ pub fn run(
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
   marks: &crate::test_marks::TestMarks,
+  types: &TypeTables,
 ) -> Resolved {
   let symbol_table = build_symbol_table(&passes);
   let scopes = scope_paths(
@@ -92,6 +94,7 @@ pub fn run(
     type_by_name,
     callable_meta,
     marks,
+    types,
   )
 }
 
@@ -112,6 +115,7 @@ pub fn run_with_table(
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
   marks: &crate::test_marks::TestMarks,
+  types: &TypeTables,
 ) -> Resolved {
   // ---------- Suffix index for import resolution (reused from deps). ----------
   let aliases = detect_aliases(root);
@@ -119,7 +123,7 @@ pub fn run_with_table(
 
   // ---------- Pass A + B per-file, then pass C with the dep graph. ----------
   let mut forward: HashMap<Qn, Vec<CallEdge>> = HashMap::new();
-  let mut ambiguous_buffer: Vec<(RawEdge, PathBuf, Vec<Qn>)> = Vec::new();
+  let mut ambiguous_buffer: Vec<(RawEdge, PathBuf, Vec<Qn>, bool)> = Vec::new();
 
   for fp in passes {
     // Pass A's lookups, built once per file rather than searched per call:
@@ -194,6 +198,13 @@ pub fn run_with_table(
         }
         _ => None,
       };
+      // The binding of the receiver type's first name: a type imported
+      // from outside the project is no project type (#277).
+      raw.receiver_type_import = raw
+        .receiver_type
+        .as_deref()
+        .and_then(|t| import_lookup.get(receiver::type_head(t)))
+        .cloned();
       // -------- Scope receiver -------- //
       // The receiver says where the callee lives: the scope it names,
       // in this file or another, decides the target. The name-based
@@ -222,7 +233,7 @@ pub fn run_with_table(
             forward.entry(edge.source.clone()).or_default().push(edge);
           }
           Scoped::Ambiguous(cands) => {
-            ambiguous_buffer.push((raw, fp.file.clone(), cands));
+            ambiguous_buffer.push((raw, fp.file.clone(), cands, false));
           }
         }
         continue;
@@ -251,7 +262,7 @@ pub fn run_with_table(
             forward.entry(edge.source.clone()).or_default().push(edge);
           }
           Scoped::Ambiguous(cands) => {
-            ambiguous_buffer.push((raw, fp.file.clone(), cands));
+            ambiguous_buffer.push((raw, fp.file.clone(), cands, false));
           }
         }
         continue;
@@ -638,6 +649,55 @@ pub fn run_with_table(
         cands
       };
       let cands = drop_test_only(marks, &fp.file, &raw.source, cands);
+      // The receiver's type, or a builtin method name; see `calls::receiver`.
+      let call = receiver::Call {
+        lang,
+        name: &raw.bare_name,
+        receiver: raw.receiver.as_deref(),
+        receiver_type: raw.receiver_type.as_deref(),
+        on_value: raw.object_receiver && raw.receiver_import.is_none() && !held_import,
+        on_self: self_like && !scope_shifting && raw.receiver.is_some(),
+        path: raw.path_root.is_some() || raw.through_path,
+        type_origin: receiver::type_origin(
+          lang,
+          raw.receiver_type.as_deref(),
+          raw.receiver_type_import.as_ref(),
+          deps,
+          &fp.file,
+          scopes,
+        ),
+      };
+      let (cands, hold) = match receiver::narrow(&call, cands, types) {
+        Narrowed::Typed {
+          mut cands,
+          exact: true,
+        } => {
+          let edge = raw_to_edge(
+            raw.clone(),
+            CallTarget::Resolved(cands.remove(0)),
+            Confidence::Exact,
+            rel_path(root, &fp.file),
+            Vec::new(),
+          );
+          forward.entry(edge.source.clone()).or_default().push(edge);
+          continue;
+        }
+        Narrowed::Typed { cands, .. } if cands.is_empty() => {
+          // The receiver's type ruled every project method out.
+          let mut edge = raw_to_edge(
+            raw.clone(),
+            CallTarget::Bare(raw.bare_name.clone()),
+            Confidence::Ambiguous,
+            rel_path(root, &fp.file),
+            Vec::new(),
+          );
+          edge.ruled_out_by_type = true;
+          forward.entry(edge.source.clone()).or_default().push(edge);
+          continue;
+        }
+        Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => (cands, false),
+        Narrowed::Hold(cands) => (cands, true),
+      };
       if cands.len() == 1 && !has_receiver {
         let edge = raw_to_edge(
           raw.clone(),
@@ -650,7 +710,7 @@ pub fn run_with_table(
       } else if !cands.is_empty() {
         // Defer to pass C — either ambiguous (>1) or
         // receiver-bearing single match.
-        ambiguous_buffer.push((raw.clone(), fp.file.clone(), cands));
+        ambiguous_buffer.push((raw.clone(), fp.file.clone(), cands, hold));
       } else {
         // 0 candidates: keep as Bare. Could be external, could
         // be dynamically dispatched. We don't try to distinguish
@@ -676,9 +736,16 @@ pub fn run_with_table(
 
   // ---------- Pass C: dep-graph disambiguation for ambiguous bares. ----------
   let mut closures = ClosureCache::default();
-  for (raw, src_file, cands) in ambiguous_buffer {
-    let (target, confidence, candidates) =
-      disambiguate(deps, root, &src_file, &raw.bare_name, &cands, &mut closures);
+  for (raw, src_file, cands, hold) in ambiguous_buffer {
+    let (target, confidence, candidates) = disambiguate(
+      deps,
+      root,
+      &src_file,
+      &raw.bare_name,
+      &cands,
+      hold,
+      &mut closures,
+    );
     let edge = raw_to_edge(
       raw,
       target,
@@ -853,7 +920,7 @@ pub(crate) fn names_a_resolved_alias(deps: &DepGraph, file: &Path, head: &str) -
 /// The first name in a receiver: `this` in `this.socket`, `os` in
 /// `os.path`, `utils` in `(utils)` or `( utils )`; empty for `(a + b)` or
 /// `[a, b]`.
-fn receiver_head(recv: &str) -> &str {
+pub(crate) fn receiver_head(recv: &str) -> &str {
   let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
   // Parentheses around a name or a dotted name do not change it, and
   // neither does whitespace inside them: adapters keep the receiver as
@@ -1358,6 +1425,14 @@ pub(crate) fn path_outside(root: Option<&str>, scopes: &Scopes) -> bool {
   root.is_some_and(|r| !scopes.rust_roots.contains(r))
 }
 
+/// Whether a Rust path that starts at `root` may name a dependency as well
+/// as a project module (`vendor` beside `mod vendor;`): in a child module
+/// it names the dependency, and which module a file is in is not known
+/// here.
+pub(crate) fn path_unsure(root: &str, scopes: &Scopes) -> bool {
+  scopes.rust_deps.contains(root)
+}
+
 /// The target of a call `path_outside` rules out: `External` with the path
 /// as written, `std::fs::read`.
 pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
@@ -1604,7 +1679,11 @@ pub(crate) fn on_object(
 /// the binding does (`vendor.client`, `vendor`), so the module tells apart
 /// the imports of one line (`import os, helpers`). A module the dep graph
 /// does not list is not external.
-fn names_an_external_import(deps: &DepGraph, file: &Path, binding: &ImportBinding) -> bool {
+pub(crate) fn names_an_external_import(
+  deps: &DepGraph,
+  file: &Path,
+  binding: &ImportBinding,
+) -> bool {
   deps
     .external
     .get(file)
@@ -1835,12 +1914,17 @@ impl ClosureCache {
 /// gave every `Vec::new()` in the project a candidate the dep filter had
 /// ruled out — inflating `callers CliError.new`'s unresolved-site count from
 /// 1023 to 1073 with no source change behind it.
+///
+/// `hold` keeps one survivor `Ambiguous`: a builtin method name on a value
+/// of unknown type has a candidate outside the project too
+/// (`receiver::Narrowed::Hold`, #277).
 pub(crate) fn disambiguate(
   deps: &DepGraph,
   root: &Path,
   src_file: &Path,
   bare_name: &str,
   cands: &[Qn],
+  hold: bool,
   closures: &mut ClosureCache,
 ) -> (CallTarget, Confidence, Vec<Qn>) {
   let closure = closures.get(deps, src_file);
@@ -1853,7 +1937,7 @@ pub(crate) fn disambiguate(
     .cloned()
     .collect();
 
-  if filtered.len() == 1 {
+  if filtered.len() == 1 && !hold {
     (
       CallTarget::Resolved(filtered[0].clone()),
       Confidence::Inferred,

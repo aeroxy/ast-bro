@@ -822,6 +822,8 @@ fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Ca
     imports: Vec::new(),
     arity: None,
     path_root: _path_root(&func, src),
+    receiver_type: None,
+    through_path: _through_path(&func),
   })
 }
 
@@ -837,6 +839,8 @@ fn _call_site_from_struct<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<
     imports: Vec::new(),
     arity: None,
     path_root: None,
+    receiver_type: None,
+    through_path: false,
   })
 }
 
@@ -852,7 +856,19 @@ fn _call_site_from_macro<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<C
     imports: Vec::new(),
     arity: None,
     path_root: _path_root(&macro_name, src),
+    receiver_type: None,
+    through_path: _through_path(&macro_name),
   })
+}
+
+/// Whether a callee is written through a path (`T::parse`, `json::parse`,
+/// `Vec::<u8>::new`), for `CallSite::through_path`.
+fn _through_path<'a, D: Doc>(callee: &Node<'a, D>) -> bool {
+  let callee = match callee.kind().as_ref() {
+    "generic_function" => callee.field("function"),
+    _ => Some(callee.clone()),
+  };
+  callee.is_some_and(|c| c.kind() == "scoped_identifier")
 }
 
 /// The first segment of the path a callee is written through, for

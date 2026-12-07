@@ -79,7 +79,17 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   // Callers and candidates are judged as test code the way `--tests` judges
   // them, from the marks gathered above (#177).
   let marks = crate::test_marks::TestMarks::of(root, &tests, &namespaces, &external_modules);
-  let resolved = resolve::run(root, deps, passes, &type_by_name, &callable_meta, &marks);
+  let tables =
+    crate::calls::receiver::TypeTables::new(&types, &type_by_name, &type_aliases, &implementors);
+  let resolved = resolve::run(
+    root,
+    deps,
+    passes,
+    &type_by_name,
+    &callable_meta,
+    &marks,
+    &tables,
+  );
   let mut graph = CallGraph::empty(root.to_path_buf());
   graph.symbol_table = resolved.symbol_table;
   graph.forward = resolved.forward;
@@ -233,7 +243,16 @@ fn walk(
       path
     });
 
-    if marks.rust && d.kind == DeclarationKind::Delegate && !d.name.is_empty() {
+    // A TypeScript `type X = …` is a field in the IR; its signature says so.
+    let ts_alias = language == "typescript"
+      && d.kind == DeclarationKind::Field
+      && parents.is_empty()
+      && d
+        .signature
+        .trim_start_matches("export ")
+        .trim_start_matches("declare ")
+        .starts_with("type ");
+    if ((marks.rust && d.kind == DeclarationKind::Delegate) || ts_alias) && !d.name.is_empty() {
       marks.type_aliases.push(qn_from(rel_file, &next_parents));
     }
     let named =
@@ -354,5 +373,8 @@ fn call_to_raw(source: Qn, cs: &CallSite, nesting: &Nesting) -> RawEdge {
     object_receiver: false,
     receiver_import: None,
     path_root: cs.path_root.clone(),
+    receiver_type: cs.receiver_type.clone(),
+    through_path: cs.through_path,
+    receiver_type_import: None,
   }
 }

@@ -179,6 +179,38 @@ pub struct CallEdge {
   /// `receiver`.
   #[serde(default)]
   pub path_root: Option<String>,
+  /// `CallSite::receiver_type`: the type the syntax gives the receiver
+  /// (`Vec` for `names.is_empty()` with `names: Vec<String>`). A call on a
+  /// value or on `self` reaches a method of that type or of its ancestors
+  /// only, and a type the project does not declare reaches no project
+  /// method (`calls::receiver`, #277). The update decides it again, as the
+  /// type, its bases and its methods can come and go. Same no-skip rule as
+  /// `receiver`.
+  #[serde(default)]
+  pub receiver_type: Option<String>,
+  /// The import binding of the receiver type's first name (`Error` after
+  /// `use std::io::Error;`, `Node` after `import { Node } from "lexical"`).
+  /// A type imported from outside the project is no project type of its
+  /// name, and whether the module is outside can change with the project,
+  /// so the update decides it again from the binding
+  /// (`receiver::type_origin`). Same no-skip rule as `receiver`.
+  #[serde(default)]
+  pub receiver_type_import: Option<crate::core::ImportBinding>,
+  /// `CallSite::through_path`: the callee is a Rust path (`T::parse()`),
+  /// not a method of a value, so the receiver rule leaves it alone even
+  /// where `path_root` is unset (`calls::receiver`, #277). Same no-skip
+  /// rule as `receiver`.
+  #[serde(default)]
+  pub through_path: bool,
+  /// The receiver's type ruled out every project method of the call's name
+  /// (`receiver::Narrowed::Typed` with none left), so `callers` does not
+  /// list the call among the unresolved sites that may reach one:
+  /// `names.is_empty()` on a `Vec` is no possible caller of a project
+  /// `is_empty`. Set where the edge is resolved, cold or in the update, so
+  /// the listing reads the decision the resolver made. Same no-skip rule
+  /// as `receiver`.
+  #[serde(default)]
+  pub ruled_out_by_type: bool,
 }
 
 // `CallEdge::target.name_or_raw()` is the only consumer surface — kept on
@@ -356,10 +388,12 @@ pub struct CallGraph {
   /// another file, as an inline `mod x { … }` does not.
   #[serde(default)]
   pub external_modules: HashSet<Qn>,
-  /// Rust `type X = …;` declarations, and `macro_rules!` names, which the
-  /// adapter also emits as `Delegate`. A Rust path that starts at one starts
-  /// in the project (`resolve::path_outside`), as one that starts at a type
-  /// or a module does.
+  /// Type aliases: Rust's `type X = …;` and TypeScript's `type X = …`, and
+  /// Rust's `macro_rules!` names, which the adapter also emits as
+  /// `Delegate`. A Rust path that starts at one starts in the project
+  /// (`resolve::path_outside`), as one that starts at a type or a module
+  /// does. A receiver of such a type has no type whose methods are known
+  /// (`calls::receiver`).
   #[serde(default)]
   pub type_aliases: HashSet<Qn>,
   /// Bare type-name → list of type qns. Lets `resolve_target_qns` find

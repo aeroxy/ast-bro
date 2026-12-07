@@ -657,6 +657,8 @@ fn _call_site_from_call_ruby<'a, D: Doc>(
     imports: Vec::new(),
     arity: None,
     path_root: None,
+    receiver_type: None,
+    through_path: false,
   })
 }
 
