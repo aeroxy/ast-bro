@@ -66,12 +66,14 @@ pub fn build_symbol_table(passes: &[FilePass]) -> HashMap<String, Vec<Qn>> {
   symbol_table
 }
 
+#[allow(clippy::too_many_arguments)] // resolution context is genuinely wide
 pub fn run(
   root: &Path,
   deps: &DepGraph,
   passes: Vec<FilePass>,
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
+  package_names: &HashSet<Qn>,
   marks: &crate::test_marks::TestMarks,
   types: &TypeTables,
 ) -> Resolved {
@@ -98,6 +100,7 @@ pub fn run(
     &scopes,
     type_by_name,
     callable_meta,
+    package_names,
     marks,
     types,
   )
@@ -119,6 +122,7 @@ pub fn run_with_table(
   scopes: &Scopes,
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
+  package_names: &HashSet<Qn>,
   marks: &crate::test_marks::TestMarks,
   types: &TypeTables,
 ) -> Resolved {
@@ -598,6 +602,7 @@ pub fn run_with_table(
           root,
           type_by_name,
           callable_meta,
+          package_names,
           deps,
         );
         raw.module_ref = Some(module);
@@ -2056,6 +2061,7 @@ pub(crate) fn module_call(
   root: &Path,
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
+  package_names: &HashSet<Qn>,
   deps: &DepGraph,
 ) -> Option<Qn> {
   let lang = Lang::from_path(from_file)?;
@@ -2100,10 +2106,11 @@ pub(crate) fn module_call(
         Some(member) if lang == Lang::Python => {
           let parent =
             python_import_parent(&spec, member).and_then(|p| resolve_spec(&p, &ctx, idx));
-          if parent
-            .as_ref()
-            .is_some_and(|p| top(p, member).is_some() || python_binds(deps, p, member))
-          {
+          if parent.as_ref().is_some_and(|p| {
+            top(p, member).is_some()
+              || package_names.contains(&Qn::new(format!("{}::{member}", file_rel(root, p))))
+              || python_binds(deps, p, member)
+          }) {
             return None;
           }
           let file = resolve_spec(&spec, &ctx, idx)?;

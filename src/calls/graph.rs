@@ -425,6 +425,13 @@ pub struct CallGraph {
   /// (`calls::receiver`).
   #[serde(default)]
   pub type_aliases: HashSet<Qn>,
+  /// The module-level names of a Python package's `__init__.py` that are no
+  /// function or class (`a = …`, `b: int = …`). Python takes such an
+  /// attribute of the package before its submodule, so `from pkg import a`
+  /// names no module `pkg/a.py` when `pkg/__init__.py` assigns `a`
+  /// (`resolve::module_call`).
+  #[serde(default)]
+  pub package_names: HashSet<Qn>,
   /// Bare type-name → list of type qns. Lets `resolve_target_qns` find
   /// `LanguageAdapter` even though traits aren't in `symbol_table`.
   #[serde(default)]
@@ -451,6 +458,7 @@ impl CallGraph {
       tests: HashSet::new(),
       external_modules: HashSet::new(),
       type_aliases: HashSet::new(),
+      package_names: HashSet::new(),
       type_by_name: HashMap::new(),
       implementors: HashMap::new(),
       root,

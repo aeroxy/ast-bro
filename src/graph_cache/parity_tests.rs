@@ -81,6 +81,7 @@ fn normalize(v: Value) -> Value {
   sort_list(&mut obj["tests"]);
   sort_list(&mut obj["external_modules"]);
   sort_list(&mut obj["type_aliases"]);
+  sort_list(&mut obj["package_names"]);
   v
 }
 
@@ -1094,6 +1095,31 @@ fn a_python_package_that_gains_and_loses_an_import_of_the_name() {
       &|r| write(r, "pkg/__init__.py", "from .impl import a\n"),
       &|r| write(r, "pkg/__init__.py", ""),
       &|r| write(r, "pkg/__init__.py", "from .impl import *\n"),
+      &|r| remove(r, "pkg/__init__.py"),
+    ],
+  );
+}
+
+#[test]
+fn a_python_package_variable_named_like_a_submodule_comes_and_goes() {
+  // `a.run()` after `from pkg import a` names `pkg/a.py` until
+  // `pkg/__init__.py` assigns `a`, which Python takes before the
+  // submodule, and again once the assignment goes.
+  let setup = |root: &Path| {
+    write(root, "pkg/__init__.py", "");
+    write(root, "pkg/a.py", "def run():\n    pass\n");
+    write(
+      root,
+      "main.py",
+      "from pkg import a\n\ndef go():\n    a.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "pkg/__init__.py", "a = object()\n"),
+      &|r| write(r, "pkg/__init__.py", "b = object()\n"),
+      &|r| write(r, "pkg/__init__.py", "a: object = object()\n"),
       &|r| remove(r, "pkg/__init__.py"),
     ],
   );

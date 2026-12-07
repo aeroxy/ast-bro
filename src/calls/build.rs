@@ -44,7 +44,9 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   let mut tests: HashSet<Qn> = HashSet::new();
   let mut external_modules: HashSet<Qn> = HashSet::new();
   let mut type_aliases: HashSet<Qn> = HashSet::new();
+  let mut package_names: HashSet<Qn> = HashSet::new();
   for fp in &passes {
+    package_names.extend(fp.package_names.iter().cloned());
     namespaces.extend(fp.namespaces.iter().cloned());
     tests.extend(fp.tests.iter().cloned());
     external_modules.extend(fp.external_modules.iter().cloned());
@@ -87,6 +89,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
     passes,
     &type_by_name,
     &callable_meta,
+    &package_names,
     &marks,
     &tables,
   );
@@ -99,6 +102,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   graph.tests = tests;
   graph.external_modules = external_modules;
   graph.type_aliases = type_aliases;
+  graph.package_names = package_names;
   graph.type_by_name = type_by_name;
   graph.implementors = implementors;
   graph.rebuild_reverse();
@@ -167,6 +171,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     .collect();
   let external_modules = marks.external_modules;
   let type_aliases = marks.type_aliases;
+  let package_names = marks.package_names;
 
   Some(FilePass {
     file: file.to_path_buf(),
@@ -180,6 +185,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     tests,
     external_modules,
     type_aliases,
+    package_names,
   })
 }
 
@@ -208,6 +214,8 @@ struct Marks<'s> {
   external_modules: Vec<Qn>,
   /// Rust `type X = …;` declarations.
   type_aliases: Vec<Qn>,
+  /// The module-level fields of a Python `__init__.py`.
+  package_names: Vec<Qn>,
 }
 
 /// Recursive walker collecting:
@@ -254,6 +262,14 @@ fn walk(
         .starts_with("type ");
     if ((marks.rust && d.kind == DeclarationKind::Delegate) || ts_alias) && !d.name.is_empty() {
       marks.type_aliases.push(qn_from(rel_file, &next_parents));
+    }
+    if language == "python"
+      && d.kind == DeclarationKind::Field
+      && parents.is_empty()
+      && !d.name.is_empty()
+      && rel_file.rsplit('/').next() == Some("__init__.py")
+    {
+      marks.package_names.push(qn_from(rel_file, &next_parents));
     }
     let named =
       (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace) && !d.name.is_empty();

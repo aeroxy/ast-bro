@@ -44,6 +44,9 @@ pub struct FilePass {
   pub external_modules: Vec<Qn>,
   /// The type aliases; see `CallGraph::type_aliases`.
   pub type_aliases: Vec<Qn>,
+  /// The module-level names of a Python `__init__.py`; see
+  /// `CallGraph::package_names`.
+  pub package_names: Vec<Qn>,
 }
 
 #[derive(Debug, Clone)]
