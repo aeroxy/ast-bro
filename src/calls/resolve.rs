@@ -1471,11 +1471,16 @@ pub(crate) fn resolve_outside(
       return Scoped::Ambiguous(cands);
     }
   }
-  // With no expected type, a path through a type (`u8::from(k)`,
-  // `Vec::make()`) may still reach the project's `impl` for that type.
+  // With no expected type, a path through a type the project does not
+  // declare (`u8::from(k)`, `Vec::make()`) may still reach the project's
+  // `impl` for that type. The path starts outside the project, so a last
+  // name the project declares too (`std::sync::Mutex`, `Error` after
+  // `use std::io::Error;`) is the outside type of that name, not the
+  // project's.
   let through = receiver
     .filter(|_| path.is_empty())
-    .and_then(|r| r.split("::").filter(|s| !s.starts_with('<')).last());
+    .and_then(|r| r.split("::").filter(|s| !s.starts_with('<')).last())
+    .filter(|t| !scopes.rust_roots.contains(*t));
   // A method sits under its type's name, or under `impl_Opts` when the
   // `impl` is in another file than the type; generics do not count.
   let in_type = |qn: &Qn| {

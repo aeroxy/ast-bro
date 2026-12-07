@@ -781,3 +781,36 @@ fn a_type_alias_as_the_expected_type_leaves_the_call_to_pass_c() {
   let out = callers(&r, "Config.default");
   assert!(out.contains("through_alias"), "{out}");
 }
+
+#[test]
+fn a_path_outside_the_project_reaches_no_project_impl_by_its_last_name() {
+  // `std::sync::Mutex` and `std::io::Error` are std's types, whatever
+  // project types share their names: a project `impl Mutex` or
+  // `impl From<Parse> for Error` is not what these calls reach.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod a;\npub mod b;\nuse std::io::Error;\n\
+     pub fn lock() {\n    let _m = std::sync::Mutex::new(1);\n}\n\
+     pub fn other() {\n    let _e = std::io::Error::other(\"x\");\n}\n\
+     pub fn used() {\n    let _e = Error::other(\"x\");\n}\n",
+  );
+  r.write("src/a.rs", "pub struct Mutex;\npub struct Error;\n");
+  r.write(
+    "src/b.rs",
+    "use crate::a::{Error, Mutex};\nimpl Mutex {\n    pub fn new(_n: u8) -> Self { Mutex }\n}\n\
+     impl Error {\n    pub fn other(_s: &str) -> Self { Error }\n}\n",
+  );
+  for (caller, target) in [
+    ("lock", "src/b.rs::impl_Mutex::new"),
+    ("other", "src/b.rs::impl_Error::other"),
+    ("used", "src/b.rs::impl_Error::other"),
+  ] {
+    let out = callees(&r, caller);
+    assert!(
+      !out.contains(&format!("{target}  (Exact)")),
+      "{caller}: {out}"
+    );
+  }
+}
