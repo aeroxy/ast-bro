@@ -53,13 +53,24 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// are test code by their own marks, and `CallGraph::external_modules`, so
 /// `--tests` can judge a caller its file's path does not give away (#186);
 /// v15 adds `CallableMeta::file_local`, so no other file's call binds to a
-/// C++ function with internal linkage (#172).
+/// C++ function with internal linkage (#172); v16 adds
+/// `CallEdge::path_root` and
+/// `CallGraph::type_aliases`, so an update
+/// decides whether a Rust path starts in the project as a cold build does
+/// (#145), and `CallEdge::receiver_type`, `CallEdge::receiver_type_import`,
+/// `CallEdge::ruled_out_by_type` and `CallEdge::through_path`, with
+/// `CallGraph::type_aliases` holding TypeScript's aliases too, so an update
+/// decides a call on a value by its receiver's type as a cold build does
+/// (#277), and `CallEdge::module_ref`, `ImportBinding::whole_module` and
+/// `CallGraph::package_names`, so an update looks a call up again in the
+/// module its receiver names (#203, #228). No release wrote v16 before these fields, so they share its
+/// number.
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
 /// extraction change reaches every file with the next release. Two builds
 /// of one version share a cache; `--rebuild` covers that during review.
-pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v15";
+pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v16";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy, Default)]
 pub enum DeclarationKind {
@@ -276,6 +287,43 @@ pub struct CallSite {
   /// (Elixir). Resolver input only.
   #[serde(skip)]
   pub arity: Option<usize>,
+  /// The first segment of a Rust path the call goes through, as written:
+  /// `std` in `std::fs::read()`, `Vec` in `Vec::<u8>::new()`. `None` when
+  /// the callee is no path, when the path starts at a keyword (`crate`,
+  /// `self`, `super`, `Self`), at a generic parameter (`T::default()`), or
+  /// at a qualified type (`<T as Trait>::f()`). A path that starts outside
+  /// the project reaches no project function (#145). Resolver input only.
+  #[serde(skip)]
+  pub path_root: Option<String>,
+  /// The type the syntax gives the receiver of a method call, by name:
+  /// the declared type of a parameter or a local (`names: Vec<String>`,
+  /// `x: Foo`), a construction assigned to a local (Rust's `Foo { .. }`,
+  /// TypeScript's `new Foo()`, Python's `x = Foo()`), the enclosing type
+  /// for `self` and `this`, and the declared type of a field that a class
+  /// body in the same file gives (`self.b` with `b: Boxx`). The return
+  /// type of a called function never counts (`Foo::new()`). `None` where
+  /// the syntax states no type, and where the type is no plain name: a
+  /// generic parameter, a wrapper that passes method calls on
+  /// (`Box<Foo>`), a name bound twice in the function. Rust, Python and
+  /// TypeScript record it; the other adapters leave it `None`. A value
+  /// call reaches a method of that type or of its ancestors only (#277).
+  /// Resolver input only.
+  #[serde(skip)]
+  pub receiver_type: Option<String>,
+  /// The callee is written through a Rust path (`T::parse()`,
+  /// `json::parse()`), so the call is on no value, though a one-segment
+  /// path reads as a receiver. `path_root` is `None` for a path through a
+  /// generic parameter or a keyword, which this still marks (#277).
+  /// Resolver input only.
+  #[serde(skip)]
+  pub through_path: bool,
+  /// Whether the function around the call binds the receiver's name
+  /// itself: a parameter, a local, a loop, `with`, `catch` or `except`
+  /// variable, a callback's parameter on the call's line. Such a value
+  /// shadows a module binding of the same name (`import a`), so
+  /// `a.helper()` is no call through the module. Resolver input only.
+  #[serde(skip)]
+  pub receiver_local: bool,
 }
 
 /// A module named by an `import` in scope at a call site (Elixir).
@@ -453,6 +501,14 @@ pub struct ImportBinding {
   pub imported: Option<String>,
   /// 1-indexed line of the import statement.
   pub line: u32,
+  /// Whether the binding names a whole module, as the syntax says:
+  /// `import utils` and `import pkg.utils as u` (Python),
+  /// `import * as ns` and `const ns = require("./x")` (TS/JS), and
+  /// `use a::b::{self}` (Rust). `false` for a default import, for
+  /// Python's `import pkg.utils`, which binds `pkg` and not `utils`, and
+  /// where the syntax does not say (`from pkg import a`, Rust `use a::b`).
+  #[serde(default)]
+  pub whole_module: bool,
 }
 
 impl Declaration {

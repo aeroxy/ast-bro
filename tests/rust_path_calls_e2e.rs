@@ -1,0 +1,475 @@
+//! A Rust call through a module path that starts in the project reaches the
+//! function the path names, in the file the module walk finds (#228, #154,
+//! #203). `crate::engine::compute()`, `super::util::helper()`,
+//! `mycli::run()` and `util::helper()` after `use super::util;` name one
+//! module, so the call is `Exact` to the function declared there, whatever
+//! other module declares a function of the same name.
+
+mod common;
+
+use common::{stderr, stdout, Repo};
+
+fn callees(r: &Repo, symbol: &str) -> String {
+  let out = r.run(&["callees", symbol, ".", "--rebuild"]);
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+  stdout(&out)
+}
+
+/// The callee rows of `out` for calls on `line` of `file`, as
+/// `target  (Confidence)`. Windows prints the file with `\`.
+fn rows(out: &str, file: &str, line: u32) -> Vec<String> {
+  let at = format!("{file}:{line} ");
+  out
+    .replace('\\', "/")
+    .lines()
+    .filter(|l| l.starts_with(&at))
+    .map(|l| l[at.len()..].trim().to_string())
+    .collect()
+}
+
+/// The #135 layout: `src/a.rs` owns `src/a/`, and `src/util.rs` is a decoy
+/// one level up.
+fn issue_135(r: &Repo) {
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write("src/lib.rs", "mod a;\nmod util;\npub fn top() {}\n");
+  r.write("src/util.rs", "pub fn helper() {}\n");
+  r.write("src/a.rs", "mod b;\nmod util;\nmod missing;\n");
+  r.write("src/a/util.rs", "pub fn helper() {}\n");
+  r.write(
+    "src/a/b.rs",
+    "use super::util;\nuse super::util::helper as h2;\nuse crate::top as t;\n\
+     pub fn go() {\n    util::helper();\n    h2();\n    t();\n}\n",
+  );
+}
+
+#[test]
+fn the_135_fixture_reaches_the_module_of_the_folder() {
+  let r = Repo::new();
+  issue_135(&r);
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/a/b.rs", 5),
+    ["src/a/util.rs::helper  (Exact)"],
+    "`util::helper()`:\n{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/a/b.rs", 6),
+    ["src/a/util.rs::helper  (Exact)"],
+    "`h2()`:\n{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/a/b.rs", 7),
+    ["src/lib.rs::top  (Exact)"],
+    "`t()`:\n{out}"
+  );
+}
+
+/// The #228 crate, with a second `compute` in another module.
+fn issue_228(r: &Repo) {
+  r.write(
+    "Cargo.toml",
+    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+  );
+  r.write(
+    "src/lib.rs",
+    "pub mod engine;\npub mod other;\npub mod b;\n\
+     pub fn from_lib() -> i32 { crate::engine::compute(0) }\n\
+     pub fn from_lib_self() -> i32 { self::engine::compute(4) }\n\
+     pub fn from_lib_bare() -> i32 { engine::compute(5) }\n",
+  );
+  r.write(
+    "src/engine.rs",
+    "pub fn compute(x: i32) -> i32 { x + 1 }\n\
+     pub struct Engine;\nimpl Engine {\n    pub fn new() -> Engine { Engine }\n}\n",
+  );
+  r.write(
+    "src/other.rs",
+    "pub fn compute(x: i32) -> i32 { x + 2 }\n\
+     pub struct Other;\nimpl Other {\n    pub fn new() -> Other { Other }\n}\n",
+  );
+  r.write(
+    "src/b.rs",
+    "use crate::other;\n\
+     pub fn from_b() -> i32 { crate::engine::compute(1) }\n\
+     pub fn from_b_super() -> i32 { super::engine::compute(2) }\n\
+     pub fn from_b_other() -> i32 { other::compute(3) }\n\
+     pub fn from_b_method() -> crate::engine::Engine { crate::engine::Engine::new() }\n",
+  );
+}
+
+#[test]
+fn a_crate_or_super_path_with_no_use_reaches_its_file() {
+  let r = Repo::new();
+  issue_228(&r);
+  for (caller, line) in [("from_b", 2), ("from_b_super", 3)] {
+    let out = callees(&r, caller);
+    assert_eq!(
+      rows(&out, "src/b.rs", line),
+      ["src/engine.rs::compute  (Exact)"],
+      "{caller}:\n{out}"
+    );
+  }
+  let out = callees(&r, "from_b_other");
+  assert_eq!(
+    rows(&out, "src/b.rs", 4),
+    ["src/other.rs::compute  (Exact)"],
+    "{out}"
+  );
+}
+
+#[test]
+fn a_path_from_the_crate_root_reaches_its_file() {
+  let r = Repo::new();
+  issue_228(&r);
+  for (caller, line) in [("from_lib", 4), ("from_lib_self", 5), ("from_lib_bare", 6)] {
+    let out = callees(&r, caller);
+    assert_eq!(
+      rows(&out, "src/lib.rs", line),
+      ["src/engine.rs::compute  (Exact)"],
+      "{caller}:\n{out}"
+    );
+  }
+}
+
+#[test]
+fn a_path_through_a_type_reaches_its_method() {
+  let r = Repo::new();
+  issue_228(&r);
+  let out = callees(&r, "from_b_method");
+  assert_eq!(
+    rows(&out, "src/b.rs", 5),
+    ["src/engine.rs::Engine::new  (Exact)"],
+    "{out}"
+  );
+}
+
+#[test]
+fn a_path_through_the_package_name_reaches_the_library() {
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"my-cli\"\n");
+  r.write("src/lib.rs", "pub mod other;\npub fn run() {}\n");
+  r.write("src/other.rs", "pub fn run() {}\n");
+  r.write(
+    "src/main.rs",
+    "fn main() {\n    my_cli::run();\n    my_cli::other::run();\n}\n",
+  );
+  let out = callees(&r, "main");
+  assert_eq!(
+    rows(&out, "src/main.rs", 2),
+    ["src/lib.rs::run  (Exact)"],
+    "{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/main.rs", 3),
+    ["src/other.rs::run  (Exact)"],
+    "{out}"
+  );
+}
+
+#[test]
+fn a_child_module_named_like_the_package_comes_first_in_the_library() {
+  // Inside the library, `engine` is the child module `src/engine.rs`
+  // before the package's own name; in `src/main.rs`, another crate of the
+  // package, it is the library.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"engine\"\n");
+  r.write(
+    "src/lib.rs",
+    "pub mod engine;\nuse engine::run as r;\npub fn run() {}\n\
+     pub fn go() {\n    engine::run();\n    r();\n}\n",
+  );
+  r.write("src/engine.rs", "pub fn run() {}\n");
+  r.write("src/main.rs", "fn main() {\n    engine::run();\n}\n");
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/lib.rs", 5),
+    ["src/engine.rs::run  (Exact)"],
+    "`engine::run()`:\n{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/lib.rs", 6),
+    ["src/engine.rs::run  (Exact)"],
+    "`r()`:\n{out}"
+  );
+  let out = callees(&r, "main");
+  assert_eq!(
+    rows(&out, "src/main.rs", 2),
+    ["src/lib.rs::run  (Exact)"],
+    "{out}"
+  );
+}
+
+#[test]
+fn super_super_climbs_two_modules() {
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write("src/lib.rs", "mod a;\nmod x;\n");
+  r.write("src/x.rs", "pub fn f() {}\n");
+  r.write("src/a/mod.rs", "mod b;\nmod x;\n");
+  r.write("src/a/x.rs", "pub fn f() {}\n");
+  r.write("src/a/b.rs", "mod c;\nmod x;\n");
+  r.write("src/a/b/x.rs", "pub fn f() {}\n");
+  r.write(
+    "src/a/b/c.rs",
+    "pub fn go() {\n    super::super::x::f();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/a/b/c.rs", 2),
+    ["src/a/x.rs::f  (Exact)"],
+    "{out}"
+  );
+}
+
+#[test]
+fn super_in_an_inline_module_is_the_file_s_module() {
+  // `super` in `mod tests` is the module `b`, so `super::util` is `b::util`,
+  // in `src/a/b/util.rs`, not `src/a/util.rs`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write("src/lib.rs", "mod a;\n");
+  r.write("src/a.rs", "mod b;\nmod util;\n");
+  r.write("src/a/util.rs", "pub fn helper() {}\n");
+  r.write(
+    "src/a/b.rs",
+    "mod util;\n#[cfg(test)]\nmod tests {\n    fn t() {\n        super::util::helper();\n    }\n}\n",
+  );
+  r.write("src/a/b/util.rs", "pub fn helper() {}\n");
+  let out = callees(&r, "t");
+  assert_eq!(
+    rows(&out, "src/a/b.rs", 5),
+    ["src/a/b/util.rs::helper  (Exact)"],
+    "{out}"
+  );
+}
+
+#[test]
+fn a_use_of_a_module_names_that_module() {
+  // #203's Rust form: two modules bound by `use`, each with a `helper`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write("src/lib.rs", "mod a;\n");
+  r.write("src/a.rs", "mod b;\nmod util;\nmod other;\n");
+  r.write("src/a/util.rs", "pub fn helper() {}\n");
+  r.write("src/a/other.rs", "pub fn helper() {}\n");
+  r.write(
+    "src/a/b.rs",
+    "use super::util;\nuse super::other;\n\
+     pub fn go() {\n    util::helper();\n    other::helper();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/a/b.rs", 4),
+    ["src/a/util.rs::helper  (Exact)"],
+    "{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/a/b.rs", 5),
+    ["src/a/other.rs::helper  (Exact)"],
+    "{out}"
+  );
+}
+
+#[test]
+fn a_use_of_self_in_a_list_names_the_module() {
+  // `use crate::calls::resolve::{self, X};` binds `resolve`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write("src/lib.rs", "mod calls;\nmod other;\n");
+  r.write("src/calls/mod.rs", "mod build;\nmod resolve;\n");
+  r.write(
+    "src/calls/resolve.rs",
+    "pub struct Resolved;\npub fn run() -> Resolved { Resolved }\n",
+  );
+  r.write("src/other.rs", "pub fn run() {}\n");
+  r.write(
+    "src/calls/build.rs",
+    "use crate::calls::resolve::{self, Resolved};\n\
+     pub fn go() -> Resolved {\n    resolve::run()\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/calls/build.rs", 3),
+    ["src/calls/resolve.rs::run  (Exact)"],
+    "{out}"
+  );
+}
+
+// ---- Guards: these answers must not change ----
+
+#[test]
+fn a_path_to_a_re_export_does_not_bind_to_the_module_file() {
+  // `crate::deps::resolve()` names a `pub use`: `src/deps/mod.rs` declares
+  // no `resolve`, so the call is not `Exact` to anything in it.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write("src/lib.rs", "mod deps;\nmod c;\n");
+  r.write(
+    "src/deps/mod.rs",
+    "mod resolver;\npub use resolver::resolve;\n",
+  );
+  r.write("src/deps/resolver.rs", "pub fn resolve() {}\n");
+  r.write(
+    "src/c.rs",
+    "pub fn go() {\n    crate::deps::resolve();\n}\n",
+  );
+  let out = callees(&r, "go");
+  let got = rows(&out, "src/c.rs", 2);
+  assert!(
+    !got.iter().any(|row| row.starts_with("src/deps/mod.rs")),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_path_into_another_crate_stays_external() {
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write("src/lib.rs", "mod c;\npub fn read() {}\n");
+  r.write(
+    "src/c.rs",
+    "pub fn go() {\n    std::fs::read(\"p\");\n    serde::read();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/c.rs", 2),
+    ["[external] std::fs::read  (Exact)"],
+    "{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/c.rs", 3),
+    ["[external] serde::read  (Exact)"],
+    "{out}"
+  );
+}
+
+#[test]
+fn a_method_call_on_a_value_named_like_a_module_is_no_module_call() {
+  // `config.load()` calls a method on the parameter `config`: a value, which
+  // Rust looks up apart from the module `use crate::config;` binds.
+  // `self.load()` is a method call too.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write("src/lib.rs", "mod config;\nmod c;\npub fn load() {}\n");
+  r.write(
+    "src/config.rs",
+    "pub fn load() {}\npub struct Cfg;\nimpl Cfg {\n    pub fn load(&self) {}\n}\n",
+  );
+  r.write(
+    "src/c.rs",
+    "use crate::config;\nuse crate::config::Cfg;\n\
+     pub fn go(config: &Cfg) {\n    config.load();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(
+    !rows(&out, "src/c.rs", 4).contains(&"src/config.rs::load  (Exact)".to_string()),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_macro_through_a_path_is_no_call_to_a_function_of_its_name() {
+  // `crate::foo!()` names the macro `foo`, which Rust keeps apart from the
+  // function `foo`; `crate::foo()` names the function.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write(
+    "src/lib.rs",
+    "mod c;\npub fn foo() {}\n#[macro_export]\nmacro_rules! foo {\n    () => {};\n}\n",
+  );
+  r.write(
+    "src/c.rs",
+    "pub fn go() {\n    crate::foo!();\n    crate::foo();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(
+    !rows(&out, "src/c.rs", 2).contains(&"src/lib.rs::foo  (Exact)".to_string()),
+    "{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/c.rs", 3),
+    ["src/lib.rs::foo  (Exact)"],
+    "{out}"
+  );
+}
+
+#[test]
+fn a_bare_path_not_below_the_caller_s_module_is_not_walked() {
+  // `engine::compute()` in `src/b.rs` names `b::engine`, which does not
+  // exist: `src/engine.rs` is `crate::engine`. The walk does not bind it.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write("src/lib.rs", "mod engine;\nmod other;\nmod b;\n");
+  r.write("src/engine.rs", "pub fn compute() {}\n");
+  r.write("src/other.rs", "pub fn compute() {}\n");
+  r.write("src/b.rs", "pub fn go() {\n    engine::compute();\n}\n");
+  let out = callees(&r, "go");
+  assert!(
+    !rows(&out, "src/b.rs", 2)
+      .iter()
+      .any(|row| row.ends_with("(Exact)")),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_self_path_and_a_local_type_keep_resolving() {
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write(
+    "src/lib.rs",
+    "pub struct Config;\nimpl Config {\n    pub fn new() -> Config { Config }\n    pub fn again() -> Config { Self::new() }\n}\n\
+     pub mod inner {\n    pub fn f() {}\n}\n\
+     pub fn go() -> Config {\n    inner::f();\n    Config::new()\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/lib.rs", 10),
+    ["src/lib.rs::inner::f  (Exact)"],
+    "{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/lib.rs", 11),
+    ["src/lib.rs::Config::new  (Exact)"],
+    "{out}"
+  );
+}
+
+#[test]
+fn a_bare_path_inside_an_inline_module_is_not_walked_from_the_file() {
+  // Inside `mod inner`, `util::helper()` names `inner::util`
+  // (`src/inner/util.rs`), not the file module `src/util.rs`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write(
+    "src/lib.rs",
+    "mod util;\npub mod inner {\n    pub mod util;\n\
+     \x20   pub fn go() {\n        util::helper();\n    }\n}\n",
+  );
+  r.write("src/util.rs", "pub fn helper() {}\n");
+  r.write("src/inner/util.rs", "pub fn helper() {}\n");
+  let out = callees(&r, "go");
+  assert!(
+    !rows(&out, "src/lib.rs", 5).contains(&"src/util.rs::helper  (Exact)".to_string()),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_tuple_struct_through_a_module_path_is_its_type() {
+  // `crate::engine::Wrap(1)` builds the type `Wrap` the path names.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write(
+    "src/lib.rs",
+    "mod engine;\nmod other;\npub fn go() {\n    let _ = crate::engine::Wrap(1);\n}\n",
+  );
+  r.write("src/engine.rs", "pub struct Wrap(pub u8);\n");
+  r.write("src/other.rs", "pub struct Wrap(pub u8);\n");
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/lib.rs", 4),
+    ["src/engine.rs::Wrap  (Exact)"],
+    "{out}"
+  );
+}

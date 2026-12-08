@@ -15,6 +15,8 @@
 
 pub mod build;
 pub mod resolve;
+mod rust_path;
 
 pub use build::{build_suffix_index, Lang, SuffixIndex};
-pub use resolve::{resolve, resolve_from_import, ResolveCtx};
+pub use resolve::{resolve, resolve_from_import, resolve_mod, ResolveCtx};
+pub use rust_path::resolve_rust_item;

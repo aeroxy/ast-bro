@@ -5205,9 +5205,9 @@ fn callers_limit_bounds_the_unattributed_section_too() {
   write(
     &root.join("src/lib.rs"),
     "pub mod other;\npub struct T;\nimpl T { pub fn target(&self) {} }\n\
-         pub fn direct1(t: &T) { t.target(); }\n\
-         pub fn direct2(t: &T) { t.target(); }\n\
-         pub fn direct3(t: &T) { t.target(); }\n",
+         pub fn direct1<X>(t: &X) { t.target(); }\n\
+         pub fn direct2<X>(t: &X) { t.target(); }\n\
+         pub fn direct3<X>(t: &X) { t.target(); }\n",
   );
   write(
     &root.join("src/other.rs"),
@@ -6340,7 +6340,7 @@ fn incremental_update_matches_a_cold_build_of_the_same_content() {
   write(
     &root.join("src/caller.rs"),
     "use crate::target;\nuse crate::other;\n\
-         pub fn calls(v: &Vec<u8>) { v.shared(); }\n\
+         pub fn calls<W>(v: &W) { v.shared(); }\n\
          pub fn touch(t: &target::T, u: &other::U) { let _ = (t, u); }\n",
   );
   write(&root.join("src/unrelated.rs"), "pub fn noop() {}\n");
@@ -7528,11 +7528,12 @@ fn typescript_a_call_on_an_object_is_not_a_call_to_a_free_function() {
   );
   assert_eq!(
     call_targets_on_line(root, 7),
-    vec![pair("src/math.ts::add", "Inferred")]
+    vec![pair("src/math.ts::add", "Exact")]
   );
+  // `scene: Scene` names the type, so the call is `Exact` (#277).
   assert_eq!(
     call_targets_on_line(root, 8),
-    vec![pair("src/scene.ts::Scene::mutate", "Inferred")]
+    vec![pair("src/scene.ts::Scene::mutate", "Exact")]
   );
 }
 
@@ -7554,7 +7555,7 @@ fn python_a_call_on_an_object_is_not_a_call_to_a_free_function() {
   for line in [6, 7] {
     assert_eq!(
       call_targets_on_line(root, line),
-      vec![pair("utils.py::helper", "Inferred")],
+      vec![pair("utils.py::helper", "Exact")],
       "line {line}"
     );
   }
@@ -7614,7 +7615,7 @@ fn rust_a_method_call_is_not_a_call_to_a_free_function() {
   );
   assert_eq!(
     call_targets_on_line(root, 6),
-    vec![pair("src/walk.rs::reverse", "Inferred")]
+    vec![pair("src/walk.rs::reverse", "Exact")]
   );
 }
 
@@ -7865,7 +7866,7 @@ fn python_a_value_from_an_external_module_is_an_object() {
   );
   assert_eq!(
     call_targets_on_line(root, 6),
-    vec![pair("helpers.py::get", "Inferred")]
+    vec![pair("helpers.py::get", "Exact")]
   );
 }
 
@@ -7992,7 +7993,7 @@ fn python_one_line_importing_an_external_and_a_project_module() {
   );
   assert_eq!(
     call_targets_on_line(root, 5),
-    vec![pair("helpers.py::get", "Inferred")]
+    vec![pair("helpers.py::get", "Exact")]
   );
 }
 

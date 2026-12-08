@@ -12,10 +12,10 @@
 
 use ignore::WalkBuilder;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::deps::manifest::parse_go_module;
+use crate::deps::manifest::{parse_cargo_target_paths, parse_go_module};
 use crate::file_filter::{add_filters, should_skip_path, LinkedWorktrees, HARDCODED_IGNORE_DIRS};
 
 /// The walk every deps input comes from: hidden files included, ignore
@@ -133,6 +133,10 @@ pub struct SuffixIndex {
   /// alone: the graph root is the repository, and a repository may hold
   /// its module in a subdirectory (or hold several modules).
   pub go_modules: Vec<(String, String)>,
+  /// The Rust crate roots a `Cargo.toml` names by `path` (`[lib]`,
+  /// `[[bin]]`), as absolute paths. The module walk takes each for a crate
+  /// root, beside Cargo's default files.
+  pub rust_targets: HashSet<PathBuf>,
   /// Elixir module name (`Foo.Bar`) → the files that define it.
   pub elixir_modules: HashMap<String, Vec<PathBuf>>,
   pub root: PathBuf,
@@ -157,7 +161,22 @@ pub fn build_suffix_index(root: &Path) -> SuffixIndex {
 
   for entry in deps_walk(root).flatten() {
     let path = entry.path();
-    if !entry.file_type().is_some_and(|ft| ft.is_file()) || !is_deps_input(path, root) {
+    if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+      continue;
+    }
+    if path.file_name().is_some_and(|n| n == "Cargo.toml") && !should_skip_path(path, root) {
+      let dir = path.parent().unwrap_or(root);
+      for target in parse_cargo_target_paths(path) {
+        let file: PathBuf = dir
+          .join(target)
+          .components()
+          .filter(|c| !matches!(c, std::path::Component::CurDir))
+          .collect();
+        idx.rust_targets.insert(file);
+      }
+      continue;
+    }
+    if !is_deps_input(path, root) {
       continue;
     }
     if is_go_mod(path) {
