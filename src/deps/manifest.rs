@@ -208,8 +208,8 @@ pub(crate) fn parse_cargo_target_paths(path: &Path) -> Vec<String> {
   let mut out = Vec::new();
   for line in s.lines() {
     let t = line.trim();
-    if t.starts_with('[') {
-      section = t.to_string();
+    if let Some(header) = toml_header(t) {
+      section = header;
       continue;
     }
     if !matches!(section.as_str(), "[lib]" | "[[bin]]") {
@@ -765,6 +765,16 @@ mod tests {
     assert_eq!(
       parse_cargo_target_paths(&path),
       vec!["src/mylib.rs".to_string(), "src/server.rs".to_string()]
+    );
+    // A header with a comment or spaces is still that table.
+    std::fs::write(
+      &path,
+      "[lib] # the library\npath = \"src/a.rs\"\n[[ bin ]] # c\npath = \"src/b.rs\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+      parse_cargo_target_paths(&path),
+      vec!["src/a.rs".to_string(), "src/b.rs".to_string()]
     );
   }
 
