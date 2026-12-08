@@ -148,6 +148,30 @@ fn a_project_type_and_self_keep_resolving() {
 }
 
 #[test]
+fn the_lib_name_starts_in_the_project() {
+  // The package's other crates reach the library by its `[lib] name`, not
+  // by the package name.
+  let r = Repo::new();
+  r.write(
+    "Cargo.toml",
+    "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"public_api\"\n",
+  );
+  r.write(
+    "src/lib.rs",
+    "pub struct Config;\n\
+     impl Config {\n    pub fn new() -> Config {\n        Config\n    }\n}\n",
+  );
+  r.write(
+    "tests/it.rs",
+    "pub fn t() {\n    public_api::Config::new();\n}\n",
+  );
+  // As on main, the name-based passes decide the call.
+  let out = callees(&r, "t");
+  assert!(!out.contains("[external]"), "{out}");
+  assert!(out.contains("new"), "{out}");
+}
+
+#[test]
 fn a_workspace_member_s_name_starts_in_the_project() {
   // The member lives in `crates/core` but is named `foo-core`: no
   // directory gives its name.
