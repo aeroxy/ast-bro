@@ -397,8 +397,15 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
         .as_deref()
         .map(|p| p.rsplit('.').next().unwrap_or(p).to_string());
       // A moved declaration's old callers name its old module.
-      let module = crate::calls::resolve::module_name(r.old_path.as_deref().unwrap_or(&path));
-      let sites = unresolved.sites(&old_name, typ, owner.as_deref(), &module, &site);
+      let old_path = r.old_path.as_deref().unwrap_or(&path);
+      let module = crate::calls::resolve::module_name(old_path);
+      let dirs: Vec<&str> = Path::new(old_path)
+        .parent()
+        .into_iter()
+        .flat_map(Path::iter)
+        .filter_map(|d| d.to_str())
+        .collect();
+      let sites = unresolved.sites(&old_name, typ, owner.as_deref(), &module, &dirs, &site);
       if !sites.is_empty() {
         still_named.push(StillNamed {
           path: path.clone(),
@@ -615,7 +622,7 @@ impl<'g> UnresolvedByName<'g> {
   }
 
   /// The sites that may call `name`, declared in `module` (see
-  /// [`crate::calls::resolve::module_name`]),
+  /// [`crate::calls::resolve::module_name`]) in the folders `dirs`,
   /// under the type `owner` when it is a member. A call qualified by some
   /// other path (`serde_json::from_str`) is not one of them: a removed
   /// free function is called bare, through `self` / `crate` / `super`, or
@@ -627,6 +634,7 @@ impl<'g> UnresolvedByName<'g> {
     is_type: bool,
     owner: Option<&str>,
     module: &str,
+    dirs: &[&str],
     site: &dyn Fn(&CallEdge) -> Site,
   ) -> Vec<Site> {
     let admits = |e: &CallEdge| {
@@ -652,8 +660,16 @@ impl<'g> UnresolvedByName<'g> {
       .map(|e| site(e))
       .collect();
     // A free function of a removed module is still called through the
-    // module's name, which now starts outside the project; a path from
-    // another root (`std::fs::read`) is not such a call.
+    // module's path, which now starts outside the project: `a::b::read()`
+    // for `src/a/b.rs`. The path ends at the module, and each name before
+    // it is a folder of the file; a path from another root
+    // (`std::fs::read`) is not such a call.
+    let module_path = |e: &CallEdge| {
+      let segs: Vec<&str> = e.receiver.as_deref().unwrap_or("").split("::").collect();
+      segs
+        .split_last()
+        .is_some_and(|(last, before)| *last == module && before.iter().all(|s| dirs.contains(s)))
+    };
     if owner.is_none() {
       out.extend(
         self
@@ -661,7 +677,7 @@ impl<'g> UnresolvedByName<'g> {
           .get(name)
           .into_iter()
           .flatten()
-          .filter(|e| e.path_root.as_deref() == Some(module))
+          .filter(|e| module_path(e))
           .map(|e| site(e)),
       );
     }
