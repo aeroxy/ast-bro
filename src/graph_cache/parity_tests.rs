@@ -788,6 +788,45 @@ fn a_rust_workspace_member_that_is_renamed() {
 }
 
 #[test]
+fn a_rust_lib_name_that_arrives_and_leaves() {
+  // `public_api::read()` in a test crate starts in the project while the
+  // manifest names the library `public_api`, and outside it before and
+  // after: an edit to `[lib] name` alone has to reach the cache.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub fn read(p: &str) -> usize { p.len() }\n",
+    );
+    write(
+      root,
+      "tests/it.rs",
+      "fn t() {\n    public_api::read(\"p\");\n}\n",
+    );
+  };
+  let lib = |r: &Path| {
+    write(
+      r,
+      "Cargo.toml",
+      "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"public_api\"\n",
+    )
+  };
+  let plain = |r: &Path| {
+    write(
+      r,
+      "Cargo.toml",
+      "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+    )
+  };
+  incremental_matches_cold(&setup, &[&lib, &plain]);
+}
+
+#[test]
 fn a_rust_trait_call_whose_typed_impl_arrives_and_leaves() {
   // `let o: Opts = Default::default();` reaches `Opts::default` while a
   // file implements it, is `External` without it, and goes back to passes
