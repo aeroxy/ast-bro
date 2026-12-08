@@ -205,7 +205,7 @@ fn a_workspace_member_s_name_starts_in_the_project() {
   );
   // A dependency on another member is a dependency on the project.
   let out = callees(&r, "by_type");
-  assert!(out.contains("Config::default  (Exact)"), "{out}");
+  assert!(out.contains("[unresolved] default  (Ambiguous)"), "{out}");
   let out = callees(&r, "by_path");
   assert!(!out.contains("[external]"), "{out}");
   let out = callees(&r, "by_use");
@@ -343,255 +343,76 @@ fn trait_project(r: &Repo, user: &str) {
 }
 
 #[test]
-fn a_struct_literal_base_reaches_its_type_s_default() {
+fn a_trait_call_the_project_implements_is_a_possible_caller_only() {
+  // A std trait call (`Default::default()`, `From::from`) reaches a method
+  // the project implements, but which impl only type inference can say:
+  // the declared-types rule (#277) takes no type from the code around the
+  // call. The call names the project's methods, `Ambiguous`, and binds none.
   let r = Repo::new();
   trait_project(
     &r,
-    "pub fn literal() -> Opts {\n    Opts { a: 5, ..Default::default() }\n}\n",
+    "pub fn literal() -> Opts {\n    Opts { a: 5, ..Default::default() }\n}\n\
+     pub fn annotated() -> u8 {\n    let o: Opts = Default::default();\n    o.a\n}\n\
+     pub fn converted() -> u8 {\n    let o: Opts = From::from(3u8);\n    o.a\n}\n\
+     pub fn tail() -> Other {\n    Default::default()\n}\n\
+     pub fn spelled_out() -> u8 {\n    let o: Opts = std::default::Default::default();\n    o.a\n}\n\
+     pub fn rooted() -> Opts {\n    ::core::convert::From::from(3u8)\n}\n",
   );
-  let out = callers(&r, "Opts.default");
-  assert!(out.contains("src/user.rs::literal  (Exact)"), "{out}");
-  let out = callers(&r, "Other.default");
-  assert!(!out.contains("literal"), "{out}");
+  for (f, name) in [
+    ("literal", "default"),
+    ("annotated", "default"),
+    ("converted", "from"),
+    ("tail", "default"),
+    ("spelled_out", "default"),
+    ("rooted", "from"),
+  ] {
+    let out = callees(&r, f);
+    assert!(
+      out.contains(&format!("[unresolved] {name}  (Ambiguous)")),
+      "{f}: {out}"
+    );
+    assert!(!out.contains(&format!("::{name}  (Exact)")), "{f}: {out}");
+  }
 }
 
 #[test]
-fn a_self_literal_base_reaches_the_impl_type_s_default() {
+fn a_concrete_type_outside_the_project_takes_no_type_from_the_code_around_it() {
+  // `Cell` is a type, not a trait the project implements: the call is
+  // std's, whatever the function returns.
   let r = Repo::new();
-  trait_project(&r, "");
-  let out = callers(&r, "Opts.default");
-  assert!(out.contains("Opts::with_a  (Exact)"), "{out}");
-}
-
-#[test]
-fn a_typed_let_reaches_its_type_s_method() {
-  let r = Repo::new();
-  trait_project(
-    &r,
-    "pub fn annotated() -> u8 {\n    let o: Opts = Default::default();\n    o.a\n}\n\
-     pub fn converted() -> u8 {\n    let o: Opts = From::from(3u8);\n    o.a\n}\n",
-  );
-  let out = callers(&r, "Opts.default");
-  assert!(out.contains("src/user.rs::annotated  (Exact)"), "{out}");
-  let out = callers(&r, "Opts.from");
-  assert!(out.contains("src/user.rs::converted  (Exact)"), "{out}");
-}
-
-#[test]
-fn an_impl_in_another_file_than_its_type_is_reached() {
-  let r = Repo::new();
-  trait_project(
-    &r,
-    "pub fn annotated() -> Other {\n    let o: Other = From::from(1u8);\n    o\n}\n",
-  );
-  r.write(
-    "src/conv.rs",
-    "use crate::other::Other;\n\
-     impl From<u8> for Other {\n    fn from(_: u8) -> Self {\n        Other\n    }\n}\n",
-  );
+  r.write("Cargo.toml", CARGO);
   r.write(
     "src/lib.rs",
-    "pub mod conv;\npub mod opts;\npub mod other;\npub mod user;\n",
+    "pub struct Config;\n\
+     impl Config {\n    pub fn into_inner(self) -> Config {\n        self\n    }\n}\n\
+     pub fn consume(c: std::cell::Cell<Config>) -> Config {\n    std::cell::Cell::into_inner(c)\n}\n",
   );
-  let out = callees(&r, "annotated");
+  let out = callees(&r, "consume");
   assert!(
-    out.contains("src/conv.rs::impl_Other::from  (Exact)"),
+    out.contains("[external] std::cell::Cell::into_inner"),
     "{out}"
   );
 }
 
 #[test]
-fn a_tail_or_return_reaches_the_return_type_s_method() {
+fn a_std_trait_call_the_project_does_not_implement_stays_external() {
+  // No project type implements `Default`, so the call is std's, typed or
+  // not.
   let r = Repo::new();
-  trait_project(
-    &r,
-    "pub fn tail() -> Other {\n    Default::default()\n}\n\
-     pub fn early(x: bool) -> Opts {\n    if x {\n        return Default::default();\n    }\n    Opts { a: 0, b: 0 }\n}\n",
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub struct Opts;
+     impl Opts {\n    pub fn default() -> Opts {\n        Opts\n    }\n}\n     pub fn std_only() -> u8 {\n    let n: u8 = Default::default();\n    n\n}\n     pub fn typed() -> Opts {\n    Default::default()\n}\n     pub fn generic<T: Default>() -> T {\n    Default::default()\n}\n",
   );
-  let out = callers(&r, "Other.default");
-  assert!(out.contains("src/user.rs::tail  (Exact)"), "{out}");
-  let out = callers(&r, "Opts.default");
-  assert!(out.contains("src/user.rs::early  (Exact)"), "{out}");
-  assert!(!out.contains("tail"), "{out}");
-}
-
-#[test]
-fn a_std_trait_call_without_a_project_type_stays_external() {
-  let r = Repo::new();
-  trait_project(
-    &r,
-    "pub fn std_only() -> u8 {\n    let n: u8 = Default::default();\n    n\n}\n\
-     pub fn take(o: Opts) -> u8 {\n    o.a\n}\n\
-     pub fn argument() -> u8 {\n    take(Default::default())\n}\n\
-     pub fn generic<T: Default>() -> T {\n    Default::default()\n}\n",
-  );
-  for f in ["std_only", "argument", "generic"] {
+  for f in ["std_only", "typed", "generic"] {
     let out = callees(&r, f);
     assert!(out.contains("[external] Default::default"), "{f}: {out}");
   }
 }
 
 #[test]
-fn a_type_from_outside_the_project_does_not_reach_a_project_type_of_its_name() {
-  let r = Repo::new();
-  trait_project(
-    &r,
-    "pub fn pathed() -> u8 {\n    let _o: vendor::Opts = Default::default();\n    0\n}\n",
-  );
-  r.write(
-    "src/lib.rs",
-    "pub mod opts;\npub mod other;\npub mod user;\npub mod imported;\n",
-  );
-  r.write(
-    "src/imported.rs",
-    "use vendor::Opts;\n\
-     pub fn bare() -> u8 {\n    let _o: Opts = Default::default();\n    0\n}\n",
-  );
-  let out = callers(&r, "Opts.default");
-  assert!(!out.contains("pathed"), "{out}");
-  assert!(!out.contains("bare"), "{out}");
-  for f in ["pathed", "bare"] {
-    let out = callees(&r, f);
-    assert!(out.contains("[external] Default::default"), "{f}: {out}");
-  }
-}
-
-#[test]
-fn a_project_type_through_a_module_path_reaches_its_method() {
-  let r = Repo::new();
-  trait_project(
-    &r,
-    "use crate::opts;\nuse crate::opts as o2;\n\
-     pub fn by_module() -> u8 {\n    let o: opts::Opts = Default::default();\n    o.a\n}\n\
-     pub fn by_alias() -> u8 {\n    let o: o2::Opts = Default::default();\n    o.a\n}\n\
-     pub fn by_crate() -> u8 {\n    let o: crate::opts::Opts = Default::default();\n    o.a\n}\n",
-  );
-  let out = callers(&r, "Opts.default");
-  for f in ["by_module", "by_alias", "by_crate"] {
-    assert!(
-      out.contains(&format!("src/user.rs::{f}  (Exact)")),
-      "{f}: {out}"
-    );
-  }
-}
-
-/// Two project modules that each declare an `Opts`, with the calls in
-/// `user` written in the crate root. `b`'s `Opts` implements `Default` by
-/// hand; `a`'s does so as `a_opts` gives it.
-fn two_opts_project(r: &Repo, a_opts: &str, user: &str) {
-  r.write("Cargo.toml", CARGO);
-  r.write(
-    "src/lib.rs",
-    &format!("pub mod a;\npub mod b;\npub mod user;\n{user}"),
-  );
-  r.write("src/a.rs", a_opts);
-  r.write(
-    "src/b.rs",
-    "pub struct Opts;\n\
-     impl Default for Opts {\n    fn default() -> Self {\n        Opts\n    }\n}\n",
-  );
-}
-
-const BY_PATH: &str = "pub fn by_crate() {\n    let _o: crate::a::Opts = Default::default();\n}\n\
-   pub fn by_module() {\n    let _o: a::Opts = Default::default();\n}\n";
-
-const BY_USE: &str = "use crate::a::Opts;\n\
-   pub fn by_use() {\n    let _o: Opts = Default::default();\n}\n";
-
-#[test]
-fn a_type_s_module_path_picks_the_type_of_that_module() {
-  let r = Repo::new();
-  two_opts_project(
-    &r,
-    "pub struct Opts;\n\
-     impl Default for Opts {\n    fn default() -> Self {\n        Opts\n    }\n}\n",
-    BY_PATH,
-  );
-  r.write("src/user.rs", BY_USE);
-  let out = callers(&r, "src/a.rs::Opts::default");
-  for f in ["lib.rs::by_crate", "lib.rs::by_module", "user.rs::by_use"] {
-    assert!(out.contains(&format!("src/{f}  (Exact)")), "{f}: {out}");
-  }
-  let out = callers(&r, "src/b.rs::Opts::default");
-  for f in ["by_crate", "by_module", "by_use"] {
-    assert!(!out.contains(f), "{f}: {out}");
-  }
-}
-
-#[test]
-fn a_method_of_another_module_s_type_is_not_exact() {
-  // `a::Opts` derives `Default`, so its `default` is in no source file.
-  let r = Repo::new();
-  two_opts_project(&r, "#[derive(Default)]\npub struct Opts;\n", BY_PATH);
-  r.write("src/user.rs", BY_USE);
-  let out = callers(&r, "src/b.rs::Opts::default");
-  for f in ["by_crate", "by_module", "by_use"] {
-    assert!(!out.contains(&format!("{f}  (Exact)")), "{f}: {out}");
-  }
-}
-
-#[test]
-fn a_type_re_exported_by_its_module_path_keeps_its_method() {
-  let r = Repo::new();
-  two_opts_project(&r, "pub use crate::inner::Opts;\n", "pub mod inner;\n");
-  r.write(
-    "src/inner.rs",
-    "pub struct Opts;\n\
-     impl Default for Opts {\n    fn default() -> Self {\n        Opts\n    }\n}\n",
-  );
-  r.write(
-    "src/user.rs",
-    "pub fn by_crate() {\n    let _o: crate::a::Opts = Default::default();\n}\n",
-  );
-  // `inner`'s `Opts` is not in module `a`, but the call is not ruled
-  // outside the project for that, and it is not given to `b`'s `Opts`.
-  let out = callees(&r, "by_crate");
-  assert!(!out.contains("[external]"), "{out}");
-  assert!(!out.contains("src/b.rs::Opts::default  (Exact)"), "{out}");
-}
-
-#[test]
-fn a_type_through_a_dependency_named_like_a_project_module_is_not_exact() {
-  // In `x.rs`, `vendor::Opts` is the dependency's: the project's module is
-  // `crate::vendor`. Which one a path means needs the file's module, so a
-  // root that both name gives the call no `Exact` target.
-  let r = Repo::new();
-  r.write(
-    "Cargo.toml",
-    "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n\
-     [dependencies]\nvendor = { version = \"1\" } # outside\n",
-  );
-  r.write(
-    "src/lib.rs",
-    "pub mod vendor;\npub mod x;\n\
-     pub fn at_root() {\n    let _o: vendor::Opts = Default::default();\n}\n",
-  );
-  r.write(
-    "src/vendor.rs",
-    "pub struct Opts;\n\
-     impl Default for Opts {\n    fn default() -> Self {\n        Opts\n    }\n}\n",
-  );
-  r.write(
-    "src/x.rs",
-    "pub fn by_dependency() {\n    let _o: vendor::Opts = Default::default();\n}\n\
-     pub fn by_crate() {\n    let _o: crate::vendor::Opts = Default::default();\n}\n",
-  );
-  let out = callers(&r, "src/vendor.rs::Opts::default");
-  assert!(!out.contains("by_dependency  (Exact)"), "{out}");
-  assert!(out.contains("src/x.rs::by_crate  (Exact)"), "{out}");
-  // At the crate root the path names the project's module: pass C decides,
-  // as on main.
-  assert!(out.contains("src/lib.rs::at_root  (Inferred)"), "{out}");
-  // The update reads the manifests again, as a cold build does.
-  r.write("Cargo.toml", CARGO);
-  let updated = callers(&r, "src/vendor.rs::Opts::default");
-  let cold = r.run(&["callers", "src/vendor.rs::Opts::default", ".", "--rebuild"]);
-  assert_eq!(updated, stdout(&cold));
-  assert_ne!(updated, out);
-}
-
-#[test]
-fn a_module_function_does_not_reach_the_expected_type_s_method() {
+fn a_module_function_outside_the_project_stays_external() {
   let r = Repo::new();
   r.write("Cargo.toml", CARGO);
   r.write("src/lib.rs", "pub mod state;\npub mod user;\n");
@@ -620,58 +441,6 @@ fn a_module_function_does_not_reach_the_expected_type_s_method() {
     assert!(out.contains(call), "{f}: {out}");
     assert!(!out.contains("src/state.rs"), "{f}: {out}");
   }
-}
-
-#[test]
-fn a_trait_through_a_module_path_reaches_the_expected_type_s_method() {
-  let r = Repo::new();
-  trait_project(
-    &r,
-    "pub fn spelled_out() -> u8 {\n    let o: Opts = std::default::Default::default();\n    o.a\n}\n\
-     pub fn rooted() -> Opts {\n    ::core::convert::From::from(3u8)\n}\n",
-  );
-  let out = callers(&r, "Opts.default");
-  assert!(out.contains("src/user.rs::spelled_out  (Exact)"), "{out}");
-  let out = callers(&r, "Opts.from");
-  assert!(out.contains("src/user.rs::rooted  (Exact)"), "{out}");
-}
-
-#[test]
-fn a_type_named_without_its_module_is_not_another_module_s_type() {
-  // `a::Opts` derives `Default`, so its `default` is in no source file,
-  // and `b::Opts` has one. A single name with no `use` of it names a type
-  // of the caller's own module, or one a glob brings in.
-  let r = Repo::new();
-  two_opts_project(
-    &r,
-    "#[derive(Default)]\npub struct Opts {\n    pub n: u8,\n}\n\
-     pub fn same_file() -> Opts {\n    let o: Opts = Default::default();\n    o\n}\n\
-     impl Opts {\n    pub fn fresh() -> Self {\n        Self { ..Default::default() }\n    }\n}\n",
-    "pub mod glob;\npub mod two_hop;\n",
-  );
-  r.write(
-    "src/glob.rs",
-    "use crate::a::*;\n\
-     pub fn globbed() -> u8 {\n    let o: Opts = Default::default();\n    o.n\n}\n",
-  );
-  r.write(
-    "src/two_hop.rs",
-    "use crate::a as x;\nuse x::Opts;\n\
-     pub fn two_hop() -> u8 {\n    let o: Opts = Default::default();\n    o.n\n}\n",
-  );
-  let out = callers(&r, "src/b.rs::Opts::default");
-  for f in ["same_file", "fresh", "globbed", "two_hop"] {
-    assert!(!out.contains(&format!("{f}  (Exact)")), "{f}: {out}");
-  }
-  // A type of the caller's own file with its own `impl` keeps its method.
-  r.write(
-    "src/a.rs",
-    "pub struct Opts;\n\
-     impl Default for Opts {\n    fn default() -> Self {\n        Opts\n    }\n}\n\
-     pub fn same_file() -> Opts {\n    let o: Opts = Default::default();\n    o\n}\n",
-  );
-  let out = callees(&r, "same_file");
-  assert!(out.contains("src/a.rs::Opts::default  (Exact)"), "{out}");
 }
 
 #[test]
@@ -758,55 +527,6 @@ fn a_path_dependency_is_a_crate_of_the_project() {
 }
 
 #[test]
-fn an_impl_in_another_file_of_a_shared_type_name_is_not_exact() {
-  // `imp.rs` implements `Default` for `b::Opts`, but the qn
-  // `impl_Opts` does not say which `Opts`: with two types of the name,
-  // the call through `a::Opts` is not `Exact` to it. Main left it
-  // unresolved; pass C decides.
-  let r = Repo::new();
-  r.write("Cargo.toml", CARGO);
-  r.write(
-    "src/lib.rs",
-    "pub mod a;\npub mod b;\npub mod imp;\n\
-     pub fn third_file_impl() -> u8 {\n    let o: crate::a::Opts = Default::default();\n    o.n\n}\n",
-  );
-  r.write(
-    "src/a.rs",
-    "#[derive(Default)]\npub struct Opts {\n    pub n: u8,\n}\n",
-  );
-  r.write("src/b.rs", "pub struct Opts {\n    pub n: u8,\n}\n");
-  r.write(
-    "src/imp.rs",
-    "use crate::b::Opts;\nimpl Default for Opts {\n    fn default() -> Self {\n        Opts { n: 1 }\n    }\n}\n",
-  );
-  let out = callees(&r, "third_file_impl");
-  assert!(
-    !out.contains("src/imp.rs::impl_Opts::default  (Exact)"),
-    "{out}"
-  );
-}
-
-#[test]
-fn a_type_alias_as_the_expected_type_leaves_the_call_to_pass_c() {
-  // `Settings` names `Config` through an alias, which the resolver does
-  // not follow. The alias is no evidence that the call leaves the
-  // project, so `Default::default()` keeps `Config::default` as a
-  // possible callee, as on main, and is not `External`.
-  let r = Repo::new();
-  r.write("Cargo.toml", CARGO);
-  r.write(
-    "src/lib.rs",
-    "pub struct Config;\nimpl Default for Config {\n    fn default() -> Self {\n        Config\n    }\n}\n\
-     pub type Settings = Config;\n\
-     pub fn through_alias() -> Settings {\n    Default::default()\n}\n",
-  );
-  let out = callees(&r, "through_alias");
-  assert!(!out.contains("[external] Default::default"), "{out}");
-  let out = callers(&r, "Config.default");
-  assert!(out.contains("through_alias"), "{out}");
-}
-
-#[test]
 fn a_path_outside_the_project_reaches_no_project_impl_by_its_last_name() {
   // `std::sync::Mutex` and `std::io::Error` are std's types, whatever
   // project types share their names: a project `impl Mutex` or
@@ -836,58 +556,5 @@ fn a_path_outside_the_project_reaches_no_project_impl_by_its_last_name() {
       !out.contains(&format!("{target}  (Exact)")),
       "{caller}: {out}"
     );
-  }
-}
-
-#[test]
-fn a_type_through_a_keyword_path_is_decided_like_a_bare_name() {
-  // `crate::Opts`, `super::Opts` and `use crate::Opts;` name no module
-  // beside the crate root, so the call is decided as for a bare `Opts`:
-  // not `Exact` to another module's `Opts`.
-  let r = Repo::new();
-  r.write("Cargo.toml", CARGO);
-  r.write(
-    "src/lib.rs",
-    "pub mod b;\npub mod c;\n#[derive(Default)]\npub struct Opts {\n    pub n: u8,\n}\n",
-  );
-  r.write(
-    "src/b.rs",
-    "pub struct Opts {\n    pub n: u8,\n}\nimpl Default for Opts {\n    fn default() -> Self {\n        Opts { n: 1 }\n    }\n}\n",
-  );
-  r.write(
-    "src/c.rs",
-    "use crate::Opts;\npub fn via_use() -> Opts {\n    Default::default()\n}\n\
-     pub fn via_crate() -> u8 {\n    let o: crate::Opts = Default::default();\n    o.n\n}\n\
-     pub fn via_super() -> u8 {\n    let o: super::Opts = Default::default();\n    o.n\n}\n",
-  );
-  for caller in ["via_use", "via_crate", "via_super"] {
-    let out = callees(&r, caller);
-    assert!(
-      !out.contains("src/b.rs::Opts::default  (Exact)"),
-      "{caller}: {out}"
-    );
-  }
-}
-
-#[test]
-fn an_alias_reads_the_expected_type_for_a_trait_call_only() {
-  // `Bytes` aliases `Vec<u8>`: `Vec::new()` is std's, as with `Vec<u8>`
-  // written out. Only a call through a trait the project implements
-  // (`Default::default()`) reads the alias as possibly a project type.
-  let r = Repo::new();
-  r.write("Cargo.toml", CARGO);
-  r.write(
-    "src/lib.rs",
-    "pub mod config;\npub type Bytes = Vec<u8>;\n\
-     pub fn tail() -> Bytes {\n    Vec::new()\n}\n\
-     pub fn typed_let() -> usize {\n    let b: Bytes = Vec::new();\n    b.len()\n}\n",
-  );
-  r.write(
-    "src/config.rs",
-    "pub struct Config;\nimpl Config {\n    pub fn new() -> Self { Config }\n}\n",
-  );
-  for caller in ["tail", "typed_let"] {
-    let out = callees(&r, caller);
-    assert!(out.contains("[external] Vec::new"), "{caller}: {out}");
   }
 }

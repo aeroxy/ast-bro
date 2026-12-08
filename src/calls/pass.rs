@@ -72,8 +72,6 @@ pub struct RawEdge {
   /// segment of the module a `use` binding of it names; see
   /// `CallEdge::path_root`.
   pub path_root: Option<String>,
-  /// `CallSite::expected_type`; see `CallEdge::expected_type`.
-  pub expected_type: Option<String>,
 }
 
 pub fn qn_from(rel_file: &str, parents: &[String]) -> Qn {
@@ -119,6 +117,5 @@ pub(crate) fn raw_to_edge(
     object_receiver: raw.object_receiver,
     receiver_import: raw.receiver_import,
     path_root: raw.path_root,
-    expected_type: raw.expected_type,
   }
 }

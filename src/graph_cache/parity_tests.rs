@@ -827,10 +827,11 @@ fn a_rust_lib_name_that_arrives_and_leaves() {
 }
 
 #[test]
-fn a_rust_trait_call_whose_typed_impl_arrives_and_leaves() {
-  // `let o: Opts = Default::default();` reaches `Opts::default` while a
-  // file implements it, is `External` without it, and goes back to passes
-  // B and C when the project declares a `Default` of its own (#145).
+fn a_rust_trait_call_whose_impl_arrives_and_leaves() {
+  // `let o: Opts = Default::default();` names the project's `default`
+  // methods while a file implements `Default`, is `External` without it,
+  // and goes back to passes B and C when the project declares a `Default`
+  // of its own (#145).
   let setup = |root: &Path| {
     write(
       root,

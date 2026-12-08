@@ -79,7 +79,6 @@ pub fn run(
         .chain(&fp.namespaces)
         .chain(&fp.type_aliases)
     }),
-    passes.iter().flat_map(|fp| &fp.type_aliases),
     passes
       .iter()
       .flat_map(|fp| fp.types.iter().map(|(qn, meta)| (qn, meta))),
@@ -232,16 +231,12 @@ pub fn run_with_table(
       // -------- Rust path outside the project -------- //
       // `std::fs::read()` and `Vec::new()` name where the callee lives, and
       // it is not the project: the name-based passes below would bind them
-      // to a project `read` or `Config::new` (#145). A trait call reaches
-      // the project's method only through the type the syntax gives it.
+      // to a project `read` or `Config::new` (#145).
       raw.path_root = path_root_through(raw.path_root.take(), |n| import_lookup.get(n));
-      raw.expected_type = expected_type_through(raw.expected_type.take(), |n| import_lookup.get(n));
       if path_outside(raw.path_root.as_deref(), scopes) {
         match resolve_outside(
-          &raw.source,
           raw.receiver.as_deref(),
           &raw.bare_name,
-          raw.expected_type.as_deref(),
           scopes,
           &symbol_table,
         ) {
@@ -1145,15 +1140,6 @@ pub struct Scopes {
   /// workspace member's dependency on another member, and any `path`
   /// dependency.
   rust_deps: HashSet<String>,
-  /// The names of the project's own Rust crates (`rust_crate_names`), and
-  /// the key of each `path` dependency.
-  rust_crates: HashSet<String>,
-  /// The names two or more Rust types share. An `impl_Opts` in another
-  /// file than its type does not say which `Opts` it is for.
-  rust_shared_types: HashSet<String>,
-  /// The names of the project's Rust type aliases (`type X = …;`), which
-  /// the resolver does not follow to the type they name.
-  rust_aliases: HashSet<String>,
   /// The traits the project's Rust types implement, by name: each Rust
   /// type's bases (`Default` for `impl Default for Config`).
   rust_traits: HashSet<String>,
@@ -1172,14 +1158,9 @@ pub(crate) fn scope_paths<'a>(
   root: &Path,
   callables: impl Iterator<Item = &'a Qn>,
   scopes: impl Iterator<Item = &'a Qn>,
-  aliases: impl Iterator<Item = &'a Qn>,
   types: impl Iterator<Item = (&'a Qn, &'a crate::calls::graph::TypeMeta)>,
 ) -> Scopes {
   let mut out = Scopes {
-    rust_aliases: aliases
-      .filter(|qn| qn_lang(qn) == Some(Lang::Rust))
-      .map(|qn| qn.name().to_string())
-      .collect(),
     rust_traits: types
       .filter(|(qn, _)| qn_lang(qn) == Some(Lang::Rust))
       .flat_map(|(_, meta)| &meta.bases)
@@ -1232,19 +1213,14 @@ pub(crate) fn scope_paths<'a>(
     .map(|(d, _)| d)
     .filter(|d| !crates.contains(d))
     .collect();
-  out.rust_crates = crates.iter().cloned().collect();
   out.rust_roots = path_roots(crates, rust_files.into_iter(), std::iter::empty());
-  let mut seen = HashSet::new();
-  for name in rust_scopes
-    .into_iter()
-    .map(|qn| qn.name())
-    .filter(|name| !name.starts_with("impl_"))
-  {
-    if !seen.insert(name) {
-      out.rust_shared_types.insert(name.to_string());
-    }
-  }
-  out.rust_roots.extend(seen.into_iter().map(str::to_string));
+  out.rust_roots.extend(
+    rust_scopes
+      .into_iter()
+      .map(|qn| qn.name())
+      .filter(|name| !name.starts_with("impl_"))
+      .map(str::to_string),
+  );
   out
 }
 
@@ -1362,69 +1338,6 @@ pub(crate) fn path_root_through<'b>(
   Some(root)
 }
 
-/// The type a Rust call's value has (`CallEdge::expected_type`) as
-/// `resolve_outside` reads it: its path, with each `use` binding of its
-/// first name written out until the path starts at a keyword or at a name
-/// with no binding (`crate::a::Opts` for `Opts` after `use crate::a::Opts;`,
-/// also after `use crate::a as x; use x::Opts;`; `vendor::Opts` for `Opts`
-/// after `use vendor::Opts;`). A single name with no binding stays as it
-/// is.
-pub(crate) fn expected_type_through<'b>(
-  ty: Option<String>,
-  binding: impl Fn(&str) -> Option<&'b ImportBinding>,
-) -> Option<String> {
-  let mut path = ty?.trim_start_matches("::").to_string();
-  let mut seen: Vec<String> = Vec::new();
-  loop {
-    let (first, rest) = match path.split_once("::") {
-      Some((first, rest)) => (first.to_string(), Some(rest.to_string())),
-      None => (path.clone(), None),
-    };
-    if matches!(first.as_str(), "crate" | "self" | "super" | "Self") {
-      return Some(path);
-    }
-    // A binding that names itself, or a cycle, ends the walk.
-    let Some(b) = binding(&first).filter(|_| !seen.contains(&first)) else {
-      return Some(path);
-    };
-    let module = b.module.trim_start_matches("::");
-    if module == path {
-      return Some(path);
-    }
-    seen.push(first);
-    path = match rest {
-      Some(rest) => format!("{module}::{rest}"),
-      None => module.to_string(),
-    };
-  }
-}
-
-/// The module of a Rust type's path (`a` in `crate::a::Opts` and in
-/// `a::Opts`), or `None` for a single name and for a path whose module is a
-/// keyword (`crate::Opts`, `super::Opts`) or a crate of the project
-/// (`foo_core::Config`): a crate's root module is its `lib.rs`, of no name.
-fn type_module(path: &[&str], scopes: &Scopes) -> Option<String> {
-  let m = *path.len().checked_sub(2).and_then(|i| path.get(i))?;
-  let root = matches!(m, "crate" | "self" | "super" | "Self") || scopes.rust_crates.contains(m);
-  (!root).then(|| m.to_string())
-}
-
-/// The module that declares a method's type: the inline module around the
-/// type, or else the type's file (`b` for `src/b.rs::Opts::default`).
-/// `None` for a method of an `impl` in another file than its type
-/// (`impl_Opts`), whose type's module the qn does not give.
-fn method_type_module(qn: &Qn) -> Option<String> {
-  let parts = enclosing_parts(qn);
-  let ty = parts.last()?;
-  if ty.starts_with("impl_") {
-    return None;
-  }
-  match parts.len().checked_sub(2) {
-    Some(i) => Some(parts[i].to_string()),
-    None => Some(module_name(qn.file())),
-  }
-}
-
 /// Whether a Rust call goes through a path that starts outside the project
 /// (`CallEdge::path_root`): at no name `Scopes::rust_roots` holds, such as
 /// `std`, `Vec` or another crate's name. Such a call is not bound by name
@@ -1442,137 +1355,57 @@ pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
 
 /// Resolve a call through a Rust path outside the project
 /// (`path_outside`). Such a path can name a trait of std or another crate
-/// (`Default::default()`, `From::from(x)`), whose method the project
-/// implements for its own types. The call reaches the method of `name` in
-/// the type the syntax gives its value (`CallEdge::expected_type`), when
-/// the project declares one: `Exact` for one, pass C for several. Any
-/// other such call reaches no project function and is `External`, and so
-/// does one whose type starts outside the project (`vendor::Opts`; see
-/// [`expected_type_through`]). A type's module (`a` in `crate::a::Opts`)
-/// rules out a method of another module's type of the name, and a type
-/// named by a single name is one of the caller's file (`caller`), or else
-/// pass C decides. A project `impl` for a type the project does not
-/// declare (`String`) is a possible callee only.
+/// (`Default::default()`, `From::from(x)`) that the project implements for
+/// its own types (`Scopes::rust_traits`). Which impl the call reaches only
+/// type inference can tell, and the call graph takes no type from the code
+/// around a call (the declared-types rule in `wiki/calls.md`), so such a
+/// call names the project's methods of its name and binds none: it stays
+/// `Bare`, `Ambiguous`. A path through a type the project does not declare
+/// (`u8::from(k)`, `String::from(s)`) may reach the project's `impl` for
+/// that type: a possible callee, which pass C decides. Any other such call
+/// reaches no project function and is `External`.
 pub(crate) fn resolve_outside(
-  caller: &Qn,
   receiver: Option<&str>,
   name: &str,
-  expected_type: Option<&str>,
   scopes: &Scopes,
   symbol_table: &HashMap<String, Vec<Qn>>,
 ) -> Scoped {
-  let path: Vec<&str> = expected_type
-    .map(|t| t.split("::").collect())
-    .unwrap_or_default();
-  let rooted = path.len() > 1 && !matches!(path[0], "crate" | "self" | "super" | "Self");
-  let outside = rooted && path_outside(Some(path[0]), scopes);
-  // A root that is both a dependency and a project module may name either:
-  // in a child module, `vendor::Opts` is the dependency's, and which module
-  // a file is in is not known here. Pass C decides such a call, as on main.
-  let unsure = rooted && !outside && scopes.rust_deps.contains(path[0]);
-  let expected_type = path.last().copied().filter(|_| !outside);
-  // An alias names a type the resolver does not follow, so it is no
-  // evidence that the call leaves the project. Through a trait the project
-  // implements (`Default::default()`), pass C decides among the project's
-  // methods of the name, as on main. Through a type (`Vec::new()` for
-  // `type Bytes = Vec<u8>;`), the call is the type's own.
-  let through_trait = receiver
-    .and_then(|r| r.rsplit("::").next())
-    .is_some_and(|r| scopes.rust_traits.contains(r));
-  if through_trait && expected_type.is_some_and(|t| scopes.rust_aliases.contains(t)) {
-    let cands: Vec<Qn> = symbol_table
+  let rust_methods = || {
+    symbol_table
       .get(name)
       .into_iter()
       .flatten()
       .filter(|qn| qn_lang(qn) == Some(Lang::Rust))
-      .cloned()
-      .collect();
-    if !cands.is_empty() {
-      return Scoped::Ambiguous(cands);
-    }
+  };
+  let through_trait = receiver
+    .and_then(|r| r.rsplit("::").next())
+    .is_some_and(|r| scopes.rust_traits.contains(r));
+  if through_trait && rust_methods().next().is_some() {
+    return Scoped::Done(CallTarget::Bare(name.to_string()), Confidence::Ambiguous);
   }
-  // With no expected type, a path through a type the project does not
-  // declare (`u8::from(k)`, `Vec::make()`) may still reach the project's
-  // `impl` for that type. The path starts outside the project, so a last
-  // name the project declares too (`std::sync::Mutex`, `Error` after
-  // `use std::io::Error;`) is the outside type of that name, not the
-  // project's.
+  // The path starts outside the project, so a last name the project
+  // declares too (`std::sync::Mutex`, `Error` after `use std::io::Error;`)
+  // is the outside type of that name, not the project's. A method of the
+  // project's `impl` for another type sits under `impl_<type>`.
   let through = receiver
-    .filter(|_| path.is_empty())
     .and_then(|r| r.split("::").filter(|s| !s.starts_with('<')).last())
     .filter(|t| !scopes.rust_roots.contains(*t));
-  // A method sits under its type's name, or under `impl_Opts` when the
-  // `impl` is in another file than the type; generics do not count.
-  let in_type = |qn: &Qn| {
-    enclosing_parts(qn).last().is_some_and(|t| {
-      let (bare, is_impl) = match t.strip_prefix("impl_") {
-        Some(rest) => (rest, true),
-        None => (*t, false),
-      };
-      let bare = Some(bare.split('<').next().unwrap_or(bare));
-      bare == expected_type || (is_impl && bare == through)
-    })
-  };
-  let mut cands: Vec<Qn> = match expected_type.or(through) {
-    Some(_) => symbol_table
-      .get(name)
-      .into_iter()
-      .flatten()
-      .filter(|qn| qn_lang(qn) == Some(Lang::Rust) && in_type(qn))
+  let cands: Vec<Qn> = match through {
+    Some(t) => rust_methods()
+      .filter(|qn| {
+        enclosing_parts(qn).last().is_some_and(|p| {
+          p.strip_prefix("impl_")
+            .is_some_and(|rest| rest.split('<').next() == Some(t))
+        })
+      })
       .cloned()
       .collect(),
     None => Vec::new(),
   };
-  // A type the project does not declare (`String`, `u8`) has methods of
-  // its own: `String::from("abc")` takes std's `From<&str>`, not the
-  // project's `impl From<Kind> for String`. The project's method is a
-  // possible callee, and pass C decides.
-  let foreign = expected_type
-    .or(through)
-    .is_some_and(|t| !scopes.rust_roots.contains(t));
-  if foreign && !cands.is_empty() {
-    return Scoped::Ambiguous(cands);
-  }
-  // The type's module rules out a method of another module's type of the
-  // name, and an `impl_Opts` in another file when two types are named
-  // `Opts`, as it may be for either. When it rules out every one, the type
-  // may be re-exported from another module, or implement the method with a
-  // `derive`: pass C decides, as before the module was read.
-  if let Some(m) = type_module(&path, scopes) {
-    let shared = expected_type.is_some_and(|t| scopes.rust_shared_types.contains(t));
-    let (other, kept): (Vec<Qn>, Vec<Qn>) = cands
-      .iter()
-      .cloned()
-      .partition(|qn| method_type_module(qn).map_or(shared, |tm| tm != m));
-    if kept.is_empty() && !other.is_empty() {
-      return Scoped::Ambiguous(other);
-    }
-    cands = kept;
-  }
-  // A single name with no `use` of it names a type of the caller's own
-  // module, or one a glob brings in, and a keyword path (`crate::Opts`,
-  // `super::Opts`) names no module either: a method in the caller's file
-  // decides it, and pass C decides any other, as on main.
-  let no_module = match path.len() {
-    0 => false,
-    1 => true,
-    n => matches!(path[n - 2], "crate" | "self" | "super" | "Self"),
-  };
-  if no_module {
-    let (own, other): (Vec<Qn>, Vec<Qn>) =
-      cands.into_iter().partition(|qn| qn.file() == caller.file());
-    if own.is_empty() && !other.is_empty() {
-      return Scoped::Ambiguous(other);
-    }
-    cands = own;
-  }
-  if unsure && !cands.is_empty() {
-    return Scoped::Ambiguous(cands);
-  }
-  match cands.len() {
-    0 => Scoped::Done(outside_target(receiver, name), Confidence::Exact),
-    1 => Scoped::Done(CallTarget::Resolved(cands.remove(0)), Confidence::Exact),
-    _ => Scoped::Ambiguous(cands),
+  if cands.is_empty() {
+    Scoped::Done(outside_target(receiver, name), Confidence::Exact)
+  } else {
+    Scoped::Ambiguous(cands)
   }
 }
 

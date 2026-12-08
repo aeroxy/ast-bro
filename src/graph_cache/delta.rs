@@ -241,7 +241,6 @@ pub fn apply_delta_to_calls(
       .keys()
       .chain(&calls.namespaces)
       .chain(&calls.type_aliases),
-    calls.type_aliases.iter(),
     calls.types.iter(),
   );
   let marks = crate::test_marks::TestMarks::of(
@@ -474,10 +473,8 @@ pub fn apply_delta_to_calls(
         if resolve::path_outside(e.path_root.as_deref(), &scopes) {
           let src_file = root.join(&e.file);
           (e.target, e.confidence, e.candidates) = match resolve::resolve_outside(
-            &e.source,
             e.receiver.as_deref(),
             &name,
-            e.expected_type.as_deref(),
             &scopes,
             &calls.symbol_table,
           ) {
@@ -489,16 +486,7 @@ pub fn apply_delta_to_calls(
           continue;
         }
         // Back in the project: passes B and C decide, as on a cold build.
-        // A target the expected type gave goes too. Pass A's target, in
-        // the caller's own file, ends in the path itself and stays: pass A
-        // is not repeated here.
-        let pass_a = |qn: &crate::calls::graph::Qn| {
-          let path = receiver.replace(['\\', '.'], "::");
-          qn.as_str().ends_with(&format!("::{path}::{name}"))
-        };
-        let typed =
-          e.expected_type.is_some() && matches!(&e.target, CallTarget::Resolved(qn) if !pass_a(qn));
-        if typed || matches!(e.target, CallTarget::External(_)) {
+        if matches!(e.target, CallTarget::External(_)) {
           e.target = CallTarget::Bare(name);
           e.confidence = crate::calls::graph::Confidence::Ambiguous;
           e.candidates.clear();
