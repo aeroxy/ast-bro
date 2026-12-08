@@ -174,6 +174,7 @@ pub struct CallSite {
     pub line: u32,
     pub kind: CallKind,
     pub receiver_scope: ReceiverScope,  // receiver is a module/class, not a value
+    pub path_root: Option<String>,      // Rust: `std` in `std::fs::read()`
 }
 
 pub enum CallKind { Call, Construct, Macro, Super }
@@ -244,12 +245,26 @@ An `Absolute` receiver (`::File.join`) names its path from the top level. A `Lex
 - The scope defines one callable of that name → `Resolved`, `Exact`.
 - It defines several (a scope reopened in several files) → pass C.
 - It defines none (an inherited or generated method) → `Bare`.
-- The caller's language declares no such scope → `External("File.join")`. These are the only edges the resolver marks external.
+- The caller's language declares no such scope → `External("File.join")`. These and the Rust paths below are the only edges the resolver marks external.
 - Exception: a `Lexical` receiver whose scope is not found, while the caller's language declares a scope whose path ends with the receiver path (`Jekyll::Utils` for `Utils`) → `Bare`. Ruby also finds a constant through ancestors (`include Jekyll`), which this lookup does not walk, and the method may be inherited, so the scope need not define it.
 
 Ruby and Elixir set a scope marker only on module receivers. Every other adapter sets `None`, so its calls stay name-matched. That includes Java-style `File.join()`, where the grammar cannot tell a type from a value.
 
 The incremental update applies the same `resolve::resolve_scoped` to every scope-receiver edge, resolved and external ones included, because a later delta can define the scope or a nearer one.
+
+### Rust paths outside the project
+
+A Rust call through a path (`std::fs::read()`, `Vec::new()`, `log::info!()`) says where the callee lives, and passes B and C ignore it: they bound `Vec::new()` to the project's one `Config::new`, `Inferred` (#145). The Rust adapter records the path's first segment in `CallSite::path_root`. It records none for a path that starts at `crate`, `self`, `super` or `Self`, at a generic parameter of the function or of the `impl` or `trait` around it (`T::default()` may reach a project trait method), at an item declared inside the function body (`enum Step` in it, which the IR does not hold), or at a qualified type (`<T as Trait>::f()`). The resolver follows a `use` binding of that segment to the first segment of the binding's module (`WalkBuilder` after `use ignore::WalkBuilder;` starts at `ignore`; after `use crate::a::Config;` it starts at a keyword and records none), and stores the result in `CallEdge::path_root`.
+
+A path starts in the project when its first segment is one of `Scopes::rust_roots`: the package name in the root `Cargo.toml` and in the nearest `Cargo.toml` above each Rust file that declares something (`resolve::rust_crate_names`; a workspace member in `crates/core` can be named `foo-core`), the key of each `path` dependency in those (a facade crate whose `lib.rs` only re-exports, or `kernel = { package = "foo-core", path = "../core" }`), the module name and every directory name of each Rust file that declares something, each `mod`, each Rust type and trait, and each `type X = …;` (`CallGraph::type_aliases`). An `impl` block names no type, since the project can implement its trait for `Vec`. `review` asks the same question with the same names (`resolve::path_roots`, #144), less the keys of `path` dependencies and the `type X = …;` names, as on main. Any other path makes the call `External("std::fs::read")`, `Exact`, before pass A. A path that starts in the project goes through passes A, B and C as before: this rule takes edges away, and it does not find the right file for a module path (#203, #228). `callers <Type>` also skips such a call: `std::io::Error::other()` neither constructs nor names a project `Error`, although its receiver ends in that name.
+
+One exception: a path outside the project can name a trait of std or another crate (`Default::default()`, `From::from(x)`) that the project implements for its own types (`Scopes::rust_traits`, the bases of the project's Rust types, by name). Which impl such a call reaches only type inference can tell, and the call graph takes no type from the code around a call (the declared-types rule, #277): `let o: Opts = Default::default()` does not make it `Opts::default`. `resolve::resolve_outside` leaves the call `Bare`, `Ambiguous`, when a type that implements the trait declares a Rust method of its name, so `callers` lists it as an unresolved call site naming the target, a possible caller; else it is `External`. A std type named like such a trait is no trait call: with `impl std::error::Error for MyErr`, `std::io::Error::new(..)` reaches no `Config::new`. A path through a type, not a trait the project implements (`std::cell::Cell::into_inner(c)`, `std::mem::take(s)`), reaches no project method, whatever the code around it expects. A type the project does not declare (`String`, `u8`, `Vec`) can still have a project `impl` (`impl From<Kind> for String`, under `impl_String`): the type the path names counts for it (`String::from(kind)`, `u8::from(k)`), and the project's method is a possible callee, which pass C decides, since std has methods of that name for the type too.
+
+The rule reads the path text and the project's declarations only, never the dep graph, so a change to how `use` paths resolve to files does not move these edges.
+
+The names are generous: a module anywhere in the project counts at the start of every path, although Rust looks a bare path up from the caller's module. `src/core.rs` makes `core::mem::swap()` start in the project. That keeps the old name match, which is the safe direction.
+
+The incremental update decides every edge with a `path_root` again by the same rule: a delta can declare or remove the name a path starts at with no edit to the caller. An edge that starts in the project again goes through passes B and C; pass A reads only the caller's own file, which has not changed.
 
 ### Confidence
 
@@ -301,7 +316,7 @@ Languages still emitting empty `Declaration::calls`: **none.** JavaScript is ser
 
 ## Unified graph cache
 
-The call graph does **not** get its own cache file. It rides inside a unified `UnifiedGraph { deps, calls: Option<CallGraph> }` at `.ast-bro/deps/graph.bin`. The schema constant is `JSON_SCHEMA_GRAPH_INDEX = "ast-bro.graph-index.v15"`. (The directory keeps its `deps/` name even though it now holds the call graph too — renaming would force every existing user to rebuild from a new path for no benefit.)
+The call graph does **not** get its own cache file. It rides inside a unified `UnifiedGraph { deps, calls: Option<CallGraph> }` at `.ast-bro/deps/graph.bin`. The schema constant is `JSON_SCHEMA_GRAPH_INDEX = "ast-bro.graph-index.v16"`. (The directory keeps its `deps/` name even though it now holds the call graph too — renaming would force every existing user to rebuild from a new path for no benefit.)
 
 The encoded cache is followed by an xxh3-64 of its bytes (`search::cache::seal`), and a load whose bytes do not match it rebuilds, as one that does not decode does. A truncated or zeroed file never decoded, but one wrong byte inside a name did, and that file was served as the graph. Editing the damaged file did not clear it either: unchanged callers kept the damaged name (#202). The search index's four binaries carry the same trailer.
 

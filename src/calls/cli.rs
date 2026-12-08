@@ -529,7 +529,10 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
   // an Elixir struct another language's type (`same_type_space`).
   for edges in calls.forward.values() {
     for e in edges {
-      if !matches!(e.kind, CallKindCompat::Construct) || !same_type_space(&e.source, type_qn) {
+      if !matches!(e.kind, CallKindCompat::Construct)
+        || !same_type_space(&e.source, type_qn)
+        || outside_the_project(e)
+      {
         continue;
       }
       // An unresolved Go literal was already looked up in its package: it
@@ -577,7 +580,7 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
       if matches!(e.kind, CallKindCompat::Construct) {
         continue; // already counted above
       }
-      if !same_type_space(&e.source, type_qn) {
+      if !same_type_space(&e.source, type_qn) || outside_the_project(e) {
         continue;
       }
       let recv_matches = e
@@ -604,6 +607,13 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
     implementations_total,
     constructions_total,
   }
+}
+
+/// Whether a call goes through a Rust path that starts outside the project
+/// (`resolve::path_outside`): `std::io::Error::other()` neither constructs
+/// nor names a project `Error`, whatever its last segment says (#145).
+fn outside_the_project(e: &CallEdge) -> bool {
+  e.path_root.is_some() && matches!(e.target, CallTarget::External(_))
 }
 
 fn trailing_segment(s: &str) -> String {

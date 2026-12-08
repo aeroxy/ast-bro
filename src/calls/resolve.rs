@@ -70,10 +70,18 @@ pub fn run(
 ) -> Resolved {
   let symbol_table = build_symbol_table(&passes);
   let scopes = scope_paths(
+    root,
     passes.iter().flat_map(|fp| &fp.defined),
+    passes.iter().flat_map(|fp| {
+      fp.types
+        .iter()
+        .map(|(qn, _)| qn)
+        .chain(&fp.namespaces)
+        .chain(&fp.type_aliases)
+    }),
     passes
       .iter()
-      .flat_map(|fp| fp.types.iter().map(|(qn, _)| qn).chain(&fp.namespaces)),
+      .flat_map(|fp| fp.types.iter().map(|(qn, meta)| (qn, meta))),
   );
   run_with_table(
     root,
@@ -202,6 +210,35 @@ pub fn run_with_table(
           &symbol_table,
           callable_meta,
           scopes,
+        ) {
+          Scoped::Done(target, confidence) => {
+            let edge = raw_to_edge(
+              raw,
+              target,
+              confidence,
+              rel_path(root, &fp.file),
+              Vec::new(),
+            );
+            forward.entry(edge.source.clone()).or_default().push(edge);
+          }
+          Scoped::Ambiguous(cands) => {
+            ambiguous_buffer.push((raw, fp.file.clone(), cands));
+          }
+        }
+        continue;
+      }
+
+      // -------- Rust path outside the project -------- //
+      // `std::fs::read()` and `Vec::new()` name where the callee lives, and
+      // it is not the project: the name-based passes below would bind them
+      // to a project `read` or `Config::new` (#145).
+      raw.path_root = path_root_through(raw.path_root.take(), |n| import_lookup.get(n));
+      if path_outside(raw.path_root.as_deref(), scopes) {
+        match resolve_outside(
+          raw.receiver.as_deref(),
+          &raw.bare_name,
+          scopes,
+          &symbol_table,
         ) {
           Scoped::Done(target, confidence) => {
             let edge = raw_to_edge(
@@ -1095,19 +1132,59 @@ pub struct Scopes {
   /// Each path without one or more leading segments (`Utils` for
   /// `Jekyll::Utils`): what a receiver may name through ancestors.
   tails: HashSet<(Option<Lang>, String)>,
+  /// The names a Rust path into the project can start with; see
+  /// `path_outside`.
+  rust_roots: HashSet<String>,
+  /// The project's Rust dependencies, by the names their paths start with
+  /// (`parse_cargo_dependencies`), less the project's own crates: a
+  /// workspace member's dependency on another member, and any `path`
+  /// dependency.
+  rust_deps: HashSet<String>,
+  /// The traits the project's Rust types implement, by name, with the
+  /// types that implement each: the Rust types' bases (`Default` →
+  /// `{Config}` for `impl Default for Config`). An `impl` in another file
+  /// than its type (`impl_Config`) counts for the type.
+  rust_traits: HashMap<String, HashSet<String>>,
 }
 
 /// Every scope path the project declares, with the language that declares
 /// it: each declaration enclosing a callable or a scope, and each scope
 /// itself, a type or a namespace (`module Shop; class Cart` declares `Shop`
 /// and `Shop::Cart`). One dotted declaration is one scope: a declaration
-/// named `Shop.Cart` does not declare `Shop`.
+/// named `Shop.Cart` does not declare `Shop`. Also the names a Rust path
+/// into the project starts with: those `path_roots` gives for the Rust
+/// declarations and the crates under `root` (`rust_crate_names`), and the
+/// name of each Rust type, trait, type alias and module. An `impl` block
+/// names no type of its own: the project can implement its trait for `Vec`.
 pub(crate) fn scope_paths<'a>(
+  root: &Path,
   callables: impl Iterator<Item = &'a Qn>,
   scopes: impl Iterator<Item = &'a Qn>,
+  types: impl Iterator<Item = (&'a Qn, &'a crate::calls::graph::TypeMeta)>,
 ) -> Scopes {
-  let mut out = Scopes::default();
-  let mut add = |qn: &Qn, drop: usize| {
+  let mut out = Scopes {
+    rust_traits: types
+      .filter(|(qn, _)| qn_lang(qn) == Some(Lang::Rust))
+      .flat_map(|(qn, meta)| {
+        let ty = qn.name().strip_prefix("impl_").unwrap_or(qn.name());
+        meta.bases.iter().map(move |b| {
+          let b = b.split('<').next().unwrap_or(b);
+          let b = b.rsplit("::").next().unwrap_or(b).trim();
+          (b.to_string(), ty.to_string())
+        })
+      })
+      .fold(
+        HashMap::new(),
+        |mut m: HashMap<String, HashSet<String>>, (t, ty)| {
+          m.entry(t).or_default().insert(ty);
+          m
+        },
+      ),
+    ..Scopes::default()
+  };
+  let mut rust_files: Vec<&Qn> = Vec::new();
+  let mut rust_scopes: Vec<&Qn> = Vec::new();
+  let mut add = |qn: &'a Qn, drop: usize| {
     let lang = qn_lang(qn);
     let parts: Vec<&str> = qn.0.split("::").skip(1).collect();
     for end in 1..=parts.len().saturating_sub(drop) {
@@ -1117,6 +1194,12 @@ pub(crate) fn scope_paths<'a>(
       }
       out.paths.insert((lang, path.join("::")));
     }
+    if lang == Some(Lang::Rust) {
+      rust_files.push(qn);
+      if drop == 0 {
+        rust_scopes.push(qn);
+      }
+    }
   };
   for qn in callables {
     add(qn, 1);
@@ -1124,7 +1207,228 @@ pub(crate) fn scope_paths<'a>(
   for qn in scopes {
     add(qn, 0);
   }
+  let manifests = rust_manifests(root, rust_files.iter().copied());
+  let mut crates = crate_names_of(&manifests);
+  // A `path` dependency is a crate in the project's own tree, also one
+  // whose `lib.rs` only re-exports (`pub use foo_core::*;`) and one the
+  // key renames (`kernel = { package = "foo-core", path = … }`).
+  let deps: Vec<(String, bool)> = manifests
+    .iter()
+    .flat_map(|m| crate::deps::manifest::parse_cargo_dependencies(m))
+    .collect();
+  crates.extend(deps.iter().filter(|(_, p)| *p).map(|(d, _)| d.clone()));
+  crates.sort();
+  crates.dedup();
+  out.rust_deps = deps
+    .into_iter()
+    .map(|(d, _)| d)
+    .filter(|d| !crates.contains(d))
+    .collect();
+  out.rust_roots = path_roots(crates, rust_files.into_iter(), std::iter::empty());
+  out.rust_roots.extend(
+    rust_scopes
+      .into_iter()
+      .map(|qn| qn.name())
+      .filter(|name| !name.starts_with("impl_"))
+      .map(str::to_string),
+  );
   out
+}
+
+/// The name a file's module goes by at the start of a call path
+/// (`config::load()`): its stem, or its directory's name for a file that
+/// stands for its directory (`mod.rs`, `__init__.py`, `index.ts`).
+pub(crate) fn module_name(path: &str) -> String {
+  let p = Path::new(path);
+  let stem = p
+    .file_stem()
+    .map(|s| s.to_string_lossy().into_owned())
+    .unwrap_or_default();
+  if matches!(stem.as_str(), "mod" | "__init__" | "index") {
+    if let Some(dir) = p.parent().and_then(Path::file_name) {
+      return dir.to_string_lossy().into_owned();
+    }
+  }
+  stem
+}
+
+/// The names the project's Rust crates go by at the start of a path, with
+/// hyphens as underscores: the package at `root`, and the package of each
+/// crate that holds one of `qns`. A workspace member in `crates/core` can
+/// be named `foo-core`, which no directory gives.
+pub(crate) fn rust_crate_names<'a>(root: &Path, qns: impl Iterator<Item = &'a Qn>) -> Vec<String> {
+  crate_names_of(&rust_manifests(root, qns))
+}
+
+/// The package names of `manifests`, sorted, once each.
+fn crate_names_of(manifests: &[PathBuf]) -> Vec<String> {
+  let mut out: Vec<String> = manifests
+    .iter()
+    .filter_map(|m| crate::deps::manifest::parse_cargo_name(m))
+    .collect();
+  out.sort();
+  out.dedup();
+  out
+}
+
+/// The `Cargo.toml` at `root` and the nearest one above each file of
+/// `qns`, once each: a library, a binary, a test or an example crate.
+fn rust_manifests<'a>(root: &Path, qns: impl Iterator<Item = &'a Qn>) -> Vec<PathBuf> {
+  let dirs: HashSet<&Path> = qns.filter_map(|q| Path::new(q.file()).parent()).collect();
+  let mut out = vec![root.join("Cargo.toml")];
+  let mut seen: HashSet<PathBuf> = HashSet::new();
+  for dir in dirs {
+    for d in dir.ancestors() {
+      if d.as_os_str().is_empty() || !seen.insert(d.to_path_buf()) {
+        break;
+      }
+      let manifest = root.join(d).join("Cargo.toml");
+      if manifest.is_file() {
+        out.push(manifest);
+        break;
+      }
+    }
+  }
+  out
+}
+
+/// The first segments a call path into the project can start with: the
+/// names of the project's crates (`crate_names`), every directory and
+/// module that holds one of `qns`, and every inline module among
+/// `namespaces`. `review` keeps a call through a path that starts here
+/// (#144), and the resolver makes a Rust call through any other path
+/// `External` (#145).
+pub(crate) fn path_roots<'a>(
+  crate_names: Vec<String>,
+  qns: impl Iterator<Item = &'a Qn>,
+  namespaces: impl Iterator<Item = &'a Qn>,
+) -> HashSet<String> {
+  let mut out: HashSet<String> = HashSet::new();
+  out.extend(crate_names);
+  let files: HashSet<&str> = qns
+    .filter_map(|q| q.as_str().split_once("::").map(|(f, _)| f))
+    .collect();
+  for f in files {
+    out.insert(module_name(f));
+    if let Some(dirs) = Path::new(f).parent() {
+      for d in dirs.iter() {
+        let d = d.to_string_lossy();
+        out.insert(d.replace('-', "_"));
+        out.insert(d.into_owned());
+      }
+    }
+  }
+  out.extend(namespaces.filter_map(|q| q.as_str().rsplit("::").next().map(str::to_string)));
+  out
+}
+
+/// Where a Rust path starts once a `use` binding of its first segment is
+/// followed (`CallEdge::path_root`): the first segment of the binding's
+/// module, so `WalkBuilder` after `use ignore::WalkBuilder;` starts at
+/// `ignore`. A binding whose module starts at another binding is followed
+/// on (`use crate::config as cfg; use cfg::Config;`). `None` for a path
+/// that starts at a keyword this way (`use crate::a::Config;`), which is
+/// always in the project.
+pub(crate) fn path_root_through<'b>(
+  root: Option<String>,
+  binding: impl Fn(&str) -> Option<&'b ImportBinding>,
+) -> Option<String> {
+  let mut root = root?;
+  let mut seen: Vec<String> = Vec::new();
+  while let Some(b) = binding(&root) {
+    let first = b.module.trim_start_matches("::").split("::").next()?;
+    if first.is_empty() || matches!(first, "crate" | "self" | "super" | "Self") {
+      return None;
+    }
+    // A binding that names itself, or a cycle, ends the walk.
+    if first == root || seen.iter().any(|s| s == first) {
+      return Some(first.to_string());
+    }
+    seen.push(std::mem::replace(&mut root, first.to_string()));
+  }
+  Some(root)
+}
+
+/// Whether a Rust call goes through a path that starts outside the project
+/// (`CallEdge::path_root`): at no name `Scopes::rust_roots` holds, such as
+/// `std`, `Vec` or another crate's name. Such a call is not bound by name
+/// to a project `read` or `Config::new` (#145); `resolve_outside` decides
+/// it.
+pub(crate) fn path_outside(root: Option<&str>, scopes: &Scopes) -> bool {
+  root.is_some_and(|r| !scopes.rust_roots.contains(r))
+}
+
+/// The target of a call `path_outside` rules out: `External` with the path
+/// as written, `std::fs::read`.
+pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
+  CallTarget::External(format!("{}::{}", receiver.unwrap_or_default(), name))
+}
+
+/// Resolve a call through a Rust path outside the project
+/// (`path_outside`). Such a path can name a trait of std or another crate
+/// (`Default::default()`, `From::from(x)`) that the project implements for
+/// its own types (`Scopes::rust_traits`). Which impl the call reaches only
+/// type inference can tell, and the call graph takes no type from the code
+/// around a call (the declared-types rule in `wiki/calls.md`), so when a
+/// type that implements the trait declares a method of the call's name,
+/// the call binds none of them: it stays `Bare`, `Ambiguous`. A std type
+/// named like such a trait (`std::io::Error::new` beside a project
+/// `impl std::error::Error for MyErr`) reaches no method of a type that
+/// does not implement it. A path through a type the project does not declare
+/// (`u8::from(k)`, `String::from(s)`) may reach the project's `impl` for
+/// that type: a possible callee, which pass C decides. Any other such call
+/// reaches no project function and is `External`.
+pub(crate) fn resolve_outside(
+  receiver: Option<&str>,
+  name: &str,
+  scopes: &Scopes,
+  symbol_table: &HashMap<String, Vec<Qn>>,
+) -> Scoped {
+  let rust_methods = || {
+    symbol_table
+      .get(name)
+      .into_iter()
+      .flatten()
+      .filter(|qn| qn_lang(qn) == Some(Lang::Rust))
+  };
+  let implementers = receiver
+    .and_then(|r| r.rsplit("::").next())
+    .and_then(|r| scopes.rust_traits.get(r));
+  if let Some(types) = implementers {
+    let of_implementer = |qn: &&Qn| {
+      enclosing_parts(qn).last().is_some_and(|t| {
+        let t = t.strip_prefix("impl_").unwrap_or(t);
+        types.contains(t.split('<').next().unwrap_or(t))
+      })
+    };
+    if rust_methods().any(|qn| of_implementer(&qn)) {
+      return Scoped::Done(CallTarget::Bare(name.to_string()), Confidence::Ambiguous);
+    }
+  }
+  // The path starts outside the project, so a last name the project
+  // declares too (`std::sync::Mutex`, `Error` after `use std::io::Error;`)
+  // is the outside type of that name, not the project's. A method of the
+  // project's `impl` for another type sits under `impl_<type>`.
+  let through = receiver
+    .and_then(|r| r.split("::").filter(|s| !s.starts_with('<')).last())
+    .filter(|t| !scopes.rust_roots.contains(*t));
+  let cands: Vec<Qn> = match through {
+    Some(t) => rust_methods()
+      .filter(|qn| {
+        enclosing_parts(qn).last().is_some_and(|p| {
+          p.strip_prefix("impl_")
+            .is_some_and(|rest| rest.split('<').next() == Some(t))
+        })
+      })
+      .cloned()
+      .collect(),
+    None => Vec::new(),
+  };
+  if cands.is_empty() {
+    Scoped::Done(outside_target(receiver, name), Confidence::Exact)
+  } else {
+    Scoped::Ambiguous(cands)
+  }
 }
 
 /// Qn parts as one path, with a dotted part split as pass A splits a

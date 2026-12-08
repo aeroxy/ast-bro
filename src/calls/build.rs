@@ -43,10 +43,12 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   let mut namespaces: HashSet<Qn> = HashSet::new();
   let mut tests: HashSet<Qn> = HashSet::new();
   let mut external_modules: HashSet<Qn> = HashSet::new();
+  let mut type_aliases: HashSet<Qn> = HashSet::new();
   for fp in &passes {
     namespaces.extend(fp.namespaces.iter().cloned());
     tests.extend(fp.tests.iter().cloned());
     external_modules.extend(fp.external_modules.iter().cloned());
+    type_aliases.extend(fp.type_aliases.iter().cloned());
     for (qn, meta) in fp.defined.iter().zip(fp.callable_locations.iter()) {
       add_callable(&mut callable_meta, qn, meta);
     }
@@ -86,6 +88,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   graph.namespaces = namespaces;
   graph.tests = tests;
   graph.external_modules = external_modules;
+  graph.type_aliases = type_aliases;
   graph.type_by_name = type_by_name;
   graph.implementors = implementors;
   graph.rebuild_reverse();
@@ -153,6 +156,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     .cloned()
     .collect();
   let external_modules = marks.external_modules;
+  let type_aliases = marks.type_aliases;
 
   Some(FilePass {
     file: file.to_path_buf(),
@@ -165,6 +169,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     namespaces,
     tests,
     external_modules,
+    type_aliases,
   })
 }
 
@@ -191,6 +196,8 @@ struct Marks<'s> {
   production: Vec<Qn>,
   /// Rust `mod x;` declarations, which load their module from a file.
   external_modules: Vec<Qn>,
+  /// Rust `type X = …;` declarations.
+  type_aliases: Vec<Qn>,
 }
 
 /// Recursive walker collecting:
@@ -226,6 +233,9 @@ fn walk(
       path
     });
 
+    if marks.rust && d.kind == DeclarationKind::Delegate && !d.name.is_empty() {
+      marks.type_aliases.push(qn_from(rel_file, &next_parents));
+    }
     let named =
       (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace) && !d.name.is_empty();
     if named {
@@ -343,5 +353,6 @@ fn call_to_raw(source: Qn, cs: &CallSite, nesting: &Nesting) -> RawEdge {
     import: None,
     object_receiver: false,
     receiver_import: None,
+    path_root: cs.path_root.clone(),
   }
 }
