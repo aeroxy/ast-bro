@@ -1140,9 +1140,11 @@ pub struct Scopes {
   /// workspace member's dependency on another member, and any `path`
   /// dependency.
   rust_deps: HashSet<String>,
-  /// The traits the project's Rust types implement, by name: each Rust
-  /// type's bases (`Default` for `impl Default for Config`).
-  rust_traits: HashSet<String>,
+  /// The traits the project's Rust types implement, by name, with the
+  /// types that implement each: the Rust types' bases (`Default` →
+  /// `{Config}` for `impl Default for Config`). An `impl` in another file
+  /// than its type (`impl_Config`) counts for the type.
+  rust_traits: HashMap<String, HashSet<String>>,
 }
 
 /// Every scope path the project declares, with the language that declares
@@ -1163,12 +1165,21 @@ pub(crate) fn scope_paths<'a>(
   let mut out = Scopes {
     rust_traits: types
       .filter(|(qn, _)| qn_lang(qn) == Some(Lang::Rust))
-      .flat_map(|(_, meta)| &meta.bases)
-      .map(|b| {
-        let b = b.split('<').next().unwrap_or(b);
-        b.rsplit("::").next().unwrap_or(b).trim().to_string()
+      .flat_map(|(qn, meta)| {
+        let ty = qn.name().strip_prefix("impl_").unwrap_or(qn.name());
+        meta.bases.iter().map(move |b| {
+          let b = b.split('<').next().unwrap_or(b);
+          let b = b.rsplit("::").next().unwrap_or(b).trim();
+          (b.to_string(), ty.to_string())
+        })
       })
-      .collect(),
+      .fold(
+        HashMap::new(),
+        |mut m: HashMap<String, HashSet<String>>, (t, ty)| {
+          m.entry(t).or_default().insert(ty);
+          m
+        },
+      ),
     ..Scopes::default()
   };
   let mut rust_files: Vec<&Qn> = Vec::new();
@@ -1358,9 +1369,12 @@ pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
 /// (`Default::default()`, `From::from(x)`) that the project implements for
 /// its own types (`Scopes::rust_traits`). Which impl the call reaches only
 /// type inference can tell, and the call graph takes no type from the code
-/// around a call (the declared-types rule in `wiki/calls.md`), so such a
-/// call names the project's methods of its name and binds none: it stays
-/// `Bare`, `Ambiguous`. A path through a type the project does not declare
+/// around a call (the declared-types rule in `wiki/calls.md`), so when a
+/// type that implements the trait declares a method of the call's name,
+/// the call binds none of them: it stays `Bare`, `Ambiguous`. A std type
+/// named like such a trait (`std::io::Error::new` beside a project
+/// `impl std::error::Error for MyErr`) reaches no method of a type that
+/// does not implement it. A path through a type the project does not declare
 /// (`u8::from(k)`, `String::from(s)`) may reach the project's `impl` for
 /// that type: a possible callee, which pass C decides. Any other such call
 /// reaches no project function and is `External`.
@@ -1377,11 +1391,19 @@ pub(crate) fn resolve_outside(
       .flatten()
       .filter(|qn| qn_lang(qn) == Some(Lang::Rust))
   };
-  let through_trait = receiver
+  let implementers = receiver
     .and_then(|r| r.rsplit("::").next())
-    .is_some_and(|r| scopes.rust_traits.contains(r));
-  if through_trait && rust_methods().next().is_some() {
-    return Scoped::Done(CallTarget::Bare(name.to_string()), Confidence::Ambiguous);
+    .and_then(|r| scopes.rust_traits.get(r));
+  if let Some(types) = implementers {
+    let of_implementer = |qn: &&Qn| {
+      enclosing_parts(qn).last().is_some_and(|t| {
+        let t = t.strip_prefix("impl_").unwrap_or(t);
+        types.contains(t.split('<').next().unwrap_or(t))
+      })
+    };
+    if rust_methods().any(|qn| of_implementer(&qn)) {
+      return Scoped::Done(CallTarget::Bare(name.to_string()), Confidence::Ambiguous);
+    }
   }
   // The path starts outside the project, so a last name the project
   // declares too (`std::sync::Mutex`, `Error` after `use std::io::Error;`)

@@ -373,6 +373,40 @@ fn a_trait_call_the_project_implements_is_a_possible_caller_only() {
     );
     assert!(!out.contains(&format!("::{name}  (Exact)")), "{f}: {out}");
   }
+  // `callers` lists such a call as a possible caller. `from` has one project
+  // impl, so its rows are not withheld.
+  let out = callers(&r, "Opts.from");
+  assert!(out.contains("converted"), "{out}");
+  assert!(out.contains("rooted"), "{out}");
+}
+
+#[test]
+fn a_std_type_named_like_a_project_trait_is_no_trait_call() {
+  // The project implements `std::error::Error`, and `std::io::Error` is a
+  // type of that name: its `new` and `other` are std's, not those of a
+  // project type that does not implement the trait.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "use std::io::Error;\n\
+     #[derive(Debug)]\npub struct MyErr;\n\
+     impl std::fmt::Display for MyErr {\n    fn fmt(&self, _f: &mut std::fmt::Formatter) -> std::fmt::Result {\n        Ok(())\n    }\n}\n\
+     impl std::error::Error for MyErr {}\n\
+     pub struct Config;\n\
+     impl Config {\n    pub fn new() -> Config {\n        Config\n    }\n    pub fn other() -> Config {\n        Config\n    }\n}\n\
+     pub fn by_path() {\n    let _ = std::io::Error::new(std::io::ErrorKind::Other, \"x\");\n}\n\
+     pub fn by_other() {\n    let _ = std::io::Error::other(\"x\");\n}\n\
+     pub fn by_use() {\n    let _ = Error::other(\"x\");\n}\n",
+  );
+  for (f, call) in [
+    ("by_path", "[external] std::io::Error::new"),
+    ("by_other", "[external] std::io::Error::other"),
+    ("by_use", "[external] Error::other"),
+  ] {
+    let out = callees(&r, f);
+    assert!(out.contains(call), "{f}: {out}");
+  }
 }
 
 #[test]
