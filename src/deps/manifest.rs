@@ -145,6 +145,22 @@ pub fn parse_go_module(path: &Path) -> Option<String> {
   None
 }
 
+/// A TOML table header without the spaces inside its brackets and the
+/// comment after them: `[ lib ] # c` is `[lib]`, `[[bin]]` stays `[[bin]]`.
+/// `None` for a line that is no header.
+fn toml_header(line: &str) -> Option<String> {
+  let t = line.trim();
+  let (open, close) = if t.starts_with("[[") {
+    ("[[", "]]")
+  } else if t.starts_with('[') {
+    ("[", "]")
+  } else {
+    return None;
+  };
+  let name = t[open.len()..].split(close).next().unwrap_or("").trim();
+  Some(format!("{open}{name}{close}"))
+}
+
 /// The library's crate name from a Cargo.toml, without depending on
 /// `toml`: `[lib].name` when the manifest sets one, else `[package].name`,
 /// with hyphens as underscores. The package's other crates (`main.rs`,
@@ -154,8 +170,8 @@ pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
   let (mut section, mut package, mut lib) = (String::new(), None, None);
   for line in s.lines() {
     let t = line.trim();
-    if t.starts_with('[') {
-      section = t.to_string();
+    if let Some(header) = toml_header(t) {
+      section = header;
       continue;
     }
     let slot = match section.as_str() {
@@ -680,6 +696,16 @@ mod tests {
     assert_eq!(
       cargo_name("[package]\nname = \"b\"\n[lib]\npath = \"lib.rs\"\n").as_deref(),
       Some("b")
+    );
+    // A header with a comment or spaces is still that table.
+    assert_eq!(
+      cargo_name("[package]\nname = \"pkg\"\n[lib] # public library\nname = \"public_api\"\n")
+        .as_deref(),
+      Some("public_api")
+    );
+    assert_eq!(
+      cargo_name("[ package ] # c\nname = \"pkg\"\n").as_deref(),
+      Some("pkg")
     );
     // Another table's `name` is not the crate's.
     assert_eq!(
