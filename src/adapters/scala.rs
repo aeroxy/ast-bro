@@ -1011,6 +1011,9 @@ fn _call_site_from_call_scala<'a, D: Doc>(
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    receiver_type: None,
+    through_path: false,
   })
 }
 
@@ -1038,6 +1041,9 @@ fn _call_site_from_instance<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Optio
           receiver_scope: ReceiverScope::None,
           imports: Vec::new(),
           arity: None,
+          path_root: None,
+          receiver_type: None,
+          through_path: false,
         });
       }
     }

@@ -145,28 +145,121 @@ pub fn parse_go_module(path: &Path) -> Option<String> {
   None
 }
 
-/// Pull `[package].name` out of a Cargo.toml without depending on `toml`.
-fn parse_cargo_name(path: &Path) -> Option<String> {
+/// A TOML table header without the spaces inside its brackets and the
+/// comment after them: `[ lib ] # c` is `[lib]`, `[[bin]]` stays `[[bin]]`.
+/// `None` for a line that is no header.
+fn toml_header(line: &str) -> Option<String> {
+  let t = line.trim();
+  let (open, close) = if t.starts_with("[[") {
+    ("[[", "]]")
+  } else if t.starts_with('[') {
+    ("[", "]")
+  } else {
+    return None;
+  };
+  let name = t[open.len()..].split(close).next().unwrap_or("").trim();
+  Some(format!("{open}{name}{close}"))
+}
+
+/// The library's crate name from a Cargo.toml, without depending on
+/// `toml`: `[lib].name` when the manifest sets one, else `[package].name`,
+/// with hyphens as underscores. The package's other crates (`main.rs`,
+/// `src/bin/`, `tests/`) write that name to reach the library.
+pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
   let s = crate::file_filter::read_regular_to_string(path).ok()?;
-  let mut in_package = false;
+  let (mut section, mut package, mut lib) = (String::new(), None, None);
   for line in s.lines() {
     let t = line.trim();
-    if t.starts_with('[') {
-      in_package = t == "[package]";
+    if let Some(header) = toml_header(t) {
+      section = header;
       continue;
     }
-    if in_package {
-      if let Some(rest) = t.strip_prefix("name") {
-        if let Some(eq) = rest.find('=') {
-          let val = rest[eq + 1..].trim().trim_matches('"').trim_matches('\'');
-          if !val.is_empty() {
-            return Some(val.replace('-', "_"));
-          }
+    let slot = match section.as_str() {
+      "[package]" => &mut package,
+      "[lib]" => &mut lib,
+      _ => continue,
+    };
+    if let Some(rest) = t.strip_prefix("name") {
+      if let Some(eq) = rest.find('=') {
+        // The quoted value only: TOML allows a comment after it.
+        let val = rest[eq + 1..].trim();
+        let val = match val.chars().next() {
+          Some(q @ ('"' | '\'')) => val[1..].split(q).next().unwrap_or(""),
+          _ => val,
+        };
+        if !val.is_empty() && slot.is_none() {
+          *slot = Some(val.replace('-', "_"));
         }
       }
     }
   }
-  None
+  lib.or(package)
+}
+
+/// The names a `Cargo.toml` gives its dependencies at the start of a path,
+/// with hyphens as underscores: each key of a `[dependencies]` table, a
+/// `[dev-dependencies]` or `[build-dependencies]` one, their `[target.…]`
+/// forms, and `[dependencies.foo]`. A key is the name the code writes, also
+/// when `package = "…"` renames the crate. `true` beside a name marks a
+/// `path` dependency, a crate in the project's own tree.
+pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<(String, bool)> {
+  let Ok(s) = crate::file_filter::read_regular_to_string(path) else {
+    return Vec::new();
+  };
+  let is_deps = |t: &str| {
+    matches!(
+      t.rsplit('.').next(),
+      Some("dependencies" | "dev-dependencies" | "build-dependencies")
+    )
+  };
+  let is_path = |v: &str| {
+    v.trim_start_matches(['{', ' '])
+      .split(',')
+      .any(|kv| kv.split('=').next().is_some_and(|k| k.trim() == "path"))
+  };
+  let mut out: Vec<(String, bool)> = Vec::new();
+  let mut in_deps = false;
+  // The index in `out` of a `[dependencies.foo]` table's dependency.
+  let mut table: Option<usize> = None;
+  for line in s.lines() {
+    let t = line.trim();
+    if let Some(header) = t.strip_prefix('[') {
+      let header = header.split(']').next().unwrap_or("").trim();
+      in_deps = is_deps(header);
+      table = None;
+      // `[dependencies.foo]` names one dependency.
+      if let Some((name_table, name)) = header.rsplit_once('.') {
+        if is_deps(name_table) {
+          out.push((name.trim_matches('"').replace('-', "_"), false));
+          table = Some(out.len() - 1);
+        }
+      }
+      continue;
+    }
+    let Some((key, value)) = t.split_once('=') else {
+      continue;
+    };
+    if let Some(i) = table {
+      if key.trim() == "path" {
+        out[i].1 = true;
+      }
+    } else if in_deps {
+      // `foo.workspace = true` names `foo`, and `foo.path = "…"` makes it a
+      // path dependency. One dependency may take several dotted keys.
+      let mut parts = key.trim().splitn(2, '.');
+      let name = parts.next().unwrap_or("").trim_matches('"');
+      if name.is_empty() || name.starts_with('#') {
+        continue;
+      }
+      let path = is_path(value) || parts.next().is_some_and(|sub| sub.trim() == "path");
+      let name = name.replace('-', "_");
+      match out.iter_mut().find(|(n, _)| *n == name) {
+        Some(dep) => dep.1 |= path,
+        None => out.push((name, path)),
+      }
+    }
+  }
+  out
 }
 
 /// The TS resolver settings of a project: the root `tsconfig.json`, or
@@ -524,6 +617,102 @@ pub fn cargo_workspace_members(root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn deps(toml: &str) -> Vec<(String, bool)> {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("Cargo.toml");
+    std::fs::write(&path, toml).unwrap();
+    parse_cargo_dependencies(&path)
+  }
+
+  #[test]
+  fn every_dependency_table_names_its_dependencies() {
+    let got = deps(
+      "[package]\nname = \"app\"\n\n\
+       [dependencies]\nserde = \"1\"\nfoo-core = { path = \"../core\" }\n\
+       kernel = { package = \"foo-core\", path = \"../core\" }\n\
+       anyhow.workspace = true\n\
+       # a comment = no key\n\n\
+       [dev-dependencies]\ntempfile = \"3\"\n\n\
+       [build-dependencies]\ncc = { version = \"1\" }\n\n\
+       [target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n\n\
+       [dependencies.local]\npath = \"../local\"\n\n\
+       [dependencies.remote]\nversion = \"1\"\n\n\
+       [features]\ndefault = []\n",
+    );
+    let want: Vec<(String, bool)> = [
+      ("serde", false),
+      ("foo_core", true),
+      ("kernel", true),
+      ("anyhow", false),
+      ("tempfile", false),
+      ("cc", false),
+      ("libc", false),
+      ("local", true),
+      ("remote", false),
+    ]
+    .into_iter()
+    .map(|(n, p)| (n.to_string(), p))
+    .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn a_dotted_path_key_names_a_path_dependency() {
+    let got = deps(
+      "[package]\nname = \"app\"\n\n[dependencies]\n\
+       dotted.path = \"../core\"\ndotted.package = \"foo-core\"\n\
+       other.version = \"1\"\n",
+    );
+    let want: Vec<(String, bool)> = [("dotted", true), ("other", false)]
+      .into_iter()
+      .map(|(n, p)| (n.to_string(), p))
+      .collect();
+    assert_eq!(got, want);
+  }
+
+  fn cargo_name(toml: &str) -> Option<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(CARGO_TOML);
+    std::fs::write(&path, toml).unwrap();
+    parse_cargo_name(&path)
+  }
+
+  #[test]
+  fn the_crate_name_is_the_lib_name_else_the_package_name() {
+    assert_eq!(
+      cargo_name("[package]\nname = \"my-pkg\"\n").as_deref(),
+      Some("my_pkg")
+    );
+    assert_eq!(
+      cargo_name("[package]\nname = \"my-pkg\"\n\n[lib]\nname = \"mylib\"\n").as_deref(),
+      Some("mylib")
+    );
+    // A `[lib]` before `[package]`, and one with a path only.
+    assert_eq!(
+      cargo_name("[lib]\nname = \"a\" # c\n[package]\nname = \"b\"\n").as_deref(),
+      Some("a")
+    );
+    assert_eq!(
+      cargo_name("[package]\nname = \"b\"\n[lib]\npath = \"lib.rs\"\n").as_deref(),
+      Some("b")
+    );
+    // A header with a comment or spaces is still that table.
+    assert_eq!(
+      cargo_name("[package]\nname = \"pkg\"\n[lib] # public library\nname = \"public_api\"\n")
+        .as_deref(),
+      Some("public_api")
+    );
+    assert_eq!(
+      cargo_name("[ package ] # c\nname = \"pkg\"\n").as_deref(),
+      Some("pkg")
+    );
+    // Another table's `name` is not the crate's.
+    assert_eq!(
+      cargo_name("[[bin]]\nname = \"tool\"\n[package]\nname = \"b\"\n").as_deref(),
+      Some("b")
+    );
+  }
 
   fn base_url(json: &str) -> Option<String> {
     let tmp = tempfile::tempdir().unwrap();
