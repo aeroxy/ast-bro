@@ -573,7 +573,6 @@ mod tests {
       object_receiver: false,
       receiver_import: None,
       path_root: None,
-      expected_type: None,
     }
   }
 
