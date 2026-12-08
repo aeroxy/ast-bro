@@ -232,52 +232,16 @@ fn after_file(q: &Qn) -> String {
   }
 }
 
-/// The name a file's module goes by at the start of a call path
-/// (`config::load()`): its stem, or its directory's name for a file that
-/// stands for its directory (`mod.rs`, `__init__.py`, `index.ts`).
-fn module_name(path: &str) -> String {
-  let p = Path::new(path);
-  let stem = p
-    .file_stem()
-    .map(|s| s.to_string_lossy().into_owned())
-    .unwrap_or_default();
-  if matches!(stem.as_str(), "mod" | "__init__" | "index") {
-    if let Some(dir) = p.parent().and_then(Path::file_name) {
-      return dir.to_string_lossy().into_owned();
-    }
-  }
-  stem
-}
-
-/// The first segments a call path into the project can start with: the
-/// crate's own name, every directory and module that holds a declaration
-/// the graph knows, and every inline module.
+/// The first segments a call path into the project can start with; see
+/// `resolve::path_roots`.
 fn project_roots(calls: &CallGraph, root: &Path) -> HashSet<String> {
-  let mut out: HashSet<String> = HashSet::new();
-  out.extend(crate::deps::manifest::detect_aliases(root).rust_crate_name);
-  let files: HashSet<&str> = calls
-    .forward
-    .keys()
-    .chain(calls.types.keys())
-    .filter_map(|q| q.as_str().split_once("::").map(|(f, _)| f))
-    .collect();
-  for f in files {
-    out.insert(module_name(f));
-    if let Some(dirs) = Path::new(f).parent() {
-      for d in dirs.iter() {
-        let d = d.to_string_lossy();
-        out.insert(d.replace('-', "_"));
-        out.insert(d.into_owned());
-      }
-    }
-  }
-  out.extend(
-    calls
-      .namespaces
-      .iter()
-      .filter_map(|q| q.as_str().rsplit("::").next().map(str::to_string)),
-  );
-  out
+  use crate::calls::resolve::{path_roots, rust_crate_names};
+  let qns = || calls.forward.keys().chain(calls.types.keys());
+  path_roots(
+    rust_crate_names(root, qns().chain(&calls.namespaces)),
+    qns(),
+    calls.namespaces.iter(),
+  )
 }
 
 /// Build the brief for `cs`.
@@ -433,8 +397,15 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
         .as_deref()
         .map(|p| p.rsplit('.').next().unwrap_or(p).to_string());
       // A moved declaration's old callers name its old module.
-      let module = module_name(r.old_path.as_deref().unwrap_or(&path));
-      let sites = unresolved.sites(&old_name, typ, owner.as_deref(), &module, &site);
+      let old_path = r.old_path.as_deref().unwrap_or(&path);
+      let module = crate::calls::resolve::module_name(old_path);
+      let dirs: Vec<&str> = Path::new(old_path)
+        .parent()
+        .into_iter()
+        .flat_map(Path::iter)
+        .filter_map(|d| d.to_str())
+        .collect();
+      let sites = unresolved.sites(&old_name, typ, owner.as_deref(), &module, &dirs, &site);
       if !sites.is_empty() {
         still_named.push(StillNamed {
           path: path.clone(),
@@ -612,6 +583,10 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
 struct UnresolvedByName<'g> {
   by_name: HashMap<String, Vec<&'g CallEdge>>,
   by_receiver: HashMap<String, Vec<&'g CallEdge>>,
+  /// Rust calls through a path that starts outside the project at the
+  /// head (`CallEdge::path_root`), by name: `utilities::read()` once the
+  /// change removed `mod utilities;`.
+  outside: HashMap<String, Vec<&'g CallEdge>>,
 }
 
 impl<'g> UnresolvedByName<'g> {
@@ -622,12 +597,17 @@ impl<'g> UnresolvedByName<'g> {
     };
     let mut by_name: HashMap<String, Vec<&CallEdge>> = HashMap::new();
     let mut by_receiver: HashMap<String, Vec<&CallEdge>> = HashMap::new();
+    let mut outside: HashMap<String, Vec<&CallEdge>> = HashMap::new();
     for edges in calls.forward.values() {
       for e in edges {
         // An external target is resolved, to another package: it does not
         // name a project declaration, whatever its last segment says.
-        if let CallTarget::Bare(s) = &e.target {
-          by_name.entry(tail(s)).or_default().push(e);
+        match &e.target {
+          CallTarget::Bare(s) => by_name.entry(tail(s)).or_default().push(e),
+          CallTarget::External(s) if e.path_root.is_some() => {
+            outside.entry(tail(s)).or_default().push(e)
+          }
+          _ => {}
         }
         if let Some(r) = e.receiver.as_deref() {
           by_receiver.entry(tail(r)).or_default().push(e);
@@ -637,11 +617,12 @@ impl<'g> UnresolvedByName<'g> {
     UnresolvedByName {
       by_name,
       by_receiver,
+      outside,
     }
   }
 
   /// The sites that may call `name`, declared in `module` (see
-  /// [`module_name`]),
+  /// [`crate::calls::resolve::module_name`]) in the folders `dirs`,
   /// under the type `owner` when it is a member. A call qualified by some
   /// other path (`serde_json::from_str`) is not one of them: a removed
   /// free function is called bare, through `self` / `crate` / `super`, or
@@ -653,6 +634,7 @@ impl<'g> UnresolvedByName<'g> {
     is_type: bool,
     owner: Option<&str>,
     module: &str,
+    dirs: &[&str],
     site: &dyn Fn(&CallEdge) -> Site,
   ) -> Vec<Site> {
     let admits = |e: &CallEdge| {
@@ -677,6 +659,28 @@ impl<'g> UnresolvedByName<'g> {
       .filter(|e| admits(e))
       .map(|e| site(e))
       .collect();
+    // A free function of a removed module is still called through the
+    // module's path, which now starts outside the project: `a::b::read()`
+    // for `src/a/b.rs`. The path ends at the module, and each name before
+    // it is a folder of the file; a path from another root
+    // (`std::fs::read`) is not such a call.
+    let module_path = |e: &CallEdge| {
+      let segs: Vec<&str> = e.receiver.as_deref().unwrap_or("").split("::").collect();
+      segs
+        .split_last()
+        .is_some_and(|(last, before)| *last == module && before.iter().all(|s| dirs.contains(s)))
+    };
+    if owner.is_none() {
+      out.extend(
+        self
+          .outside
+          .get(name)
+          .into_iter()
+          .flatten()
+          .filter(|e| module_path(e))
+          .map(|e| site(e)),
+      );
+    }
     if is_type {
       out.extend(
         self

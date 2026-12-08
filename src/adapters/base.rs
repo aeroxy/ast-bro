@@ -39,6 +39,102 @@ pub fn walk_preorder<'r, D: Doc>(root: &Node<'r, D>, mut visit: impl FnMut(&Node
   }
 }
 
+/// The types the syntax gives the names a function binds, for
+/// `CallSite::receiver_type` (#277). A name is keyed as a call's receiver
+/// is written (`x`, `self`, `this.b`). A name bound twice in one scope,
+/// with another type or with none, has no type: a reassignment may hold
+/// anything. A closure's parameters bind in the closure's lines only, so
+/// `|a, b|` in a sort does not hide the type of a parameter `a` from the
+/// calls around it; a call on a line that both see has no type.
+#[derive(Default)]
+pub struct ReceiverTypes {
+  outer: std::collections::HashMap<String, Option<String>>,
+  /// Names a closure binds: name, type, first and last line.
+  scoped: Vec<(String, Option<String>, u32, u32)>,
+}
+
+impl ReceiverTypes {
+  /// Record that `name` is bound in the function, of type `ty` when the
+  /// syntax states one: a parameter, a local, a field (`self.f`) or the
+  /// enclosing type (`this`). A name bound twice with another type, or
+  /// with none, has none.
+  pub fn bind(&mut self, name: &str, ty: Option<String>) {
+    use std::collections::hash_map::Entry;
+    match self.outer.entry(name.to_string()) {
+      Entry::Vacant(v) => {
+        v.insert(ty);
+      }
+      Entry::Occupied(mut o) => {
+        if *o.get() != ty {
+          o.insert(None);
+        }
+      }
+    }
+  }
+
+  /// Record that a closure written over `node`'s lines binds `name`.
+  pub fn bind_in<D: Doc>(&mut self, node: &Node<'_, D>, name: &str, ty: Option<String>) {
+    let first = node.start_pos().line() as u32 + 1;
+    let last = node.end_pos().line() as u32 + 1;
+    self.scoped.push((name.to_string(), ty, first, last));
+  }
+
+  /// Forget the types a function declares in its own body (a class
+  /// written in a test): the call graph does not hold them, so a receiver
+  /// of one would read as a type outside the project.
+  pub fn forget(&mut self, local_types: &[String]) {
+    for ty in self.outer.values_mut() {
+      if ty.as_ref().is_some_and(|t| local_types.contains(t)) {
+        *ty = None;
+      }
+    }
+    for (_, ty, ..) in &mut self.scoped {
+      if ty.as_ref().is_some_and(|t| local_types.contains(t)) {
+        *ty = None;
+      }
+    }
+  }
+
+  /// The type of `name` in the function's own scope, when exactly one
+  /// type is known for it.
+  pub fn get(&self, name: &str) -> Option<&str> {
+    self.outer.get(name).and_then(|t| t.as_deref())
+  }
+
+  /// The type of `name` on `line`: a closure's binding where one covers
+  /// the line, else the function's.
+  fn get_at(&self, name: &str, line: u32) -> Option<&str> {
+    let mut covering = self
+      .scoped
+      .iter()
+      .filter(|(n, _, first, last)| n == name && (*first..=*last).contains(&line));
+    match covering.next() {
+      None => self.get(name),
+      Some((_, ty, ..)) => {
+        let ty = ty.as_deref()?;
+        covering
+          .all(|(_, t, ..)| t.as_deref() == Some(ty))
+          .then_some(ty)
+      }
+    }
+  }
+
+  /// Fill `receiver_type` of each call whose receiver is a name with a
+  /// known type. A path (`json::parse()`, `T::parse()`) is no value,
+  /// whatever a local is called.
+  pub fn fill(&self, calls: &mut [crate::core::CallSite]) {
+    for cs in calls {
+      if !cs.through_path {
+        cs.receiver_type = cs
+          .receiver
+          .as_deref()
+          .and_then(|r| self.get_at(r, cs.line))
+          .map(str::to_string);
+      }
+    }
+  }
+}
+
 /// [`walk_preorder`] for a C-family body, leaving out what a branch switched
 /// off with `#if 0` holds ([`is_switched_off`]) while still visiting its
 /// `#else` side, so a call in code that is never built is not recorded.
