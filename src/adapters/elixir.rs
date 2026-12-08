@@ -981,7 +981,6 @@ impl<'s> Walker<'s> {
           imports: Vec::new(),
           arity: Some(arity),
           path_root: None,
-          expected_type: None,
         });
       }
       return out;
@@ -1281,7 +1280,6 @@ impl<'s> Walker<'s> {
       imports,
       arity,
       path_root: None,
-      expected_type: None,
     }
   }
 
