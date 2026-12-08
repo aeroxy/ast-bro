@@ -145,33 +145,39 @@ pub fn parse_go_module(path: &Path) -> Option<String> {
   None
 }
 
-/// Pull `[package].name` out of a Cargo.toml without depending on `toml`.
+/// The library's crate name from a Cargo.toml, without depending on
+/// `toml`: `[lib].name` when the manifest sets one, else `[package].name`,
+/// with hyphens as underscores. The package's other crates (`main.rs`,
+/// `src/bin/`, `tests/`) write that name to reach the library.
 pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
   let s = crate::file_filter::read_regular_to_string(path).ok()?;
-  let mut in_package = false;
+  let (mut section, mut package, mut lib) = (String::new(), None, None);
   for line in s.lines() {
     let t = line.trim();
     if t.starts_with('[') {
-      in_package = t == "[package]";
+      section = t.to_string();
       continue;
     }
-    if in_package {
-      if let Some(rest) = t.strip_prefix("name") {
-        if let Some(eq) = rest.find('=') {
-          // The quoted value only: TOML allows a comment after it.
-          let val = rest[eq + 1..].trim();
-          let val = match val.chars().next() {
-            Some(q @ ('"' | '\'')) => val[1..].split(q).next().unwrap_or(""),
-            _ => val,
-          };
-          if !val.is_empty() {
-            return Some(val.replace('-', "_"));
-          }
+    let slot = match section.as_str() {
+      "[package]" => &mut package,
+      "[lib]" => &mut lib,
+      _ => continue,
+    };
+    if let Some(rest) = t.strip_prefix("name") {
+      if let Some(eq) = rest.find('=') {
+        // The quoted value only: TOML allows a comment after it.
+        let val = rest[eq + 1..].trim();
+        let val = match val.chars().next() {
+          Some(q @ ('"' | '\'')) => val[1..].split(q).next().unwrap_or(""),
+          _ => val,
+        };
+        if !val.is_empty() && slot.is_none() {
+          *slot = Some(val.replace('-', "_"));
         }
       }
     }
   }
-  None
+  lib.or(package)
 }
 
 /// The names a `Cargo.toml` gives its dependencies at the start of a path,
@@ -647,6 +653,39 @@ mod tests {
       .map(|(n, p)| (n.to_string(), p))
       .collect();
     assert_eq!(got, want);
+  }
+
+  fn cargo_name(toml: &str) -> Option<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(CARGO_TOML);
+    std::fs::write(&path, toml).unwrap();
+    parse_cargo_name(&path)
+  }
+
+  #[test]
+  fn the_crate_name_is_the_lib_name_else_the_package_name() {
+    assert_eq!(
+      cargo_name("[package]\nname = \"my-pkg\"\n").as_deref(),
+      Some("my_pkg")
+    );
+    assert_eq!(
+      cargo_name("[package]\nname = \"my-pkg\"\n\n[lib]\nname = \"mylib\"\n").as_deref(),
+      Some("mylib")
+    );
+    // A `[lib]` before `[package]`, and one with a path only.
+    assert_eq!(
+      cargo_name("[lib]\nname = \"a\" # c\n[package]\nname = \"b\"\n").as_deref(),
+      Some("a")
+    );
+    assert_eq!(
+      cargo_name("[package]\nname = \"b\"\n[lib]\npath = \"lib.rs\"\n").as_deref(),
+      Some("b")
+    );
+    // Another table's `name` is not the crate's.
+    assert_eq!(
+      cargo_name("[[bin]]\nname = \"tool\"\n[package]\nname = \"b\"\n").as_deref(),
+      Some("b")
+    );
   }
 
   fn base_url(json: &str) -> Option<String> {
