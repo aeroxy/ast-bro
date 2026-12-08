@@ -14,10 +14,11 @@ fn callees(r: &Repo, symbol: &str) -> String {
 }
 
 /// The callee rows of `out` for calls on `line` of `file`, as
-/// `target  (Confidence)`.
+/// `target  (Confidence)`. Windows prints the file with `\`.
 fn rows(out: &str, file: &str, line: u32) -> Vec<String> {
   let at = format!("{file}:{line} ");
   out
+    .replace('\\', "/")
     .lines()
     .filter(|l| l.starts_with(&at))
     .map(|l| l[at.len()..].trim().to_string())
