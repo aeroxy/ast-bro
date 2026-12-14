@@ -203,6 +203,39 @@ fn a_python_name_bound_again_by_a_starred_or_nested_target_has_no_type() {
 }
 
 #[test]
+fn a_python_case_capture_binds_the_name_again() {
+  // A `case` pattern binds each capture: a plain name, a starred name in
+  // a sequence, a `**` name in a mapping, a keyword's value and an `as`
+  // name. A class's name and a dotted value (`Color.RED`) bind none.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class Foo:\n    def run(self): pass\nclass Bar:\n    def run(self): pass\n\
+     def seq(items):\n    rest = Foo()\n    match items:\n        case [first, *rest]:\n            rest.run()\n\
+     def mapping(items):\n    extra = Foo()\n    match items:\n        case {\"k\": v, **extra}:\n            extra.run()\n\
+     def plain(items):\n    p = Foo()\n    match items:\n        case [p, q]:\n            p.run()\n\
+     def keyword(items):\n    a = Foo()\n    match items:\n        case Bar(y=a):\n            a.run()\n\
+     def alias(items):\n    w = Foo()\n    match items:\n        case Bar() as w:\n            w.run()\n\
+     def value(items):\n    k = Foo()\n    match items:\n        case Bar(y=Foo.X):\n            k.run()\n",
+  );
+  for (f, site) in [
+    ("seq", "m.py:9"),
+    ("mapping", "m.py:14"),
+    ("plain", "m.py:19"),
+    ("keyword", "m.py:24"),
+    ("alias", "m.py:29"),
+  ] {
+    let out = callees(&r, f);
+    assert!(!row_with(&out, site, "run").contains("(Exact)"), "{out}");
+  }
+  let out = callees(&r, "value");
+  assert!(
+    row_with(&out, "m.py:34", "run").contains("m.py::Foo::run  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
 fn a_typescript_class_name_bound_again_in_the_function_gives_no_type() {
   let r = Repo::new();
   r.write(
