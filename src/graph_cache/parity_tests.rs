@@ -1874,6 +1874,31 @@ fn a_rust_use_of_super_under_an_inline_module_whose_function_comes_and_goes() {
 }
 
 #[test]
+fn a_rust_path_module_beside_an_inline_module_of_its_folder_s_name_comes_and_goes() {
+  // `src/net/tcp.rs` is loaded by `#[path = "net/tcp.rs"] pub mod tcp;`
+  // at the crate root, so its `use super::helper;` is the root's `helper`.
+  // Then the inline `mod net` declares `mod tcp;` itself, and the import is
+  // `net::helper`. Only `src/lib.rs` changes.
+  let by_path = "#[path = \"net/tcp.rs\"]\npub mod tcp;\npub fn helper() {}\nmod net {\n    pub fn helper(_x: u8) {}\n}\n";
+  let inline = "pub fn helper() {}\nmod net {\n    pub fn helper(_x: u8) {}\n    mod tcp;\n}\n";
+  let setup = move |root: &Path| {
+    write(root, "Cargo.toml", CARGO_X);
+    write(root, "src/lib.rs", by_path);
+    write(
+      root,
+      "src/net/tcp.rs",
+      "use super::helper;\npub fn tcp_go() {\n    helper();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&move |r| write(r, "src/lib.rs", inline), &move |r| {
+      write(r, "src/lib.rs", by_path)
+    }],
+  );
+}
+
+#[test]
 fn a_rust_child_module_named_like_the_package_arrives_and_leaves() {
   // In package `engine`, `engine::run()` and `r()` after
   // `use engine::run as r;` in `src/lib.rs` name the child module once

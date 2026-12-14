@@ -650,6 +650,7 @@ pub fn run_with_table(
             &symbol_table,
             type_by_name,
             callable_meta,
+            marks.external_modules(),
           ) {
             Imported::Declared(target) => {
               let mut raw = raw.clone();
@@ -1982,6 +1983,7 @@ pub(crate) fn resolve_via_imports(
   symbol_table: &HashMap<String, Vec<Qn>>,
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
+  external_modules: &HashSet<Qn>,
 ) -> Imported {
   let Some(lang) = lang else {
     return Imported::Outside;
@@ -2043,11 +2045,23 @@ pub(crate) fn resolve_via_imports(
   // inside the inline `mod a { … }` of `src/lib.rs`, imports `a::f`, not
   // the `f` at the top of `src/lib.rs`. The module walk gives the inline
   // modules the path starts in, and the declaration must sit under them.
+  // The walk reads folders, so the inline module must declare the child
+  // the file sits in (`mod child;`). A `#[path]` module is not declared
+  // by the name of its file, so its `super` is not known: no declaration.
   if lang == Lang::Rust {
     if let Some((file, inline, items)) =
       crate::deps::resolver::resolve_rust_item(&module, &ctx, idx)
     {
       if !inline.is_empty() {
+        let declared = crate::deps::resolver::rust_inline_decls(&module, &ctx, idx)
+          .iter()
+          .all(|(decl_file, path)| {
+            let decl = format!("{}::{}", file_rel(root, decl_file), path.join("::"));
+            external_modules.contains(&Qn::new(decl))
+          });
+        if !declared {
+          return Imported::Undeclared(name.to_string());
+        }
         let segs: Vec<&str> = module.split("::").collect();
         let mut want = file_rel(root, &file);
         for seg in inline

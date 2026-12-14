@@ -384,6 +384,7 @@ pub fn apply_delta_to_calls(
           &calls.symbol_table,
           &calls.type_by_name,
           &calls.callable_meta,
+          &calls.external_modules,
         );
         e.candidates.clear();
         (e.target, e.confidence) = match resolved {
