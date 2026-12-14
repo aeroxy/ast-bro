@@ -815,6 +815,9 @@ fn _receiver_types<'a, D: Doc>(
   let ty = |t: &Node<'a, D>| _ts_type_name(t, &generics);
   if let Some(params) = func.field("parameters") {
     _ts_bind_params(&mut out, &params, &ty);
+  } else if let Some(param) = func.field("parameter") {
+    // An arrow's one unparenthesized parameter (`a => a.run()`).
+    _ts_bind_pattern(&mut out, &param, None);
   }
   let outer = _ts_outer_names(func, body);
   // The first names of the classes the body constructs (`Make` of

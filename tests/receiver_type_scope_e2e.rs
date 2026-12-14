@@ -321,3 +321,33 @@ fn a_rust_field_type_comes_only_from_the_impl_s_own_struct() {
     "{out}"
   );
 }
+
+// ---------- An arrow's parameter ----------
+
+/// The callee rows of `out` without their file and line.
+fn targets(out: &str) -> Vec<String> {
+  out
+    .lines()
+    .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+    .map(|l| l.split_once(' ').map_or(l, |(_, t)| t).trim().to_string())
+    .collect()
+}
+
+#[test]
+fn an_arrow_s_unparenthesized_parameter_binds_like_a_parenthesized_one() {
+  let r = Repo::new();
+  r.write(
+    "a.ts",
+    "export class A { work(): void {} }\n\
+     export class B { work(): void {} }\n\
+     export const bare = a => { a = new A(); a.work(); };\n\
+     export const paren = (a) => { a = new A(); a.work(); };\n",
+  );
+  let bare = callees(&r, "bare");
+  let paren = callees(&r, "paren");
+  assert!(
+    !row_with(&paren, "a.ts:4", "work").contains("(Exact)"),
+    "{paren}"
+  );
+  assert_eq!(targets(&bare), targets(&paren), "{bare}\n{paren}");
+}
