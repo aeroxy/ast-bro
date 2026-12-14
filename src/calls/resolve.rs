@@ -2039,6 +2039,45 @@ pub(crate) fn resolve_via_imports(
     }
   }
 
+  // Rust: `use super::f;` in `src/a/child.rs`, which is `mod child;`
+  // inside the inline `mod a { … }` of `src/lib.rs`, imports `a::f`, not
+  // the `f` at the top of `src/lib.rs`. The module walk gives the inline
+  // modules the path starts in, and the declaration must sit under them.
+  if lang == Lang::Rust {
+    if let Some((file, inline, items)) =
+      crate::deps::resolver::resolve_rust_item(&module, &ctx, idx)
+    {
+      if !inline.is_empty() {
+        let segs: Vec<&str> = module.split("::").collect();
+        let mut want = file_rel(root, &file);
+        for seg in inline
+          .iter()
+          .map(String::as_str)
+          .chain(segs[segs.len().saturating_sub(items)..].iter().copied())
+        {
+          want.push_str("::");
+          want.push_str(seg);
+        }
+        let found = symbol_table
+          .get(name)
+          .into_iter()
+          .flatten()
+          .filter(|qn| callable_meta.get(*qn).is_some_and(|m| m.kind == "function"))
+          .chain(
+            type_by_name
+              .get(&crate::calls::graph::type_key(Some(lang), name))
+              .into_iter()
+              .flatten(),
+          )
+          .find(|qn| qn.as_str() == want);
+        return match found {
+          Some(qn) => Imported::Declared(qn.clone()),
+          None => Imported::Undeclared(name.to_string()),
+        };
+      }
+    }
+  }
+
   // A binding of one declaration (`from a import real`) may name it in
   // the module's spec; see `resolve_from_import`.
   let target_file = if binding.imported.is_some() {
