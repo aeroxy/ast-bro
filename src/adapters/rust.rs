@@ -1241,39 +1241,49 @@ fn _receiver_type_name<'a, D: Doc>(
   src: &[u8],
   local: &[String],
 ) -> Option<String> {
-  match ty.kind().as_ref() {
-    "reference_type" => _receiver_type_name(&ty.field("type")?, src, local),
-    "dynamic_type" | "abstract_type" => {
-      let t = ty.field("trait")?;
-      let t = if t.kind() == "generic_type" {
-        t.field("type")?
-      } else {
-        t
-      };
-      _receiver_type_name(&t, src, local)
+  // Peel the wrappers in a loop: a frame per `&` overflowed the stack
+  // on deeply nested references (#161).
+  let mut ty = ty.clone();
+  let mut generic = false;
+  let name = loop {
+    match ty.kind().as_ref() {
+      "reference_type" => ty = ty.field("type")?,
+      "dynamic_type" | "abstract_type" => {
+        let t = ty.field("trait")?;
+        ty = if t.kind() == "generic_type" {
+          t.field("type")?
+        } else {
+          t
+        };
+      }
+      "primitive_type" => return Some(ty.text().to_string()),
+      "array_type" | "slice_type" => return Some("[]".to_string()),
+      "generic_type" => {
+        generic = true;
+        ty = ty.field("type")?;
+      }
+      "type_identifier" if local.iter().any(|l| *l == ty.text()) => return None,
+      "type_identifier" => break _type_name(&ty, src, true)?,
+      // A path keeps its first name, which says whether the type is the
+      // project's (`std::io::Error`, `crate::a::Foo`). One through a generic
+      // parameter (`I::Item`) names
+      // an associated type, which no declaration gives.
+      "scoped_type_identifier" | "scoped_identifier" => {
+        let text = ty.text().to_string();
+        let head = text.split("::").next().unwrap_or_default();
+        if local.iter().any(|l| l == head) {
+          return None;
+        }
+        break text;
+      }
+      "identifier" if local.iter().any(|l| *l == ty.text()) => return None,
+      "identifier" => break ty.text().to_string(),
+      _ => return None,
     }
-    "primitive_type" => Some(ty.text().to_string()),
-    "array_type" | "slice_type" => Some("[]".to_string()),
-    "generic_type" => {
-      let name = _receiver_type_name(&ty.field("type")?, src, local)?;
-      let last = name.rsplit("::").next().unwrap_or(&name);
-      (!RUST_WRAPPERS.contains(&last)).then_some(name)
-    }
-    "type_identifier" if local.iter().any(|l| *l == ty.text()) => None,
-    "type_identifier" => _type_name(ty, src, true),
-    // A path keeps its first name, which says whether the type is the
-    // project's (`std::io::Error`, `crate::a::Foo`). One through a generic
-    // parameter (`I::Item`) names
-    // an associated type, which no declaration gives.
-    "scoped_type_identifier" | "scoped_identifier" => {
-      let text = ty.text().to_string();
-      let head = text.split("::").next().unwrap_or_default();
-      (!local.iter().any(|l| l == head)).then_some(text)
-    }
-    "identifier" if local.iter().any(|l| *l == ty.text()) => None,
-    "identifier" => Some(ty.text().to_string()),
-    _ => None,
-  }
+  };
+  // `Box<Foo>`: a wrapper passes calls on, so it has no type.
+  let last = name.rsplit("::").next().unwrap_or(&name);
+  (!(generic && RUST_WRAPPERS.contains(&last))).then_some(name)
 }
 
 /// The `use` bindings of a module body or a block, by its byte range.
