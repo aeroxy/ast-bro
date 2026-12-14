@@ -368,6 +368,8 @@ fn _receiver_types<'a, D: Doc>(
   let mut out = super::base::ReceiverTypes::default();
   let mut local_classes = Vec::new();
   let class = _enclosing_class(func);
+  // The first names of the classes the body calls (`Make` of `Make()`).
+  let mut called = Vec::new();
   if let Some(params) = func.field("parameters") {
     for (i, p) in params.children().filter(|c| c.is_named()).enumerate() {
       let (name, ty) = match p.kind().as_ref() {
@@ -402,10 +404,17 @@ fn _receiver_types<'a, D: Doc>(
         return false;
       }
       "function_definition" | "lambda" | "decorated_definition" => {
-        // A decorated class is a class of the body too.
+        // A decorated class is a class of the body too, and a function
+        // the body defines binds its name again.
         if let Some(name) = n
           .field("definition")
-          .filter(|d| d.kind() == "class_definition")
+          .filter(|d| {
+            matches!(
+              d.kind().as_ref(),
+              "class_definition" | "function_definition"
+            )
+          })
+          .or_else(|| (n.kind() == "function_definition").then(|| n.clone()))
           .and_then(|d| d.field("name"))
         {
           local_classes.push(name.text().to_string());
@@ -415,7 +424,15 @@ fn _receiver_types<'a, D: Doc>(
       "assignment" => {
         let ty = match n.field("type") {
           Some(t) => _py_type_name(&t),
-          None => n.field("right").and_then(|r| _py_class_call(&r)),
+          None => {
+            let ty = n.field("right").and_then(|r| _py_class_call(&r));
+            called.extend(
+              ty.as_ref()
+                .and_then(|t| t.split('.').next())
+                .map(str::to_string),
+            );
+            ty
+          }
         };
         if let Some(left) = n.field("left") {
           _py_bind_target(&mut out, &left, ty);
@@ -435,12 +452,21 @@ fn _receiver_types<'a, D: Doc>(
     }
     true
   });
+  // A class name the function calls and binds again (`Make = factory`, a
+  // parameter `Make`) may hold anything, so the call constructs no known
+  // type.
+  local_classes.extend(
+    out
+      .names()
+      .filter(|n| called.iter().any(|c| c == n))
+      .map(str::to_string),
+  );
   if let Some(class) = class {
     for (attr, ty) in _class_attribute_types(&class) {
       out.bind(&format!("self.{attr}"), ty);
     }
   }
-  out.forget(&local_classes);
+  out.forget_heads(&local_classes);
   out
 }
 
@@ -481,6 +507,8 @@ fn _enclosing_class<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
 fn _class_attribute_types<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Option<String>)> {
   let mut types = super::base::ReceiverTypes::default();
   let mut names = Vec::new();
+  let mut annotated = Vec::new();
+  let mut unannotated = Vec::new();
   let Some(body) = class.field("body") else {
     return Vec::new();
   };
@@ -497,7 +525,13 @@ fn _class_attribute_types<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Optio
       let attr = match left.kind().as_ref() {
         // `f: Foo` in the class body itself.
         "identifier" if n.field("type").is_some() && _directly_in(n, &body) => {
+          annotated.push(left.text().to_string());
           Some(left.text().to_string())
+        }
+        // `f = …` in the class body binds the name again, with no type.
+        "identifier" if _directly_in(n, &body) => {
+          unannotated.push(left.text().to_string());
+          None
         }
         "attribute" if left.field("object").is_some_and(|o| o.text() == "self") => {
           left.field("attribute").map(|a| a.text().to_string())
@@ -512,6 +546,11 @@ fn _class_attribute_types<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Optio
     }
     _ => true,
   });
+  // An annotated attribute the class body also assigns without the
+  // annotation (`f: Foo` and `f = Bar()`) has no type.
+  for attr in unannotated.iter().filter(|a| annotated.contains(a)) {
+    types.bind(attr, None);
+  }
   names.sort();
   names.dedup();
   names
