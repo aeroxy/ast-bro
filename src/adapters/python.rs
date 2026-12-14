@@ -452,7 +452,38 @@ fn _receiver_types<'a, D: Doc>(
       "as_pattern" | "named_expression" => {
         if let Some(alias) = n.field("alias").or_else(|| n.field("name")) {
           _py_bind_target(&mut out, &alias, None);
+        } else if let Some(alias) = n
+          .children()
+          .filter(|c| c.is_named())
+          .last()
+          .filter(|c| c.kind() == "identifier")
+        {
+          // `case Bar() as w`: the name after `as`.
+          out.bind(&alias.text(), None);
         }
+      }
+      // A `case` pattern binds each capture: a plain name (`case [a, b]`,
+      // a keyword's value in `case Foo(y=a)`), and the name behind `*` or
+      // `**` (`case [x, *rest]`, `case {"k": v, **extra}`). A class's name
+      // (`Foo` in `Foo(…)`) and a dotted value (`Color.RED`) bind none.
+      "dotted_name"
+        if n
+          .parent()
+          .is_some_and(|p| matches!(p.kind().as_ref(), "case_pattern" | "keyword_pattern")) =>
+      {
+        let mut parts = n.children().filter(|c| c.is_named());
+        if let (Some(name), None) = (parts.next(), parts.next()) {
+          if name.text() != "_" {
+            out.bind(&name.text(), None);
+          }
+        }
+        return false;
+      }
+      "splat_pattern" => {
+        if let Some(name) = n.children().find(|c| c.kind() == "identifier") {
+          out.bind(&name.text(), None);
+        }
+        return false;
       }
       _ => {}
     }
