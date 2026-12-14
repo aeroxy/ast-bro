@@ -118,6 +118,14 @@ impl ReceiverTypes {
     self.outer.keys().map(String::as_str)
   }
 
+  /// The names bound in the function's own scope and in its closures (a
+  /// callback's parameters).
+  pub fn all_names(&self) -> impl Iterator<Item = &str> {
+    self
+      .names()
+      .chain(self.scoped.iter().map(|(n, ..)| n.as_str()))
+  }
+
   /// The type of `name` in the function's own scope, when exactly one
   /// type is known for it.
   pub fn get(&self, name: &str) -> Option<&str> {

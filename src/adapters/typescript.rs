@@ -926,11 +926,11 @@ fn _receiver_types<'a, D: Doc>(
     }
   }
   // A class name the function constructs and binds again (`const Make =
-  // factory`, a parameter `Make`) may hold anything, so `new Make()`
-  // constructs no known type.
+  // factory`, a parameter `Make`, a callback's parameter `Make`) may hold
+  // anything, so `new Make()` constructs no known type.
   local_classes.extend(
     out
-      .names()
+      .all_names()
       .filter(|n| called.iter().any(|c| c == n))
       .map(str::to_string),
   );
