@@ -1398,3 +1398,53 @@ fn a_class_of_a_base_no_project_type_has_keeps_another_type_s_call_exact() {
   let out = callees(&r, "go");
   assert_eq!(edge(&out, "base.py::Base::m"), Some("Exact"), "{out}");
 }
+
+#[test]
+fn a_typescript_interface_s_signature_makes_no_exact_call() {
+  // `A extends B implements Runner`: the nearest level `{B, Runner}` has
+  // `run` only as the interface's signature, which has no body. The value
+  // runs `X.run`, which `B` inherits.
+  let r = Repo::new();
+  r.write("x.ts", "export class X {\n  run(): void {}\n}\n");
+  r.write(
+    "b.ts",
+    "import { X } from './x';\nexport class B extends X {}\n",
+  );
+  r.write("i.ts", "export interface Runner {\n  run(): void;\n}\n");
+  r.write(
+    "a.ts",
+    "import { B } from './b';\nimport { Runner } from './i';\n\
+     export class A extends B implements Runner {\n  go(): void {\n    this.run();\n  }\n}\n\
+     export function useA(a: A): void {\n  a.run();\n}\n",
+  );
+  let out = callees(&r, "A.go");
+  assert_ne!(edge(&out, "i.ts::Runner::run"), Some("Exact"), "{out}");
+  let out = callees(&r, "useA");
+  assert_ne!(edge(&out, "i.ts::Runner::run"), Some("Exact"), "{out}");
+  let out = callers(&r, "X.run");
+  assert!(out.contains("a.ts:5"), "{out}");
+  assert!(out.contains("a.ts:9"), "{out}");
+  // A class that has the method itself still decides the call.
+  r.write(
+    "c.ts",
+    "import { Runner } from './i';\n\
+     export class C implements Runner {\n  run(): void {}\n}\n\
+     export function useC(c: C): void {\n  c.run();\n}\n",
+  );
+  let out = callees(&r, "useC");
+  assert_eq!(edge(&out, "c.ts::C::run"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_python_protocol_s_method_an_explicit_subclass_inherits_stays_exact() {
+  // An explicit subclass of a `Protocol` inherits the method's body, so
+  // the call reaches it.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "from typing import Protocol\nclass Runner(Protocol):\n    def run(self):\n        return 1\n\
+     class A(Runner):\n    pass\ndef go(a: A):\n    a.run()\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "m.py::Runner::run"), Some("Exact"), "{out}");
+}
