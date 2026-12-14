@@ -685,3 +685,78 @@ fn a_trait_with_generic_arguments_is_decided_by_its_name() {
     assert!(out.contains("[unresolved] from  (Ambiguous)"), "{f}: {out}");
   }
 }
+
+/// `core` holds the package `zreal`, which `app` reaches through the
+/// dependency `kernel` its `deps` tables declare.
+fn renamed_dep_project(r: &Repo, deps: &str) {
+  r.write(
+    "core/Cargo.toml",
+    "[package]\nname = \"zreal\"\nversion = \"0.1.0\"\n",
+  );
+  r.write("core/src/lib.rs", "pub fn read() {}\n");
+  r.write(
+    "app/Cargo.toml",
+    &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n{deps}"),
+  );
+  r.write(
+    "app/src/lib.rs",
+    "pub fn caller() {\n    kernel::read();\n}\n",
+  );
+}
+
+#[test]
+fn a_single_quoted_dependency_key_is_a_crate_of_the_project() {
+  for deps in [
+    "[dependencies]\n'kernel' = { package = \"zreal\", path = \"../core\" }\n",
+    "[dependencies.'kernel']\npackage = \"zreal\"\npath = \"../core\"\n",
+  ] {
+    let r = Repo::new();
+    renamed_dep_project(&r, deps);
+    let out = callees(&r, "caller");
+    assert!(!out.contains("[external]"), "{deps}: {out}");
+  }
+}
+
+#[test]
+fn a_dependency_inherited_from_a_workspace_below_the_root_is_a_crate_of_the_project() {
+  // The workspace sits in `ws/`, below the walk root: its
+  // `[workspace.dependencies]` makes `kernel` a path dependency of `app`.
+  let r = Repo::new();
+  r.write(
+    "ws/Cargo.toml",
+    "[workspace]\nmembers = [\"app\", \"core\"]\n\n\
+     [workspace.dependencies]\nkernel = { path = \"core\", package = \"zreal\" }\n",
+  );
+  r.write(
+    "ws/core/Cargo.toml",
+    "[package]\nname = \"zreal\"\nversion = \"0.1.0\"\n",
+  );
+  r.write("ws/core/src/lib.rs", "pub fn read() {}\n");
+  r.write(
+    "ws/app/Cargo.toml",
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nkernel.workspace = true\n",
+  );
+  r.write(
+    "ws/app/src/lib.rs",
+    "pub fn caller() {\n    kernel::read();\n}\n",
+  );
+  let out = callees(&r, "caller");
+  assert!(!out.contains("[external]"), "{out}");
+}
+
+#[test]
+fn an_unreadable_manifest_hides_no_crate_of_the_project() {
+  // `app/Cargo.toml` names `kernel`, but cannot be read (here: it is not
+  // UTF-8). What it would name is unknown, so no path is taken for one
+  // outside the project.
+  let r = Repo::new();
+  renamed_dep_project(
+    &r,
+    "[dependencies]\nkernel = { package = \"zreal\", path = \"../core\" }\n",
+  );
+  let mut bytes = std::fs::read(r.path().join("app/Cargo.toml")).unwrap();
+  bytes.extend_from_slice(b"# \xff\n");
+  std::fs::write(r.path().join("app/Cargo.toml"), bytes).unwrap();
+  let out = callees(&r, "caller");
+  assert!(!out.contains("[external]"), "{out}");
+}

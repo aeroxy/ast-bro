@@ -1062,6 +1062,85 @@ fn a_rust_workspace_member_that_is_renamed() {
 }
 
 #[test]
+fn a_rust_workspace_dependency_below_the_root_that_arrives_and_leaves() {
+  // `kernel::read()` in `app` starts in the project while the workspace
+  // in `ws/`, below the root, makes `kernel` a path dependency, and
+  // outside it before and after: an edit to that manifest alone has to
+  // reach the cache.
+  let workspace = |deps: &'static str| {
+    move |r: &Path| {
+      write(
+        r,
+        "ws/Cargo.toml",
+        &format!("[workspace]\nmembers = [\"app\", \"core\"]\n{deps}"),
+      )
+    }
+  };
+  let setup = |root: &Path| {
+    workspace("")(root);
+    write(
+      root,
+      "ws/core/Cargo.toml",
+      "[package]\nname = \"zreal\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "ws/core/src/lib.rs", "pub fn read() {}\n");
+    write(
+      root,
+      "ws/app/Cargo.toml",
+      "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nkernel.workspace = true\n",
+    );
+    write(
+      root,
+      "ws/app/src/lib.rs",
+      "pub fn run() {\n    kernel::read();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &workspace("\n[workspace.dependencies]\nkernel = { path = \"core\", package = \"zreal\" }\n"),
+      &workspace(""),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_manifest_that_cannot_be_read_and_is_mended() {
+  // While `app/Cargo.toml` cannot be read (it is not UTF-8), no path is
+  // taken for one outside the project; once it is mended, `kernel` names
+  // a project crate and `std::fs::read` is `External` again.
+  let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+                  [dependencies]\nkernel = { path = \"../core\", package = \"zreal\" }\n";
+  let setup = |root: &Path| {
+    write(
+      root,
+      "core/Cargo.toml",
+      "[package]\nname = \"zreal\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "core/src/lib.rs",
+      "pub fn read(p: &str) -> usize { p.len() }\n",
+    );
+    write(root, "app/Cargo.toml", manifest);
+    write(
+      root,
+      "app/src/lib.rs",
+      "pub fn run() -> usize {\n    kernel::read(\"p\");\n    std::fs::read(\"p\").map(|b| b.len()).unwrap_or(0)\n}\n",
+    );
+  };
+  let broken = |r: &Path| {
+    let mut bytes = manifest.as_bytes().to_vec();
+    bytes.extend_from_slice(b"# \xff\n");
+    std::fs::write(r.join("app/Cargo.toml"), bytes).unwrap();
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&broken, &|r| write(r, "app/Cargo.toml", manifest)],
+  );
+}
+
+#[test]
 fn a_rust_lib_name_that_arrives_and_leaves() {
   // `public_api::read()` in a test crate starts in the project while the
   // manifest names the library `public_api`, and outside it before and
