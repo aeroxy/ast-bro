@@ -171,6 +171,38 @@ fn a_python_class_name_bound_again_in_the_function_gives_no_type() {
 }
 
 #[test]
+fn a_python_name_bound_again_by_a_starred_or_nested_target_has_no_type() {
+  // Each name of a target binds again, also behind a `*` or inside
+  // parentheses or nested brackets.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class Foo:\n    def run(self): pass\nclass Bar:\n    def run(self): pass\n\
+     def splat(items):\n    x = Foo()\n    first, *x = items\n    x.run()\n\
+     def paren(items):\n    y = Foo()\n    (y) = items\n    y.run()\n\
+     def withtuple(f):\n    b = Foo()\n    c = Foo()\n    with f() as (a, [b, *c]):\n        b.run()\n        c.run()\n\
+     def nested(items):\n    z = Foo()\n    a, (q, [z, w]) = items\n    z.run()\n\
+     def kept():\n    k = Foo()\n    k.run()\n",
+  );
+  for (f, sites) in [
+    ("splat", &["m.py:8"][..]),
+    ("paren", &["m.py:12"]),
+    ("withtuple", &["m.py:17", "m.py:18"]),
+    ("nested", &["m.py:22"]),
+  ] {
+    let out = callees(&r, f);
+    for site in sites {
+      assert!(!row_with(&out, site, "run").contains("(Exact)"), "{out}");
+    }
+  }
+  let out = callees(&r, "kept");
+  assert!(
+    row_with(&out, "m.py:25", "run").contains("m.py::Foo::run  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
 fn a_typescript_class_name_bound_again_in_the_function_gives_no_type() {
   let r = Repo::new();
   r.write(
