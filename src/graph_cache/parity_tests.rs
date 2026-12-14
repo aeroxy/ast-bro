@@ -2311,3 +2311,39 @@ fn a_receiver_type_s_interface_that_arrives_and_leaves() {
     ],
   );
 }
+
+#[test]
+fn a_python_subtype_s_second_base_that_arrives_and_leaves() {
+  // `x.run()` with `x: A` is `Exact` to `A::run`, and not once a subtype
+  // of `A` in another file also extends `Mixin`, whose `run` its MRO may
+  // reach first (#277).
+  let setup = |root: &Path| {
+    write(root, "a.py", "class A:\n    def run(self): pass\n");
+    write(root, "mixin.py", "class Mixin:\n    def run(self): pass\n");
+    write(
+      root,
+      "c.py",
+      "from a import A\nfrom mixin import Mixin\nclass C(A):\n    pass\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from a import A\n\n\ndef go(x: A):\n    return x.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from a import A\nfrom mixin import Mixin\nclass C(Mixin, A):\n    pass\n",
+        )
+      },
+      &|r| remove(r, "mixin.py"),
+      &|r| write(r, "mixin.py", "class Mixin:\n    def run(self): pass\n"),
+      &|r| remove(r, "c.py"),
+    ],
+  );
+}

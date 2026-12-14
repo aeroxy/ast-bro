@@ -49,6 +49,11 @@ pub struct TypeTables<'a> {
   /// `implementors` keys them by the name as written, so the subtypes of
   /// `Base` miss them; see [`renamed_subtypes`].
   renamed_bases: HashMap<String, Vec<Qn>>,
+  /// Python: by a type's key, the keys of the project types in the
+  /// ancestry of each of its bases, for the types with two or more bases
+  /// that are not plain ([`python_plain_base`]). It depends only on the
+  /// type, so it is built once; see [`mro_beside`].
+  mro_bases: HashMap<String, HashSet<String>>,
 }
 
 impl<'a> TypeTables<'a> {
@@ -66,13 +71,16 @@ impl<'a> TypeTables<'a> {
         (lang.map(lang_family), type_key(lang, qn.name()))
       })
       .collect();
-    Self {
+    let mut tables = Self {
       types,
       type_by_name,
       implementors,
       alias_keys,
       renamed_bases: renamed_bases(types, deps),
-    }
+      mro_bases: HashMap::new(),
+    };
+    tables.mro_bases = mro_bases(&tables);
+    tables
   }
 }
 
@@ -239,9 +247,14 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
             .unwrap_or_default();
           let own = type_key(lang, type_qns[0].name());
           let (renamed, renamed_whole) = renamed_subtypes(lang, &own, &subtypes, tables);
+          let beside = |qn: &Qn| {
+            owner_type(qn).is_some_and(|o| {
+              mro_beside(lang, &type_key(lang, o), &own, &levels, &subtypes, tables)
+            })
+          };
           let overridden = cands
             .iter()
-            .any(|qn| owned_by(qn, &subtypes) || owned_by(qn, &renamed));
+            .any(|qn| owned_by(qn, &subtypes) || owned_by(qn, &renamed) || beside(qn));
           if kept.len() == 1
             && !overridden
             && at < decided
@@ -667,6 +680,71 @@ fn ancestry(
     frontier = next;
   }
   (levels, decided)
+}
+
+/// Python: whether the type `key` is a project type that a subtype of the
+/// type `own` inherits from beside it, through a second base
+/// (`C(Mixin, A)` under `A`). The MRO of such a subtype may reach its
+/// method before the type's, so an `A` value that is a `C` may run
+/// `Mixin.run`. `levels` is the type's own ancestry, and with the
+/// `subtypes` it is left out. Always false for the other languages, which
+/// have no MRO.
+fn mro_beside(
+  lang: Option<Lang>,
+  key: &str,
+  own: &str,
+  levels: &[HashSet<String>],
+  subtypes: &HashSet<String>,
+  tables: &TypeTables,
+) -> bool {
+  lang == Some(Lang::Python)
+    && key != own
+    && !subtypes.contains(key)
+    && !levels.iter().any(|l| l.contains(key))
+    && subtypes.iter().any(|sub| {
+      tables
+        .mro_bases
+        .get(sub)
+        .is_some_and(|keys| keys.contains(key))
+    })
+}
+
+/// [`TypeTables::mro_bases`]: for each type key, the ancestry of each base
+/// of the Python types of that key with two or more bases that are not
+/// plain. It reads only `types` and `type_by_name`, so the cold build and
+/// the update build the same map.
+fn mro_bases(tables: &TypeTables) -> HashMap<String, HashSet<String>> {
+  let lang = Some(Lang::Python);
+  let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+  for (key, qns) in tables.type_by_name {
+    for qn in qns {
+      if !can_reach(lang, qn) {
+        continue;
+      }
+      let bases: Vec<&String> = own_bases(lang, qn, tables)
+        .filter(|b| !python_plain_base(b))
+        .collect();
+      if bases.len() < 2 {
+        continue;
+      }
+      for base in bases {
+        let found: Vec<Qn> = tables
+          .type_by_name
+          .get(&type_key(lang, base))
+          .into_iter()
+          .flatten()
+          .filter(|b| can_reach(lang, b))
+          .cloned()
+          .collect();
+        let (above, _) = ancestry(lang, &found, tables);
+        out
+          .entry(key.clone())
+          .or_default()
+          .extend(above.into_iter().flatten());
+      }
+    }
+  }
+  out
 }
 
 /// Whether a Python base defines no method that could come before another
