@@ -556,6 +556,7 @@ pub fn apply_delta_to_calls(
           let src_file = root.join(&e.file);
           (e.target, e.confidence, e.candidates) = match resolve::resolve_outside(
             e.receiver.as_deref(),
+            e.receiver_import.as_ref(),
             &name,
             &scopes,
             &calls.symbol_table,

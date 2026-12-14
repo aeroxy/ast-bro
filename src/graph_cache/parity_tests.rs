@@ -1150,6 +1150,53 @@ fn a_rust_trait_call_whose_impl_arrives_and_leaves() {
 }
 
 #[test]
+fn a_renamed_rust_trait_call_whose_impl_arrives_and_leaves() {
+  // `D::default()` after `use std::default::Default as D;` and
+  // `From::<u8>::from(1)` are decided as `Default::default()` and
+  // `From::from(1u8)` are: possible calls to the project's impls while a
+  // file has them, `External` without them.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(root, "src/a.rs", "pub struct Opts {\n    pub a: u8,\n}\n");
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Opts;\nuse std::default::Default as D;\n\
+       pub fn make() -> u8 {\n    let o: Opts = D::default();\n    o.a\n}\n\
+       pub fn conv() -> u8 {\n    let o: Opts = From::<u8>::from(1);\n    o.a\n}\n",
+    );
+  };
+  // One impl per file: two trait impls for one type in one added file
+  // leave the update with the bases of one of them only, a gap of its own.
+  let with_impls = |r: &Path| {
+    write(
+      r,
+      "src/c.rs",
+      "use crate::a::Opts;\n\
+       impl Default for Opts {\n    fn default() -> Self {\n        Opts { a: 1 }\n    }\n}\n",
+    );
+    write(
+      r,
+      "src/d.rs",
+      "use crate::a::Opts;\n\
+       impl From<u8> for Opts {\n    fn from(a: u8) -> Self {\n        Opts { a }\n    }\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&with_impls, &|r| {
+      remove(r, "src/c.rs");
+      remove(r, "src/d.rs");
+    }],
+  );
+}
+
+#[test]
 fn a_rust_path_into_a_type_that_goes_and_returns() {
   // `Holder::new()` binds the project's `Holder::new` while `Holder` is
   // declared, and is `External` once the type and its module are gone

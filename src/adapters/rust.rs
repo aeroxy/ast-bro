@@ -858,8 +858,8 @@ fn _call_site_from_macro<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<C
 /// The first segment of the path a callee is written through, for
 /// `CallSite::path_root`: `std` in `std::fs::read`, also written
 /// `::std::fs::read`, and `Vec` in `Vec::<u8>::new`. `None` for a callee
-/// that is no path, and for a path that starts at a keyword or at a
-/// qualified type (`<T as Trait>::f`). A generic parameter and an item the
+/// that is no path, and for a path that starts at a keyword, at a raw
+/// identifier (`r#type::f`) or at a qualified type (`<T as Trait>::f`). A generic parameter and an item the
 /// function declares are ruled out by the function (`_local_type_names`).
 fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
   let callee = match callee.kind().as_ref() {
@@ -872,6 +872,12 @@ fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
   let path = callee.field("path")?;
   let text = String::from_utf8_lossy(&src[path.range()]);
   let text = text.trim_start_matches("::");
+  // A raw identifier (`r#type`) is spelled `r#type` by an inline module
+  // and `type` by a file module: neither can be checked, so the path is
+  // decided as on main.
+  if text.starts_with("r#") {
+    return None;
+  }
   let end = text
     .find(|c: char| !(c.is_alphanumeric() || c == '_'))
     .unwrap_or(text.len());
