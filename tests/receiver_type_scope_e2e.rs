@@ -9,6 +9,17 @@ mod common;
 
 use common::{stderr, stdout, Repo};
 
+/// The callee row of `out` at `site` that names `name`.
+fn row_with<'a>(out: &'a str, site: &str, name: &str) -> &'a str {
+  let prefix = format!("{site} ");
+  out
+    .lines()
+    .find(|l| l.starts_with(&prefix) && l.contains(name))
+    .unwrap_or_else(|| panic!("no row naming {name} at {site}:\n{out}"))
+}
+
+const CARGO: &str = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n";
+
 fn callees(r: &Repo, symbol: &str) -> String {
   let out = r.run(&["callees", symbol, "."]);
   assert!(out.status.success(), "stderr: {}", stderr(&out));
@@ -193,6 +204,120 @@ fn a_typescript_class_name_bound_again_in_the_function_gives_no_type() {
   let out = callees(&r, "kept");
   assert!(
     row(&out, "b.ts:18").contains("b.ts::Make::work  (Exact)"),
+    "{out}"
+  );
+}
+
+// ---------- `self`, `this` and generics where they are not the type ----------
+
+#[test]
+fn a_python_static_method_has_no_implicit_self() {
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class Wrong:\n    def work(self): pass\n\
+     class Right:\n    def work(self): pass\n\
+     class Other:\n    field: Right\n\
+     class Holder:\n    field: Wrong\n\
+     \x20   @staticmethod\n    def go(self: Other):\n        self.field.work()\n\
+     \x20   @staticmethod\n    def go2(self):\n        self.field.work()\n\
+     \x20   def kept(self):\n        self.field.work()\n",
+  );
+  let out = callees(&r, "Holder.go");
+  assert!(!row(&out, "m.py:11").contains("Wrong::work"), "{out}");
+  let out = callees(&r, "Holder.go2");
+  assert!(!row(&out, "m.py:14").contains("(Exact)"), "{out}");
+  let out = callees(&r, "Holder.kept");
+  assert!(
+    row(&out, "m.py:16").contains("m.py::Wrong::work  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_typescript_plain_function_in_a_method_has_no_this_of_the_class() {
+  let r = Repo::new();
+  r.write(
+    "a.ts",
+    "export class Foo { run(): void {} }\n\
+     export class Bar { run(): void {} }\n\
+     export class Host {\n\
+     \x20 field = new Foo();\n\
+     \x20 go(): void {\n\
+     \x20   (function () { this.field.run(); }).call({ field: new Bar() });\n\
+     \x20   [1].forEach(function () { this.field.run(); }, { field: new Bar() });\n\
+     \x20   [1].forEach(() => { this.field.run(); });\n\
+     \x20 }\n\
+     }\n",
+  );
+  let out = callees(&r, "Host.go");
+  assert!(
+    !row_with(&out, "a.ts:6", "run").contains("(Exact)"),
+    "{out}"
+  );
+  assert!(
+    !row_with(&out, "a.ts:7", "run").contains("(Exact)"),
+    "{out}"
+  );
+  // An arrow keeps the method's `this`.
+  assert!(
+    row_with(&out, "a.ts:8", "run").contains("a.ts::Foo::run  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_python_parameter_of_a_type_parameter_has_no_type() {
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class T:\n    def run(self): pass\n\
+     class U:\n    def run(self): pass\n\
+     def f[T](x: T):\n    x.run()\n\
+     class Box[T]:\n    item: T\n    def go(self, y: T):\n        y.run()\n        self.item.run()\n\
+     def kept(x: T):\n    x.run()\n",
+  );
+  let out = callees(&r, "f");
+  assert!(!row(&out, "m.py:6").contains("(Exact)"), "{out}");
+  let out = callees(&r, "Box.go");
+  assert!(!row(&out, "m.py:10").contains("(Exact)"), "{out}");
+  assert!(!row(&out, "m.py:11").contains("(Exact)"), "{out}");
+  let out = callees(&r, "kept");
+  assert!(
+    row(&out, "m.py:13").contains("m.py::T::run  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_rust_field_type_comes_only_from_the_impl_s_own_struct() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod holder;\npub mod imp;\npub mod work;\n",
+  );
+  r.write(
+    "src/work.rs",
+    "pub struct Right;\nimpl Right { pub fn work(&self) {} }\npub struct Wrong;\nimpl Wrong { pub fn work(&self) {} }\n",
+  );
+  r.write(
+    "src/holder.rs",
+    "use crate::work::Right;\npub struct Holder { pub field: Right }\n",
+  );
+  r.write(
+    "src/imp.rs",
+    "use crate::holder::Holder;\nuse crate::work::Wrong;\n\n\
+     mod other {\n    use crate::work::Wrong;\n    pub struct Holder { pub field: Wrong }\n}\n\n\
+     impl Holder {\n    pub fn go(&self) {\n        self.field.work();\n    }\n}\n\n\
+     pub struct Kept { field: Wrong }\n\
+     impl Kept {\n    pub fn kept(&self) {\n        self.field.work();\n    }\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(!row(&out, "src/imp.rs:11").contains("Wrong::work"), "{out}");
+  let out = callees(&r, "kept");
+  assert!(
+    row(&out, "src/imp.rs:18").contains("src/work.rs::Wrong::work  (Exact)"),
     "{out}"
   );
 }

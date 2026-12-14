@@ -366,8 +366,14 @@ fn _receiver_types<'a, D: Doc>(
   body: &Node<'a, D>,
 ) -> super::base::ReceiverTypes {
   let mut out = super::base::ReceiverTypes::default();
-  let mut local_classes = Vec::new();
+  // A type parameter (`def f[T]`, `class C[T]`) names no type.
+  let mut local_classes = _py_type_params(func);
   let class = _enclosing_class(func);
+  if let Some(c) = &class {
+    local_classes.extend(_py_type_params(c));
+  }
+  // A static method's first parameter is no instance of the class.
+  let is_static = _py_is_static(func);
   // The first names of the classes the body calls (`Make` of `Make()`).
   let mut called = Vec::new();
   if let Some(params) = func.field("parameters") {
@@ -389,7 +395,7 @@ fn _receiver_types<'a, D: Doc>(
       let name = name.text().to_string();
       // `self` is the class's instance.
       let ty = match (&class, i, name.as_str()) {
-        (Some(c), 0, "self") => c.field("name").map(|n| n.text().to_string()),
+        (Some(c), 0, "self") if !is_static => c.field("name").map(|n| n.text().to_string()),
         _ => ty,
       };
       out.bind(&name, ty);
@@ -461,7 +467,7 @@ fn _receiver_types<'a, D: Doc>(
       .filter(|n| called.iter().any(|c| c == n))
       .map(str::to_string),
   );
-  if let Some(class) = class {
+  if let Some(class) = class.filter(|_| !is_static) {
     for (attr, ty) in _class_attribute_types(&class) {
       out.bind(&format!("self.{attr}"), ty);
     }
@@ -486,6 +492,37 @@ fn _py_bind_target<'a, D: Doc>(
     }
     _ => {}
   }
+}
+
+/// The names of the type parameters a function or a class declares
+/// (`T` and `U` in `def f[T: Base, U]`).
+fn _py_type_params<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  if let Some(params) = node.field("type_parameters") {
+    for p in params.children().filter(|c| c.is_named()) {
+      let mut first = None;
+      crate::adapters::base::walk_preorder(&p, |n| {
+        if first.is_none() && n.kind() == "identifier" {
+          first = Some(n.text().to_string());
+        }
+        first.is_none()
+      });
+      out.extend(first);
+    }
+  }
+  out
+}
+
+/// Whether `func` is decorated `@staticmethod`.
+fn _py_is_static<'a, D: Doc>(func: &Node<'a, D>) -> bool {
+  func
+    .parent()
+    .filter(|p| p.kind() == "decorated_definition")
+    .is_some_and(|p| {
+      p.children()
+        .filter(|c| c.kind() == "decorator")
+        .any(|d| d.text().trim_start_matches('@').trim() == "staticmethod")
+    })
 }
 
 /// The class around a method, past a decorator.

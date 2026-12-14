@@ -2206,3 +2206,65 @@ fn a_receiver_bound_again_in_an_inner_scope_arrives_and_leaves() {
     ],
   );
 }
+
+#[test]
+fn a_receiver_s_self_or_field_owner_that_comes_and_goes() {
+  // `self.field.work()` reads the field of the struct beside the `impl`
+  // only, a `@staticmethod` has no `self` of the class, and a plain
+  // function in a method has no `this` of the class (#277).
+  let rs = |inner: &str| {
+    format!(
+      "pub struct Right;\nimpl Right {{ pub fn work(&self) {{}} }}\npub struct Wrong;\nimpl Wrong {{ pub fn work(&self) {{}} }}\n\
+       {inner}\nimpl Holder {{\n    pub fn go(&self) {{\n        self.field.work();\n    }}\n}}\n"
+    )
+  };
+  let py = |deco: &str| {
+    format!(
+      "class Wrong:\n    def work(self): pass\n\n\nclass Holder:\n    field: Wrong\n\n    {deco}\n    def go(self):\n        self.field.work()\n"
+    )
+  };
+  let ts = |head: &str| {
+    format!(
+      "export class Foo {{ run(): void {{}} }}\nexport class Host {{\n  field = new Foo();\n  go(): void {{\n    [1].forEach({head} {{\n      this.field.run();\n    }});\n  }}\n}}\n"
+    )
+  };
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      &rs("mod other {\n    pub struct Holder { pub field: super::Wrong }\n}\npub struct Holder;"),
+    );
+    write(root, "m.py", &py("@staticmethod"));
+    write(root, "a.ts", &ts("function ()"));
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/lib.rs",
+          &rs("pub struct Holder { pub field: Wrong }"),
+        );
+        write(r, "m.py", &py("@property"));
+        write(r, "a.ts", &ts("() =>"));
+      },
+      &|r| {
+        write(
+          r,
+          "src/lib.rs",
+          &rs(
+            "mod other {\n    pub struct Holder { pub field: super::Wrong }\n}\npub struct Holder;",
+          ),
+        );
+        write(r, "m.py", &py("@staticmethod"));
+        write(r, "a.ts", &ts("function ()"));
+      },
+    ],
+  );
+}

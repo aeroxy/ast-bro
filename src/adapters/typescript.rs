@@ -820,6 +820,7 @@ fn _receiver_types<'a, D: Doc>(
   // The first names of the classes the body constructs (`Make` of
   // `new Make()`).
   let mut called = Vec::new();
+  let mut plain = Vec::new();
   crate::adapters::base::walk_preorder(body, |n| {
     match n.kind().as_ref() {
       "class_declaration"
@@ -861,7 +862,12 @@ fn _receiver_types<'a, D: Doc>(
           _ts_bind_pattern(&mut out, &name, if hides { None } else { t });
         }
       }
-      "arrow_function" | "function_expression" | "function" => {
+      "arrow_function" | "function_expression" | "function" | "generator_function" => {
+        // A plain function has a `this` of its own; an arrow keeps the
+        // method's.
+        if n.kind() != "arrow_function" {
+          plain.push(n.clone());
+        }
         // A callback's parameters bind in its lines only.
         let params = n.field("parameters").or_else(|| n.field("parameter"));
         if let Some(params) = params {
@@ -908,6 +914,12 @@ fn _receiver_types<'a, D: Doc>(
     let class_generics = _ts_generics(&class);
     for (field, t) in _ts_class_fields(&class, &class_generics) {
       out.bind(&format!("this.{field}"), t);
+      for f in &plain {
+        out.bind_in(f, &format!("this.{field}"), None);
+      }
+    }
+    for f in &plain {
+      out.bind_in(f, "this", None);
     }
   }
   // A class name the function constructs and binds again (`const Make =
