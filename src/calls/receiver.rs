@@ -43,6 +43,12 @@ pub struct TypeTables<'a> {
   /// type by another (`CallGraph::type_aliases`), with their language
   /// family.
   alias_keys: HashSet<(Option<Lang>, String)>,
+  /// The project types with a base written under the name their file's
+  /// import gives it (`from base import Base as Parent`, then
+  /// `class Child(Parent)`), by the key of the name the import renames.
+  /// `implementors` keys them by the name as written, so the subtypes of
+  /// `Base` miss them; see [`renamed_subtypes`].
+  renamed_bases: HashMap<String, Vec<Qn>>,
 }
 
 impl<'a> TypeTables<'a> {
@@ -51,6 +57,7 @@ impl<'a> TypeTables<'a> {
     type_by_name: &'a HashMap<String, Vec<Qn>>,
     aliases: &HashSet<Qn>,
     implementors: &'a HashMap<String, Vec<Qn>>,
+    deps: &DepGraph,
   ) -> Self {
     let alias_keys = aliases
       .iter()
@@ -64,8 +71,48 @@ impl<'a> TypeTables<'a> {
       type_by_name,
       implementors,
       alias_keys,
+      renamed_bases: renamed_bases(types, deps),
     }
   }
+}
+
+/// [`TypeTables::renamed_bases`]: a base the type's file imports under
+/// that name from another, whatever project type shares the name the base
+/// is written as (`local_name` of a
+/// Python `from … import … as` or a Rust `use … as`, which the cache keeps
+/// per file, so the update reads the same imports as a cold build). The
+/// name it renames is the last segment of the import's path.
+fn renamed_bases(types: &HashMap<Qn, TypeMeta>, deps: &DepGraph) -> HashMap<String, Vec<Qn>> {
+  let mut out: HashMap<String, Vec<Qn>> = HashMap::new();
+  for (qn, meta) in types {
+    let lang = qn_lang(qn);
+    let Some(imports) = deps.imports.get(&deps.root.join(&meta.file)) else {
+      continue;
+    };
+    for base in &meta.bases {
+      let key = type_key(lang, base);
+      for import in imports {
+        if import.local_name.as_deref() != Some(key.as_str()) {
+          continue;
+        }
+        let Some(path) = import.raw_path.as_deref() else {
+          continue;
+        };
+        let declared = path.rsplit(['.', ':']).next().unwrap_or(path);
+        if !declared.is_empty() && declared != key {
+          out
+            .entry(type_key(lang, declared))
+            .or_default()
+            .push(qn.clone());
+        }
+      }
+    }
+  }
+  for v in out.values_mut() {
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v.dedup();
+  }
+  out
 }
 
 /// What a call's receiver decides about its candidates.
@@ -190,8 +237,12 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
             .enumerate()
             .find(|(_, kept)| !kept.is_empty())
             .unwrap_or_default();
-          let overridden = cands.iter().any(|qn| owned_by(qn, &subtypes));
-          if kept.len() == 1 && !overridden && at < decided && subtypes_whole {
+          let own = type_key(lang, type_qns[0].name());
+          let (renamed, renamed_whole) = renamed_subtypes(lang, &own, &subtypes, tables);
+          let overridden = cands
+            .iter()
+            .any(|qn| owned_by(qn, &subtypes) || owned_by(qn, &renamed));
+          if kept.len() == 1 && !overridden && at < decided && subtypes_whole && renamed_whole {
             return Narrowed::Typed {
               cands: vec![kept[0].clone()],
               exact: true,
@@ -477,6 +528,35 @@ fn descendants(lang: Option<Lang>, key: &str, tables: &TypeTables) -> (HashSet<S
     frontier = next;
   }
   (out, false)
+}
+
+/// The keys of the project types that extend the type `key` or one of its
+/// `subtypes` through a renamed import ([`TypeTables::renamed_bases`]),
+/// with their own subtypes: an override there is one the subtypes miss.
+/// Only a call's `Exact` reads them; the alias is not followed further.
+/// `false` when a walk stopped at its cap, as for [`descendants`].
+fn renamed_subtypes(
+  lang: Option<Lang>,
+  key: &str,
+  subtypes: &HashSet<String>,
+  tables: &TypeTables,
+) -> (HashSet<String>, bool) {
+  let mut out = HashSet::new();
+  let mut whole = true;
+  for k in std::iter::once(key).chain(subtypes.iter().map(String::as_str)) {
+    for qn in tables.renamed_bases.get(k).into_iter().flatten() {
+      if !can_reach(lang, qn) {
+        continue;
+      }
+      let name = qn.name();
+      let sub = type_key(lang, name.strip_prefix("impl_").unwrap_or(name));
+      let (below, below_whole) = descendants(lang, &sub, tables);
+      whole &= below_whole;
+      out.insert(sub);
+      out.extend(below);
+    }
+  }
+  (out, whole)
 }
 
 /// The type a method of a Rust `impl` block apart from its type sits in:

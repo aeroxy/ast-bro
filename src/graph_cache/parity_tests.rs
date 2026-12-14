@@ -2112,3 +2112,57 @@ fn a_receiver_type_s_second_base_and_a_shared_base_name_that_arrive_and_leave() 
     ],
   );
 }
+
+#[test]
+fn a_subtype_through_a_renamed_import_that_arrives_and_leaves() {
+  // `x.m()` with `x: Base` is `Exact` while no subtype overrides `m`, and
+  // not once `Child` extends `Base` under the name its import gives it, or
+  // `Grand` below `Child` overrides `m` (#277).
+  let setup = |root: &Path| {
+    write(root, "base.py", "class Base:\n    def m(self): pass\n");
+    write(
+      root,
+      "child.py",
+      "from base import Base as Parent\nclass Child:\n    def m(self): pass\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from base import Base\n\n\ndef go(x: Base):\n    return x.m()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "child.py",
+          "from base import Base as Parent\nclass Child(Parent):\n    def m(self): pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "child.py",
+          "from base import Base as Parent\nclass Child(Parent):\n    pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "grand.py",
+          "from child import Child\nclass Grand(Child):\n    def m(self): pass\n",
+        )
+      },
+      &|r| remove(r, "grand.py"),
+      &|r| {
+        write(
+          r,
+          "child.py",
+          "from base import Base\nclass Child(Base):\n    def m(self): pass\n",
+        )
+      },
+    ],
+  );
+}

@@ -295,7 +295,7 @@ pub fn apply_delta_to_calls(
     &calls.namespaces,
     &calls.external_modules,
   );
-  let tables = resolve_tables(calls);
+  let tables = resolve_tables(calls, deps);
   let resolved = resolve::run_with_table(
     root,
     deps,
@@ -505,6 +505,7 @@ pub fn apply_delta_to_calls(
     &calls.type_by_name,
     &calls.type_aliases,
     &calls.implementors,
+    deps,
   );
   let marks = crate::test_marks::TestMarks::of(
     root,
@@ -806,12 +807,16 @@ pub fn apply_delta_to_calls(
 }
 
 /// The project's types as `calls` holds them, for the receiver rule.
-fn resolve_tables(calls: &CallGraph) -> crate::calls::receiver::TypeTables<'_> {
+fn resolve_tables<'a>(
+  calls: &'a CallGraph,
+  deps: &DepGraph,
+) -> crate::calls::receiver::TypeTables<'a> {
   crate::calls::receiver::TypeTables::new(
     &calls.types,
     &calls.type_by_name,
     &calls.type_aliases,
     &calls.implementors,
+    deps,
   )
 }
 
