@@ -236,6 +236,7 @@ pub fn run_with_table(
       if path_outside(raw.path_root.as_deref(), scopes) {
         match resolve_outside(
           raw.receiver.as_deref(),
+          raw.receiver_import.as_ref(),
           &raw.bare_name,
           scopes,
           &symbol_table,
@@ -1372,6 +1373,37 @@ pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
   CallTarget::External(format!("{}::{}", receiver.unwrap_or_default(), name))
 }
 
+/// The receiver `resolve_outside` decides a call by: the one written,
+/// without generic arguments (`From` for `From::<u8>` and for
+/// `From::<Vec<a::B>>`), and with the name a `use … as` binding renames in
+/// place of its alias (`Default` for `D` after
+/// `use std::default::Default as D;`). `binding` is the import binding the
+/// receiver names, `CallEdge::receiver_import`. The target keeps the
+/// receiver as written.
+pub(crate) fn outside_receiver(receiver: &str, binding: Option<&ImportBinding>) -> String {
+  if let Some(imported) = binding
+    .filter(|b| b.local == receiver)
+    .and_then(|b| b.imported.as_deref())
+  {
+    return imported.to_string();
+  }
+  let mut out = String::with_capacity(receiver.len());
+  let mut depth = 0usize;
+  for c in receiver.chars() {
+    match c {
+      '<' => depth += 1,
+      '>' => depth = depth.saturating_sub(1),
+      _ if depth == 0 => out.push(c),
+      _ => {}
+    }
+  }
+  out
+    .split("::")
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join("::")
+}
+
 /// Resolve a call through a Rust path outside the project
 /// (`path_outside`). Such a path can name a trait of std or another crate
 /// (`Default::default()`, `From::from(x)`) that the project implements for
@@ -1385,9 +1417,11 @@ pub(crate) fn outside_target(receiver: Option<&str>, name: &str) -> CallTarget {
 /// does not implement it. A path through a type the project does not declare
 /// (`u8::from(k)`, `String::from(s)`) may reach the project's `impl` for
 /// that type: a possible callee, which pass C decides. Any other such call
-/// reaches no project function and is `External`.
+/// reaches no project function and is `External`. The receiver is read
+/// as `outside_receiver` spells it.
 pub(crate) fn resolve_outside(
   receiver: Option<&str>,
+  binding: Option<&ImportBinding>,
   name: &str,
   scopes: &Scopes,
   symbol_table: &HashMap<String, Vec<Qn>>,
@@ -1399,9 +1433,12 @@ pub(crate) fn resolve_outside(
       .flatten()
       .filter(|qn| qn_lang(qn) == Some(Lang::Rust))
   };
-  let implementers = receiver
+  let decided_by = receiver.map(|r| outside_receiver(r, binding));
+  let last = decided_by
+    .as_deref()
     .and_then(|r| r.rsplit("::").next())
-    .and_then(|r| scopes.rust_traits.get(r));
+    .filter(|t| !t.is_empty());
+  let implementers = last.and_then(|r| scopes.rust_traits.get(r));
   if let Some(types) = implementers {
     let of_implementer = |qn: &&Qn| {
       enclosing_parts(qn).last().is_some_and(|t| {
@@ -1417,9 +1454,7 @@ pub(crate) fn resolve_outside(
   // declares too (`std::sync::Mutex`, `Error` after `use std::io::Error;`)
   // is the outside type of that name, not the project's. A method of the
   // project's `impl` for another type sits under `impl_<type>`.
-  let through = receiver
-    .and_then(|r| r.split("::").filter(|s| !s.starts_with('<')).last())
-    .filter(|t| !scopes.rust_roots.contains(*t));
+  let through = last.filter(|t| !scopes.rust_roots.contains(*t));
   let cands: Vec<Qn> = match through {
     Some(t) => rust_methods()
       .filter(|qn| {

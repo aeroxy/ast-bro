@@ -592,3 +592,96 @@ fn a_path_outside_the_project_reaches_no_project_impl_by_its_last_name() {
     );
   }
 }
+
+#[test]
+fn a_renamed_trait_or_type_is_decided_by_the_name_it_renames() {
+  // `use std::default::Default as D;` makes `D::default()` the call
+  // `Default::default()` is: a possible call to the project's impls, not
+  // `External` because no project type implements a trait named `D`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "use std::convert::From as Convert;\n\
+     use std::default::Default as D;\n\
+     use std::string::String as Text;\n\
+     pub struct Opts;\n\
+     impl From<u8> for Opts {\n    fn from(_k: u8) -> Opts {\n        Opts\n    }\n}\n\
+     impl Default for Opts {\n    fn default() -> Opts {\n        Opts\n    }\n}\n\
+     impl From<Opts> for String {\n    fn from(_o: Opts) -> String {\n        String::new()\n    }\n}\n\
+     pub fn renamed() {\n    let _a: Opts = Convert::from(3u8);\n    let _b: Opts = D::default();\n    let _t: String = Text::from(Opts);\n}\n",
+  );
+  r.write(
+    "src/main.rs",
+    "use std::{convert::From as Cv, default::Default as Df};\nuse x::Opts;\n\
+     fn grouped() {\n    let _a: Opts = Cv::from(3u8);\n    let _b: Opts = Df::default();\n}\n\
+     fn main() {}\n",
+  );
+  let out = callees(&r, "renamed");
+  assert!(!out.contains("[external]"), "{out}");
+  assert!(out.contains("[unresolved] from  (Ambiguous)"), "{out}");
+  assert!(out.contains("[unresolved] default  (Ambiguous)"), "{out}");
+  assert!(out.contains("src/lib.rs::impl_String::from"), "{out}");
+  let out = callees(&r, "grouped");
+  assert!(!out.contains("[external]"), "{out}");
+  assert!(out.contains("[unresolved] from  (Ambiguous)"), "{out}");
+  assert!(out.contains("[unresolved] default  (Ambiguous)"), "{out}");
+  // A renamed std type the project has no impl for stays `External`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "use std::sync::Mutex as Lock;\npub struct Opts;\n\
+     impl Opts {\n    pub fn new() -> Opts {\n        Opts\n    }\n}\n\
+     pub fn locks() {\n    let _m = Lock::new(1);\n}\n",
+  );
+  let out = callees(&r, "locks");
+  assert!(out.contains("[external] Lock::new"), "{out}");
+}
+
+#[test]
+fn a_raw_identifier_path_is_not_taken_for_a_path_outside_the_project() {
+  // `r#type::work()` starts at the module `r#type`, inline or in
+  // `src/type.rs`: its root is not `r`, and it is not outside the project.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod r#type {\n    pub fn work() {}\n}\npub fn caller() {\n    r#type::work();\n}\n",
+  );
+  let out = callees(&r, "caller");
+  assert!(!out.contains("[external]"), "{out}");
+  assert!(out.contains("src/lib.rs::r#type::work"), "{out}");
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod r#type;\npub fn caller() {\n    r#type::work();\n}\n",
+  );
+  r.write("src/type.rs", "pub fn work() {}\n");
+  // As on main: the name passes decide it.
+  let out = callees(&r, "caller");
+  assert!(!out.contains("[external]"), "{out}");
+  assert!(out.contains("[unresolved] work  (Ambiguous)"), "{out}");
+}
+
+#[test]
+fn a_trait_with_generic_arguments_is_decided_by_its_name() {
+  // `From::<u8>::from(1)` is the call `From::from(1u8)` is, also when the
+  // argument is a path itself.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod a {\n    pub struct B;\n}\npub struct Config;\n\
+     impl From<u8> for Config {\n    fn from(_k: u8) -> Config {\n        Config\n    }\n}\n\
+     impl From<Vec<a::B>> for Config {\n    fn from(_k: Vec<a::B>) -> Config {\n        Config\n    }\n}\n\
+     pub fn small() {\n    let _c: Config = From::<u8>::from(1);\n}\n\
+     pub fn nested() {\n    let _c: Config = From::<Vec<a::B>>::from(Vec::new());\n}\n",
+  );
+  for f in ["small", "nested"] {
+    let out = callees(&r, f);
+    assert!(!out.contains("[external] From"), "{f}: {out}");
+    assert!(out.contains("[unresolved] from  (Ambiguous)"), "{f}: {out}");
+  }
+}
