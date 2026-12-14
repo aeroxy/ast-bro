@@ -1326,3 +1326,75 @@ fn a_class_tree_deeper_than_the_walk_makes_no_exact_call() {
   let out = callees(&r, "up");
   assert_eq!(edge(&out, "m.py::C17::m"), Some("Exact"), "{out}");
 }
+
+#[test]
+fn a_subtype_through_a_renamed_import_makes_no_exact_call() {
+  // `Child(Parent)` extends `Base` under the name its file imports it by,
+  // so the subtypes of `Base` miss `Child`'s override of `m`, and
+  // `Grand`'s below it. An unrelated `Parent` elsewhere changes nothing.
+  let r = Repo::new();
+  r.write("p.py", "class Parent:\n    pass\n");
+  r.write(
+    "base.py",
+    "class Base:\n    def m(self): pass\n    def n(self): pass\n",
+  );
+  r.write(
+    "child.py",
+    "from base import Base as Parent\nclass Child(Parent):\n    def m(self): pass\n",
+  );
+  r.write(
+    "use.py",
+    "from base import Base\ndef go(x: Base):\n    x.m()\ndef go2(x: Base):\n    x.n()\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "base.py::Base::m"), Some("Exact"), "{out}");
+  r.write(
+    "child.py",
+    "from base import Base as Parent\nclass Child(Parent):\n    pass\n",
+  );
+  r.write(
+    "grand.py",
+    "from child import Child\nclass Grand(Child):\n    def m(self): pass\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "base.py::Base::m"), Some("Exact"), "{out}");
+  // No subtype defines `n`.
+  let out = callees(&r, "go2");
+  assert_eq!(edge(&out, "base.py::Base::n"), Some("Exact"), "{out}");
+  // The Rust form: `impl Parent for Child` after `use crate::base::Base as Parent;`.
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod base;\npub mod child;\npub mod user;\n",
+  );
+  r.write("src/base.rs", "pub trait Base {\n    fn m(&self) {}\n}\n");
+  r.write(
+    "src/child.rs",
+    "use crate::base::Base as Parent;\npub struct Child;\nimpl Parent for Child {\n    fn m(&self) {}\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::base::Base;\npub fn rgo(x: &dyn Base) {\n    x.m();\n}\n",
+  );
+  let out = callees(&r, "rgo");
+  assert_ne!(edge(&out, "src/base.rs::Base::m"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_class_of_a_base_no_project_type_has_keeps_another_type_s_call_exact() {
+  // `Other` extends `Exception` and `Dict`, which no project type has, one
+  // of them through a renamed import, and is no subtype of `Base`: its `m`
+  // leaves `x.m()` an `Exact` call to `Base::m`.
+  let r = Repo::new();
+  r.write("base.py", "class Base:\n    def m(self): pass\n");
+  r.write(
+    "other.py",
+    "from typing import Dict as D\nclass Other(Exception, D):\n    def m(self): pass\n",
+  );
+  r.write(
+    "use.py",
+    "from base import Base\nimport other\ndef go(x: Base):\n    x.m()\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "base.py::Base::m"), Some("Exact"), "{out}");
+}
