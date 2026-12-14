@@ -564,3 +564,46 @@ fn a_file_under_an_inline_module_keeps_its_other_paths() {
     "`super::super::f()`:\n{out}"
   );
 }
+
+#[test]
+fn a_function_imported_through_super_from_a_file_under_an_inline_module_is_that_module_s() {
+  // `use super::f;` in `src/a/child.rs`, which is `mod child;` inside the
+  // inline `mod a { … }` of `src/lib.rs`, imports `a::f`, not the crate
+  // root's `f`; so does `use super::f as imported_f;`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+  r.write(
+    "src/lib.rs",
+    "mod a {\n    pub fn f() {}\n    mod child;\n    mod other;\n}\npub fn f() {}\nmod b;\n",
+  );
+  r.write(
+    "src/a/child.rs",
+    "use super::f;\npub fn go() {\n    f();\n}\n",
+  );
+  r.write(
+    "src/a/other.rs",
+    "use super::f as imported_f;\npub fn go2() {\n    imported_f();\n}\n",
+  );
+  // A file module's `super` is the crate root.
+  r.write("src/b.rs", "use super::f;\npub fn go3() {\n    f();\n}\n");
+  let out = callees(&r, "go");
+  assert!(
+    !rows(&out, "src/a/child.rs", 3)
+      .iter()
+      .any(|r| r == "src/lib.rs::f  (Exact)"),
+    "`f()`:\n{out}"
+  );
+  let out = callees(&r, "go2");
+  assert!(
+    !rows(&out, "src/a/other.rs", 3)
+      .iter()
+      .any(|r| r == "src/lib.rs::f  (Exact)"),
+    "`imported_f()`:\n{out}"
+  );
+  let out = callees(&r, "go3");
+  assert_eq!(
+    rows(&out, "src/b.rs", 3),
+    ["src/lib.rs::f  (Exact)"],
+    "`f()` in a file module:\n{out}"
+  );
+}
