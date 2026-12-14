@@ -78,6 +78,40 @@ pub fn resolve_rust_item(
   }
 }
 
+/// The `mod` declarations that the `super` climb of the Rust path `spec`
+/// takes for granted where it enters an inline module of another file:
+/// for each such step, that file and the path of the declaration in it
+/// (`src/lib.rs` and `a::b::child` for `super::super::f` in
+/// `src/a/b/child.rs` under `mod a { mod b { mod child; } }`). The walk
+/// reads folders, so it takes a folder that no module file owns for an
+/// inline module of that name, also when a `#[path]` module elsewhere
+/// loads the file. Only these declarations say the file sits in it.
+pub fn rust_inline_decls(
+  spec: &str,
+  ctx: &ResolveCtx<'_>,
+  idx: &SuffixIndex,
+) -> Vec<(PathBuf, Vec<String>)> {
+  let ups = spec.split("::").take_while(|s| *s == "super").count();
+  let mut out = Vec::new();
+  let mut module = module_of(ctx.from_file.to_path_buf(), idx);
+  for _ in 0..ups {
+    let Some(parent) = parent_module(&module, idx) else {
+      break;
+    };
+    if parent.file != module.file {
+      let mut path = inline_path(&parent, idx);
+      if let Some(name) = module.dir.file_name().and_then(|n| n.to_str()) {
+        if !path.is_empty() {
+          path.push(name.to_string());
+          out.push((parent.file.clone(), path));
+        }
+      }
+    }
+    module = parent;
+  }
+  out
+}
+
 /// The inline modules `module` sits in inside its file: the folders from
 /// the file's own module folder down to `module.dir` (`a` for `mod a {
 /// … }` in `src/lib.rs`, whose children live in `src/a/`). Empty for the

@@ -607,3 +607,63 @@ fn a_function_imported_through_super_from_a_file_under_an_inline_module_is_that_
     "`f()` in a file module:\n{out}"
   );
 }
+
+#[test]
+fn a_function_imported_through_super_from_a_path_module_is_not_the_inline_module_s() {
+  // `#[path = "net/tcp.rs"] pub mod tcp;` sits at the crate root, so
+  // `super` in `src/net/tcp.rs` is the root, though the inline `mod net`
+  // has the name of the folder: `helper()` is never `net::helper`. Inside
+  // `mod web`, `#[path = "x.rs"] mod page;` loads `src/web/x.rs`, whose
+  // `super` is `web`: `helper()` is never the root's `helper`. No inline
+  // module declares either file by its name, so neither call is `Exact`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+  r.write(
+    "src/lib.rs",
+    "#[path = \"net/tcp.rs\"]\npub mod tcp;\npub fn helper() {}\nmod net {\n    pub fn helper(_x: u8) {}\n}\nmod web {\n    pub fn helper(_x: u8) {}\n    #[path = \"x.rs\"]\n    mod page;\n}\n",
+  );
+  r.write(
+    "src/net/tcp.rs",
+    "use super::helper;\npub fn tcp_go() {\n    helper();\n}\n",
+  );
+  r.write(
+    "src/web/x.rs",
+    "use super::helper;\npub fn page_go() {\n    helper(1);\n}\n",
+  );
+  let out = callees(&r, "tcp_go");
+  assert!(
+    !rows(&out, "src/net/tcp.rs", 3)
+      .iter()
+      .any(|r| r == "src/lib.rs::net::helper  (Exact)"),
+    "`helper()` in a `#[path]` module at the root:\n{out}"
+  );
+  let out = callees(&r, "page_go");
+  assert!(
+    !rows(&out, "src/web/x.rs", 3)
+      .iter()
+      .any(|r| r == "src/lib.rs::helper  (Exact)"),
+    "`helper(1)` in a `#[path]` module inside `mod web`:\n{out}"
+  );
+}
+
+#[test]
+fn a_function_imported_through_super_super_from_nested_inline_modules_is_the_outer_module_s() {
+  // `src/a/b/child.rs` is `mod child;` inside `mod a { mod b { … } }`:
+  // `use super::super::f;` imports `a::f`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+  r.write(
+    "src/lib.rs",
+    "mod a {\n    pub fn f() {}\n    mod b {\n        mod child;\n    }\n}\npub fn f() {}\n",
+  );
+  r.write(
+    "src/a/b/child.rs",
+    "use super::super::f;\npub fn go() {\n    f();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/a/b/child.rs", 3),
+    ["src/lib.rs::a::f  (Exact)"],
+    "`f()`:\n{out}"
+  );
+}
