@@ -1448,3 +1448,32 @@ fn a_python_protocol_s_method_an_explicit_subclass_inherits_stays_exact() {
   let out = callees(&r, "go");
   assert_eq!(edge(&out, "m.py::Runner::run"), Some("Exact"), "{out}");
 }
+
+#[test]
+fn a_python_subtype_s_other_base_makes_no_exact_call() {
+  // `C(Mixin, A)` is a subtype of `A`, and its MRO reaches `Mixin.run`
+  // first: an `x: A` may be a `C`, so `x.run()` is no `Exact` call to
+  // `A::run`.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class A:\n    def run(self): pass\n    def own(self): pass\nclass Mixin:\n    def run(self): pass\n\
+     class C(Mixin, A):\n    pass\ndef go(x: A):\n    x.run()\ndef go2(x: A):\n    x.own()\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "m.py::A::run"), Some("Exact"), "{out}");
+  let out = callers(&r, "Mixin.run");
+  assert!(out.contains("m.py:9"), "{out}");
+  // No other base has `own`.
+  let out = callees(&r, "go2");
+  assert_eq!(edge(&out, "m.py::A::own"), Some("Exact"), "{out}");
+  // Rust and TypeScript have no MRO: a type with two bases changes nothing.
+  r.write(
+    "t.ts",
+    "export class TA {\n  run(): void {}\n}\nexport interface TMixin {\n  run(): void;\n}\n\
+     export class TC extends TA implements TMixin {}\n\
+     export function tgo(x: TA): void {\n  x.run();\n}\n",
+  );
+  let out = callees(&r, "tgo");
+  assert_eq!(edge(&out, "t.ts::TA::run"), Some("Exact"), "{out}");
+}
