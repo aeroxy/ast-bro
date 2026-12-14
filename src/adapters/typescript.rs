@@ -1234,15 +1234,21 @@ const TS_UNTYPED: &[&str] = &[
 /// `None` for a union, a generic parameter (`generics`), `any`, an object
 /// type and the other forms.
 fn _ts_type_name<'a, D: Doc>(ty: &Node<'a, D>, generics: &[String]) -> Option<String> {
-  let name = match ty.kind().as_ref() {
-    "type_annotation" | "parenthesized_type" => {
-      return _ts_type_name(&ty.children().find(|c| c.is_named())?, generics)
+  // Peel in a loop: a frame per level overflowed the stack on deeply
+  // nested annotations (#161).
+  let mut ty = ty.clone();
+  let name = loop {
+    match ty.kind().as_ref() {
+      "type_annotation" | "parenthesized_type" => {
+        let inner = ty.children().find(|c| c.is_named());
+        ty = inner?;
+      }
+      "type_identifier" | "predefined_type" => break ty.text().to_string(),
+      "nested_type_identifier" => break collapse_ws(&ty.text()).to_string(),
+      "generic_type" => ty = ty.field("name")?,
+      "array_type" => break "Array".to_string(),
+      _ => return None,
     }
-    "type_identifier" | "predefined_type" => ty.text().to_string(),
-    "nested_type_identifier" => collapse_ws(&ty.text()).to_string(),
-    "generic_type" => return _ts_type_name(&ty.field("name")?, generics),
-    "array_type" => "Array".to_string(),
-    _ => return None,
   };
   (!TS_UNTYPED.contains(&name.as_str()) && !generics.contains(&name)).then_some(name)
 }

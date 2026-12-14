@@ -477,21 +477,26 @@ fn _receiver_types<'a, D: Doc>(
 }
 
 /// Bind the names an assignment target binds: `ty` for a plain name, none
-/// for each name of a tuple or list target.
+/// for each name of a tuple or list target. It walks with its own stack,
+/// as a frame per nested tuple overflowed it (#161).
 fn _py_bind_target<'a, D: Doc>(
   out: &mut super::base::ReceiverTypes,
   target: &Node<'a, D>,
   ty: Option<String>,
 ) {
-  match target.kind().as_ref() {
-    "identifier" => out.bind(&target.text(), ty),
-    "pattern_list" | "tuple_pattern" | "list_pattern" | "as_pattern_target" => {
-      for c in target.children().filter(|c| c.is_named()) {
-        _py_bind_target(out, &c, None);
+  let mut ty = Some(ty);
+  crate::adapters::base::walk_preorder(target, |n| {
+    // The target itself takes `ty`; a name inside a pattern takes none.
+    let t = ty.take().flatten();
+    match n.kind().as_ref() {
+      "identifier" => {
+        out.bind(&n.text(), t);
+        false
       }
+      "pattern_list" | "tuple_pattern" | "list_pattern" | "as_pattern_target" => true,
+      _ => false,
     }
-    _ => {}
-  }
+  });
 }
 
 /// The names of the type parameters a function or a class declares
@@ -640,23 +645,31 @@ const PY_WRAPPERS: &[&str] = &[
 /// `list` for `list[str]`. `None` for a string annotation, a union
 /// (`Foo | None`), `Optional[Foo]` and the other wrappers.
 fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
-  match ty.kind().as_ref() {
-    "type" => _py_type_name(&ty.children().find(|c| c.is_named())?),
-    "identifier" => {
-      let name = ty.text().to_string();
-      (!PY_WRAPPERS.contains(&name.as_str())).then_some(name)
+  // Peel in a loop: a frame per level overflowed the stack on deeply
+  // nested annotations (#161).
+  let mut ty = ty.clone();
+  loop {
+    match ty.kind().as_ref() {
+      "type" => {
+        let inner = ty.children().find(|c| c.is_named());
+        ty = inner?;
+      }
+      "identifier" => {
+        let name = ty.text().to_string();
+        return (!PY_WRAPPERS.contains(&name.as_str())).then_some(name);
+      }
+      "attribute" => {
+        let name = ty.field("attribute")?.text().to_string();
+        return (!PY_WRAPPERS.contains(&name.as_str())).then(|| ty.text().to_string());
+      }
+      "generic_type" | "subscript" => {
+        let base = ty
+          .field("value")
+          .or_else(|| ty.children().find(|c| c.is_named()));
+        ty = base?;
+      }
+      _ => return None,
     }
-    "attribute" => {
-      let name = ty.field("attribute")?.text().to_string();
-      (!PY_WRAPPERS.contains(&name.as_str())).then(|| ty.text().to_string())
-    }
-    "generic_type" | "subscript" => {
-      let base = ty
-        .field("value")
-        .or_else(|| ty.children().find(|c| c.is_named()))?;
-      _py_type_name(&base)
-    }
-    _ => None,
   }
 }
 

@@ -351,3 +351,61 @@ fn an_arrow_s_unparenthesized_parameter_binds_like_a_parenthesized_one() {
   );
   assert_eq!(targets(&bare), targets(&paren), "{bare}\n{paren}");
 }
+
+// ---------- Deep nesting (#161) ----------
+
+#[test]
+fn a_deeply_nested_rust_reference_type_does_not_overflow_the_stack() {
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    &format!(
+      "pub struct T;\nimpl T {{ pub fn m(&self) {{}} }}\npub fn f() {{\n    let x: {}T = todo!();\n    x.m();\n}}\n",
+      "&".repeat(50_000)
+    ),
+  );
+  let out = callees(&r, "f");
+  assert!(
+    row_with(&out, "src/lib.rs:5", "m").contains("T::m"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_deeply_nested_python_assignment_target_does_not_overflow_the_stack() {
+  let r = Repo::new();
+  let depth = 20_000;
+  r.write(
+    "m.py",
+    &format!(
+      "class Thing:\n    def m(self): pass\n\n\ndef f(v):\n    {}x{} = v\n    t = Thing()\n    t.m()\n",
+      "(".repeat(depth),
+      ",)".repeat(depth)
+    ),
+  );
+  let out = callees(&r, "f");
+  assert!(
+    row_with(&out, "m.py:8", "m").contains("m.py::Thing::m  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_deeply_nested_typescript_annotation_does_not_overflow_the_stack() {
+  let r = Repo::new();
+  let depth = 20_000;
+  r.write(
+    "a.ts",
+    &format!(
+      "export class Thing {{ m(): void {{}} }}\nexport function f(t: {}Thing{}) {{\n  t.m();\n}}\n",
+      "(".repeat(depth),
+      ")".repeat(depth)
+    ),
+  );
+  let out = callees(&r, "f");
+  assert!(
+    row_with(&out, "a.ts:3", "m").contains("a.ts::Thing::m  (Exact)"),
+    "{out}"
+  );
+}
