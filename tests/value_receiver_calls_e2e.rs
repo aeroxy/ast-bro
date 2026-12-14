@@ -1217,3 +1217,112 @@ fn a_project_type_with_no_method_of_the_name_holds_its_candidates() {
   assert!(out.starts_with("# 0 caller(s)"), "{out}");
   assert!(out.contains("src/a.rs::go"), "{out}");
 }
+
+// ---------- A class tree the nearest-ancestor walk cannot decide ----------
+
+#[test]
+fn a_python_class_with_two_bases_makes_no_exact_call() {
+  // Python looks a method up in the MRO, not one level at a time: for
+  // `C(A, B)` with `A(X)`, `c.run()` reaches `X.run` before `B.run`. A
+  // class in the ancestry with two project bases makes no call `Exact`.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class X:\n    def run(self): pass\nclass B:\n    def run(self): pass\n\
+     class A(X):\n    pass\nclass C(A, B):\n    pass\ndef go(c: C):\n    c.run()\n",
+  );
+  r.write(
+    "n.py",
+    "class P:\n    def m(self): pass\nclass Q(P):\n    pass\nclass S:\n    def m(self): pass\n\
+     class Root(Q, S):\n    pass\ndef go2(r: Root):\n    r.m()\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "m.py::B::run"), Some("Exact"), "{out}");
+  assert_ne!(edge(&out, "m.py::X::run"), Some("Exact"), "{out}");
+  let out = callees(&r, "go2");
+  assert_ne!(edge(&out, "n.py::S::m"), Some("Exact"), "{out}");
+  assert_ne!(edge(&out, "n.py::P::m"), Some("Exact"), "{out}");
+  // A class's own method comes first in its MRO, and so does the method of
+  // an ancestor before the class with two bases.
+  r.write(
+    "o.py",
+    "class OX:\n    def run(self): pass\nclass OB:\n    def run(self): pass\n\
+     class OA(OX):\n    pass\nclass OC(OA, OB):\n    def run(self): pass\nclass OD(OC):\n    pass\n\
+     def go3(c: OC):\n    c.run()\ndef go4(d: OD):\n    d.run()\n",
+  );
+  let out = callees(&r, "go3");
+  assert_eq!(edge(&out, "o.py::OC::run"), Some("Exact"), "{out}");
+  let out = callees(&r, "go4");
+  assert_eq!(edge(&out, "o.py::OC::run"), Some("Exact"), "{out}");
+  // A first base imported under another name, or from outside the project,
+  // may define the method before the project base does.
+  r.write("pbase.py", "class PBase:\n    def act(self): pass\n");
+  r.write("pother.py", "class POther:\n    def act(self): pass\n");
+  r.write(
+    "pchild.py",
+    "from pbase import PBase as Parent\nfrom pother import POther\nfrom django.contrib.auth.mixins import LoginRequiredMixin\n\
+     class PChild(Parent, POther):\n    pass\nclass PView(LoginRequiredMixin, POther):\n    pass\n\
+     def go5(x: PChild):\n    x.act()\ndef go6(v: PView):\n    v.act()\n",
+  );
+  let out = callees(&r, "go5");
+  assert_ne!(edge(&out, "pother.py::POther::act"), Some("Exact"), "{out}");
+  let out = callees(&r, "go6");
+  assert_ne!(edge(&out, "pother.py::POther::act"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_python_base_that_defines_no_method_keeps_a_single_inheritance_call_exact() {
+  // `ABC`, `object` and `Generic[T]` define no method a project calls, so
+  // `C(A, ABC)` follows `A` alone, and `c.run()` reaches `X.run`.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "import typing\nfrom abc import ABC\nclass X:\n    def run(self): pass\nclass B:\n    def run(self): pass\n\
+     class A(X, object, typing.Generic[T]):\n    pass\nclass C(A, ABC):\n    pass\ndef go(c: C):\n    c.run()\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "m.py::X::run"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_base_name_two_project_types_share_makes_no_exact_call() {
+  // `Child(Base)` names `a.mod.Base`, whose base `Root` has `run`; the
+  // unrelated `b.mod.Base` has `run` too. The base's name does not say
+  // which `Base` it is.
+  let r = Repo::new();
+  r.write("root.py", "class Root:\n    def run(self): pass\n");
+  r.write("a/__init__.py", "");
+  r.write(
+    "a/mod.py",
+    "from root import Root\nclass Base(Root):\n    pass\n",
+  );
+  r.write("b/__init__.py", "");
+  r.write("b/mod.py", "class Base:\n    def run(self): pass\n");
+  r.write(
+    "child.py",
+    "from a.mod import Base\nclass Child(Base):\n    pass\ndef go(c: Child):\n    c.run()\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "b/mod.py::Base::run"), Some("Exact"), "{out}");
+  assert_ne!(edge(&out, "root.py::Root::run"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_class_tree_deeper_than_the_walk_makes_no_exact_call() {
+  // `C17` overrides `m` seventeen levels below `C0`; the walk of the
+  // subtypes stops before it, so it cannot say that none overrides `m`.
+  let r = Repo::new();
+  let mut src = String::from("class C0:\n    def m(self): pass\n");
+  for i in 1..17 {
+    src.push_str(&format!("class C{i}(C{}):\n    pass\n", i - 1));
+  }
+  src.push_str("class C17(C16):\n    def m(self): pass\ndef go(x: C0):\n    x.m()\n");
+  src.push_str("def up(x: C17):\n    x.m()\n");
+  r.write("m.py", &src);
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "m.py::C0::m"), Some("Exact"), "{out}");
+  assert_eq!(edge(&out, "[unresolved] m"), Some("Ambiguous"), "{out}");
+  // The receiver's own method is the nearest, however deep its ancestors.
+  let out = callees(&r, "up");
+  assert_eq!(edge(&out, "m.py::C17::m"), Some("Exact"), "{out}");
+}
