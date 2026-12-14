@@ -1046,7 +1046,7 @@ fn _type_name<'a, D: Doc>(ty: &Node<'a, D>, src: &[u8], self_ok: bool) -> Option
 /// `CallSite::receiver_type` (#277): its parameters, `self` (the type of
 /// the `impl` or `trait` around it), each `let` with a type or a struct
 /// literal (`T { .. }`), and `self.f`
-/// for a field the struct declares in this file. Any other binding (a
+/// for a field the struct beside the `impl` declares. Any other binding (a
 /// closure parameter, a `for` or `match` pattern, a `let` of another
 /// value) binds the name with no type.
 fn _receiver_types<'a, D: Doc>(
@@ -1112,7 +1112,7 @@ fn _receiver_types<'a, D: Doc>(
     }
     true
   });
-  // `self.f`: the struct of the `impl` around the function, in this file.
+  // `self.f`: the struct of the `impl` around the function, in its module.
   if let Some(owner) = _self_type(func, src) {
     for (field, t) in _struct_fields(func, &owner, src, local) {
       out.bind(&format!("self.{field}"), t);
@@ -1164,36 +1164,43 @@ fn _self_type<'a, D: Doc>(func: &Node<'a, D>, src: &[u8]) -> Option<String> {
   None
 }
 
-/// The fields of the struct `owner` declares in the file of `func`, with
-/// their types.
+/// The fields of the struct `owner` declares beside the `impl` around
+/// `func`, in the same module, with their types. A struct of that name in
+/// another module gives none: the `impl` is then for another type (one a
+/// `use` brings in, or a path such as `other::Holder`).
 fn _struct_fields<'a, D: Doc>(
   func: &Node<'a, D>,
   owner: &str,
   src: &[u8],
   local: &[String],
 ) -> Vec<(String, Option<String>)> {
-  let mut root = func.clone();
-  while let Some(p) = root.parent() {
-    root = p;
-  }
   let mut out = Vec::new();
-  crate::adapters::base::walk_preorder(&root, |n| match n.kind().as_ref() {
-    "struct_item" if n.field("name").is_some_and(|name| name.text() == owner) => {
-      if let Some(body) = n.field("body") {
-        for f in body.children().filter(|c| c.kind() == "field_declaration") {
-          if let Some(name) = f.field("name") {
-            let t = f
-              .field("type")
-              .and_then(|t| _receiver_type_name(&t, src, local));
-            out.push((name.text().to_string(), t));
-          }
+  let mut imp = func.parent();
+  while let Some(cur) = imp.clone() {
+    match cur.kind().as_ref() {
+      "impl_item" => break,
+      "function_item" | "trait_item" => return out,
+      _ => imp = cur.parent(),
+    }
+  }
+  let Some(scope) = imp.and_then(|i| i.parent()) else {
+    return out;
+  };
+  for n in scope.children() {
+    if n.kind() != "struct_item" || n.field("name").is_none_or(|name| name.text() != owner) {
+      continue;
+    }
+    if let Some(body) = n.field("body") {
+      for f in body.children().filter(|c| c.kind() == "field_declaration") {
+        if let Some(name) = f.field("name") {
+          let t = f
+            .field("type")
+            .and_then(|t| _receiver_type_name(&t, src, local));
+          out.push((name.text().to_string(), t));
         }
       }
-      false
     }
-    "function_item" | "impl_item" | "trait_item" => false,
-    _ => true,
-  });
+  }
   out
 }
 
