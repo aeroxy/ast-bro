@@ -208,6 +208,52 @@ fn a_typescript_class_name_bound_again_in_the_function_gives_no_type() {
   );
 }
 
+#[test]
+fn a_callback_parameter_named_like_a_class_constructs_no_known_type() {
+  // A callback's parameter `Make` binds the name again in the callback:
+  // `new Make()` there constructs whatever the array holds.
+  let src = "export class Make { info() {} }\n\
+     export class Real { info() {} }\n\
+     export function cbParam(classes) {\n\
+     \x20 classes.forEach(Make => {\n\
+     \x20   const x = new Make();\n\
+     \x20   x.info();\n\
+     \x20 });\n\
+     }\n\
+     export function cbParamParen(classes) {\n\
+     \x20 classes.forEach((Make) => {\n\
+     \x20   const x = new Make();\n\
+     \x20   x.info();\n\
+     \x20 });\n\
+     }\n\
+     export function cbFn(classes) {\n\
+     \x20 classes.forEach(function (Make) {\n\
+     \x20   const x = new Make();\n\
+     \x20   x.info();\n\
+     \x20 });\n\
+     }\n\
+     export function kept() {\n\
+     \x20 const x = new Make();\n\
+     \x20 x.info();\n\
+     }\n";
+  for file in ["a.ts", "a.js"] {
+    let r = Repo::new();
+    r.write(file, src);
+    for (f, line) in [("cbParam", 6), ("cbParamParen", 12), ("cbFn", 18)] {
+      let out = callees(&r, f);
+      assert!(
+        !row(&out, &format!("{file}:{line}")).contains("(Exact)"),
+        "{out}"
+      );
+    }
+    let out = callees(&r, "kept");
+    assert!(
+      row(&out, &format!("{file}:23")).contains(&format!("{file}::Make::info  (Exact)")),
+      "{out}"
+    );
+  }
+}
+
 // ---------- `self`, `this` and generics where they are not the type ----------
 
 #[test]
