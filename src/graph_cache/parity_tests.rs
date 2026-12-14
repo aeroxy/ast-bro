@@ -2166,3 +2166,43 @@ fn a_subtype_through_a_renamed_import_that_arrives_and_leaves() {
     ],
   );
 }
+
+#[test]
+fn a_receiver_bound_again_in_an_inner_scope_arrives_and_leaves() {
+  // A block-local `const x` beside a module `x`, a subscript write on
+  // `this`, and a Python class name bound again give no type, and the
+  // type comes back when the second binding goes (#277).
+  let ts = |inner: &str, reset: &str| {
+    format!(
+      "export class A {{ work(): void {{}} }}\nexport class B {{ work(): void {{}} }}\n\
+       const x = new B();\nexport function go(flag: boolean) {{\n  if (flag) {{\n    {inner}\n  }}\n  x.work();\n}}\n\
+       export class Host {{\n  f = new B();\n  reset(): void {{ {reset} }}\n  run(): void {{ this.f.work(); }}\n}}\n"
+    )
+  };
+  let py = |rebind: &str| {
+    format!(
+      "class Make:\n    def work(self): pass\n\n\ndef go(factory):\n    {rebind}\n    x = Make()\n    x.work()\n"
+    )
+  };
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "a.ts",
+      &ts("const x = new A();", "this['f'] = new A();"),
+    );
+    write(root, "m.py", &py("Make = factory"));
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(r, "a.ts", &ts("const y = new A();", "this.f = new B();"));
+        write(r, "m.py", &py("pass"));
+      },
+      &|r| {
+        write(r, "a.ts", &ts("const x = new A();", "this[name] = 1;"));
+        write(r, "m.py", &py("Make = factory"));
+      },
+    ],
+  );
+}

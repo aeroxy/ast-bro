@@ -95,6 +95,29 @@ impl ReceiverTypes {
     }
   }
 
+  /// [`Self::forget`] for each type whose first name (`mod` of
+  /// `mod.Foo`) is one of `names`.
+  pub fn forget_heads(&mut self, names: &[String]) {
+    let types: Vec<String> = self
+      .outer
+      .values()
+      .chain(self.scoped.iter().map(|(_, t, ..)| t))
+      .flatten()
+      .filter(|t| {
+        names
+          .iter()
+          .any(|n| t.split('.').next() == Some(n.as_str()))
+      })
+      .cloned()
+      .collect();
+    self.forget(&types);
+  }
+
+  /// The names bound in the function's own scope.
+  pub fn names(&self) -> impl Iterator<Item = &str> {
+    self.outer.keys().map(String::as_str)
+  }
+
   /// The type of `name` in the function's own scope, when exactly one
   /// type is known for it.
   pub fn get(&self, name: &str) -> Option<&str> {

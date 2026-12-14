@@ -816,6 +816,10 @@ fn _receiver_types<'a, D: Doc>(
   if let Some(params) = func.field("parameters") {
     _ts_bind_params(&mut out, &params, &ty);
   }
+  let outer = _ts_outer_names(func, body);
+  // The first names of the classes the body constructs (`Make` of
+  // `new Make()`).
+  let mut called = Vec::new();
   crate::adapters::base::walk_preorder(body, |n| {
     match n.kind().as_ref() {
       "class_declaration"
@@ -827,16 +831,34 @@ fn _receiver_types<'a, D: Doc>(
         }
         return false;
       }
-      "function_declaration" | "method_definition" | "class" | "module_declaration" => {
-        return false
+      // A function the body declares binds its name again.
+      "function_declaration" | "generator_function_declaration" => {
+        if let Some(name) = n.field("name") {
+          local_classes.push(name.text().to_string());
+        }
+        return false;
       }
+      "method_definition" | "class" | "module_declaration" => return false,
       "variable_declarator" => {
         let t = match n.field("type") {
           Some(t) => ty(&t),
-          None => n.field("value").and_then(|v| _ts_new_type(&v)),
+          None => {
+            let t = n.field("value").and_then(|v| _ts_new_type(&v));
+            called.extend(
+              t.as_ref()
+                .and_then(|t| t.split('.').next())
+                .map(str::to_string),
+            );
+            t
+          }
         };
         if let Some(name) = n.field("name") {
-          _ts_bind_pattern(&mut out, &name, t);
+          // A `let` or `const` in an inner block hides a name of an outer
+          // scope in the block only: after the block the name is the
+          // outer one, so it has no type.
+          let hides =
+            _ts_block_local(n, body) && _ts_pattern_names(&name).iter().any(|x| outer.contains(x));
+          _ts_bind_pattern(&mut out, &name, if hides { None } else { t });
         }
       }
       "arrow_function" | "function_expression" | "function" => {
@@ -859,6 +881,11 @@ fn _receiver_types<'a, D: Doc>(
       "assignment_expression" => {
         if let Some(left) = n.field("left").filter(|l| l.kind() == "identifier") {
           let t = n.field("right").and_then(|v| _ts_new_type(&v));
+          called.extend(
+            t.as_ref()
+              .and_then(|t| t.split('.').next())
+              .map(str::to_string),
+          );
           out.bind(&left.text(), t);
         }
       }
@@ -883,7 +910,16 @@ fn _receiver_types<'a, D: Doc>(
       out.bind(&format!("this.{field}"), t);
     }
   }
-  out.forget(&local_classes);
+  // A class name the function constructs and binds again (`const Make =
+  // factory`, a parameter `Make`) may hold anything, so `new Make()`
+  // constructs no known type.
+  local_classes.extend(
+    out
+      .names()
+      .filter(|n| called.iter().any(|c| c == n))
+      .map(str::to_string),
+  );
+  out.forget_heads(&local_classes);
   out
 }
 
@@ -913,6 +949,79 @@ fn _ts_bind_params<'a, D: Doc>(
       }
     }
   }
+}
+
+/// Whether the declarator `n` is a `let` or `const` of an inner block of
+/// `body`, not of the function's own scope.
+fn _ts_block_local<'a, D: Doc>(n: &Node<'a, D>, body: &Node<'a, D>) -> bool {
+  n.parent().is_some_and(|d| {
+    d.kind() == "lexical_declaration" && d.parent().is_none_or(|b| b.range() != body.range())
+  })
+}
+
+/// The names a binding pattern binds.
+fn _ts_pattern_names<'a, D: Doc>(pat: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  crate::adapters::base::walk_preorder(pat, |n| {
+    if matches!(
+      n.kind().as_ref(),
+      "identifier" | "shorthand_property_identifier_pattern"
+    ) {
+      out.push(n.text().to_string());
+    }
+    !matches!(n.kind().as_ref(), "type_annotation" | "default_value")
+  });
+  out
+}
+
+/// The names bound outside the inner blocks of `func`'s `body`: its
+/// parameters, the declarations of its own scope, and those of the
+/// functions, blocks and module around it.
+fn _ts_outer_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  let scope = |s: &Node<'a, D>, out: &mut Vec<String>| {
+    for p in ["parameters", "parameter"] {
+      if let Some(p) = s.field(p) {
+        out.extend(_ts_pattern_names(&p));
+      }
+    }
+    for c in s.children() {
+      let c = match c.kind().as_ref() {
+        "export_statement" => match c.field("declaration") {
+          Some(d) => d,
+          None => continue,
+        },
+        _ => c,
+      };
+      match c.kind().as_ref() {
+        "lexical_declaration" | "variable_declaration" => {
+          for d in c.children().filter(|d| d.kind() == "variable_declarator") {
+            if let Some(name) = d.field("name") {
+              out.extend(_ts_pattern_names(&name));
+            }
+          }
+        }
+        "import_statement" => {
+          if let Some(clause) = c.children().find(|k| k.kind() == "import_clause") {
+            out.extend(_ts_pattern_names(&clause));
+          }
+        }
+        _ => {
+          if let Some(name) = c.field("name").filter(|n| n.kind() == "identifier") {
+            out.push(name.text().to_string());
+          }
+        }
+      }
+    }
+  };
+  scope(func, &mut out);
+  scope(body, &mut out);
+  let mut n = func.parent();
+  while let Some(cur) = n {
+    scope(&cur, &mut out);
+    n = cur.parent();
+  }
+  out
 }
 
 /// Bind the names a binding pattern binds: `t` for a plain name, none for
@@ -1036,14 +1145,28 @@ fn _ts_class_fields<'a, D: Doc>(
         return n.range() == body.range();
       }
       "assignment_expression" => {
-        let field = n
-          .field("left")
-          .filter(|l| l.kind() == "member_expression")
-          .filter(|l| l.field("object").is_some_and(|o| o.kind() == "this"))
-          .and_then(|l| l.field("property"))
-          .map(|p| p.text().to_string());
-        if let Some(f) = field.filter(|f| typed.contains(f)) {
-          again.push((f, n.field("right").and_then(|v| _ts_new_type(&v))));
+        let Some(left) = n.field("left") else {
+          return true;
+        };
+        let t = n.field("right").and_then(|v| _ts_new_type(&v));
+        let on_this = left.field("object").is_some_and(|o| _ts_is_this(&o));
+        match left.kind().as_ref() {
+          "member_expression" if on_this => {
+            let field = left.field("property").map(|p| p.text().to_string());
+            if let Some(f) = field.filter(|f| typed.contains(f)) {
+              again.push((f, t));
+            }
+          }
+          // `this['f'] = …` writes `f`; a key the syntax does not name
+          // may write any field.
+          "subscript_expression" if on_this => {
+            match left.field("index").and_then(|i| _ts_string(&i)) {
+              Some(f) if typed.contains(&f) => again.push((f, t)),
+              Some(_) => {}
+              None => again.extend(typed.iter().map(|f| (f.clone(), None))),
+            }
+          }
+          _ => {}
         }
       }
       _ => {}
@@ -1052,6 +1175,36 @@ fn _ts_class_fields<'a, D: Doc>(
   });
   out.extend(again);
   out
+}
+
+/// Whether `n` is `this`, past parentheses and a cast (`(this as any)`).
+fn _ts_is_this<'a, D: Doc>(n: &Node<'a, D>) -> bool {
+  let mut n = n.clone();
+  loop {
+    match n.kind().as_ref() {
+      "this" => return true,
+      "parenthesized_expression"
+      | "as_expression"
+      | "non_null_expression"
+      | "satisfies_expression" => {
+        let inner = n.children().find(|c| c.is_named());
+        match inner {
+          Some(c) => n = c,
+          None => return false,
+        }
+      }
+      _ => return false,
+    }
+  }
+}
+
+/// The text of a string literal with no substitution.
+fn _ts_string<'a, D: Doc>(n: &Node<'a, D>) -> Option<String> {
+  if n.kind() != "string" {
+    return None;
+  }
+  let t = n.text();
+  Some(t.get(1..t.len().saturating_sub(1))?.to_string())
 }
 
 /// Types whose value is no class instance with project methods of its own,

@@ -1,0 +1,198 @@
+//! A receiver has a type only where the syntax states it, in the scope
+//! where the code runs (#277, "The rule: declared types only"). A name
+//! bound again in an inner scope, a field written again under another
+//! spelling, and `self`/`this` where they are not the instance give no
+//! type, so the call keeps its candidates instead of an `Exact` to the
+//! wrong method.
+
+mod common;
+
+use common::{stderr, stdout, Repo};
+
+fn callees(r: &Repo, symbol: &str) -> String {
+  let out = r.run(&["callees", symbol, "."]);
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+  stdout(&out)
+}
+
+/// The callee row of `out` at `site` (`a.ts:9`).
+fn row<'a>(out: &'a str, site: &str) -> &'a str {
+  let prefix = format!("{site} ");
+  out
+    .lines()
+    .find(|l| l.starts_with(&prefix))
+    .unwrap_or_else(|| panic!("no row at {site}:\n{out}"))
+}
+
+// ---------- A name bound twice in one scope has no type ----------
+
+#[test]
+fn a_typescript_block_local_binding_does_not_leak_past_its_block() {
+  let r = Repo::new();
+  r.write(
+    "a.ts",
+    "export class A { work(): void {} }\n\
+     export class B { work(): void {} }\n\
+     const x = new B();\n\
+     export function go(flag: boolean) {\n\
+     \x20 if (flag) {\n\
+     \x20   const x = new A();\n\
+     \x20   x.work();\n\
+     \x20 }\n\
+     \x20 x.work();\n\
+     }\n",
+  );
+  r.write(
+    "b.ts",
+    "import { A, B } from \"./a\";\n\
+     export function go2(x: B, flag: boolean) {\n\
+     \x20 if (flag) {\n\
+     \x20   const x = new A();\n\
+     \x20   x.work();\n\
+     \x20 }\n\
+     \x20 x.work();\n\
+     }\n\
+     export function go3(flag: boolean) {\n\
+     \x20 if (flag) {\n\
+     \x20   const y = new A();\n\
+     \x20   y.work();\n\
+     \x20 }\n\
+     }\n",
+  );
+  let out = callees(&r, "go");
+  assert!(!row(&out, "a.ts:9").contains("A::work"), "{out}");
+  assert!(!row(&out, "a.ts:9").contains("(Exact)"), "{out}");
+  let out = callees(&r, "go2");
+  assert!(!row(&out, "b.ts:7").contains("A::work"), "{out}");
+  // A block-local binding no outer scope has keeps its type.
+  let out = callees(&r, "go3");
+  assert!(
+    row(&out, "b.ts:12").contains("a.ts::A::work  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_field_written_through_a_subscript_on_this_has_no_type() {
+  let r = Repo::new();
+  r.write(
+    "a.js",
+    "export class B { work() {} }\n\
+     export class C { work() {} }\n\
+     export class Host {\n\
+     \x20 f = new B();\n\
+     \x20 reset() { this['f'] = new C(); }\n\
+     \x20 go() { this.f.work(); }\n\
+     }\n",
+  );
+  r.write(
+    "b.ts",
+    "export class B2 { work(): void {} }\n\
+     export class C2 { work(): void {} }\n\
+     export class Host2 {\n\
+     \x20 f = new B2();\n\
+     \x20 reset(): void { (this as any)[\"f\"] = new C2(); }\n\
+     \x20 go(): void { this.f.work(); }\n\
+     }\n",
+  );
+  r.write(
+    "c.ts",
+    "export class B3 { work(): void {} }\n\
+     export class Host3 {\n\
+     \x20 f = new B3();\n\
+     \x20 g = new B3();\n\
+     \x20 reset(k: string): void { this[k] = null; }\n\
+     \x20 go(): void { this.g.work(); }\n\
+     }\n",
+  );
+  let out = callees(&r, "Host.go");
+  assert!(!row(&out, "a.js:6").contains("(Exact)"), "{out}");
+  let out = callees(&r, "Host2.go");
+  assert!(!row(&out, "b.ts:6").contains("(Exact)"), "{out}");
+  // A key the syntax does not name may be any field.
+  let out = callees(&r, "Host3.go");
+  assert!(!row(&out, "c.ts:6").contains("(Exact)"), "{out}");
+}
+
+#[test]
+fn a_python_class_attribute_assigned_without_its_annotation_has_no_type() {
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class Wrong:\n    def work(self): pass\n\
+     class Right:\n    def work(self): pass\n\
+     class Holder:\n    field: Right\n    field = Wrong()\n    def go(self):\n        self.field.work()\n\
+     class Kept:\n    field: Right\n    def go(self):\n        self.field.work()\n",
+  );
+  let out = callees(&r, "Holder.go");
+  assert!(!row(&out, "m.py:9").contains("(Exact)"), "{out}");
+  let out = callees(&r, "Kept.go");
+  assert!(
+    row(&out, "m.py:13").contains("m.py::Right::work  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_python_class_name_bound_again_in_the_function_gives_no_type() {
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class Make:\n    def work(self): pass\n\
+     class Real:\n    def work(self): pass\n\
+     def factory() -> Real:\n    return Real()\n\
+     def go():\n    Make = factory\n    x = Make()\n    x.work()\n\
+     def go2(Make):\n    x = Make()\n    x.work()\n\
+     def go3():\n    def Make():\n        return Real()\n    x = Make()\n    x.work()\n\
+     def kept():\n    x = Make()\n    x.work()\n",
+  );
+  let out = callees(&r, "go");
+  assert!(!row(&out, "m.py:10").contains("(Exact)"), "{out}");
+  let out = callees(&r, "go2");
+  assert!(!row(&out, "m.py:13").contains("(Exact)"), "{out}");
+  let out = callees(&r, "go3");
+  assert!(!row(&out, "m.py:18").contains("(Exact)"), "{out}");
+  let out = callees(&r, "kept");
+  assert!(
+    row(&out, "m.py:21").contains("m.py::Make::work  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_typescript_class_name_bound_again_in_the_function_gives_no_type() {
+  let r = Repo::new();
+  r.write(
+    "b.ts",
+    "export class Make { work(): void {} }\n\
+     export function go(factory: any) {\n\
+     \x20 const Make = factory;\n\
+     \x20 const x = new Make();\n\
+     \x20 x.work();\n\
+     }\n\
+     export function go2(Make: any) {\n\
+     \x20 const x = new Make();\n\
+     \x20 x.work();\n\
+     }\n\
+     export function go3() {\n\
+     \x20 function Make() {}\n\
+     \x20 const x = new Make();\n\
+     \x20 x.work();\n\
+     }\n\
+     export function kept() {\n\
+     \x20 const x = new Make();\n\
+     \x20 x.work();\n\
+     }\n",
+  );
+  let out = callees(&r, "go");
+  assert!(!row(&out, "b.ts:5").contains("(Exact)"), "{out}");
+  let out = callees(&r, "go2");
+  assert!(!row(&out, "b.ts:9").contains("(Exact)"), "{out}");
+  let out = callees(&r, "go3");
+  assert!(!row(&out, "b.ts:14").contains("(Exact)"), "{out}");
+  let out = callees(&r, "kept");
+  assert!(
+    row(&out, "b.ts:18").contains("b.ts::Make::work  (Exact)"),
+    "{out}"
+  );
+}
