@@ -242,7 +242,13 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
           let overridden = cands
             .iter()
             .any(|qn| owned_by(qn, &subtypes) || owned_by(qn, &renamed));
-          if kept.len() == 1 && !overridden && at < decided && subtypes_whole && renamed_whole {
+          if kept.len() == 1
+            && !overridden
+            && at < decided
+            && subtypes_whole
+            && renamed_whole
+            && !signature(kept[0], tables)
+          {
             return Narrowed::Typed {
               cands: vec![kept[0].clone()],
               exact: true,
@@ -471,6 +477,18 @@ fn structural(qn: &Qn, tables: &TypeTables) -> bool {
         .iter()
         .any(|b| b == "Protocol" || b.ends_with(".Protocol") || b.starts_with("Protocol["))
   })
+}
+
+/// Whether a method is a TypeScript interface's signature, which has no
+/// body: the value runs the method of a class instead, which may sit on a
+/// level the walk reaches later (`A extends B implements Runner`, with
+/// `run` in `B`'s base). A Python `Protocol`'s method is not one, as an
+/// explicit subclass inherits its body.
+fn signature(qn: &Qn, tables: &TypeTables) -> bool {
+  qn.0
+    .rsplit_once("::")
+    .and_then(|(owner, _)| tables.types.get(&Qn::new(owner)))
+    .is_some_and(|m| m.kind == "interface")
 }
 
 /// Whether a Rust type implements `Deref` or `DerefMut`: rustc then

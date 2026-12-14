@@ -2268,3 +2268,46 @@ fn a_receiver_s_self_or_field_owner_that_comes_and_goes() {
     ],
   );
 }
+
+#[test]
+fn a_receiver_type_s_interface_that_arrives_and_leaves() {
+  // `a.run()` with `a: A` is `Exact` to `X::run` through `B`, and not once
+  // `A` also implements an interface with a signature of `run` (#277).
+  let setup = |root: &Path| {
+    write(root, "x.ts", "export class X {\n  run(): void {}\n}\n");
+    write(
+      root,
+      "b.ts",
+      "import { X } from './x';\nexport class B extends X {}\n",
+    );
+    write(
+      root,
+      "i.ts",
+      "export interface Runner {\n  run(): void;\n}\n",
+    );
+    write(
+      root,
+      "a.ts",
+      "import { B } from './b';\nexport class A extends B {}\n\
+       export function useA(a: A): void {\n  a.run();\n}\n",
+    );
+  };
+  let implements = |r: &Path| {
+    write(
+      r,
+      "a.ts",
+      "import { B } from './b';\nimport { Runner } from './i';\n\
+       export class A extends B implements Runner {}\n\
+       export function useA(a: A): void {\n  a.run();\n}\n",
+    )
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &implements,
+      &|r| remove(r, "i.ts"),
+      &|r| write(r, "i.ts", "export interface Runner {\n  run(): void;\n}\n"),
+      &|r| setup(r),
+    ],
+  );
+}
