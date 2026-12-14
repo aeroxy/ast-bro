@@ -173,12 +173,13 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
       // (`__getattr__`, `Deref`).
       Kind::Project(type_qns) => {
         if type_qns.len() == 1 && !structural(&type_qns[0], tables) {
-          let levels = ancestry(lang, &type_qns, tables);
-          let subtypes = descendants(lang, &type_key(lang, type_qns[0].name()), tables);
+          let (levels, decided) = ancestry(lang, &type_qns, tables);
+          let (subtypes, subtypes_whole) =
+            descendants(lang, &type_key(lang, type_qns[0].name()), tables);
           let owned_by = |qn: &Qn, keys: &HashSet<String>| {
             owner_type(qn).is_some_and(|o| keys.contains(&type_key(lang, o)))
           };
-          let kept: Vec<&Qn> = levels
+          let (at, kept): (usize, Vec<&Qn>) = levels
             .iter()
             .map(|level| {
               cands
@@ -186,10 +187,11 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
                 .filter(|qn| owned_by(qn, level))
                 .collect::<Vec<_>>()
             })
-            .find(|kept| !kept.is_empty())
+            .enumerate()
+            .find(|(_, kept)| !kept.is_empty())
             .unwrap_or_default();
           let overridden = cands.iter().any(|qn| owned_by(qn, &subtypes));
-          if kept.len() == 1 && !overridden {
+          if kept.len() == 1 && !overridden && at < decided && subtypes_whole {
             return Narrowed::Typed {
               cands: vec![kept[0].clone()],
               exact: true,
@@ -211,8 +213,8 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
         // methods of the project types that extend or implement it (a
         // `dyn Write` may be a project `Sink`).
         let impls = foreign_impls(lang, &key, tables);
-        let levels = ancestry(lang, &impls, tables);
-        let subtypes = descendants(lang, &key, tables);
+        let (levels, _) = ancestry(lang, &impls, tables);
+        let (subtypes, _) = descendants(lang, &key, tables);
         let cands = cands
           .into_iter()
           .filter(|qn| {
@@ -448,12 +450,13 @@ fn foreign_impls(lang: Option<Lang>, key: &str, tables: &TypeTables) -> Vec<Qn> 
 
 /// The keys of the project types that extend or implement the type `key`,
 /// directly or through one another: a Rust `impl Write for Sink`, a
-/// Python `class AppError(Exception)`.
-fn descendants(lang: Option<Lang>, key: &str, tables: &TypeTables) -> HashSet<String> {
+/// Python `class AppError(Exception)`. `false` when the walk stopped at its
+/// cap with subtypes left to visit: the set may then lack an override.
+fn descendants(lang: Option<Lang>, key: &str, tables: &TypeTables) -> (HashSet<String>, bool) {
   let mut out: HashSet<String> = HashSet::new();
   let mut frontier = vec![key.to_string()];
   // A deep or cyclic hierarchy stops somewhere.
-  for _ in 0..16 {
+  for _ in 0..WALK_CAP {
     let mut next = Vec::new();
     for k in &frontier {
       for qn in tables.implementors.get(k).into_iter().flatten() {
@@ -469,11 +472,11 @@ fn descendants(lang: Option<Lang>, key: &str, tables: &TypeTables) -> HashSet<St
       }
     }
     if next.is_empty() {
-      break;
+      return (out, true);
     }
     frontier = next;
   }
-  out
+  (out, false)
 }
 
 /// The type a method of a Rust `impl` block apart from its type sits in:
@@ -507,14 +510,32 @@ fn own_bases<'t>(
     .flat_map(|m| m.bases.iter())
 }
 
+/// How many levels [`ancestry`] and [`descendants`] walk: a deep or cyclic
+/// hierarchy stops somewhere.
+const WALK_CAP: usize = 16;
+
 /// The type names of `types` and then of their ancestors, through
 /// [`own_bases`], one level at a time, nearest first, each name once.
-fn ancestry(lang: Option<Lang>, types: &[Qn], tables: &TypeTables) -> Vec<HashSet<String>> {
+///
+/// With them, how many of the first levels decide a method: a level past
+/// one of these may not be the one the language reaches when it has a
+/// method of the name. A base name that two project types share does not
+/// say which one is meant, and Python follows its MRO, not the nearest
+/// level, past a class with two bases (`C(A, B)` with `A(X)` reaches
+/// `X.run` before `B.run`). That holds for any base, also one outside the
+/// project or imported under another name, which may define the method
+/// (`class MyView(LoginRequiredMixin, BaseView)`), except one that defines
+/// no method a project calls ([`python_plain_base`]).
+fn ancestry(
+  lang: Option<Lang>,
+  types: &[Qn],
+  tables: &TypeTables,
+) -> (Vec<HashSet<String>>, usize) {
   let mut seen: HashSet<String> = HashSet::new();
   let mut levels = Vec::new();
   let mut frontier: Vec<Qn> = types.to_vec();
-  // A deep or cyclic hierarchy stops somewhere.
-  for _ in 0..16 {
+  let mut decided = WALK_CAP;
+  for i in 0..WALK_CAP {
     let level: HashSet<String> = frontier
       .iter()
       .map(|qn| type_key(lang, qn.name()))
@@ -525,23 +546,38 @@ fn ancestry(lang: Option<Lang>, types: &[Qn], tables: &TypeTables) -> Vec<HashSe
     }
     let mut next = Vec::new();
     for qn in &frontier {
+      let mut shadowing_bases = 0;
       for base in own_bases(lang, qn, tables) {
-        for b in tables
+        shadowing_bases += usize::from(!python_plain_base(base));
+        let found: Vec<&Qn> = tables
           .type_by_name
           .get(&type_key(lang, base))
           .into_iter()
           .flatten()
-        {
-          if can_reach(lang, b) {
-            next.push(b.clone());
-          }
+          .filter(|b| can_reach(lang, b))
+          .collect();
+        if found.len() > 1 {
+          decided = decided.min(i + 1);
         }
+        next.extend(found.into_iter().cloned());
+      }
+      if lang == Some(Lang::Python) && shadowing_bases > 1 {
+        decided = decided.min(i + 1);
       }
     }
     levels.push(level);
     frontier = next;
   }
-  levels
+  (levels, decided)
+}
+
+/// Whether a Python base defines no method that could come before another
+/// base's in the MRO: `object`, `ABC`, `Generic[…]`, `Protocol[…]`, also
+/// written through their module (`abc.ABC`, `typing.Generic[T]`).
+fn python_plain_base(base: &str) -> bool {
+  let name = base.split('[').next().unwrap_or(base).trim();
+  let name = name.rsplit('.').next().unwrap_or(name);
+  matches!(name, "object" | "ABC" | "Generic" | "Protocol")
 }
 
 /// The type a method sits in: the qn part before its name, with a Rust

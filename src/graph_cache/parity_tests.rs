@@ -2069,3 +2069,46 @@ fn a_python_receiver_type_whose_import_becomes_a_project_class_and_goes() {
     ],
   );
 }
+
+#[test]
+fn a_receiver_type_s_second_base_and_a_shared_base_name_that_arrive_and_leave() {
+  // `c.run()` with `c: C` is `Exact` through a single chain of bases, and
+  // not once `C` gains a second project base or another project type
+  // takes its base's name (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "m.py",
+      "class X:\n    def run(self): pass\nclass B:\n    def run(self): pass\n\
+       class A(X):\n    pass\nclass C(A):\n    pass\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from m import C\n\n\ndef go(c: C):\n    return c.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "m.py",
+          "class X:\n    def run(self): pass\nclass B:\n    def run(self): pass\n\
+           class A(X):\n    pass\nclass C(A, B):\n    pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "m.py",
+          "class X:\n    def run(self): pass\nclass B:\n    def run(self): pass\n\
+           class A(X):\n    pass\nclass C(A):\n    pass\n",
+        )
+      },
+      &|r| write(r, "other.py", "class A:\n    def run(self): pass\n"),
+      &|r| remove(r, "other.py"),
+    ],
+  );
+}
