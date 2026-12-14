@@ -484,18 +484,33 @@ fn _py_bind_target<'a, D: Doc>(
   target: &Node<'a, D>,
   ty: Option<String>,
 ) {
-  let mut ty = Some(ty);
-  crate::adapters::base::walk_preorder(target, |n| {
-    // The target itself takes `ty`; a name inside a pattern takes none.
-    let t = ty.take().flatten();
-    match n.kind().as_ref() {
-      "identifier" => {
-        out.bind(&n.text(), t);
-        false
-      }
-      "pattern_list" | "tuple_pattern" | "list_pattern" | "as_pattern_target" => true,
-      _ => false,
+  if target.kind() == "identifier" {
+    out.bind(&target.text(), ty);
+  } else {
+    _py_target_names(target, &mut |name| out.bind(name, None));
+  }
+}
+
+/// Each name an assignment, `for`, `with` or `as` target binds: a plain
+/// name, and each name of a tuple or list target, also behind a `*`
+/// (`first, *rest = xs`) or in parentheses (`with f() as (a, b)`). An
+/// attribute or a subscript binds no name.
+fn _py_target_names<'a, D: Doc>(target: &Node<'a, D>, f: &mut impl FnMut(&str)) {
+  crate::adapters::base::walk_preorder(target, |n| match n.kind().as_ref() {
+    "identifier" => {
+      f(&n.text());
+      false
     }
+    "pattern_list"
+    | "tuple_pattern"
+    | "list_pattern"
+    | "as_pattern_target"
+    | "tuple"
+    | "list"
+    | "list_splat_pattern"
+    | "list_splat"
+    | "parenthesized_expression" => true,
+    _ => false,
   });
 }
 
