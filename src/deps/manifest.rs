@@ -230,7 +230,7 @@ pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<(String, bool)> {
       // `[dependencies.foo]` names one dependency.
       if let Some((name_table, name)) = header.rsplit_once('.') {
         if is_deps(name_table) {
-          out.push((name.trim_matches('"').replace('-', "_"), false));
+          out.push((name.trim_matches(['"', '\'']).replace('-', "_"), false));
           table = Some(out.len() - 1);
         }
       }
@@ -247,7 +247,7 @@ pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<(String, bool)> {
       // `foo.workspace = true` names `foo`, and `foo.path = "…"` makes it a
       // path dependency. One dependency may take several dotted keys.
       let mut parts = key.trim().splitn(2, '.');
-      let name = parts.next().unwrap_or("").trim_matches('"');
+      let name = parts.next().unwrap_or("").trim_matches(['"', '\'']);
       if name.is_empty() || name.starts_with('#') {
         continue;
       }
@@ -665,6 +665,20 @@ mod tests {
        other.version = \"1\"\n",
     );
     let want: Vec<(String, bool)> = [("dotted", true), ("other", false)]
+      .into_iter()
+      .map(|(n, p)| (n.to_string(), p))
+      .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn a_single_quoted_key_names_its_dependency() {
+    let got = deps(
+      "[package]\nname = \"app\"\n\n[dependencies]\n\
+       'kernel' = { package = \"foo-core\", path = \"../core\" }\n\n\
+       [dependencies.'local']\npath = \"../local\"\n",
+    );
+    let want: Vec<(String, bool)> = [("kernel", true), ("local", true)]
       .into_iter()
       .map(|(n, p)| (n.to_string(), p))
       .collect();

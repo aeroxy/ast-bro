@@ -1154,6 +1154,10 @@ pub struct Scopes {
   /// `{Config}` for `impl Default for Config`). An `impl` in another file
   /// than its type (`impl_Config`) counts for the type.
   rust_traits: HashMap<String, HashSet<String>>,
+  /// Whether a `Cargo.toml` the roots are read from exists but could not
+  /// be read: the crates it names are unknown, so `path_outside` takes no
+  /// path for one outside the project.
+  rust_manifest_unread: bool,
 }
 
 /// Every scope path the project declares, with the language that declares
@@ -1220,8 +1224,14 @@ pub(crate) fn scope_paths<'a>(
   let mut crates = crate_names_of(&manifests);
   // A `path` dependency is a crate in the project's own tree, also one
   // whose `lib.rs` only re-exports (`pub use foo_core::*;`) and one the
-  // key renames (`kernel = { package = "foo-core", path = … }`).
-  let deps: Vec<(String, bool)> = manifests
+  // key renames (`kernel = { package = "foo-core", path = … }`). A member
+  // can inherit one (`kernel.workspace = true`) from the workspace's
+  // `Cargo.toml` above its own, so those up to `root` are read too.
+  let dep_manifests = with_manifests_above(root, manifests);
+  out.rust_manifest_unread = dep_manifests
+    .iter()
+    .any(|m| m.is_file() && crate::file_filter::read_regular_to_string(m).is_err());
+  let deps: Vec<(String, bool)> = dep_manifests
     .iter()
     .flat_map(|m| crate::deps::manifest::parse_cargo_dependencies(m))
     .collect();
@@ -1301,6 +1311,26 @@ fn rust_manifests<'a>(root: &Path, qns: impl Iterator<Item = &'a Qn>) -> Vec<Pat
   out
 }
 
+/// `manifests` and every `Cargo.toml` above one of them up to `root`,
+/// once each.
+fn with_manifests_above(root: &Path, manifests: Vec<PathBuf>) -> Vec<PathBuf> {
+  let mut seen: HashSet<PathBuf> = manifests.iter().cloned().collect();
+  let mut out = manifests.clone();
+  for m in &manifests {
+    let above = m.parent().and_then(Path::parent).into_iter();
+    for d in above.flat_map(Path::ancestors) {
+      if !d.starts_with(root) {
+        break;
+      }
+      let manifest = d.join("Cargo.toml");
+      if manifest.is_file() && seen.insert(manifest.clone()) {
+        out.push(manifest);
+      }
+    }
+  }
+  out
+}
+
 /// The first segments a call path into the project can start with: the
 /// names of the project's crates (`crate_names`), every directory and
 /// module that holds one of `qns`, and every inline module among
@@ -1362,9 +1392,10 @@ pub(crate) fn path_root_through<'b>(
 /// (`CallEdge::path_root`): at no name `Scopes::rust_roots` holds, such as
 /// `std`, `Vec` or another crate's name. Such a call is not bound by name
 /// to a project `read` or `Config::new` (#145); `resolve_outside` decides
-/// it.
+/// it. No path is outside while a manifest cannot be read
+/// (`Scopes::rust_manifest_unread`).
 pub(crate) fn path_outside(root: Option<&str>, scopes: &Scopes) -> bool {
-  root.is_some_and(|r| !scopes.rust_roots.contains(r))
+  !scopes.rust_manifest_unread && root.is_some_and(|r| !scopes.rust_roots.contains(r))
 }
 
 /// The target of a call `path_outside` rules out: `External` with the path
