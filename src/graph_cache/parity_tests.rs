@@ -1824,6 +1824,31 @@ fn a_rust_bare_module_path_whose_module_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_super_into_an_inline_module_whose_function_comes_and_goes() {
+  // `super::f()` in `src/a/child.rs` under `mod a { mod child; }` is
+  // `a::f` in `src/lib.rs`, never the crate root's `f`. `a::f` leaves and
+  // comes back, then the child file leaves.
+  let lib = |a_f: &str| format!("mod a {{\n{a_f}    mod child;\n}}\npub fn f() {{}}\n");
+  let setup = move |root: &Path| {
+    write(root, "Cargo.toml", CARGO_X);
+    write(root, "src/lib.rs", &lib("    pub fn f() {}\n"));
+    write(
+      root,
+      "src/a/child.rs",
+      "pub fn go() {\n    super::f();\n    crate::a::f();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &move |r| write(r, "src/lib.rs", &lib("")),
+      &move |r| write(r, "src/lib.rs", &lib("    pub fn f() {}\n")),
+      &|r| remove(r, "src/a/child.rs"),
+    ],
+  );
+}
+
+#[test]
 fn a_rust_child_module_named_like_the_package_arrives_and_leaves() {
   // In package `engine`, `engine::run()` and `r()` after
   // `use engine::run as r;` in `src/lib.rs` name the child module once

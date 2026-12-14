@@ -47,23 +47,53 @@ pub(super) fn resolve_rust(
 }
 
 /// Resolve the Rust path `spec` to the item it names, for a call: the
-/// module file the walk ends at, and how many of the last segments name
+/// module file the walk ends at, the inline modules in that file that come
+/// before the path's own segments, and how many of the last segments name
 /// items inside that file (`Engine` in `crate::engine::Engine`, `inner`
-/// for an inline `mod inner { … }`). `None` when the path starts at no
-/// module of this crate: a call through it is not looked up by suffix.
+/// for an inline `mod inner { … }`). The inline modules come from a
+/// `super` that climbs into one: in `src/a/child.rs` under `mod a { mod
+/// child; }`, `super::f` is `a::f` in `src/lib.rs`. `None` when the path
+/// starts at no module of this crate: a call through it is not looked up
+/// by suffix.
 pub fn resolve_rust_item(
   spec: &str,
   ctx: &ResolveCtx<'_>,
   idx: &SuffixIndex,
-) -> Option<(PathBuf, usize)> {
+) -> Option<(PathBuf, Vec<String>, usize)> {
   let segs: Vec<&str> = spec.split("::").collect();
   match start(&segs, ctx, idx)? {
     Start::At(module, rest) => {
+      let start_file = module.file.clone();
+      let inline = inline_path(&module, idx);
       let w = walk(module, &segs[rest..], idx);
-      Some((w.file, w.items))
+      // A module file below the start owns the items, not the start's.
+      let inline = if w.file == start_file {
+        inline
+      } else {
+        Vec::new()
+      };
+      Some((w.file, inline, w.items))
     }
     Start::Outside(_) => None,
   }
+}
+
+/// The inline modules `module` sits in inside its file: the folders from
+/// the file's own module folder down to `module.dir` (`a` for `mod a {
+/// … }` in `src/lib.rs`, whose children live in `src/a/`). Empty for the
+/// file's own module.
+fn inline_path(module: &Module, idx: &SuffixIndex) -> Vec<String> {
+  let own = module_of(module.file.clone(), idx).dir;
+  module
+    .dir
+    .strip_prefix(&own)
+    .map(|rel| {
+      rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
+        .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Where a path starts.

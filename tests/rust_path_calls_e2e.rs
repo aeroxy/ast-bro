@@ -473,3 +473,94 @@ fn a_tuple_struct_through_a_module_path_is_its_type() {
     "{out}"
   );
 }
+
+#[test]
+fn super_from_a_file_under_an_inline_module_is_that_inline_module() {
+  // `src/a/child.rs` is `mod child;` inside the inline `mod a { … }` of
+  // `src/lib.rs`, so `super` is `a`: `super::f()` is `a::f`, not the
+  // crate root's own `f`. `crate::a::f()` names the same function, and
+  // `super::g::h()` reaches into an inline module below `a`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+  r.write(
+    "src/lib.rs",
+    "mod a {\n    pub fn f() {}\n    pub mod g {\n        pub fn h() {}\n    }\n    mod child;\n}\n\
+     pub fn f() {}\npub mod g {\n    pub fn h() {}\n}\n",
+  );
+  r.write(
+    "src/a/child.rs",
+    "pub fn go() {\n    super::f();\n    crate::a::f();\n    super::g::h();\n    crate::f();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/a/child.rs", 2),
+    ["src/lib.rs::a::f  (Exact)"],
+    "`super::f()`:\n{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/a/child.rs", 3),
+    ["src/lib.rs::a::f  (Exact)"],
+    "`crate::a::f()`:\n{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/a/child.rs", 4),
+    ["src/lib.rs::a::g::h  (Exact)"],
+    "`super::g::h()`:\n{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/a/child.rs", 5),
+    ["src/lib.rs::f  (Exact)"],
+    "`crate::f()`:\n{out}"
+  );
+}
+
+#[test]
+fn a_file_under_an_inline_module_keeps_its_other_paths() {
+  // From `src/a/child.rs` under `mod a { … }`: `super::x` is the module
+  // file `src/a/x.rs`, `super::super` is the crate root, `self` is the
+  // file's own module, and under two inline modules `super` is `a::b`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+  r.write(
+    "src/lib.rs",
+    "mod a {\n    pub mod x;\n    mod child;\n    pub fn f() {}\n    mod b {\n        pub fn f() {}\n        mod deep;\n    }\n}\n\
+     mod x;\npub fn f() {}\npub fn g() {}\n",
+  );
+  r.write("src/x.rs", "pub fn f() {}\n");
+  r.write("src/a/x.rs", "pub fn f() {}\n");
+  r.write(
+    "src/a/child.rs",
+    "pub fn g() {}\npub fn go() {\n    super::x::f();\n    super::super::f();\n    self::g();\n}\n",
+  );
+  r.write(
+    "src/a/b/deep.rs",
+    "pub fn go_deep() {\n    super::f();\n    super::super::f();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/a/child.rs", 3),
+    ["src/a/x.rs::f  (Exact)"],
+    "`super::x::f()`:\n{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/a/child.rs", 4),
+    ["src/lib.rs::f  (Exact)"],
+    "`super::super::f()`:\n{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/a/child.rs", 5),
+    ["src/a/child.rs::g  (Exact)"],
+    "`self::g()`:\n{out}"
+  );
+  let out = callees(&r, "go_deep");
+  assert_eq!(
+    rows(&out, "src/a/b/deep.rs", 2),
+    ["src/lib.rs::a::b::f  (Exact)"],
+    "`super::f()`:\n{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/a/b/deep.rs", 3),
+    ["src/lib.rs::a::f  (Exact)"],
+    "`super::super::f()`:\n{out}"
+  );
+}

@@ -2213,7 +2213,9 @@ pub(crate) fn module_ref_of(
 ///
 /// Rust: the module walk (`resolve_rust_item`) gives the file and the
 /// items of the path inside it, and the declaration must sit under them:
-/// `crate::engine::Engine::new` is `src/engine.rs::Engine::new`. Python
+/// `crate::engine::Engine::new` is `src/engine.rs::Engine::new`, and
+/// `super::f` from a file under an inline `mod a { mod child; }` is
+/// `src/lib.rs::a::f`. Python
 /// and TS/JS: a function or a type at the top of the file. Python's
 /// `from pkg import a` names a module only when `pkg` neither declares
 /// nor imports an `a` (Python takes the attribute first) and `pkg/a.py` or
@@ -2247,13 +2249,17 @@ pub(crate) fn module_call(
         Some(first) if *bare && Some(first) != ctx.rust_crate_name => (format!("self::{path}"), 1),
         _ => (path.clone(), 0),
       };
-      let (file, items) = crate::deps::resolver::resolve_rust_item(&spec, &ctx, idx)?;
+      let (file, inline, items) = crate::deps::resolver::resolve_rust_item(&spec, &ctx, idx)?;
       let segs: Vec<&str> = spec.split("::").collect();
       if segs.len() - 1 - items < head {
         return None;
       }
       let mut want = file_rel(root, &file);
-      for seg in &segs[segs.len() - items..] {
+      for seg in inline
+        .iter()
+        .map(String::as_str)
+        .chain(segs[segs.len() - items..].iter().copied())
+      {
         want.push_str("::");
         want.push_str(seg);
       }
