@@ -697,28 +697,6 @@ fn _receiver_types_with<'a, D: Doc>(
           }
         }
       }
-      // A capture in a `case` pattern (`case [a, b]`, `case Foo(y=a)`): a
-      // single name, where a dotted name (`Color.RED`) is a value.
-      "case_pattern" | "keyword_pattern" => {
-        let value = match n.kind().as_ref() {
-          "keyword_pattern" => n.children().filter(|c| c.is_named()).last(),
-          _ => {
-            let mut named = n.children().filter(|c| c.is_named());
-            match (named.next(), named.next()) {
-              (Some(only), None) => Some(only),
-              _ => None,
-            }
-          }
-        };
-        if let Some(value) = value.filter(|v| v.kind() == "dotted_name") {
-          let mut parts = value.children().filter(|c| c.is_named());
-          if let (Some(name), None) = (parts.next(), parts.next()) {
-            if name.text() != "_" {
-              out.bind(&name.text(), None);
-            }
-          }
-        }
-      }
       "assignment" => {
         let ty = match n.field("type") {
           Some(t) => _py_type_name(&t),
@@ -742,13 +720,7 @@ fn _receiver_types_with<'a, D: Doc>(
         }
       }
       "as_pattern" | "named_expression" => {
-        // A `case … as a` names `a` with no field: it is the last name.
-        let alias = n.field("alias").or_else(|| n.field("name")).or_else(|| {
-          (n.kind() == "as_pattern")
-            .then(|| n.children().filter(|c| c.kind() == "identifier").last())
-            .flatten()
-        });
-        if let Some(alias) = alias {
+        if let Some(alias) = n.field("alias").or_else(|| n.field("name")) {
           _py_bind_target(&mut out, &alias, None);
         } else if let Some(alias) = n
           .children()
