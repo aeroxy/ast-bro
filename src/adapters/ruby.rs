@@ -591,7 +591,17 @@ fn _call_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declarat
   ) {
     let args = node
       .field("arguments")
-      .map(|a| collapse_ws(&a.text()).trim().to_string())
+      .map(|a| {
+        // A comment after a name is none of the names.
+        let start = a.range().start;
+        let mut text = a.text().into_owned();
+        for c in a.children().filter(|c| c.kind() == "comment") {
+          let range = c.range();
+          let blank = " ".repeat(range.len());
+          text.replace_range(range.start - start..range.end - start, &blank);
+        }
+        collapse_ws(&text).trim().to_string()
+      })
       .unwrap_or_default();
     let sig = format!("{} {}", method, args);
     let range = node.range();
