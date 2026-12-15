@@ -78,18 +78,7 @@ fn _module_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
   let mut children = Vec::new();
 
   if let Some(b) = body {
-    for child in b.children() {
-      if !child.is_named() {
-        continue;
-      }
-      if child.kind() == "singleton_class" {
-        children.extend(_singleton_class_decls(&child, src));
-        continue;
-      }
-      if let Some(decl) = _node_to_decl(&child, src) {
-        children.push(decl);
-      }
-    }
+    children = _body_decls(&b, src);
   }
 
   let sig = format!("module {}", name);
@@ -132,44 +121,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
   let mut children = Vec::new();
 
   if let Some(b) = body {
-    // Ruby's `private` / `protected` / `public` are bare identifiers that
-    // change the visibility scope for every method definition that
-    // follows in the same body. Track the running state.
-    let mut current_vis = String::new();
-    for child in b.children() {
-      if !child.is_named() {
-        continue;
-      }
-      // A `class << self` block keeps its own visibility scope: the class
-      // body's `private` does not reach the methods inside it.
-      if child.kind() == "singleton_class" {
-        children.extend(_singleton_class_decls(&child, src));
-        continue;
-      }
-      if child.kind() == "identifier" {
-        let text = collapse_ws(&child.text()).trim().to_string();
-        if matches!(text.as_str(), "private" | "protected" | "public") {
-          current_vis = if text == "public" {
-            String::new()
-          } else {
-            text
-          };
-          continue;
-        }
-      }
-      if let Some(mut decl) = _node_to_decl(&child, src) {
-        if decl.visibility.is_empty()
-          && matches!(decl.kind, DeclarationKind::Method)
-          && !current_vis.is_empty()
-        {
-          decl.visibility = current_vis.clone();
-          // Reflect the visibility in the rendered signature so it
-          // shows up in outline/digest output.
-          decl.signature = format!("{} {}", current_vis, decl.signature);
-        }
-        children.push(decl);
-      }
-    }
+    children = _body_decls(&b, src);
   }
 
   let mut sig = format!("class {}", name);
@@ -206,6 +158,148 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
   })
 }
 
+/// The declarations of a class's or module's body, with Ruby's visibility
+/// applied. A bare `private` / `protected` / `public` sets the visibility of
+/// the methods after it. The same word in front of a definition
+/// (`private def helper`, which works because `def` returns the method's
+/// name) sets that method's alone, as does `private_class_method` in front
+/// of a `def self.x`; and `private :helper` sets it for a method defined
+/// above (#253). A `class << self` block keeps its own visibility scope.
+fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
+  let mut out: Vec<Declaration> = Vec::new();
+  let mut current_vis = String::new();
+  for child in body.children() {
+    if !child.is_named() {
+      continue;
+    }
+    if child.kind() == "singleton_class" {
+      out.extend(_singleton_class_decls(&child, src));
+      continue;
+    }
+    if let Some(vis) = _visibility_scope(&child) {
+      current_vis = vis;
+      continue;
+    }
+    if let Some((def, keyword)) = _modified_def(&child) {
+      out.extend(_node_to_decl(&def, src).map(|mut d| {
+        _set_visibility(&mut d, &keyword);
+        d
+      }));
+      continue;
+    }
+    if let Some((keyword, names)) = _visibility_of_names(&child) {
+      let singleton = keyword.ends_with("_class_method");
+      for d in out.iter_mut().filter(|d| {
+        names.contains(&d.name)
+          && (d.native_kind.as_deref() == Some("singleton_method")) == singleton
+      }) {
+        _set_visibility(d, &keyword);
+      }
+      continue;
+    }
+    if let Some(mut decl) = _node_to_decl(&child, src) {
+      if matches!(decl.kind, DeclarationKind::Method) {
+        _set_visibility(&mut decl, &current_vis);
+      }
+      out.push(decl);
+    }
+  }
+  out
+}
+
+/// The visibility a bare `private` / `protected` / `public` line sets for
+/// the methods after it: empty for `public`.
+fn _visibility_scope<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
+  if node.kind() != "identifier" {
+    return None;
+  }
+  match collapse_ws(&node.text()).trim() {
+    "public" => Some(String::new()),
+    vis @ ("private" | "protected") => Some(vis.to_string()),
+    _ => None,
+  }
+}
+
+/// The keywords that set one method's visibility, or make it a module
+/// function, when called with it.
+const VISIBILITY_CALLS: [&str; 6] = [
+  "private",
+  "protected",
+  "public",
+  "private_class_method",
+  "public_class_method",
+  "module_function",
+];
+
+/// The keyword a call without a receiver names, when it is one of
+/// [`VISIBILITY_CALLS`], and its arguments.
+fn _visibility_call<'a, D: Doc>(node: &Node<'a, D>) -> Option<(String, Vec<Node<'a, D>>)> {
+  if node.kind() != "call" || node.field("receiver").is_some() {
+    return None;
+  }
+  let keyword = collapse_ws(&node.field("method")?.text())
+    .trim()
+    .to_string();
+  if !VISIBILITY_CALLS.contains(&keyword.as_str()) {
+    return None;
+  }
+  let args = node
+    .field("arguments")?
+    .children()
+    .filter(|c| c.is_named())
+    .collect();
+  Some((keyword, args))
+}
+
+/// The definition a visibility keyword is called with, and the keyword:
+/// `private def helper ... end` is a call of `private` whose one argument is
+/// the method.
+fn _modified_def<'a, D: Doc>(node: &Node<'a, D>) -> Option<(Node<'a, D>, String)> {
+  let (keyword, args) = _visibility_call(node)?;
+  match args.as_slice() {
+    [def] if matches!(def.kind().as_ref(), "method" | "singleton_method") => {
+      Some((def.clone(), keyword))
+    }
+    _ => None,
+  }
+}
+
+/// The method names a visibility keyword is called with (`private :a, :b`),
+/// and the keyword. `None` unless every argument is a symbol.
+fn _visibility_of_names<'a, D: Doc>(node: &Node<'a, D>) -> Option<(String, Vec<String>)> {
+  let (keyword, args) = _visibility_call(node)?;
+  if args.is_empty() {
+    return None;
+  }
+  let names = args
+    .iter()
+    .map(|a| (a.kind() == "simple_symbol").then(|| a.text().trim_start_matches(':').to_string()))
+    .collect::<Option<Vec<_>>>()?;
+  Some((keyword, names))
+}
+
+/// Gives a method the visibility `keyword` sets, shown in front of its
+/// signature as a section's is; a module function is shown as one. An
+/// earlier visibility is replaced: `public :helper` after a `private`
+/// section makes it public again.
+fn _set_visibility(decl: &mut Declaration, keyword: &str) {
+  for old in ["private ", "protected ", "module_function "] {
+    if let Some(rest) = decl.signature.strip_prefix(old) {
+      decl.signature = rest.to_string();
+    }
+  }
+  let (visibility, shown) = match keyword {
+    "private" | "private_class_method" => ("private", "private"),
+    "protected" => ("protected", "protected"),
+    "module_function" => ("", "module_function"),
+    _ => ("", ""),
+  };
+  decl.visibility = visibility.to_string();
+  if !shown.is_empty() {
+    decl.signature = format!("{shown} {}", decl.signature);
+  }
+}
+
 /// The declarations of a `class << self` block, as the enclosing class's or
 /// module's own (#85). A `def` inside it defines the same method as
 /// `def self.name`, so it reads the same in the outline and joins the call
@@ -227,17 +321,15 @@ fn _singleton_class_decls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Dec
     if !child.is_named() {
       continue;
     }
-    if child.kind() == "identifier" {
-      let text = collapse_ws(&child.text()).trim().to_string();
-      if matches!(text.as_str(), "private" | "protected" | "public") {
-        current_vis = if text == "public" {
-          String::new()
-        } else {
-          text
-        };
-        continue;
-      }
+    if let Some(vis) = _visibility_scope(&child) {
+      current_vis = vis;
+      continue;
     }
+    // `private def helper` inside the block: that method's own visibility.
+    let (child, keyword) = match _modified_def(&child) {
+      Some((def, keyword)) => (def, Some(keyword)),
+      None => (child, None),
+    };
     // `def self.x` or `def Other.x` inside the block defines a method on
     // another object (the singleton class itself, `Other`), not on the
     // enclosing class: left out, as before.
@@ -256,9 +348,8 @@ fn _singleton_class_decls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Dec
       _node_to_decl(&child, src)
     };
     if let Some(mut decl) = decl {
-      if matches!(decl.kind, DeclarationKind::Method) && !current_vis.is_empty() {
-        decl.visibility = current_vis.clone();
-        decl.signature = format!("{} {}", current_vis, decl.signature);
+      if matches!(decl.kind, DeclarationKind::Method) {
+        _set_visibility(&mut decl, keyword.as_deref().unwrap_or(&current_vis));
       }
       out.push(decl);
     }
