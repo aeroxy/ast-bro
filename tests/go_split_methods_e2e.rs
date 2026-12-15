@@ -133,3 +133,13 @@ fn an_import_qualified_call_keeps_the_answer_its_imports_give() {
     "{callees}"
   );
 }
+
+#[test]
+fn a_type_named_like_its_package_takes_its_methods_from_other_files() {
+  let r = Repo::new();
+  r.write("go.mod", "module example.com/m\n\ngo 1.21\n");
+  r.write("foo/a.go", "package foo\n\ntype foo struct{}\n");
+  r.write("foo/b.go", "package foo\n\nfunc (f *foo) m() {}\n");
+  let show = ok(&r, &["show", ".", "foo.m"]);
+  assert!(show.contains("foo.foo.m (method)"), "{show}");
+}
