@@ -1022,7 +1022,14 @@ fn _ts_outer_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<St
           }
         }
         _ => {
-          if let Some(name) = c.field("name").filter(|n| n.kind() == "identifier") {
+          if let Some(name) = c.field("name").filter(|n| {
+            n.kind() == "identifier"
+              || (n.kind() == "type_identifier"
+                && matches!(
+                  c.kind().as_ref(),
+                  "class_declaration" | "abstract_class_declaration"
+                ))
+          }) {
             out.push(name.text().to_string());
           }
         }

@@ -2379,6 +2379,37 @@ fn a_parameter_named_like_a_class_through_unrelated_edits() {
 }
 
 #[test]
+fn a_block_local_named_like_a_class_through_edits() {
+  // The `const Service` of the `if` block gives no type after the block,
+  // where the class binds the name, in a cold build and after edits (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "a.ts",
+      "export class Service { static work() {} }\nexport class Other { work() {} }\n\
+       declare const c: boolean;\nexport function go() {\n\
+       \x20 if (c) { const Service = new Other(); Service.work(); }\n  Service.work();\n}\n",
+    );
+    write(root, "b.ts", "export function other() {}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "b.ts", "export class Other { work() {} }\n"),
+      &|r| {
+        write(
+          r,
+          "a.ts",
+          "export class Service { static work() {} }\nexport class Other { work() {} }\n\
+           declare const c: boolean;\nexport function go() {\n  Service.work();\n}\n",
+        )
+      },
+      &|r| remove(r, "b.ts"),
+    ],
+  );
+}
+
+#[test]
 fn a_rust_receiver_type_through_a_chain_of_uses_that_arrives_and_leaves() {
   // `c.load()` with `c: Config` after `use crate::config as cfg; use
   // cfg::Config;` reaches `Config::load` while the project declares it
