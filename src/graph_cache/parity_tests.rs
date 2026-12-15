@@ -2427,3 +2427,32 @@ fn a_rust_receiver_type_through_a_chain_of_uses_that_arrives_and_leaves() {
     ],
   );
 }
+
+#[test]
+fn an_outside_type_s_subtype_with_another_base_that_arrives_and_leaves() {
+  // `x.foo()` with `x: External` from outside the project may run
+  // `Mixin.foo` while a project `Child(Mixin, External)` exists (#277).
+  let setup = |root: &Path| {
+    write(root, "mixin.py", "class Mixin:\n    def foo(self): pass\n");
+    write(
+      root,
+      "use.py",
+      "from ext import External\n\n\ndef go(x: External):\n    return x.foo()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "child.py",
+          "from ext import External\nfrom mixin import Mixin\nclass Child(Mixin, External):\n    pass\n",
+        )
+      },
+      &|r| remove(r, "mixin.py"),
+      &|r| write(r, "mixin.py", "class Mixin:\n    def foo(self): pass\n"),
+      &|r| remove(r, "child.py"),
+    ],
+  );
+}
