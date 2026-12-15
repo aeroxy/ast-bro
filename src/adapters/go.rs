@@ -31,15 +31,24 @@ pub(crate) fn qualified_path(parents: &[String], d: &Declaration) -> Option<Vec<
 
 /// The receiver type a method's signature names, as the adapter writes it
 /// (`func (s *Server) listen()`, `func (*Box[T]) Get() T`): `Server`, `Box`.
+/// A comment inside the receiver is no part of it.
 fn receiver_type(signature: &str) -> Option<String> {
   let rest = signature
     .strip_prefix("func")?
     .trim_start()
     .strip_prefix('(')?;
-  let inner = &rest[..rest.find(')')?];
-  let inner = inner.split('[').next()?;
-  let ty = inner.split_whitespace().last()?.trim_start_matches('*');
-  (!ty.is_empty()).then(|| ty.to_string())
+  let mut receiver = String::new();
+  let mut text = &rest[..rest.find(')')?];
+  while let Some(start) = text.find("/*") {
+    receiver.push_str(&text[..start]);
+    text = text[start..]
+      .find("*/")
+      .map_or("", |end| &text[start + end + 2..]);
+  }
+  receiver.push_str(text.split("//").next().unwrap_or_default());
+  let receiver = receiver.split('[').next()?;
+  let ty = receiver.split_whitespace().last()?.trim_start_matches('*');
+  (!ty.is_empty() && ty.chars().all(|c| c.is_alphanumeric() || c == '_')).then(|| ty.to_string())
 }
 
 /// The node `tree-sitter-go` wraps a `var ( … )` block's specs in.
@@ -1117,6 +1126,26 @@ fn _split_callee_go<'a, D: Doc>(
         return None;
       }
       Some((name, None, CallKind::Call))
+    }
+  }
+}
+
+#[cfg(test)]
+mod receiver_tests {
+  use super::receiver_type;
+
+  #[test]
+  fn the_receiver_type_is_read_from_the_signature() {
+    for (sig, want) in [
+      ("func (s *Server) listen()", Some("Server")),
+      ("func (s Server) Value() int", Some("Server")),
+      ("func (*Server) Stop()", Some("Server")),
+      ("func (b *Box[K, V]) Get() V", Some("Box")),
+      ("func (s *Server /* note */) m()", Some("Server")),
+      ("func (s /* the server */ *Server) m()", Some("Server")),
+      ("func plain()", None),
+    ] {
+      assert_eq!(receiver_type(sig).as_deref(), want, "{sig}");
     }
   }
 }

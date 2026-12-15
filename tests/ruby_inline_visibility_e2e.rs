@@ -25,6 +25,7 @@ fn repo() -> Repo {
      \x20 def hidden\n    4\n  end\n\n\
      \x20 def named\n    5\n  end\n  public :named\n\n\
      \x20 def self.factory\n    6\n  end\n  private_class_method :factory\n\n\
+     \x20 def self.catalog\n    9\n  end\n\n\
      \x20 private_class_method def self.build\n    7\n  end\n\n\
      \x20 class << self\n    private def secret\n      8\n    end\n  end\nend\n\n\
      module Util\n  module_function def slug(text)\n    text\n  end\n\n\
@@ -61,6 +62,8 @@ fn each_form_sets_the_visibility_of_its_method_alone() {
     // `public :named` after the method, inside the `private` section.
     "    def named()",
     "private def self.factory()",
+    // A section leaves a class method alone.
+    "    def self.catalog()",
     "private def self.build()",
     "private def self.secret()",
     "module_function def slug(text)",
@@ -75,7 +78,7 @@ fn each_form_sets_the_visibility_of_its_method_alone() {
 fn no_private_keeps_the_public_ones() {
   let r = repo();
   let public = ok(&r, &["map", "lib/a.rb", "--no-private"]);
-  for name in ["run", "guarded", "opened", "named", "slug"] {
+  for name in ["run", "guarded", "opened", "named", "slug", "self.catalog"] {
     assert!(public.contains(&format!(" {name}(")), "{name}: {public}");
   }
   for name in [

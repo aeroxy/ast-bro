@@ -164,7 +164,8 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
 /// (`private def helper`, which works because `def` returns the method's
 /// name) sets that method's alone, as does `private_class_method` in front
 /// of a `def self.x`; and `private :helper` sets it for a method defined
-/// above (#253). A `class << self` block keeps its own visibility scope.
+/// above (#253). A section leaves `def self.x` alone, as Ruby does, and a
+/// `class << self` block keeps its own visibility scope.
 fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
   let mut out: Vec<Declaration> = Vec::new();
   let mut current_vis = String::new();
@@ -198,7 +199,12 @@ fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
       continue;
     }
     if let Some(mut decl) = _node_to_decl(&child, src) {
-      if matches!(decl.kind, DeclarationKind::Method) {
+      // A section sets instance methods' visibility only: `def self.x` after
+      // a bare `private` stays public unless `private_class_method` says
+      // otherwise.
+      if matches!(decl.kind, DeclarationKind::Method)
+        && decl.native_kind.as_deref() != Some("singleton_method")
+      {
         _set_visibility(&mut decl, &current_vis);
       }
       out.push(decl);

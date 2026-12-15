@@ -389,6 +389,50 @@ fn a_go_method_moves_between_the_files_of_its_package() {
 }
 
 #[test]
+fn a_field_turns_into_a_method_of_its_name() {
+  // A field whose initializer calls something is in `callable_meta` as a
+  // member (#181). When a method takes its qn, the name gains a definition,
+  // and `Use.go()`'s call bound to `Lib.helper` is ambiguous again, as in a
+  // cold build.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Lib.java",
+      "class Lib {\n    static int helper() { return 1; }\n    static int seed() { return 2; }\n}\n",
+    );
+    write(
+      root,
+      "App.java",
+      "class App {\n    int helper = Lib.seed();\n}\n",
+    );
+    write(
+      root,
+      "Use.java",
+      "class Use {\n    int go() { return helper(); }\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "App.java",
+          "class App {\n    int helper() { return 2; }\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "App.java",
+          "class App {\n    int helper = Lib.seed();\n}\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
 fn a_python_bare_call_whose_only_function_arrives_and_leaves() {
   // A method of the name stays throughout; a bare call never reaches it,
   // so the call binds only while the function exists (#167, #109).

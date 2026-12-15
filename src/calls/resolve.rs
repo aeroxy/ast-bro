@@ -1548,14 +1548,27 @@ pub(crate) fn disambiguate(
   closures: &mut ClosureCache,
 ) -> (CallTarget, Confidence, Vec<Qn>) {
   let closure = closures.get(deps, src_file);
-  let filtered: Vec<Qn> = cands
+  let mut filtered: Vec<Qn> = cands
     .iter()
     .filter(|qn| {
       let cand_file = root.join(qn.file().replace('/', std::path::MAIN_SEPARATOR_STR));
-      closure.contains(&cand_file) || crate::calls::go::same_package(root, src_file, source, qn)
+      closure.contains(&cand_file)
     })
     .cloned()
     .collect();
+  // A Go file sees its own package's names in every one of its files
+  // without an import, as the closure holds the caller's own file (#183):
+  // `s.listen()` in `server.go` reaches `listen` in `server_ops.go`. They
+  // count only when the imports offer none, so a call the closure already
+  // answered (`lib.X.Read()`, beside a `Read` of the caller's package)
+  // keeps its answer.
+  if filtered.is_empty() {
+    filtered = cands
+      .iter()
+      .filter(|qn| crate::calls::go::same_package(root, src_file, source, qn))
+      .cloned()
+      .collect();
+  }
 
   if filtered.len() == 1 {
     (

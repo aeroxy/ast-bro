@@ -230,7 +230,7 @@ For each `RawEdge` whose target is a bare name:
 
 ### Pass C — dep-graph disambiguation
 
-For each ambiguous edge with N candidates, load the dep half of the unified graph, compute the caller file's transitive forward-dep closure via `src/deps/traverse.rs::forward`, and filter the candidates to those whose file is in that closure. A Go caller also keeps the candidates its own package declares, the directory and package name (`calls::go::same_package`): Go sees a package's names in every one of its files without an import, as the closure holds the caller's own file, so `s.listen()` in `server.go` reaches `listen` in `server_ops.go` (#183).
+For each ambiguous edge with N candidates, load the dep half of the unified graph, compute the caller file's transitive forward-dep closure via `src/deps/traverse.rs::forward`, and filter the candidates to those whose file is in that closure. When the closure keeps none, a Go caller keeps the candidates its own package declares, the directory and package name (`calls::go::same_package`): Go sees a package's names in every one of its files without an import, as the closure holds the caller's own file, so `s.listen()` in `server.go` reaches `listen` in `server_ops.go` (#183). Only then, so a call the imports already answer (`lib.X.Read()` beside a `Read` of the caller's package) keeps its answer.
 
 - Exactly 1 survives → promote to `Resolved` with `Inferred`.
 - More than 1 → keep all in `CallEdge::candidates` and tag `Ambiguous`. The renderer surfaces the count and one canonical choice; ambiguous edges are shown by default (`--hide-ambiguous` drops them).

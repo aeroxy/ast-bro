@@ -79,13 +79,15 @@ pub fn methods_of(calls: &CallGraph, type_qn: &Qn, any_depth: bool) -> Vec<Qn> {
   // A Go type's methods can be declared in any file of its package, its
   // directory: `server_ops.go::srv::Server::listen` is `server.go`'s
   // `Server`'s (#183). A type's name is the package's alone.
-  let go_package = (qn_lang(type_qn) == Some(Lang::Go)).then(|| {
-    let dir = std::path::Path::new(type_qn.file())
-      .parent()
-      .map(std::path::Path::to_path_buf);
-    let scoped = format!("{}::", &type_qn.as_str()[type_qn.file().len() + 2..]);
-    (dir, scoped)
-  });
+  let go_package = (qn_lang(type_qn) == Some(Lang::Go)
+    && type_qn.as_str().len() > type_qn.file().len() + 2)
+    .then(|| {
+      let dir = std::path::Path::new(type_qn.file())
+        .parent()
+        .map(std::path::Path::to_path_buf);
+      let scoped = format!("{}::", &type_qn.as_str()[type_qn.file().len() + 2..]);
+      (dir, scoped)
+    });
   let under_type = |q: &Qn| -> Option<String> {
     if let Some(rest) = q.as_str().strip_prefix(&prefix) {
       return Some(rest.to_string());
