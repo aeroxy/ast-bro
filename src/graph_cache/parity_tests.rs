@@ -307,6 +307,43 @@ fn a_cpp_homonym_that_loses_and_regains_internal_linkage() {
 }
 
 #[test]
+fn a_field_initializer_s_calls_change_and_leave() {
+  // A field is the source of its initializer's calls (#181): an update that
+  // edits the initializer, then drops the field, equals a cold build.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Lib.java",
+      "class Lib {\n    static int a() { return 1; }\n    static int b() { return 2; }\n}\n",
+    );
+    write(
+      root,
+      "App.java",
+      "class App {\n    static final int SEED = Lib.a();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "App.java",
+          "class App {\n    static final int SEED = Lib.b();\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "App.java",
+          "class App {\n    int run() { return Lib.b(); }\n}\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
 fn a_python_bare_call_whose_only_function_arrives_and_leaves() {
   // A method of the name stays throughout; a bare call never reaches it,
   // so the call binds only while the function exists (#167, #109).

@@ -42,6 +42,11 @@ pub struct FilePass {
   /// The Rust `mod x;` declarations among the namespaces; see
   /// `CallGraph::external_modules`.
   pub external_modules: Vec<Qn>,
+  /// Fields, properties, variables and constants whose initializer or
+  /// accessors call something (#181), with their location and kind. They are
+  /// the source of those calls' edges, and found by name as one, but they are
+  /// not in `defined`: no call binds to a field.
+  pub members: Vec<(Qn, CallableMeta)>,
 }
 
 #[derive(Debug, Clone)]

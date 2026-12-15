@@ -15,7 +15,9 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::calls::cli::collect_type_callers;
-use crate::calls::cli_helpers::{resolve_target_full, stands_for_type, ResolvedTarget, SymbolKind};
+use crate::calls::cli_helpers::{
+  resolve_call_targets, stands_for_type, ResolvedTarget, SymbolKind,
+};
 use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Confidence, Qn};
 use crate::calls::traverse::{self, CallHit};
 use crate::deps::traverse as dep_traverse;
@@ -102,7 +104,7 @@ pub fn run_impact(target: &str, path: &Path, opts: &ImpactOptions, rebuild: bool
     Err(code) => return code,
   };
   let calls = graph.calls();
-  let candidates = resolve_target_full(calls, target);
+  let candidates = resolve_call_targets(calls, target);
   if candidates.is_empty() {
     return crate::cli_error::symbol_not_found("impact", target, opts.json);
   }
@@ -1116,7 +1118,7 @@ pub mod mcp {
       Some(c) => c,
       None => return crate::mcp::tools::CallResult::Error("# error: call graph is empty".into()),
     };
-    let candidates = resolve_target_full(calls, &a.target);
+    let candidates = resolve_call_targets(calls, &a.target);
     if candidates.is_empty() {
       return crate::mcp::tools::CallResult::Error(format!(
         "# note: no symbol matches '{}' (try a more specific suffix like 'Type.method').",

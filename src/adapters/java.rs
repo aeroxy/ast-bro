@@ -247,7 +247,12 @@ fn _member_to_decl<'a, D: Doc>(
   let docs = _javadocs(node);
   let visibility = _visibility(node, src, true, parent_kind);
   let signature = _member_signature_text(node, src);
-  let calls = if matches!(kind, DeclarationKind::Method | DeclarationKind::Constructor) {
+  // A field's initializer runs too, once per instance or, for a static
+  // field, once per class: its calls are the field's (#181).
+  let calls = if matches!(
+    kind,
+    DeclarationKind::Method | DeclarationKind::Constructor | DeclarationKind::Field
+  ) {
     _extract_calls(node, src)
   } else {
     Vec::new()

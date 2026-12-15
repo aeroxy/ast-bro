@@ -651,6 +651,12 @@ fn _property_to_decl<'a, D: Doc>(
   let docs = _scaladocs(node);
   let visibility = _visibility(node);
   let signature = _property_signature(node, src);
+  // A `val`'s or `var`'s value runs when its object is built, as the
+  // member's (#181).
+  let mut calls = Vec::new();
+  if let Some(value) = node.field("value") {
+    _walk_calls_in_body(&value, src, &mut calls);
+  }
 
   let range = node.range();
   Some(Declaration {
@@ -672,7 +678,7 @@ fn _property_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children: Vec::new(),
-    calls: Vec::new(),
+    calls,
   })
 }
 

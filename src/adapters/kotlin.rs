@@ -351,6 +351,10 @@ fn _class_parameter_to_field<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Opti
   let name = name_node.text().into_owned();
   let attrs = _annotations(node, src);
   let sig = collapse_ws(&_strip_leading_annotations(&node.text()));
+  // The default value is evaluated when the constructor runs, as the
+  // property's (#181).
+  let mut calls = Vec::new();
+  _walk_calls_in_body(node, src, &mut calls);
 
   let range = node.range();
   Some(Declaration {
@@ -372,7 +376,7 @@ fn _class_parameter_to_field<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Opti
     modifiers: Vec::new(),
     deprecated: false,
     children: Vec::new(),
-    calls: Vec::new(),
+    calls,
   })
 }
 
@@ -474,6 +478,7 @@ fn _property_to_decl<'a, D: Doc>(
   let docs = _kdocs(node);
   let visibility = _visibility(node);
   let signature = _property_signature(node, src);
+  let calls = _property_calls(node, src);
 
   let range = node.range();
   Some(Declaration {
@@ -495,7 +500,7 @@ fn _property_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children: Vec::new(),
-    calls: Vec::new(),
+    calls,
   })
 }
 
@@ -833,6 +838,23 @@ fn _decl_name_or<'a, D: Doc>(node: &Node<'a, D>, fallback: &str) -> String {
 // ---------------------------------------------------------------------------
 // Call-site extraction
 // ---------------------------------------------------------------------------
+
+/// The calls a property makes, as its own (#181): in its initializer or
+/// delegate, and in its getter's and setter's bodies, which the body walk
+/// stops at when it meets them inside a callable.
+fn _property_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
+  let mut out = Vec::new();
+  for c in node.children() {
+    if matches!(c.kind().as_ref(), "getter" | "setter") {
+      for part in c.children() {
+        _walk_calls_in_body(&part, src, &mut out);
+      }
+    } else {
+      _walk_calls_in_body(&c, src, &mut out);
+    }
+  }
+  out
+}
 
 fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
