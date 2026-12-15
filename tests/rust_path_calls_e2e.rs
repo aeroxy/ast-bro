@@ -667,3 +667,26 @@ fn a_function_imported_through_super_super_from_nested_inline_modules_is_the_out
     "`f()`:\n{out}"
   );
 }
+
+#[test]
+fn two_uses_that_bind_one_name_to_different_modules_name_no_module() {
+  // `#[cfg(unix)]` and `#[cfg(windows)]` bind `imp` to two modules. The
+  // file alone does not tell which one compiles, so `imp::open()` names
+  // neither module and keeps both candidates (#282 review).
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write("src/lib.rs", "pub mod sys;\npub mod one;\n");
+  r.write("src/sys.rs", "pub mod unix;\npub mod windows;\n");
+  r.write("src/sys/unix.rs", "pub fn open() {}\n");
+  r.write("src/sys/windows.rs", "pub fn open() {}\n");
+  r.write(
+    "src/one.rs",
+    "#[cfg(unix)]\nuse crate::sys::unix as imp;\n\
+     #[cfg(windows)]\nuse crate::sys::windows as imp;\n\
+     pub fn go_one() {\n    imp::open();\n}\n",
+  );
+  let out = callees(&r, "go_one");
+  let row = rows(&out, "src/one.rs", 6);
+  assert!(!row.is_empty(), "{out}");
+  assert!(!row.iter().any(|r| r.ends_with("(Exact)")), "{out}");
+}
