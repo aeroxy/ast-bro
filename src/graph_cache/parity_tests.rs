@@ -1824,6 +1824,32 @@ fn a_rust_bare_module_path_whose_module_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_bare_path_whose_first_segment_the_file_declares_and_undeclares() {
+  // `foo::x::helper()` beside `src/foo/x/mod.rs` names no module while no
+  // `mod foo;` declares `foo` (it can be a dependency). The declaration
+  // arrives, with `src/foo/mod.rs`, then leaves, then the module file
+  // leaves and comes back while the declaration stays.
+  let lib = |decl: &str| format!("{decl}mod zz;\npub fn go() {{\n    foo::x::helper();\n}}\n");
+  let setup = move |root: &Path| {
+    write(root, "Cargo.toml", CARGO_X);
+    write(root, "src/lib.rs", &lib(""));
+    write(root, "src/foo/x/mod.rs", "pub fn helper() {}\n");
+    write(root, "src/zz.rs", "pub fn helper() {}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "src/foo/mod.rs", "pub mod x;\n"),
+      &move |r| write(r, "src/lib.rs", &lib("mod foo;\n")),
+      &move |r| write(r, "src/lib.rs", &lib("")),
+      &move |r| write(r, "src/lib.rs", &lib("mod foo;\n")),
+      &|r| remove(r, "src/foo/x/mod.rs"),
+      &|r| write(r, "src/foo/x/mod.rs", "pub fn helper() {}\n"),
+    ],
+  );
+}
+
+#[test]
 fn a_rust_name_that_two_uses_bind_to_different_modules_comes_and_goes() {
   // `#[cfg(unix)]` and `#[cfg(windows)]` bind `imp` to two modules, so
   // `imp::open()` names neither. The second `use` leaves, which makes the

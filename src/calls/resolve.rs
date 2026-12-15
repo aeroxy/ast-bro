@@ -618,6 +618,7 @@ pub fn run_with_table(
           type_by_name,
           callable_meta,
           package_names,
+          marks.namespaces(),
         );
         raw.module_ref = Some(module);
         if let Some(qn) = found {
@@ -2303,6 +2304,7 @@ pub(crate) fn module_call(
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
   package_names: &HashSet<Qn>,
+  namespaces: &HashSet<Qn>,
 ) -> Option<Qn> {
   let lang = Lang::from_path(from_file)?;
   let ctx = resolve_ctx(from_file, lang, aliases);
@@ -2317,8 +2319,18 @@ pub(crate) fn module_call(
       // inside the library, a child module of that name, which the walk
       // decides), or else at a child module of the file's module, which
       // the walk must then find a module file for: at the name or below it.
+      // The file must declare that child (`mod first;` or an inline
+      // `mod first { … }`): a folder of that name does not make it one, and
+      // the name can be a dependency (`foo::x::helper()` beside
+      // `src/foo/x/mod.rs`).
       let (spec, head) = match path.split("::").next() {
-        Some(first) if *bare && Some(first) != ctx.rust_crate_name => (format!("self::{path}"), 1),
+        Some(first) if *bare && Some(first) != ctx.rust_crate_name => {
+          let declared = Qn::new(format!("{}::{first}", file_rel(root, from_file)));
+          if !namespaces.contains(&declared) {
+            return None;
+          }
+          (format!("self::{path}"), 1)
+        }
         _ => (path.clone(), 0),
       };
       let (file, inline, items) = crate::deps::resolver::resolve_rust_item(&spec, &ctx, idx)?;
