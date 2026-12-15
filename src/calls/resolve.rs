@@ -200,11 +200,17 @@ pub fn run_with_table(
       };
       // The binding of the receiver type's first name: a type imported
       // from outside the project is no project type (#277).
+      // A Rust `use` through another `use` alias of the file is followed to
+      // where the chain starts (`use crate::config as cfg; use cfg::Config;`).
       raw.receiver_type_import = raw
         .receiver_type
         .as_deref()
         .and_then(|t| import_lookup.get(receiver::type_head(t)))
-        .cloned();
+        .cloned()
+        .map(|b| match lang {
+          Some(Lang::Rust) => use_through(b, |n| import_lookup.get(n)),
+          _ => b,
+        });
       // -------- Scope receiver -------- //
       // The receiver says where the callee lives: the scope it names,
       // in this file or another, decides the target. The name-based
@@ -1428,6 +1434,34 @@ pub(crate) fn path_roots<'a>(
   }
   out.extend(namespaces.filter_map(|q| q.as_str().rsplit("::").next().map(str::to_string)));
   out
+}
+
+/// A Rust `use` binding with the head of its path followed through the
+/// file's other `use` aliases (`binding`), as [`path_root_through`] follows
+/// a path's root: `cfg::Config` after `use crate::config as cfg;` is
+/// `crate::config::Config`. A path from the root (`::a::B`) and a cycle end
+/// the walk.
+pub(crate) fn use_through<'b>(
+  mut b: ImportBinding,
+  binding: impl Fn(&str) -> Option<&'b ImportBinding>,
+) -> ImportBinding {
+  let mut seen = vec![b.local.clone()];
+  while !b.module.starts_with("::") {
+    let (head, rest) = b.module.split_once("::").unwrap_or((&b.module, ""));
+    if seen.iter().any(|s| s == head) {
+      break;
+    }
+    let Some(next) = binding(head) else {
+      break;
+    };
+    seen.push(head.to_string());
+    b.module = if rest.is_empty() {
+      next.module.clone()
+    } else {
+      format!("{}::{rest}", next.module)
+    };
+  }
+  b
 }
 
 /// Where a Rust path starts once a `use` binding of its first segment is

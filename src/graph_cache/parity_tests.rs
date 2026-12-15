@@ -2377,3 +2377,53 @@ fn a_parameter_named_like_a_class_through_unrelated_edits() {
     ],
   );
 }
+
+#[test]
+fn a_rust_receiver_type_through_a_chain_of_uses_that_arrives_and_leaves() {
+  // `c.load()` with `c: Config` after `use crate::config as cfg; use
+  // cfg::Config;` reaches `Config::load` while the project declares it
+  // (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod config;\npub mod app;\npub mod other;\n",
+    );
+    write(
+      root,
+      "src/other.rs",
+      "pub struct Other;\nimpl Other { pub fn load(&self) {} }\n",
+    );
+    write(
+      root,
+      "src/app.rs",
+      "use crate::config as cfg;\nuse cfg::Config;\npub fn go(c: Config) { c.load(); }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/config.rs",
+          "pub struct Config;\nimpl Config { pub fn load(&self) {} }\n",
+        )
+      },
+      &|r| write(r, "src/config.rs", "pub struct Config;\n"),
+      &|r| {
+        write(
+          r,
+          "src/config.rs",
+          "pub struct Config;\nimpl Config { pub fn load(&self) {} }\n",
+        )
+      },
+      &|r| remove(r, "src/config.rs"),
+    ],
+  );
+}
