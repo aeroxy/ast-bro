@@ -433,6 +433,49 @@ fn a_field_turns_into_a_method_of_its_name() {
 }
 
 #[test]
+fn a_method_turns_into_a_field_of_its_name() {
+  // `Use.go()` calls the one `helper`, a method of `App`. When a field takes
+  // its qn, that qn is an initializer member (#181), which no call binds to,
+  // so the call is unresolved, as in a cold build.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Lib.java",
+      "class Lib {\n    static int seed() { return 2; }\n}\n",
+    );
+    write(
+      root,
+      "App.java",
+      "class App {\n    int helper() { return 2; }\n}\n",
+    );
+    write(
+      root,
+      "Use.java",
+      "class Use {\n    int go() { return helper(); }\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "App.java",
+          "class App {\n    int helper = Lib.seed();\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "App.java",
+          "class App {\n    int helper() { return 2; }\n}\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
 fn a_python_bare_call_whose_only_function_arrives_and_leaves() {
   // A method of the name stays throughout; a bare call never reaches it,
   // so the call binds only while the function exists (#167, #109).

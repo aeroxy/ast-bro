@@ -47,7 +47,13 @@ fn receiver_type(signature: &str) -> Option<String> {
   }
   receiver.push_str(text.split("//").next().unwrap_or_default());
   let receiver = receiver.split('[').next()?;
-  let ty = receiver.split_whitespace().last()?.trim_start_matches('*');
+  // A receiver over several lines may end in a comma: `(\n s *Server,\n)`.
+  let ty = receiver
+    .trim_end()
+    .trim_end_matches(',')
+    .split_whitespace()
+    .last()?
+    .trim_start_matches('*');
   (!ty.is_empty() && ty.chars().all(|c| c.is_alphanumeric() || c == '_')).then(|| ty.to_string())
 }
 
@@ -1143,6 +1149,7 @@ mod receiver_tests {
       ("func (b *Box[K, V]) Get() V", Some("Box")),
       ("func (s *Server /* note */) m()", Some("Server")),
       ("func (s /* the server */ *Server) m()", Some("Server")),
+      ("func ( s *Server, ) listen()", Some("Server")),
       ("func plain()", None),
     ] {
       assert_eq!(receiver_type(sig).as_deref(), want, "{sig}");

@@ -152,3 +152,20 @@ fn a_member_is_no_method_of_its_type() {
     .collect();
   assert!(methods.is_empty(), "{methods:?}");
 }
+
+#[test]
+fn an_enum_constant_s_arguments_and_an_event_s_initializer_are_theirs() {
+  let r = Repo::new();
+  r.write(
+    "Color.java",
+    "class Palette { static int make() { return 1; } }\nenum Color {\n    RED(Palette.make());\n    Color(int v) {}\n}\n",
+  );
+  r.write(
+    "Bus.cs",
+    "using System;\nclass Hooks { public static void Log() {} }\nclass Bus {\n    public event Action Changed = () => Hooks.Log();\n}\n",
+  );
+  let callers = ok(&r, &["callers", "make", "."]);
+  assert!(callers.contains("Color.java::Color::RED"), "{callers}");
+  let callers = ok(&r, &["callers", "Log", "."]);
+  assert!(callers.contains("Bus.cs::Bus::Changed"), "{callers}");
+}

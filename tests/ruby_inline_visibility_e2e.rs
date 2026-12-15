@@ -29,6 +29,7 @@ fn repo() -> Repo {
      \x20 private_class_method def self.build\n    7\n  end\n\n\
      \x20 class << self\n    private def secret\n      8\n    end\n  end\nend\n\n\
      module Util\n  module_function def slug(text)\n    text\n  end\n\n\
+     \x20 module_function\n\n  def pad(text)\n    text\n  end\n\n\
      \x20 private\n\n  def normalize(text)\n    text\n  end\nend\n",
   );
   r
@@ -67,6 +68,8 @@ fn each_form_sets_the_visibility_of_its_method_alone() {
     "private def self.build()",
     "private def self.secret()",
     "module_function def slug(text)",
+    // A bare `module_function` line, as the keyword in front of one.
+    "module_function def pad(text)",
     // A module's `private` section, as a class's.
     "private def normalize(text)",
   ] {
