@@ -190,12 +190,7 @@ fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
     }
     if let Some((keyword, names)) = _visibility_of_names(&child) {
       let singleton = keyword.ends_with("_class_method");
-      for d in out.iter_mut().filter(|d| {
-        names.contains(&d.name)
-          && (d.native_kind.as_deref() == Some("singleton_method")) == singleton
-      }) {
-        _set_visibility(d, &keyword);
-      }
+      _set_visibility_of_names(&mut out, &keyword, &names, singleton);
       continue;
     }
     if let Some(mut decl) = _node_to_decl(&child, src) {
@@ -285,6 +280,44 @@ fn _visibility_of_names<'a, D: Doc>(node: &Node<'a, D>) -> Option<(String, Vec<S
   Some((keyword, names))
 }
 
+/// Applies `private :a, :b` (or `public :`, `private_class_method :`) to the
+/// declarations above it that it names: the methods of the kind it names,
+/// instance or class methods (`singleton`), and an `attr_*` whose every
+/// reader it lists, since one declaration stands for all of them. A class or
+/// constant of that name is not a method, and is left alone.
+fn _set_visibility_of_names(
+  out: &mut [Declaration],
+  keyword: &str,
+  names: &[String],
+  singleton: bool,
+) {
+  for d in out.iter_mut() {
+    let named = match d.kind {
+      DeclarationKind::Method => {
+        names.contains(&d.name)
+          && (d.native_kind.as_deref() == Some("singleton_method")) == singleton
+      }
+      DeclarationKind::Field
+        if d
+          .native_kind
+          .as_deref()
+          .is_some_and(|k| k.starts_with("attr_")) =>
+      {
+        let readers: Vec<&str> = d
+          .name
+          .split(',')
+          .map(|a| a.trim().trim_start_matches(':'))
+          .collect();
+        readers.iter().all(|r| names.iter().any(|n| n == r))
+      }
+      _ => false,
+    };
+    if named {
+      _set_visibility(d, keyword);
+    }
+  }
+}
+
 /// Gives a method the visibility `keyword` sets, shown in front of its
 /// signature as a section's is; a module function is shown as one. An
 /// earlier visibility is replaced: `public :helper` after a `private`
@@ -330,6 +363,12 @@ fn _singleton_class_decls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Dec
     }
     if let Some(vis) = _visibility_scope(&child) {
       current_vis = vis;
+      continue;
+    }
+    // `private :x` inside the block names a method of the block's own,
+    // which is a class method of the enclosing class.
+    if let Some((keyword, names)) = _visibility_of_names(&child) {
+      _set_visibility_of_names(&mut out, &keyword, &names, true);
       continue;
     }
     // `private def helper` inside the block: that method's own visibility.

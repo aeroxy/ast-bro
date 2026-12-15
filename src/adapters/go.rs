@@ -40,15 +40,18 @@ fn receiver_type(signature: &str) -> Option<String> {
     .strip_prefix("func")?
     .trim_start()
     .strip_prefix('(')?;
-  let mut receiver = String::new();
-  let mut text = &rest[..rest.find(')')?];
+  // Comments go first, as one may hold a `)`: `(s /* c ) */ *Server)`.
+  let mut clean = String::new();
+  let mut text = rest;
   while let Some(start) = text.find("/*") {
-    receiver.push_str(&text[..start]);
+    clean.push_str(&text[..start]);
     text = text[start..]
       .find("*/")
       .map_or("", |end| &text[start + end + 2..]);
   }
-  receiver.push_str(text.split("//").next().unwrap_or_default());
+  clean.push_str(text);
+  let receiver = &clean[..clean.find(')')?];
+  let receiver = receiver.split("//").next().unwrap_or_default();
   let receiver = receiver.split('[').next()?;
   // A receiver over several lines may end in a comma: `(\n s *Server,\n)`.
   let ty = receiver
@@ -1153,6 +1156,7 @@ mod receiver_tests {
       ("func (s *Server /* note */) m()", Some("Server")),
       ("func (s /* the server */ *Server) m()", Some("Server")),
       ("func ( s *Server, ) listen()", Some("Server")),
+      ("func (s /* c ) */ *Server) m()", Some("Server")),
       ("func plain()", None),
     ] {
       assert_eq!(receiver_type(sig).as_deref(), want, "{sig}");
