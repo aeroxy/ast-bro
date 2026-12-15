@@ -663,12 +663,19 @@ impl<'g> UnresolvedByName<'g> {
     // module's path, which now starts outside the project: `a::b::read()`
     // for `src/a/b.rs`. The path ends at the module, and each name before
     // it is a folder of the file; a path from another root
-    // (`std::fs::read`) is not such a call.
+    // (`std::fs::read`) is not such a call. Nor is one whose `use` leads
+    // to another root (`fs::read()` after `use std::fs;`): the path's
+    // root (`CallEdge::path_root`) is the module or one of its folders.
     let module_path = |e: &CallEdge| {
       let segs: Vec<&str> = e.receiver.as_deref().unwrap_or("").split("::").collect();
-      segs
-        .split_last()
-        .is_some_and(|(last, before)| *last == module && before.iter().all(|s| dirs.contains(s)))
+      let root_here = e
+        .path_root
+        .as_deref()
+        .is_some_and(|r| r == module || dirs.contains(&r));
+      root_here
+        && segs
+          .split_last()
+          .is_some_and(|(last, before)| *last == module && before.iter().all(|s| dirs.contains(s)))
     };
     if owner.is_none() {
       out.extend(
