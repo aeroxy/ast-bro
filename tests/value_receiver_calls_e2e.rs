@@ -1500,3 +1500,46 @@ fn a_parameter_named_like_a_class_is_a_value_of_its_own_type() {
   assert!(!out.contains("m.py::PService::work"), "{out}");
   assert_eq!(edge(&out, "m.py::POther::work"), Some("Exact"), "{out}");
 }
+
+#[test]
+fn a_rust_receiver_type_through_a_chain_of_uses_is_the_project_s() {
+  // `Config` comes through `cfg`, which is `crate::config`: the type is
+  // the project's, not one outside it.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod config;\npub mod app;\npub mod other;\n",
+  );
+  r.write(
+    "src/config.rs",
+    "pub struct Config;\nimpl Config { pub fn load(&self) {} }\n",
+  );
+  r.write(
+    "src/other.rs",
+    "pub struct Other;\nimpl Other { pub fn load(&self) {} }\n",
+  );
+  r.write(
+    "src/app.rs",
+    "use crate::config as cfg;\nuse cfg::Config;\npub fn go(c: Config) { c.load(); }\n",
+  );
+  let out = callers(&r, "Config.load");
+  assert!(out.contains("src/app.rs:3"), "{out}");
+  let out = callees(&r, "go");
+  assert!(!out.contains("src/other.rs::Other::load"), "{out}");
+  // A chain that starts outside the project stays outside it.
+  r.write(
+    "src/lib.rs",
+    "pub mod config;\npub mod app;\npub mod other;\npub mod error;\npub mod io_user;\n",
+  );
+  r.write(
+    "src/error.rs",
+    "pub struct Error;\nimpl Error { pub fn kind(&self) {} }\n",
+  );
+  r.write(
+    "src/io_user.rs",
+    "use std::io as sio;\nuse sio::Error;\npub fn fail(e: Error) { e.kind(); }\n",
+  );
+  let out = callees(&r, "fail");
+  assert!(!out.contains("src/error.rs::Error::kind"), "{out}");
+}
