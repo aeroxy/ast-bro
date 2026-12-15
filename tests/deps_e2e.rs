@@ -2145,6 +2145,56 @@ fn rust_paths_inside_an_inline_module_start_at_that_module() {
 }
 
 #[test]
+fn rust_a_path_through_an_inline_module_reaches_its_child_file() {
+  // `mod a { pub mod b; }` in `src/lib.rs` has no file, but its child
+  // `b` lives in `src/a/b/mod.rs`: `use a::b::f;` starts at the file's
+  // own module, as `use crate::a::b::f;` does.
+  let (_tmp, edges, external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+    (
+      "src/lib.rs",
+      "mod a { pub mod b; }\nuse a::b::f;\npub fn go() { f(); }\n",
+    ),
+    ("src/a/b/mod.rs", "pub fn f() {}\n"),
+  ]);
+  assert!(
+    has_use_edge(&edges, "src/lib.rs", "src/a/b/mod.rs"),
+    "{edges}"
+  );
+  assert!(
+    externals_of(&external, "src/lib.rs").is_empty(),
+    "{external}"
+  );
+}
+
+#[test]
+fn rust_a_crate_named_like_a_folder_with_no_module_is_no_inline_module() {
+  // `foo` is a dependency, and `src/foo/x/mod.rs` sits in a folder no
+  // `mod foo` declares: `use foo::x::helper;` names the crate, not that
+  // file. Only an inline module the file declares has no file of its own.
+  let (_tmp, edges, external) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"demo\"\n\n[dependencies]\nfoo = \"1\"\n",
+    ),
+    (
+      "src/lib.rs",
+      "use foo::x::helper;\npub fn go() { helper(); }\n",
+    ),
+    ("src/foo/x/mod.rs", "pub fn helper() {}\n"),
+  ]);
+  assert!(
+    !has_use_edge(&edges, "src/lib.rs", "src/foo/x/mod.rs"),
+    "{edges}"
+  );
+  assert_eq!(
+    externals_of(&external, "src/lib.rs"),
+    ["foo::x::helper"],
+    "{external}"
+  );
+}
+
+#[test]
 fn rust_bin_and_test_files_are_crate_roots() {
   // A file no module declares is its own crate root: its `mod x;` is
   // beside it.
