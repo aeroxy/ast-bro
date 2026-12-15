@@ -664,14 +664,10 @@ fn build_context(
     // Methods of this type: any callable whose QN is prefixed with
     // `<type_qn>::`. Shown as dependencies (the type is composed of
     // its methods).
-    let type_prefix = format!("{}::", c.qn.as_str());
-    let mut method_qns: Vec<_> = calls
-      .callable_meta
-      .keys()
-      .filter(|q| q.as_str().starts_with(&type_prefix))
-      .cloned()
+    let method_qns: Vec<_> = crate::calls::cli_helpers::methods_of(calls, &c.qn, true)
+      .into_iter()
+      .filter(|q| calls.callable_meta.contains_key(q))
       .collect();
-    method_qns.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     for method_qn in &method_qns {
       if used >= budget_tokens {
         truncated = true;
