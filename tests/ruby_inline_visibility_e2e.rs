@@ -60,7 +60,9 @@ fn repo() -> Repo {
      \x20 protected def shielded\n  end\n\n  public def opened\n  end\n\n\
      \x20 private_class_method def gone\n  end\n\n  def hidden\n  end\n  private_class_method :hidden\n\n\
      \x20 public\n\n  def first\n  end\n\n  def second\n  end\n  private(:first, # why\n    :second)\n\n\
-     \x20 private(# why\n    def third\n    end)\n\n  protected(# why\n  )\n\n  def fourth\n  end\nend\n",
+     \x20 private(# why\n    def third\n    end)\n\n  attr_reader :fifth, # why, naïve\n    :sixth\n  private :fifth, :sixth\n\n\
+     \x20 attr_accessor(\n    :seventh, # why\n    :eighth # not\n  )\n  private :seventh, :seventh=, :eighth, :eighth=\n\n\
+     \x20 protected(# why\n  )\n\n  def fourth\n  end\nend\n",
   );
   r
 }
@@ -224,6 +226,8 @@ fn a_comment_among_the_arguments_is_no_argument() {
     "private def second()",
     "private def third()",
     "protected def fourth()",
+    "private attr_reader :fifth, :sixth",
+    "private attr_accessor ( :seventh, :eighth )",
   ] {
     assert!(map.contains(line), "{line}: {map}");
   }
