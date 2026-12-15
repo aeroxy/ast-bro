@@ -1477,3 +1477,26 @@ fn a_python_subtype_s_other_base_makes_no_exact_call() {
   let out = callees(&r, "tgo");
   assert_eq!(edge(&out, "t.ts::TA::run"), Some("Exact"), "{out}");
 }
+
+#[test]
+fn a_parameter_named_like_a_class_is_a_value_of_its_own_type() {
+  // `Service` in `go` is the parameter of type `Other`, not the class:
+  // `Service.work()` runs `Other.work`, not the static `Service.work`.
+  let r = Repo::new();
+  r.write(
+    "a.ts",
+    "export class Service { static work() {} }\nexport class Other { work() {} }\n\
+     export function go(Service: Other) { Service.work(); }\n",
+  );
+  let out = callees(&r, "go");
+  assert!(!out.contains("a.ts::Service::work"), "{out}");
+  assert_eq!(edge(&out, "a.ts::Other::work"), Some("Exact"), "{out}");
+  r.write(
+    "m.py",
+    "class PService:\n    @staticmethod\n    def work(): pass\nclass POther:\n    def work(self): pass\n\
+     def pgo(PService: POther):\n    PService.work()\n",
+  );
+  let out = callees(&r, "pgo");
+  assert!(!out.contains("m.py::PService::work"), "{out}");
+  assert_eq!(edge(&out, "m.py::POther::work"), Some("Exact"), "{out}");
+}

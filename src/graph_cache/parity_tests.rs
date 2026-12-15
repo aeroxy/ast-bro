@@ -2347,3 +2347,33 @@ fn a_python_subtype_s_second_base_that_arrives_and_leaves() {
     ],
   );
 }
+
+#[test]
+fn a_parameter_named_like_a_class_through_unrelated_edits() {
+  // `Service.work()` in `go(Service: Other)` calls `Other.work`, not the
+  // static `Service.work` of the same file, in a cold build and after an
+  // edit to another file (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "a.ts",
+      "export class Service { static work() {} }\nexport class Other { work() {} }\n\
+       export function go(Service: Other) { Service.work(); }\n",
+    );
+    write(root, "b.ts", "export function other() {}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "b.ts",
+          "export function other() {}\nexport function more() { return 1; }\n",
+        )
+      },
+      &|r| write(r, "b.ts", "export class Other { work() {} }\n"),
+      &|r| remove(r, "b.ts"),
+    ],
+  );
+}

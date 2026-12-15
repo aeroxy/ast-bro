@@ -374,6 +374,12 @@ pub fn run_with_table(
             .and_then(local)
             .filter(|q| admits_by_method_rule(lang, raw.receiver.as_deref(), q, callable_meta))
             .or_else(|| fallback.get(raw.bare_name.as_str()).map(|q| (*q).clone()))
+        } else if raw.receiver_type.is_some() {
+          // A receiver with a type is a value, also where a local binding
+          // shadows a class of its name (`go(Service: Other)`, then
+          // `Service.work()`): the receiver rule below decides, as the
+          // update does (#277).
+          None
         } else {
           raw.receiver.as_deref().and_then(|recv| {
             // Receivers can arrive namespace-qualified
