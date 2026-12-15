@@ -31,6 +31,7 @@ use crate::deps::resolver::Lang;
 use crate::deps::DepGraph;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// The project's types, for the receiver rule.
 pub struct TypeTables<'a> {
@@ -54,7 +55,15 @@ pub struct TypeTables<'a> {
   /// that are not plain ([`python_plain_base`]). It depends only on the
   /// type, so it is built once; see [`mro_beside`].
   mro_bases: HashMap<String, HashSet<String>>,
+  /// Python and TypeScript: by the caller's language and an outside type's
+  /// key, the keys of the project types in the ancestry of its project
+  /// subtypes. It depends only on the type, so [`inherited`] builds it
+  /// once per type, on the first call that needs it.
+  inherited: Mutex<HashMap<(Option<Lang>, String), Keys>>,
 }
+
+/// A shared set of type keys.
+type Keys = Arc<HashSet<String>>;
 
 impl<'a> TypeTables<'a> {
   pub fn new(
@@ -78,6 +87,7 @@ impl<'a> TypeTables<'a> {
       alias_keys,
       renamed_bases: renamed_bases(types, deps),
       mro_bases: HashMap::new(),
+      inherited: Mutex::default(),
     };
     tables.mro_bases = mro_bases(&tables);
     tables
@@ -289,20 +299,10 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
         // other bases (`class Child(Mixin, External)`): an `External` value
         // may run `Mixin.foo`. A Rust `dyn Write` has only `Write`'s
         // methods, whatever else its implementor implements.
-        let inherited: HashSet<String> = if lang == Some(Lang::Rust) {
-          HashSet::new()
+        let inherited = if lang == Some(Lang::Rust) {
+          Arc::default()
         } else {
-          let qns: Vec<Qn> = subtypes
-            .iter()
-            .flat_map(|k| tables.type_by_name.get(k).into_iter().flatten())
-            .filter(|qn| can_reach(lang, qn))
-            .cloned()
-            .collect();
-          ancestry(lang, &qns, tables)
-            .0
-            .into_iter()
-            .flatten()
-            .collect()
+          inherited(lang, &key, &subtypes, tables)
         };
         let cands = cands
           .into_iter()
@@ -603,6 +603,36 @@ fn descendants(lang: Option<Lang>, key: &str, tables: &TypeTables) -> (HashSet<S
     frontier = next;
   }
   (out, false)
+}
+
+/// [`TypeTables::inherited`]: the keys of the project types in the
+/// ancestry of `subtypes`, the project subtypes of the outside type `key`.
+/// Built once per language and type, and then read from the table.
+fn inherited(
+  lang: Option<Lang>,
+  key: &str,
+  subtypes: &HashSet<String>,
+  tables: &TypeTables,
+) -> Keys {
+  let id = (lang, key.to_string());
+  if let Some(found) = tables.inherited.lock().unwrap().get(&id) {
+    return found.clone();
+  }
+  let qns: Vec<Qn> = subtypes
+    .iter()
+    .flat_map(|k| tables.type_by_name.get(k).into_iter().flatten())
+    .filter(|qn| can_reach(lang, qn))
+    .cloned()
+    .collect();
+  let keys: Keys = Arc::new(
+    ancestry(lang, &qns, tables)
+      .0
+      .into_iter()
+      .flatten()
+      .collect(),
+  );
+  tables.inherited.lock().unwrap().insert(id, keys.clone());
+  keys
 }
 
 /// The keys of the project types that extend the type `key` or one of its
