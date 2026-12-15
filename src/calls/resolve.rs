@@ -1505,6 +1505,36 @@ pub(crate) fn resolve_outside(
   }
 }
 
+/// Whether `target` has the shape `resolve_outside` gives a call through a
+/// type the project does not declare: the project's `impl` for the type
+/// the receiver names (`impl_String::make` for `String::make()`), bound by
+/// pass C, `Inferred`. When the path starts in the project again (a
+/// `type String = …;` arrives), the incremental update resolves such an
+/// edge again, as it does an `External` one; pass C binds the same edge
+/// the same way when the path starts in the project, so resolving it again
+/// changes nothing there.
+pub(crate) fn outside_impl_target(
+  target: &CallTarget,
+  confidence: Confidence,
+  receiver: Option<&str>,
+  binding: Option<&ImportBinding>,
+) -> bool {
+  let CallTarget::Resolved(qn) = target else {
+    return false;
+  };
+  let Some(receiver) = receiver else {
+    return false;
+  };
+  let decided_by = outside_receiver(receiver, binding);
+  let last = decided_by.rsplit("::").next().unwrap_or_default();
+  confidence == Confidence::Inferred
+    && !last.is_empty()
+    && enclosing_parts(qn).last().is_some_and(|p| {
+      p.strip_prefix("impl_")
+        .is_some_and(|rest| rest.split('<').next() == Some(last))
+    })
+}
+
 /// Whether two Rust paths may name one item: unless both start in the
 /// standard library (`std`, `core` or `alloc`, which re-export one
 /// another), the paths cannot tell, so they may. `std::io::Error` and
