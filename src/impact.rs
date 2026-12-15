@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::calls::cli::collect_type_callers;
 use crate::calls::cli_helpers::{
-  resolve_call_targets, stands_for_type, ResolvedTarget, SymbolKind,
+  never_called, resolve_call_targets, stands_for_type, ResolvedTarget, SymbolKind,
 };
 use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Confidence, Qn};
 use crate::calls::traverse::{self, CallHit};
@@ -106,7 +106,8 @@ pub fn run_impact(target: &str, path: &Path, opts: &ImpactOptions, rebuild: bool
   let calls = graph.calls();
   let candidates = resolve_call_targets(calls, target);
   if candidates.is_empty() {
-    return crate::cli_error::symbol_not_found("impact", target, opts.json);
+    let reason = never_called(calls, target);
+    return crate::cli_error::no_call_target("impact", target, reason, opts.json);
   }
 
   let reports: Vec<ImpactReport> = candidates
@@ -1120,9 +1121,8 @@ pub mod mcp {
     };
     let candidates = resolve_call_targets(calls, &a.target);
     if candidates.is_empty() {
-      return crate::mcp::tools::CallResult::Error(format!(
-        "# note: no symbol matches '{}' (try a more specific suffix like 'Type.method').",
-        a.target,
+      return crate::mcp::tools::CallResult::Error(crate::calls::mcp::no_call_target(
+        calls, &a.target,
       ));
     }
     let opts = ImpactOptions {

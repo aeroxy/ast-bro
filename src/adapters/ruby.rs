@@ -240,10 +240,13 @@ fn _apply_section(decl: &mut Declaration, section: &str) {
 /// the methods after it, empty for `public`; a bare `module_function` makes
 /// them module functions, as the keyword in front of one definition does.
 fn _visibility_scope<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
-  if node.kind() != "identifier" {
-    return None;
-  }
-  match collapse_ws(&node.text()).trim() {
+  // `private()` is `private`.
+  let word = match _visibility_call(node) {
+    Some((keyword, args)) if args.is_empty() => keyword,
+    _ if node.kind() == "identifier" => collapse_ws(&node.text()),
+    _ => return None,
+  };
+  match word.trim() {
     "public" => Some(String::new()),
     vis @ ("private" | "protected" | "module_function") => Some(vis.to_string()),
     _ => None,

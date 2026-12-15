@@ -139,8 +139,23 @@ fn a_member_answers_callees_but_is_no_target_of_callers() {
   let callers = ok(&r, &["callers", "port", "."]);
   assert!(!callers.contains("definitions"), "{callers}");
   assert!(callers.contains("Conf.scala::Conf::port"), "{callers}");
-  let out = r.run(&["callers", "Conf.port", "."]);
-  assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+  // It is refused by name, not as a name nothing has: `callers` lists it.
+  for command in ["callers", "impact"] {
+    let out = r.run(&[command, "Conf.port", "."]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+      err.contains("no call can reach 'Conf.port', a field (Conf.scala::Conf::port)"),
+      "{err}"
+    );
+    assert!(err.contains("ast-bro callees Conf.port"), "{err}");
+  }
+  let out = r.run(&["callers", "Conf.nothing", "."]);
+  assert!(
+    stderr(&out).contains("no symbol matches"),
+    "{}",
+    stderr(&out)
+  );
 }
 
 #[test]

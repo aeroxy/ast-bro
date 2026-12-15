@@ -241,6 +241,7 @@ fn _member_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
       // its accessors' bodies make calls too, as the member's (#181).
       | DeclarationKind::Field
       | DeclarationKind::Property
+      // Waits for #290: an indexer has no name, so none gets this far yet.
       | DeclarationKind::Indexer
       // An event field's initializer runs too.
       | DeclarationKind::Event

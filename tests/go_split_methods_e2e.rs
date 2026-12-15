@@ -180,3 +180,25 @@ fn a_call_through_an_import_is_no_call_of_the_package_s_own_method() {
   }
   assert!(!callees.contains("Local"), "{callees}");
 }
+
+#[test]
+fn a_call_on_an_outside_type_s_value_takes_the_package_s_one_method() {
+  // A known limit, pinned: the graph does not know a receiver's type, so
+  // `conn.Close()` on a `net.Conn` reads as the package's one `Close`, as a
+  // guess (`Inferred`). Within one file it always did.
+  let r = Repo::new();
+  r.write("go.mod", "module example.com/app\n\ngo 1.21\n");
+  r.write(
+    "app/app.go",
+    "package app\n\nimport \"net\"\n\nfunc use(conn net.Conn) { conn.Close() }\n",
+  );
+  r.write(
+    "app/file.go",
+    "package app\n\ntype File struct{}\n\nfunc (f *File) Close() {}\n",
+  );
+  let callees = ok(&r, &["callees", "use", "."]);
+  assert!(
+    callees.contains("app/file.go::app::File::Close  (Inferred)"),
+    "{callees}"
+  );
+}

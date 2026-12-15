@@ -33,6 +33,15 @@ fn no_symbol(target: &str) -> String {
   )
 }
 
+/// [`no_symbol`] for a target of `callers` or `impact`, which can be known
+/// and still be nothing a call reaches.
+pub fn no_call_target(calls: &crate::calls::graph::CallGraph, target: &str) -> String {
+  match crate::calls::cli_helpers::never_called(calls, target) {
+    Some(reason) => format!("# note: {reason}; `callees` lists the calls it makes."),
+    None => no_symbol(target),
+  }
+}
+
 pub fn run_callers_text(
   target: &str,
   root: &Path,
@@ -50,7 +59,7 @@ pub fn run_callers_text(
     .ok_or_else(|| "call graph unavailable".to_string())?;
   let candidates = crate::calls::cli_helpers::resolve_call_targets(calls, target);
   if candidates.is_empty() {
-    return Err(no_symbol(target));
+    return Err(no_call_target(calls, target));
   }
   // The CLI's own collection, so a type target gets its implementation and
   // construction groups here too (#97). `tests` / `exclude_tests` are not
