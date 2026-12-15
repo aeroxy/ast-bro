@@ -2456,3 +2456,52 @@ fn an_outside_type_s_subtype_with_another_base_that_arrives_and_leaves() {
     ],
   );
 }
+
+#[test]
+fn a_rust_impl_for_an_outside_type_and_a_project_type_of_its_name_that_come_and_go() {
+  // `p.ext()` on a `std::path::Path` keeps `PathExt::ext` while the
+  // project has an `impl PathExt for Path` and a `struct Path` (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod ext;\npub mod other;\npub mod user;\n",
+    );
+    write(
+      root,
+      "src/ext.rs",
+      "use std::path::Path;\npub trait PathExt { fn ext(&self); }\nimpl PathExt for Path { fn ext(&self) {} }\n",
+    );
+    write(
+      root,
+      "src/user.rs",
+      "use crate::ext::PathExt;\npub fn go(p: &std::path::Path) { p.ext(); }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/other.rs",
+          "pub struct Path;\nimpl Path { pub fn new() -> Path { Path } }\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/ext.rs",
+          "pub trait PathExt { fn ext(&self); }\nimpl PathExt for std::path::Path { fn ext(&self) {} }\n",
+        )
+      },
+      &|r| remove(r, "src/other.rs"),
+      &|r| remove(r, "src/ext.rs"),
+    ],
+  );
+}

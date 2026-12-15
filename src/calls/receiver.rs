@@ -446,6 +446,29 @@ fn classify(
   let name = origin.declared.as_deref().unwrap_or(ty);
   let key = type_key(lang, name);
   if origin.origin == Origin::Outside {
+    // A Rust `impl` block apart from a type beside a project type of the
+    // name may be for either (`impl PathExt for Path` beside a project
+    // `struct Path`), and one written with a path (`impl PathExt for
+    // std::path::Path`, `impl_std::path::Path`) takes the type's key
+    // itself. Its methods are then not known to be the project type's, nor
+    // kept for the outside one ([`foreign_impls`]).
+    if lang == Some(Lang::Rust) {
+      let by_key = tables.type_by_name.get(&key);
+      let apart = tables
+        .type_by_name
+        .contains_key(&type_key(lang, &format!("impl_{key}")));
+      if (by_key.is_some() && apart)
+        || by_key.is_some_and(|qns| {
+          // The adapter gives an `impl` block the kind `class`, which no
+          // other Rust type has (a struct in `mod impl_x` is a `struct`).
+          qns.iter().any(|qn| {
+            qn.0.contains("::impl_") && tables.types.get(qn).is_some_and(|m| m.kind == "class")
+          })
+        })
+      {
+        return Kind::Unknown;
+      }
+    }
     return Kind::Outside(key);
   }
   // An alias may name any type, and a project type of the same name does
