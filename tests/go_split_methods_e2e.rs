@@ -85,7 +85,12 @@ fn a_call_through_the_receiver_reaches_it_in_its_package() {
 #[test]
 fn context_of_the_type_holds_its_methods_from_every_file() {
   let r = repo();
-  let context = ok(&r, &["context", "Server", ".", "--json"]);
+  // Another directory's package of the same name has a `Server` of its own.
+  r.write(
+    "cmd/srv/main.go",
+    "package srv\n\ntype Server struct{}\n\nfunc (s *Server) Drain() {}\n",
+  );
+  let context = ok(&r, &["context", "server.go::srv::Server", ".", "--json"]);
   let report: serde_json::Value = serde_json::from_str(&context).unwrap();
   let methods: Vec<&str> = report["report"]["entries"]
     .as_array()
@@ -104,7 +109,7 @@ fn context_of_the_type_holds_its_methods_from_every_file() {
   assert!(
     !methods
       .iter()
-      .any(|m| m.contains("Probe") || m.contains("Other")),
+      .any(|m| m.contains("Probe") || m.contains("Other") || m.contains("Drain")),
     "{methods:?}"
   );
 }

@@ -150,6 +150,14 @@ fn a_member_answers_callees_but_is_no_target_of_callers() {
     );
     assert!(err.contains("ast-bro callees Conf.port"), "{err}");
   }
+  // The envelope says the same.
+  let out = r.run(&["callers", "Conf.port", ".", "--json"]);
+  assert!(
+    stderr(&out)
+      .contains("\"detail\":\"no call can reach 'Conf.port', a field (Conf.scala::Conf::port)\""),
+    "{}",
+    stderr(&out)
+  );
   let out = r.run(&["callers", "Conf.nothing", "."]);
   assert!(
     stderr(&out).contains("no symbol matches"),
@@ -251,6 +259,13 @@ fn an_enum_constant_s_arguments_and_an_event_s_initializer_are_theirs() {
   // A constant with a class body keeps its arguments' calls.
   let callers = ok(&r, &["callers", "mix", "."]);
   assert!(callers.contains("Color.java::Color::BLUE"), "{callers}");
+  // The refusal names the kind in words.
+  let out = r.run(&["callers", "Color.RED", "."]);
+  assert!(
+    stderr(&out).contains("no call can reach 'Color.RED', an enum member (Color.java::Color::RED)"),
+    "{}",
+    stderr(&out)
+  );
   let callers = ok(&r, &["callers", "Log", "."]);
   assert!(callers.contains("Bus.cs::Bus::Changed"), "{callers}");
 }

@@ -775,7 +775,8 @@ fn _spec_to_field<'a, D: Doc>(
   }
 
   // A package-level `var`'s value runs when the package is initialized, as
-  // the variable's (#181).
+  // the variable's (#181). What a `const`'s value calls, such as
+  // `unsafe.Sizeof`, is recorded the same way, though the compiler runs it.
   let mut calls = Vec::new();
   _walk_calls_in_body(node, src, true, &mut calls);
   let range = node.range();

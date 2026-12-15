@@ -132,8 +132,6 @@ impl CliError {
   }
 }
 
-/// The shared "no such symbol" rejection used by every symbol-query
-/// subcommand (`callers`, `callees`, `trace`, `impact`, `context`).
 /// [`symbol_not_found`] for a target of `callers` or `impact`, which says
 /// `reason` when the name is known but nothing can call it.
 pub fn no_call_target(command: &str, target: &str, reason: Option<String>, json_mode: bool) -> i32 {
@@ -147,6 +145,8 @@ pub fn no_call_target(command: &str, target: &str, reason: Option<String>, json_
     .emit(json_mode)
 }
 
+/// The shared "no such symbol" rejection used by every symbol-query
+/// subcommand (`callers`, `callees`, `trace`, `impact`, `context`).
 pub fn symbol_not_found(command: &str, target: &str, json_mode: bool) -> i32 {
   CliError::new(
     command,
