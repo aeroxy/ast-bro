@@ -232,3 +232,30 @@ fn a_comment_among_the_arguments_is_no_argument() {
     assert!(map.contains(line), "{line}: {map}");
   }
 }
+
+#[test]
+fn an_accessor_in_class_self_is_the_class_s() {
+  // Checked against Ruby, as every case here: `private :limit` in the class
+  // body names the instance method, and `private_class_method :quota` or a
+  // later block's `private :depth` the class's reader.
+  let r = Repo::new();
+  r.write(
+    "lib/c.rb",
+    "class C\n  class << self\n    attr_reader :limit\n    attr_reader :quota\n    attr_reader :depth\n  end\n\n\
+     \x20 def limit\n  end\n  private :limit\n  private_class_method :quota\n\n\
+     \x20 class << self\n    private :depth\n  end\n\n\
+     \x20 private attr_accessor :size\n  protected :size=\nend\n",
+  );
+  let map = ok(&r, &["map", "lib/c.rb"]);
+  for line in [
+    "    attr_reader :limit",
+    "private def limit()",
+    "private attr_reader :quota",
+    "private attr_reader :depth",
+    // It shows the most visible of what it defines.
+    "protected attr_accessor :size",
+  ] {
+    assert!(map.contains(line), "{line}: {map}");
+  }
+  assert!(!map.contains("private attr_reader :limit"), "{map}");
+}

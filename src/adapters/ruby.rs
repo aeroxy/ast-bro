@@ -169,16 +169,21 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
 fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
   let mut out: Vec<Declaration> = Vec::new();
   let mut current_vis = String::new();
+  // Where the `class << self` blocks are: an `attr_*` in one defines class
+  // methods.
+  let mut blocks: Vec<std::ops::Range<usize>> = Vec::new();
   for child in body.children() {
     if !child.is_named() {
       continue;
     }
+    let in_block = |d: &Declaration| blocks.iter().any(|b| b.contains(&d.start_byte));
     if child.kind() == "singleton_class" {
       let (decls, named) = _singleton_class_decls(&child, src);
       // `private :x` inside the block reaches a `def self.x` above it too.
       for (keyword, names) in &named {
-        _set_visibility_of_names(&mut out, keyword, names, true, false);
+        _set_visibility_of_names(&mut out, keyword, names, true, in_block);
       }
+      blocks.push(child.range());
       out.extend(decls);
       continue;
     }
@@ -201,14 +206,14 @@ fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
         } else {
           let names = [d.name.clone()];
           out.push(d);
-          _set_visibility_of_names(&mut out, &keyword, &names, singleton, false);
+          _set_visibility_of_names(&mut out, &keyword, &names, singleton, in_block);
         }
       }
       continue;
     }
     if let Some((keyword, names)) = _visibility_of_names(&child) {
       let singleton = keyword.ends_with("_class_method");
-      _set_visibility_of_names(&mut out, &keyword, &names, singleton, false);
+      _set_visibility_of_names(&mut out, &keyword, &names, singleton, in_block);
       continue;
     }
     if let Some(mut decl) = _node_to_decl(&child, src) {
@@ -377,14 +382,17 @@ fn _visibility_of_names<'a, D: Doc>(node: &Node<'a, D>) -> Option<(String, Vec<S
 /// instance or class methods (`singleton`), and an `attr_*` whose every
 /// method it lists (`:a` and `:a=` for an `attr_accessor :a`), since one
 /// declaration stands for all of them, when they are of that kind too
-/// (`attrs_singleton`: inside `class << self`).
+/// (`attr_in_block`: inside `class << self`).
 /// A class or constant of that name is not a method, and is left alone.
+/// Not tracked, since one declaration stands for several methods: an accessor
+/// closed one name at a time (`private :a`, then `private :a=`), and a module
+/// function hidden and then shown again by name.
 fn _set_visibility_of_names(
   out: &mut [Declaration],
   keyword: &str,
   names: &[String],
   singleton: bool,
-  attrs_singleton: bool,
+  attr_in_block: impl Fn(&Declaration) -> bool,
 ) {
   for d in out.iter_mut() {
     let named = match d.kind {
@@ -396,23 +404,33 @@ fn _set_visibility_of_names(
           || d.signature.starts_with("module_function ");
         names.contains(&d.name) && on_the_class == singleton
       }
-      DeclarationKind::Field if singleton == attrs_singleton && _is_attr(d) => {
-        // One declaration stands for a reader and a writer: it is hidden
-        // only when all it defines is, and shown when any of it is public.
+      DeclarationKind::Field if _is_attr(d) && attr_in_block(d) == singleton => {
+        // One declaration stands for a reader and a writer, and shows the
+        // most visible of what it defines: naming one of its methods is
+        // enough to open it, and closing it takes all of them.
         let defined = _attr_methods(d);
         let mut named = defined.iter().map(|m| names.contains(m));
-        !defined.is_empty()
-          && if keyword.starts_with("public") {
-            named.any(|n| n)
-          } else {
-            named.all(|n| n)
-          }
+        if _openness(keyword) > _openness(&d.visibility) {
+          named.any(|n| n)
+        } else {
+          !defined.is_empty() && named.all(|n| n)
+        }
       }
       _ => false,
     };
     if named {
       _set_visibility(d, keyword);
     }
+  }
+}
+
+/// How visible a method with this visibility is, or with the one this
+/// keyword sets.
+fn _openness(visibility: &str) -> u8 {
+  match visibility {
+    "private" | "private_class_method" => 0,
+    "protected" => 1,
+    _ => 2,
   }
 }
 
@@ -475,7 +493,7 @@ fn _singleton_class_decls<'a, D: Doc>(
     // none of them.
     if let Some((keyword, names)) = _visibility_of_names(&child) {
       if !keyword.ends_with("_class_method") {
-        _set_visibility_of_names(&mut out, &keyword, &names, true, true);
+        _set_visibility_of_names(&mut out, &keyword, &names, true, |_| true);
         named.push((keyword, names));
       }
       continue;
