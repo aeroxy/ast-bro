@@ -168,19 +168,25 @@ pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
 
 /// The files a `Cargo.toml` names as crate roots: the `path` of its `[lib]`
 /// table and of each `[[bin]]` table, relative to the manifest's folder.
-/// A target without `path` takes Cargo's default file (`src/lib.rs`,
-/// `src/main.rs`, `src/bin/…`), which the module walk knows already. A
-/// manifest `read_cargo_manifest` cannot read names no path.
-pub(crate) fn parse_cargo_target_paths(path: &Path) -> Vec<String> {
+/// `true` beside a path marks the `[lib]` one. A target without `path`
+/// takes Cargo's default file (`src/lib.rs`, `src/main.rs`, `src/bin/…`),
+/// which the module walk knows already. A manifest `read_cargo_manifest`
+/// cannot read names no path.
+pub(crate) fn parse_cargo_target_paths(path: &Path) -> Vec<(String, bool)> {
   let Some(doc) = read_cargo_manifest(path) else {
     return Vec::new();
   };
   let mut out = Vec::new();
   if let Some(lib) = doc.get("lib").and_then(|l| l.as_table_like()) {
-    out.extend(target_path(lib));
+    out.extend(target_path(lib).map(|p| (p, true)));
   }
   if let Some(bins) = doc.get("bin") {
-    out.extend(target_list(bins).into_iter().filter_map(target_path));
+    out.extend(
+      target_list(bins)
+        .into_iter()
+        .filter_map(target_path)
+        .map(|p| (p, false)),
+    );
   }
   out
 }
@@ -886,7 +892,10 @@ mod tests {
     .unwrap();
     assert_eq!(
       parse_cargo_target_paths(&path),
-      vec!["src/mylib.rs".to_string(), "src/server.rs".to_string()]
+      vec![
+        ("src/mylib.rs".to_string(), true),
+        ("src/server.rs".to_string(), false)
+      ]
     );
     // A header with a comment or spaces is still that table.
     std::fs::write(
@@ -896,7 +905,10 @@ mod tests {
     .unwrap();
     assert_eq!(
       parse_cargo_target_paths(&path),
-      vec!["src/a.rs".to_string(), "src/b.rs".to_string()]
+      vec![
+        ("src/a.rs".to_string(), true),
+        ("src/b.rs".to_string(), false)
+      ]
     );
   }
 

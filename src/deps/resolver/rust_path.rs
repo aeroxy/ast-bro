@@ -59,7 +59,13 @@ pub(super) fn resolve_rust(
       let here = module_of(from.to_path_buf(), idx);
       let child = child_module(&here.dir, name, idx).is_some();
       if Some(name) == ctx.rust_crate_name {
-        let lib = idx.root.join("src").join("lib.rs");
+        // The library's crate root: the root manifest's `[lib] path`, else
+        // `src/lib.rs`.
+        let lib = idx
+          .rust_libs
+          .get(&idx.root)
+          .cloned()
+          .unwrap_or_else(|| idx.root.join("src").join("lib.rs"));
         if !idx.by_file.contains_key(&lib) {
           return suffix_lookup(&segs, ctx, idx);
         }
@@ -154,9 +160,9 @@ fn parent_module(module: &Module, idx: &SuffixIndex) -> Option<Module> {
 }
 
 /// The module file that owns `folder`: `<folder>.rs` beside it, `mod.rs`
-/// in it, `lib.rs` or `main.rs` in it (a crate root), or a crate root
-/// `Cargo.toml` names in it by `path`. A module comes
-/// first: `src/feature.rs` with `mod lib;` owns `src/feature/`, and its
+/// in it, or a crate root in it: `lib.rs`, a `[lib] path`, `main.rs`, then
+/// a `[[bin]] path` (the first by name). A library comes before a binary
+/// whatever its file name. A module comes first: `src/feature.rs` with `mod lib;` owns `src/feature/`, and its
 /// `lib.rs` is a child module (`is_crate_root`). A folder with
 /// none of them belongs to an inline module (`mod checks { mod x; }`), so
 /// the file one folder up owns it. Each file in a Cargo target folder is a
@@ -168,25 +174,28 @@ fn folder_owner(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
     if target_folder(folder, idx) {
       return None;
     }
+    let in_folder = |t: &&PathBuf| t.parent() == Some(folder);
+    let lib = idx.rust_libs.values().filter(in_folder).min().cloned();
+    let bin = || {
+      idx
+        .rust_targets
+        .iter()
+        .filter(in_folder)
+        .filter(|t| idx.by_file.contains_key(*t))
+        .min()
+        .cloned()
+    };
     let found = [
       beside(folder),
       Some(folder.join("mod.rs")),
       Some(folder.join("lib.rs")),
+      lib,
       Some(folder.join("main.rs")),
     ]
     .into_iter()
     .flatten()
     .find(|c| idx.by_file.contains_key(c))
-    // Else a crate root `Cargo.toml` names in the folder (`[lib] path =
-    // "src/mylib.rs"`), the first by name.
-    .or_else(|| {
-      idx
-        .rust_targets
-        .iter()
-        .filter(|t| t.parent() == Some(folder) && idx.by_file.contains_key(*t))
-        .min()
-        .cloned()
-    });
+    .or_else(bin);
     if found.is_some() {
       return found;
     }

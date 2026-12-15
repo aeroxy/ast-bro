@@ -2296,6 +2296,66 @@ fn rust_a_lib_path_in_the_manifest_is_the_crate_root() {
 }
 
 #[test]
+fn rust_use_through_the_lib_name_reaches_a_lib_path() {
+  // With `[lib] path`, the library's crate root is that file, not
+  // `src/lib.rs`: `use demo::run;` in `src/main.rs` reaches `src/api.rs`.
+  let (_tmp, edges, external) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"demo\"\n\n[lib]\nname = \"demo\"\npath = \"src/api.rs\"\n",
+    ),
+    ("src/api.rs", "pub fn run() {}\n"),
+    ("src/main.rs", "use demo::run;\nfn main() { run(); }\n"),
+  ]);
+  assert!(has_use_edge(&edges, "src/main.rs", "src/api.rs"), "{edges}");
+  assert!(
+    externals_of(&external, "src/main.rs").is_empty(),
+    "{external}"
+  );
+}
+
+#[test]
+fn rust_a_lib_path_owns_its_folder_before_a_bin_path() {
+  // `[lib] path` and `[[bin]] path` in one folder: the library owns it, as
+  // `lib.rs` comes before `main.rs`, whatever the file names.
+  let (_tmp, edges, _) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"demo\"\n\n[lib]\npath = \"src/z_lib.rs\"\n\n\
+       [[bin]]\nname = \"abin\"\npath = \"src/a_bin.rs\"\n",
+    ),
+    ("src/z_lib.rs", "pub mod sub;\npub fn top() {}\n"),
+    ("src/a_bin.rs", "fn main() {}\npub fn top() {}\n"),
+    ("src/sub/mod.rs", "pub mod child;\n"),
+    (
+      "src/sub/child.rs",
+      "use crate::top;\npub fn go() { top(); }\n",
+    ),
+  ]);
+  assert!(
+    has_use_edge(&edges, "src/sub/child.rs", "src/z_lib.rs"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "src/sub/child.rs", "src/a_bin.rs"),
+    "{edges}"
+  );
+  // The default bin `src/main.rs` beside the `[lib] path` owns no module of
+  // the library either.
+  let (_tmp, edges, _) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"demo\"\n\n[lib]\npath = \"src/api.rs\"\n",
+    ),
+    ("src/api.rs", "pub mod sub;\npub fn top() {}\n"),
+    ("src/main.rs", "fn main() {}\npub fn top() {}\n"),
+    ("src/sub.rs", "use crate::top;\npub fn go() { top(); }\n"),
+  ]);
+  assert!(has_use_edge(&edges, "src/sub.rs", "src/api.rs"), "{edges}");
+  assert!(!has_edge(&edges, "src/sub.rs", "src/main.rs"), "{edges}");
+}
+
+#[test]
 fn rust_a_bin_path_below_src_keeps_its_modules() {
   // `[[bin]] path` names a crate root below `src/`, beside the library:
   // its `mod x;` reaches `src/x.rs`.
@@ -2459,6 +2519,31 @@ fn incremental_update_follows_an_edit_to_the_package_name() {
     write_in(root, "Cargo.toml", "[package]\nname = \"mycli\"\n");
   });
   assert!(has_edge(&edges, "src/main.rs", "src/lib.rs"), "{edges}");
+}
+
+#[test]
+fn incremental_update_follows_an_edit_to_the_lib_path() {
+  // `use demo::run;` reaches `src/api.rs` only while `[lib] path` names
+  // it, and `src/sub.rs` is a module of the library then, not of
+  // `src/main.rs`.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  let plain = "[package]\nname = \"demo\"\n";
+  let lib = "[package]\nname = \"demo\"\n\n[lib]\npath = \"src/api.rs\"\n";
+  write_in(root, "Cargo.toml", plain);
+  write_in(root, "src/api.rs", "pub mod sub;\npub fn run() {}\n");
+  write_in(root, "src/sub.rs", "use crate::run;\n");
+  write_in(
+    root,
+    "src/main.rs",
+    "use demo::run;\nfn main() { run(); }\npub fn run() {}\n",
+  );
+  let edges = incremental_matches_cold(root, |root| write_in(root, "Cargo.toml", lib));
+  assert!(has_use_edge(&edges, "src/main.rs", "src/api.rs"), "{edges}");
+  assert!(has_use_edge(&edges, "src/sub.rs", "src/api.rs"), "{edges}");
+  let edges = incremental_matches_cold(root, |root| write_in(root, "Cargo.toml", plain));
+  assert!(!has_edge(&edges, "src/main.rs", "src/api.rs"), "{edges}");
+  assert!(!has_edge(&edges, "src/sub.rs", "src/api.rs"), "{edges}");
 }
 
 #[test]
