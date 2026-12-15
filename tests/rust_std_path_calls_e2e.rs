@@ -743,3 +743,59 @@ fn a_dependency_inherited_from_a_workspace_below_the_root_is_a_crate_of_the_proj
   let out = callees(&r, "caller");
   assert!(!out.contains("[external]"), "{out}");
 }
+
+#[test]
+fn a_lib_header_inside_a_multiline_string_is_no_lib_table() {
+  // The `[lib]` line is part of the description: the library is still
+  // named `actual_crate`, so the call keeps its candidates, as on main.
+  for quote in ["'''", "\"\"\""] {
+    let r = Repo::new();
+    r.write(
+      "Cargo.toml",
+      &format!(
+        "[package]\nname = \"actual_crate\"\nversion = \"0.1.0\"\n\
+         description = {quote}\nA crate.\n[lib]\nname = \"wrong\"\n{quote}\n"
+      ),
+    );
+    r.write("src/lib.rs", "pub fn read() {}\n");
+    r.write("src/main.rs", "fn main() {\n    actual_crate::read();\n}\n");
+    let out = callees(&r, "main");
+    assert!(
+      out.contains("[unresolved] read  (Ambiguous)"),
+      "{quote}: {out}"
+    );
+  }
+}
+
+#[test]
+fn a_comment_after_an_inline_table_makes_no_path_dependency() {
+  // `vendor` is a registry crate: the `path` in the comment is not a key.
+  let r = Repo::new();
+  r.write(
+    "Cargo.toml",
+    "[workspace]\nmembers = [\"crates/app\", \"crates/core\"]\n",
+  );
+  r.write(
+    "crates/core/Cargo.toml",
+    "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\n",
+  );
+  r.write(
+    "crates/core/src/lib.rs",
+    "pub struct Config;\n\
+     impl Config {\n    pub fn new() -> Config {\n        Config\n    }\n}\n",
+  );
+  r.write(
+    "crates/app/Cargo.toml",
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+     vendor = { version = \"1\" } # previously, path = \"../vendor\"\n",
+  );
+  r.write(
+    "crates/app/src/main.rs",
+    "fn main() {\n    vendor::Config::new();\n}\n",
+  );
+  let out = callees(&r, "main");
+  assert!(
+    out.contains("[external] vendor::Config::new  (Exact)"),
+    "{out}"
+  );
+}
