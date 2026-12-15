@@ -313,6 +313,12 @@ pub struct TypeMeta {
   /// Bases as written at the source — `Vec<String>` of the parent type
   /// names. Used to invert into "what implements this type".
   pub bases: Vec<String>,
+  /// The Rust bases a top-level `use … as` of the file renames, each with
+  /// the path it renames: `("StdError", "std::error::Error")` for
+  /// `impl StdError for MyErr` after `use std::error::Error as StdError;`. Only
+  /// `resolve::scope_paths` reads it; "what implements this type" keeps
+  /// the bases as written.
+  pub base_renames: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

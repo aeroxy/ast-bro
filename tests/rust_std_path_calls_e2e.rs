@@ -665,6 +665,90 @@ fn a_renamed_trait_or_type_is_decided_by_the_name_it_renames() {
 }
 
 #[test]
+fn an_impl_of_a_renamed_trait_is_decided_by_the_name_it_renames() {
+  // `impl StdError for MyErr` after `use std::error::Error as StdError;`
+  // implements `Error`. A call to it by either name stays a possible call
+  // to the project's method, also in a file that does not rename it.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod user;
+     use std::error::Error as StdError;
+     use std::fmt::Display as Show;
+     #[derive(Debug)]
+pub struct MyErr;
+     impl Show for MyErr {
+    fn fmt(&self, _f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        Ok(())
+    }
+}
+     impl StdError for MyErr {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        None
+    }
+}
+     pub fn by_alias(e: &MyErr) {
+    let _ = StdError::source(e);
+}
+     pub fn by_full(e: &MyErr) {
+    let _ = std::error::Error::source(e);
+}
+     pub fn show_alias(e: &MyErr, f: &mut std::fmt::Formatter) {
+    let _ = Show::fmt(e, f);
+}
+     pub fn show_full(e: &MyErr, f: &mut std::fmt::Formatter) {
+    let _ = std::fmt::Display::fmt(e, f);
+}
+",
+  );
+  r.write(
+    "src/user.rs",
+    "use std::error::Error;
+use crate::MyErr;
+     pub fn by_use(e: &MyErr) {
+    let _ = Error::source(e);
+}
+",
+  );
+  for (f, name) in [
+    ("by_alias", "source"),
+    ("by_full", "source"),
+    ("by_use", "source"),
+    ("show_alias", "fmt"),
+    ("show_full", "fmt"),
+  ] {
+    let out = callees(&r, f);
+    assert!(
+      out.contains(&format!("[unresolved] {name}  (Ambiguous)")),
+      "{f}: {out}"
+    );
+  }
+  let out = callers(&r, "MyErr.source");
+  for f in ["by_alias", "by_full", "by_use"] {
+    assert!(out.contains(f), "{f}: {out}");
+  }
+  // The impl names the std path the `use` renames: `std::io::Error` is
+  // another one, so its `new` is std's, not `MyErr::new`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "use std::error::Error as StdError;\n\
+     #[derive(Debug)]\npub struct MyErr;\n\
+     impl MyErr {\n    pub fn new() -> Self {\n        MyErr\n    }\n}\n\
+     impl std::fmt::Display for MyErr {\n    fn fmt(&self, _f: &mut std::fmt::Formatter) -> std::fmt::Result {\n        Ok(())\n    }\n}\n\
+     impl StdError for MyErr {}\n\
+     pub fn by_path() {\n    let _e = std::io::Error::new(std::io::ErrorKind::Other, \"x\");\n}\n",
+  );
+  let out = callees(&r, "by_path");
+  assert!(
+    out.contains("[external] std::io::Error::new  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
 fn a_raw_identifier_path_is_not_taken_for_a_path_outside_the_project() {
   // `r#type::work()` starts at the module `r#type`, inline or in
   // `src/type.rs`: its root is not `r`, and it is not outside the project.

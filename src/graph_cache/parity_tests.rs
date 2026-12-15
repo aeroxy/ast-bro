@@ -1019,6 +1019,37 @@ fn a_rust_std_trait_impl_that_arrives_beside_a_std_type_of_its_name() {
 }
 
 #[test]
+fn a_rust_use_that_renames_an_impl_s_trait_arrives_and_leaves() {
+  // `impl StdError for MyErr` implements `Error` only while the file has
+  // `use std::error::Error as StdError;`: then `std::error::Error::source`
+  // in another file is a possible call to `MyErr::source`, else std's.
+  let with_use = "use std::error::Error as StdError;\n";
+  let impl_ = "#[derive(Debug)]\npub struct MyErr;\n\
+               impl std::fmt::Display for MyErr {\n    fn fmt(&self, _f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) }\n}\n\
+               impl StdError for MyErr {\n    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { None }\n}\n";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(root, "src/a.rs", &format!("{with_use}{impl_}"));
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::MyErr;\npub fn go(e: &MyErr) {\n    let _ = std::error::Error::source(e);\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| write(r, "src/a.rs", impl_), &|r| {
+      write(r, "src/a.rs", &format!("{with_use}{impl_}"))
+    }],
+  );
+}
+
+#[test]
 fn a_rust_std_type_with_a_project_impl_that_becomes_a_project_alias() {
   // `String::make()` starts outside the project, and the project's
   // `impl Factory for String` is its one possible callee, until a file
