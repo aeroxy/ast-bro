@@ -86,11 +86,12 @@ pub(crate) fn resolve_literal(
   found.sort();
   found.dedup();
   match found.len() {
-    // A method whose receiver type is declared in another file sits at
-    // package level, so `(d *DB) Message()` can share its qn with the type
-    // `Message` beside it. An edge to that qn would read as a call of the
-    // method everywhere a qn is looked up, so the literal keeps the type
-    // as its one candidate instead.
+    // A callable that shares the type's qn: an edge to that qn would read
+    // as a call of it everywhere a qn is looked up, so the literal keeps
+    // the type as its one candidate instead. Since #183 a method is named
+    // under its receiver type even when declared apart from it, so this is
+    // left for a method whose receiver the adapter cannot read, which stays
+    // at package level.
     1 if callable_meta.contains_key(&found[0]) => (
       CallTarget::Bare(name.to_string()),
       Confidence::Ambiguous,
@@ -247,7 +248,7 @@ impl<'a> Scope<'a> {
 
   /// Whether `qn` is declared in the file's own package.
   fn own(&self, qn: &Qn) -> bool {
-    self.dir_of(qn).as_deref() == self.file.parent() && package_of(qn) == self.own_package
+    in_package(self.root, self.file, self.own_package, qn)
   }
 
   /// Whether an import of `qn`'s package sees it. A `_test.go` file's
@@ -303,13 +304,15 @@ fn aliased_dirs(deps: &DepGraph, file: &Path, receiver: Option<&str>) -> Vec<Pat
 /// package's files is the common case: `s.listen()` in `server.go`, with
 /// `listen` in `server_ops.go`.
 pub(crate) fn same_package(root: &Path, file: &Path, source: &Qn, qn: &Qn) -> bool {
-  if Lang::from_path(file) != Some(Lang::Go) {
-    return false;
-  }
+  Lang::from_path(file) == Some(Lang::Go) && in_package(root, file, source.0.split("::").nth(1), qn)
+}
+
+/// Whether `qn` is declared in the package `package` of the directory that
+/// holds `file`: a directory can hold two, `models` and its external test
+/// package `models_test`.
+fn in_package(root: &Path, file: &Path, package: Option<&str>, qn: &Qn) -> bool {
   let declared = root.join(qn.file().replace('/', std::path::MAIN_SEPARATOR_STR));
-  declared.parent() == file.parent()
-    && package_of(qn).is_some()
-    && package_of(qn) == source.0.split("::").nth(1)
+  declared.parent() == file.parent() && package.is_some() && package_of(qn) == package
 }
 
 /// The package a Go qn declares it in (`a/a.go::a::Config` → `a`).

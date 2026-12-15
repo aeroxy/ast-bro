@@ -883,6 +883,9 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
         | "class_declaration"
         | "object_declaration"
         | "secondary_constructor"
+        // An accessor's calls are its property's, which `_property_calls`
+        // walks into; inside a callable, an accessor belongs to a local
+        // object's property, a declaration of its own.
         | "getter"
         | "setter"
     ) {

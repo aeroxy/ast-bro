@@ -108,3 +108,28 @@ fn context_of_the_type_holds_its_methods_from_every_file() {
     "{methods:?}"
   );
 }
+
+#[test]
+fn an_import_qualified_call_keeps_the_answer_its_imports_give() {
+  // The package's own names count only when the imports offer none:
+  // `lib.X.Read()` stays `lib`'s, beside a `Read` of the caller's package.
+  let r = Repo::new();
+  r.write("go.mod", "module example.com/app\n\ngo 1.21\n");
+  r.write(
+    "app/app.go",
+    "package app\n\nimport \"example.com/app/lib\"\n\nfunc use() { lib.X.Read() }\n",
+  );
+  r.write(
+    "app/local.go",
+    "package app\n\ntype Local struct{}\n\nfunc (l *Local) Read() string { return \"\" }\n",
+  );
+  r.write(
+    "lib/lib.go",
+    "package lib\n\ntype Reader struct{}\n\nfunc (r *Reader) Read() string { return \"\" }\n\nvar X = &Reader{}\n",
+  );
+  let callees = ok(&r, &["callees", "use", "."]);
+  assert!(
+    callees.contains("lib/lib.go::lib::Reader::Read  (Inferred)"),
+    "{callees}"
+  );
+}

@@ -124,12 +124,19 @@ pub fn apply_delta_to_calls(
   // The definitions of each name the changed files held before the update,
   // for step 8's homonym check. Only one another file can call: a C++
   // function with internal linkage is a candidate for no other file's call,
-  // so it counts once it loses its `static` (#172).
+  // so it counts once it loses its `static` (#172). And only a definition: a
+  // field whose initializer calls something is in `callable_meta` as a
+  // member (#181), and a method that takes its qn (Java allows both) is a
+  // new candidate all the same.
   let names_before = names_of(
     calls
       .callable_meta
       .iter()
-      .filter(|(qn, meta)| changed.contains(qn.file()) && !meta.file_local)
+      .filter(|(qn, meta)| {
+        changed.contains(qn.file())
+          && !meta.file_local
+          && !crate::calls::cli_helpers::is_member(calls, qn)
+      })
       .map(|(qn, _)| qn),
   );
 
@@ -232,8 +239,13 @@ pub fn apply_delta_to_calls(
   //    confidence — that's the whole point of skipping step 2's eager
   //    demote.
   let table = calls.symbol_table.clone();
+  // The callables a cold build reads scopes from: its passes' definitions,
+  // without the initializer members (#181).
   let scopes = resolve::scope_paths(
-    calls.callable_meta.keys(),
+    calls
+      .callable_meta
+      .keys()
+      .filter(|qn| !crate::calls::cli_helpers::is_member(calls, qn)),
     calls.types.keys().chain(&calls.namespaces),
   );
   let marks = crate::test_marks::TestMarks::of(
