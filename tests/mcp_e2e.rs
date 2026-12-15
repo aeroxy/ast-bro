@@ -175,6 +175,27 @@ fn mcp_trace_unresolved_target_is_an_error() {
 }
 
 #[test]
+fn mcp_callers_and_impact_refuse_a_field_by_name() {
+  // As the CLI does (#181): the graph knows `Conf.port` as a caller alone,
+  // so "no symbol matches" would be false of it.
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::write(
+    tmp.path().join("Conf.java"),
+    "class Conf {\n    static int read() { return 1; }\n    static int port = read();\n}\n",
+  )
+  .unwrap();
+  for tool in ["callers", "impact"] {
+    let resp = call_tool(tmp.path(), tool, serde_json::json!({"target": "Conf.port"}));
+    let (_, is_error, text) = result_of(&resp);
+    assert!(is_error, "{tool}: {resp}");
+    assert!(
+      text.contains("no call can reach 'Conf.port', a field (Conf.java::Conf::port); `callees`"),
+      "{tool}: {text}"
+    );
+  }
+}
+
+#[test]
 fn mcp_implements_unknown_type_is_an_error() {
   // Same gate as the CLI (#36): 0 matches for a type that exists is an
   // answer; 0 matches because the type exists nowhere is a rejection.

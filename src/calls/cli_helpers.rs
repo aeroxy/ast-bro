@@ -2,6 +2,7 @@
 //! (long-lived MCP server). Pulled out so the two callers can stay thin
 //! while the symbol-resolution logic has one home.
 
+use crate::calls::go::in_package_of;
 use crate::calls::graph::{CallGraph, Qn};
 use crate::calls::resolve::qn_lang;
 use crate::deps::resolver::Lang;
@@ -25,6 +26,15 @@ pub struct ResolvedTarget {
   pub kind: SymbolKind,
 }
 
+/// Does a callable match stand for a type? A TS `new Foo()`, a Rust
+/// tuple-struct call or an import-bound construction targets the type's qn,
+/// so `Foo` also matches on the function side; when no function of that qn
+/// is declared, that match is the type itself, not a second definition. A
+/// PHP `function Foo` beside `class Foo` declares one, and stays apart.
+pub fn stands_for_type(calls: &CallGraph, qn: &Qn) -> bool {
+  calls.types.contains_key(qn) && !calls.callable_meta.contains_key(qn)
+}
+
 /// Suffix-match `target` against every qn in the graph, mirroring the
 /// `show`/`implements` mental model. Accepts:
 /// - bare name: `TakeDamage` → matches `*::TakeDamage`.
@@ -37,15 +47,6 @@ pub struct ResolvedTarget {
 ///
 /// Returns *only* callable qns. For the kind-aware variant that also
 /// surfaces types, use [`resolve_target_full`].
-/// Does a callable match stand for a type? A TS `new Foo()`, a Rust
-/// tuple-struct call or an import-bound construction targets the type's qn,
-/// so `Foo` also matches on the function side; when no function of that qn
-/// is declared, that match is the type itself, not a second definition. A
-/// PHP `function Foo` beside `class Foo` declares one, and stays apart.
-pub fn stands_for_type(calls: &CallGraph, qn: &Qn) -> bool {
-  calls.types.contains_key(qn) && !calls.callable_meta.contains_key(qn)
-}
-
 pub fn resolve_target_qns(calls: &CallGraph, target: &str) -> Vec<Qn> {
   resolve_target_full(calls, target)
     .into_iter()
@@ -76,9 +77,14 @@ pub fn resolve_call_targets(calls: &CallGraph, target: &str) -> Vec<ResolvedTarg
 /// nothing matches at all.
 pub fn never_called(calls: &CallGraph, target: &str) -> Option<String> {
   let member = resolve_target_full(calls, target).into_iter().next()?;
-  let kind = &calls.callable_meta.get(&member.qn)?.kind;
+  let kind = calls.callable_meta.get(&member.qn)?.kind.replace('_', " ");
+  let article = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+    "an"
+  } else {
+    "a"
+  };
   Some(format!(
-    "no call can reach '{target}', a {kind} ({})",
+    "no call can reach '{target}', {article} {kind} ({})",
     member.qn
   ))
 }
@@ -89,35 +95,20 @@ pub fn never_called(calls: &CallGraph, target: &str) -> Option<String> {
 /// their initializers' calls (see [`is_member`]).
 pub fn methods_of(calls: &CallGraph, type_qn: &Qn, any_depth: bool) -> Vec<Qn> {
   let prefix = format!("{}::", type_qn.as_str());
-  // A Go type's methods can be declared in any file of its package, its
-  // directory: `server_ops.go::srv::Server::listen` is `server.go`'s
-  // `Server`'s (#183). A type's name is the package's alone.
-  let go_package = (qn_lang(type_qn) == Some(Lang::Go)
-    && type_qn.as_str().len() > type_qn.file().len() + 2)
-    .then(|| {
-      let dir = std::path::Path::new(type_qn.file())
-        .parent()
-        .map(std::path::Path::to_path_buf);
-      let scoped = format!("{}::", &type_qn.as_str()[type_qn.file().len() + 2..]);
-      (dir, scoped)
-    });
-  let under_type = |q: &Qn| -> Option<String> {
+  // A Go type's methods can be declared in any file of its package:
+  // `server_ops.go::srv::Server::listen` is `server.go`'s `Server`'s (#183).
+  // A type's name is the package's alone.
+  let go_package = (qn_lang(type_qn) == Some(Lang::Go)).then(|| in_package_of(type_qn));
+  let scoped = prefix.split_once("::").map_or("", |(_, scoped)| scoped);
+  let under_type = |q: &Qn| {
     if let Some(rest) = q.as_str().strip_prefix(&prefix) {
       return Some(rest.to_string());
     }
-    let (dir, scoped) = go_package.as_ref()?;
-    if q.file().len() + 2 > q.as_str().len()
-      || std::path::Path::new(q.file())
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        != *dir
-      || qn_lang(q) != Some(Lang::Go)
-    {
+    if qn_lang(q) != Some(Lang::Go) || !go_package.as_ref()?(q) {
       return None;
     }
-    q.as_str()[q.file().len() + 2..]
-      .strip_prefix(scoped.as_str())
-      .map(str::to_string)
+    let (_, name) = q.as_str().split_once("::")?;
+    name.strip_prefix(scoped).map(str::to_string)
   };
   let mut out: Vec<Qn> = calls
     .forward
