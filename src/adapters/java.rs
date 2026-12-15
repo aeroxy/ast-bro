@@ -249,17 +249,19 @@ fn _member_to_decl<'a, D: Doc>(
   let signature = _member_signature_text(node, src);
   // A field's initializer runs too, once per instance or, for a static
   // field, once per class: its calls are the field's (#181).
-  let calls = if matches!(
-    kind,
-    DeclarationKind::Method
-      | DeclarationKind::Constructor
-      | DeclarationKind::Field
-      // An enum constant's arguments run when the enum is initialized.
-      | DeclarationKind::EnumMember
-  ) {
-    _extract_calls(node, src)
-  } else {
-    Vec::new()
+  let calls = match kind {
+    DeclarationKind::Method | DeclarationKind::Constructor | DeclarationKind::Field => {
+      _extract_calls(node, src)
+    }
+    // An enum constant's arguments run when the enum is initialized, and so
+    // do the field initializers of its class body. `_extract_calls` would
+    // walk the body alone; the whole constant stops at the body's methods.
+    DeclarationKind::EnumMember => {
+      let mut calls = Vec::new();
+      _walk_calls_in_body(node, src, &mut calls);
+      calls
+    }
+    _ => Vec::new(),
   };
 
   let range = node.range();

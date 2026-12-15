@@ -158,7 +158,8 @@ fn an_enum_constant_s_arguments_and_an_event_s_initializer_are_theirs() {
   let r = Repo::new();
   r.write(
     "Color.java",
-    "class Palette { static int make() { return 1; } }\nenum Color {\n    RED(Palette.make());\n    Color(int v) {}\n}\n",
+    "class Palette { static int make() { return 1; } static int mix() { return 2; } }\n\
+     enum Color {\n    RED(Palette.make()),\n    BLUE(Palette.mix()) {\n        int shade = 1;\n    };\n    Color(int v) {}\n}\n",
   );
   r.write(
     "Bus.cs",
@@ -166,6 +167,9 @@ fn an_enum_constant_s_arguments_and_an_event_s_initializer_are_theirs() {
   );
   let callers = ok(&r, &["callers", "make", "."]);
   assert!(callers.contains("Color.java::Color::RED"), "{callers}");
+  // A constant with a class body keeps its arguments' calls.
+  let callers = ok(&r, &["callers", "mix", "."]);
+  assert!(callers.contains("Color.java::Color::BLUE"), "{callers}");
   let callers = ok(&r, &["callers", "Log", "."]);
   assert!(callers.contains("Bus.cs::Bus::Changed"), "{callers}");
 }

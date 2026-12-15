@@ -19,10 +19,13 @@ pub(crate) fn qualified_path(parents: &[String], d: &Declaration) -> Option<Vec<
   if d.kind != DeclarationKind::Method {
     return None;
   }
-  let receiver = receiver_type(&d.signature)?;
-  if parents.last() == Some(&receiver) {
+  // Go nests nothing but a package: a method under its type has two
+  // parents, and one at package level has the package alone, whatever the
+  // package and the type are called (`package foo` may declare `type foo`).
+  if parents.len() != 1 {
     return None;
   }
+  let receiver = receiver_type(&d.signature)?;
   let mut path = parents.to_vec();
   path.push(receiver);
   path.push(d.name.clone());
