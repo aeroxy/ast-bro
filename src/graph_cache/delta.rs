@@ -390,9 +390,9 @@ pub fn apply_delta_to_calls(
             // with no edit to the caller or the target, and a Go call its
             // package answered can find one through the imports (#183).
             // Step 9 resolves it again by the cold rules. Only when some
-            // import lands elsewhere, so an edit to a body stays cheap.
+            // import lands elsewhere, so an edit to a body stays cheap. A
+            // target in the caller's own file counts: pass A's are Exact.
             || (e.confidence == crate::calls::graph::Confidence::Inferred
-              && Path::new(qn.file()) != e.file
               && !imports.rerouted.is_empty()
               && *reaches_rerouted.entry(e.file.clone()).or_insert_with(|| {
                 closures
@@ -405,9 +405,10 @@ pub fn apply_delta_to_calls(
             // sees two candidates now (#239). Step 9 resolves it again by
             // the cold rules. Only a name the changed files define more
             // often than before, and one with another candidate, so an edit
-            // to a file many call stays cheap; a same-file match is pass
-            // A's, and an import was handled above.
-            || (Path::new(qn.file()) != e.file
+            // to a file many call stays cheap; an Exact match in the caller's
+            // own file is pass A's, and an import was handled above.
+            || ((Path::new(qn.file()) != e.file
+              || e.confidence == crate::calls::graph::Confidence::Inferred)
               && gained.contains(qn.name())
               && calls
                 .symbol_table

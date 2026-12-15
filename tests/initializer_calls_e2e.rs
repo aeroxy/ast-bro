@@ -78,6 +78,30 @@ fn each_initializer_s_member_is_a_caller() {
 }
 
 #[test]
+fn a_setter_and_a_static_are_callers() {
+  let r = Repo::new();
+  r.write(
+    "Dial.kt",
+    "fun store(v: Int) {}\nclass Dial {\n    var level: Int = 0 set(v) { store(v) }\n}\n",
+  );
+  r.write(
+    "Cargo.toml",
+    "[package]\nname = \"m\"\nversion = \"0.1.0\"\n",
+  );
+  r.write(
+    "src/lib.rs",
+    "pub const fn limit() -> i32 { 3 }\npub static LIMIT: i32 = limit();\n",
+  );
+  for (target, caller) in [
+    ("store", "Dial.kt::Dial::level"),
+    ("limit", "src/lib.rs::LIMIT"),
+  ] {
+    let callers = ok(&r, &["callers", target, "."]);
+    assert!(callers.contains(caller), "{target}: {callers}");
+  }
+}
+
+#[test]
 fn a_member_answers_callees_but_is_no_target_of_callers() {
   let r = repo();
   let callees = ok(&r, &["callees", "Shop.Value", "."]);

@@ -555,6 +555,32 @@ fn a_call_answered_through_the_imports_meets_a_change_to_another_file_s_imports(
 }
 
 #[test]
+fn a_receiver_call_to_its_own_file_meets_a_second_candidate() {
+  // `X.new.helper` finds its own file's `helper` as the one candidate its
+  // requires reach: pass C's answer, not pass A's, though it is in the
+  // caller's file. A second candidate makes a cold build say ambiguous,
+  // whether a required file starts requiring it or starts defining it.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "a.rb",
+      "require_relative 'c'\n\nclass X\n  def helper\n  end\nend\n\ndef use\n  X.new.helper\nend\n",
+    );
+    write(root, "c.rb", "# empty\n");
+    write(root, "b.rb", "class Y\n  def helper\n  end\nend\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "c.rb", "require_relative 'b'\n"),
+      &|r| write(r, "c.rb", "# empty again\n"),
+      &|r| write(r, "c.rb", "class Z\n  def helper\n  end\nend\n"),
+      &|r| write(r, "c.rb", "# and again\n"),
+    ],
+  );
+}
+
+#[test]
 fn a_python_bare_call_whose_only_function_arrives_and_leaves() {
   // A method of the name stays throughout; a bare call never reaches it,
   // so the call binds only while the function exists (#167, #109).
