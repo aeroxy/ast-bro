@@ -70,6 +70,19 @@ pub fn resolve_call_targets(calls: &CallGraph, target: &str) -> Vec<ResolvedTarg
   resolve_with(calls, target, false)
 }
 
+/// Why `callers` and `impact` refuse `target`, when it names a field,
+/// property or constant the graph knows as a caller alone: `callers` lists
+/// `App.SEED`, so "no symbol matches" would be false of it. `None` when
+/// nothing matches at all.
+pub fn never_called(calls: &CallGraph, target: &str) -> Option<String> {
+  let member = resolve_target_full(calls, target).into_iter().next()?;
+  let kind = &calls.callable_meta.get(&member.qn)?.kind;
+  Some(format!(
+    "no call can reach '{target}', a {kind} ({})",
+    member.qn
+  ))
+}
+
 /// The methods a type declares: the callables one `::` segment under
 /// `type_qn`, or at any depth under it with `any_depth` (a nested type's
 /// too), without the fields and properties that are only the source of

@@ -49,7 +49,7 @@ fn repo() -> Repo {
      \x20 attr_reader(\"paren\")\n  private :paren\n\n\
      \x20 def self.pair_up\n    17\n  end\n\n  private\n\n\
      \x20 private_class_method def pair_up\n    18\n  end\n\n\
-     \x20 protected\n\n  def sheltered\n    21\n  end\nend\n\n\
+     \x20 protected()\n\n  def sheltered\n    21\n  end\nend\n\n\
      module Util\n  module_function def slug(text)\n    text\n  end\n  private :slug\n\n\
      \x20 module_function\n\n  def pad(text)\n    text\n  end\n\n  attr_reader :config\n\n\
      \x20 private\n\n  def normalize(text)\n    text\n  end\nend\n",
@@ -184,7 +184,7 @@ fn visibility_reaches_accessors_and_names_the_kind_it_says() {
   // method by name, and the instance method by its section.
   assert!(map.contains("private def self.pair_up()"), "{map}");
   assert!(map.contains("private def pair_up()"), "{map}");
-  // A bare `protected` line is a section too.
+  // `protected()` opens a section as a bare `protected` does.
   assert!(map.contains("protected def sheltered()"), "{map}");
   // After `module_function` a reader is private, not a module function.
   assert!(map.contains("private attr_reader :config"), "{map}");
