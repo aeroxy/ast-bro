@@ -476,6 +476,85 @@ fn a_method_turns_into_a_field_of_its_name() {
 }
 
 #[test]
+fn a_go_call_answered_by_its_package_meets_an_import_through_another_file() {
+  // `s.Read()` finds no `Read` through the caller's imports and takes its
+  // package's (#183). When a package the caller imports starts importing one
+  // that declares `Read`, a cold build answers through the imports, with no
+  // edit to the caller.
+  let setup = |root: &Path| {
+    write(root, "go.mod", "module example.com/m\n\ngo 1.21\n");
+    write(
+      root,
+      "app/a.go",
+      "package app\n\nimport \"example.com/m/b\"\n\nfunc Use(s *S) { b.Touch(); s.Read() }\n",
+    );
+    write(
+      root,
+      "app/local.go",
+      "package app\n\ntype S struct{}\n\ntype Local struct{}\n\nfunc (l *Local) Read() {}\n",
+    );
+    write(root, "b/b.go", "package b\n\nfunc Touch() {}\n");
+    write(
+      root,
+      "lib/lib.go",
+      "package lib\n\ntype Reader struct{}\n\nfunc (r *Reader) Read() {}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "b/b.go",
+          "package b\n\nimport _ \"example.com/m/lib\"\n\nfunc Touch() {}\n",
+        )
+      },
+      &|r| write(r, "b/b.go", "package b\n\nfunc Touch() {}\n"),
+    ],
+  );
+}
+
+#[test]
+fn a_call_answered_through_the_imports_meets_a_change_to_another_file_s_imports() {
+  // `s.read()` takes the one `read` the caller's imports reach. A file it
+  // imports bringing in a second, or dropping the one, changes the cold
+  // answer with no edit to the caller or to either `read`.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "a.py",
+      "import b\n\ndef use(s):\n    b.touch()\n    s.read()\n",
+    );
+    write(root, "b.py", "import lib\n\ndef touch():\n    pass\n");
+    write(
+      root,
+      "lib.py",
+      "class Reader:\n    def read(self):\n        pass\n",
+    );
+    write(
+      root,
+      "other.py",
+      "class Other:\n    def read(self):\n        pass\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "b.py",
+          "import lib\nimport other\n\ndef touch():\n    pass\n",
+        )
+      },
+      &|r| write(r, "b.py", "import other\n\ndef touch():\n    pass\n"),
+      &|r| write(r, "b.py", "def touch():\n    pass\n"),
+    ],
+  );
+}
+
+#[test]
 fn a_python_bare_call_whose_only_function_arrives_and_leaves() {
   // A method of the name stays throughout; a bare call never reaches it,
   // so the call binds only while the function exists (#167, #109).

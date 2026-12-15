@@ -40,16 +40,16 @@ fn receiver_type(signature: &str) -> Option<String> {
     .strip_prefix("func")?
     .trim_start()
     .strip_prefix('(')?;
-  let receiver = &rest[..rest.find(')')?];
-  let receiver = receiver.split('[').next()?;
-  // A receiver over several lines may end in a comma: `(\n s *Server,\n)`.
+  let receiver = rest[..rest.find(')')?].split('[').next()?;
+  // The type is the last name, however the receiver's own name, the `*`
+  // and parentheses sit around it (`s*Server`, `s (*Server)`, whose first
+  // `)` closes the type's), and a receiver over several lines may end in a
+  // comma: `(\n s *Server,\n)`.
   let ty = receiver
-    .trim_end()
-    .trim_end_matches(',')
-    .split_whitespace()
-    .last()?
-    .trim_start_matches('*');
-  (!ty.is_empty() && ty.chars().all(|c| c.is_alphanumeric() || c == '_')).then(|| ty.to_string())
+    .trim_end_matches(|c: char| c.is_whitespace() || c == ',')
+    .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+    .next()?;
+  (!ty.is_empty()).then(|| ty.to_string())
 }
 
 /// The node `tree-sitter-go` wraps a `var ( … )` block's specs in.
@@ -616,6 +616,14 @@ fn _method_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
   let start = node.range().start;
   let mut text = src[start..end].to_vec();
   if let Some(receiver) = node.field("receiver") {
+    // A comment can sit between `func` and the receiver too.
+    for c in node.children() {
+      if c.kind() == "comment" && c.range().end <= receiver.range().start {
+        for b in &mut text[c.range().start - start..c.range().end - start] {
+          *b = b' ';
+        }
+      }
+    }
     crate::adapters::base::walk_preorder(&receiver, |n| {
       if n.kind() == "comment" {
         for b in &mut text[n.range().start - start..n.range().end - start] {
@@ -1158,6 +1166,9 @@ mod receiver_tests {
       ("func (*Server) Stop()", Some("Server")),
       ("func (b *Box[K, V]) Get() V", Some("Box")),
       ("func ( s *Server, ) listen()", Some("Server")),
+      ("func (s*Server) Ping()", Some("Server")),
+      ("func (s (*Server)) Ping()", Some("Server")),
+      ("func (s (Box[T])) Get() T", Some("Box")),
       ("func plain()", None),
     ] {
       assert_eq!(receiver_type(sig).as_deref(), want, "{sig}");

@@ -151,10 +151,29 @@ fn a_comment_in_the_receiver_hides_no_method() {
   let r = repo();
   r.write(
     "server_more.go",
-    "package srv\n\nfunc (s/* receiver */*Server) Glued() {}\n\nfunc (\n\t// the server\n\ts *Server,\n) Lined() {}\n",
+    "package srv\n\nfunc (s/* receiver */*Server) Glued() {}\n\nfunc (\n\t// the server\n\ts *Server,\n) Lined() {}\n\nfunc/* note */(s *Server) Noted() {}\n",
   );
-  for method in ["Server.Glued", "Server.Lined"] {
+  for method in ["Server.Glued", "Server.Lined", "Server.Noted"] {
     let show = ok(&r, &["show", ".", method]);
     assert!(show.contains(&format!("srv.{method} (method)")), "{show}");
   }
+}
+
+#[test]
+fn a_call_through_an_import_is_no_call_of_the_package_s_own_method() {
+  // `http.Get()` names `net/http`, outside the project, `chi.NewRouter()`
+  // the `chi` of a versioned path, and `y.Unmarshal()` an alias: none is the
+  // caller's package's.
+  let r = Repo::new();
+  r.write("go.mod", "module example.com/app\n\ngo 1.21\n");
+  r.write(
+    "app/app.go",
+    "package app\n\nimport (\n\t\"net/http\"\n\t\"github.com/go-chi/chi/v5\"\n\ty \"gopkg.in/yaml.v3\"\n)\n\nfunc use() { http.Get(\"x\"); chi.NewRouter(); y.Unmarshal() }\n",
+  );
+  r.write(
+    "app/local.go",
+    "package app\n\ntype Local struct{}\n\nfunc (l *Local) Get(u string) {}\n\nfunc (l *Local) NewRouter() {}\n\nfunc (l *Local) Unmarshal() {}\n",
+  );
+  let callees = ok(&r, &["callees", "use", "."]);
+  assert!(!callees.contains("Local"), "{callees}");
 }
