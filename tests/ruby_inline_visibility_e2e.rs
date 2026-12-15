@@ -1,0 +1,91 @@
+//! A Ruby visibility keyword in front of a definition sets that method's
+//! visibility: `private def helper` works because `def` returns the method's
+//! name, and rubocop's default style allows it. The method was a `call`'s
+//! argument, so it was missing from `map`, `show` and the call graph (#253).
+
+mod common;
+
+use common::{stderr, stdout, Repo};
+
+fn ok(r: &Repo, args: &[&str]) -> String {
+  let out = r.run(args);
+  assert!(out.status.success(), "{args:?}: stderr: {}", stderr(&out));
+  stdout(&out)
+}
+
+fn repo() -> Repo {
+  let r = Repo::new();
+  r.write(
+    "lib/a.rb",
+    "class A\n  def run\n    helper()\n    guarded()\n  end\n\n\
+     \x20 private def helper\n    1\n  end\n\n\
+     \x20 protected def guarded\n    2\n  end\n\n\
+     \x20 private\n\n\
+     \x20 public def opened\n    3\n  end\n\n\
+     \x20 def hidden\n    4\n  end\n\n\
+     \x20 def named\n    5\n  end\n  public :named\n\n\
+     \x20 def self.factory\n    6\n  end\n  private_class_method :factory\n\n\
+     \x20 private_class_method def self.build\n    7\n  end\n\n\
+     \x20 class << self\n    private def secret\n      8\n    end\n  end\nend\n\n\
+     module Util\n  module_function def slug(text)\n    text\n  end\n\n\
+     \x20 private\n\n  def normalize(text)\n    text\n  end\nend\n",
+  );
+  r
+}
+
+#[test]
+fn a_definition_after_a_visibility_keyword_is_outlined_and_called() {
+  let r = repo();
+  let map = ok(&r, &["map", "lib/a.rb"]);
+  assert!(map.contains("private def helper()  L7-9"), "{map}");
+  let callees = ok(&r, &["callees", "A.run", "."]);
+  assert!(
+    callees.contains("lib/a.rb::A::helper  (Exact)"),
+    "{callees}"
+  );
+  assert!(
+    callees.contains("lib/a.rb::A::guarded  (Exact)"),
+    "{callees}"
+  );
+}
+
+#[test]
+fn each_form_sets_the_visibility_of_its_method_alone() {
+  let r = repo();
+  let map = ok(&r, &["map", "lib/a.rb"]);
+  for line in [
+    "protected def guarded()",
+    // `public def` inside a `private` section, and the section after it.
+    "    def opened()",
+    "private def hidden()",
+    // `public :named` after the method, inside the `private` section.
+    "    def named()",
+    "private def self.factory()",
+    "private def self.build()",
+    "private def self.secret()",
+    "module_function def slug(text)",
+    // A module's `private` section, as a class's.
+    "private def normalize(text)",
+  ] {
+    assert!(map.contains(line), "{line}: {map}");
+  }
+}
+
+#[test]
+fn no_private_keeps_the_public_ones() {
+  let r = repo();
+  let public = ok(&r, &["map", "lib/a.rb", "--no-private"]);
+  for name in ["run", "guarded", "opened", "named", "slug"] {
+    assert!(public.contains(&format!(" {name}(")), "{name}: {public}");
+  }
+  for name in [
+    "helper",
+    "hidden",
+    "factory",
+    "build",
+    "secret",
+    "normalize",
+  ] {
+    assert!(!public.contains(name), "{name}: {public}");
+  }
+}
