@@ -1154,10 +1154,6 @@ pub struct Scopes {
   /// `{Config}` for `impl Default for Config`). An `impl` in another file
   /// than its type (`impl_Config`) counts for the type.
   rust_traits: HashMap<String, HashSet<String>>,
-  /// Whether a `Cargo.toml` the roots are read from exists but could not
-  /// be read: the crates it names are unknown, so `path_outside` takes no
-  /// path for one outside the project.
-  rust_manifest_unread: bool,
 }
 
 /// Every scope path the project declares, with the language that declares
@@ -1228,9 +1224,6 @@ pub(crate) fn scope_paths<'a>(
   // can inherit one (`kernel.workspace = true`) from the workspace's
   // `Cargo.toml` above its own, so those up to `root` are read too.
   let dep_manifests = with_manifests_above(root, manifests);
-  out.rust_manifest_unread = dep_manifests
-    .iter()
-    .any(|m| m.is_file() && crate::file_filter::read_regular_to_string(m).is_err());
   let deps: Vec<(String, bool)> = dep_manifests
     .iter()
     .flat_map(|m| crate::deps::manifest::parse_cargo_dependencies(m))
@@ -1392,10 +1385,9 @@ pub(crate) fn path_root_through<'b>(
 /// (`CallEdge::path_root`): at no name `Scopes::rust_roots` holds, such as
 /// `std`, `Vec` or another crate's name. Such a call is not bound by name
 /// to a project `read` or `Config::new` (#145); `resolve_outside` decides
-/// it. No path is outside while a manifest cannot be read
-/// (`Scopes::rust_manifest_unread`).
+/// it.
 pub(crate) fn path_outside(root: Option<&str>, scopes: &Scopes) -> bool {
-  !scopes.rust_manifest_unread && root.is_some_and(|r| !scopes.rust_roots.contains(r))
+  root.is_some_and(|r| !scopes.rust_roots.contains(r))
 }
 
 /// The target of a call `path_outside` rules out: `External` with the path

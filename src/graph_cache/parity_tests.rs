@@ -1106,9 +1106,10 @@ fn a_rust_workspace_dependency_below_the_root_that_arrives_and_leaves() {
 
 #[test]
 fn a_rust_manifest_that_cannot_be_read_and_is_mended() {
-  // While `app/Cargo.toml` cannot be read (it is not UTF-8), no path is
-  // taken for one outside the project; once it is mended, `kernel` names
-  // a project crate and `std::fs::read` is `External` again.
+  // While `app/Cargo.toml` cannot be read (it is not UTF-8), it names no
+  // crate, as the other manifest readers do, so `kernel::read` is outside
+  // the project as `std::fs::read` is; once it is mended, `kernel` names
+  // a project crate again.
   let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
                   [dependencies]\nkernel = { path = \"../core\", package = \"zreal\" }\n";
   let setup = |root: &Path| {
