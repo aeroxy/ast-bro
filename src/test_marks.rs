@@ -50,6 +50,11 @@ impl<'g> TestMarks<'g> {
     }
   }
 
+  /// `CallGraph::namespaces`: the module and namespace declarations.
+  pub(crate) fn namespaces(&self) -> &'g HashSet<Qn> {
+    self.namespaces
+  }
+
   /// `CallGraph::external_modules`: the Rust `mod x;` declarations.
   pub(crate) fn external_modules(&self) -> &'g HashSet<Qn> {
     self.external_modules

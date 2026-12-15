@@ -690,3 +690,76 @@ fn two_uses_that_bind_one_name_to_different_modules_name_no_module() {
   assert!(!row.is_empty(), "{out}");
   assert!(!row.iter().any(|r| r.ends_with("(Exact)")), "{out}");
 }
+
+#[test]
+fn a_bare_path_whose_first_segment_the_file_does_not_declare_names_no_module() {
+  // `foo` is a dependency, not a module: no `mod foo;` declares it, so
+  // `foo::x::helper()` is not `src/foo/x/mod.rs::helper`. The same holds
+  // for `bar::y::helper()` beside `src/bar/y.rs`, for `baz::helper()`
+  // beside a `src/baz.rs` that no `mod baz;` declares, and for a `use`
+  // that starts at such a name (#282 review).
+  let r = Repo::new();
+  r.write(
+    "Cargo.toml",
+    "[package]\nname = \"x\"\n\n[dependencies]\nfoo = \"1\"\nbar = \"1\"\nbaz = \"1\"\n",
+  );
+  r.write(
+    "src/lib.rs",
+    "pub mod c;\nuse foo::x as one;\npub fn direct() {\n    foo::x::helper();\n    \
+     bar::y::helper();\n    baz::helper();\n    one::helper();\n}\n",
+  );
+  r.write("src/foo/x/mod.rs", "pub fn helper() {}\n");
+  r.write("src/bar/y.rs", "pub fn helper() {}\n");
+  r.write("src/baz.rs", "pub fn helper() {}\n");
+  r.write("src/zz.rs", "pub fn helper() {}\n");
+  r.write(
+    "src/c.rs",
+    "use foo::x as one;\nuse bar::y;\npub fn hops() {\n    one::helper();\n    y::helper();\n}\n",
+  );
+  let out = callees(&r, "direct");
+  for line in 4..=7 {
+    assert!(
+      !rows(&out, "src/lib.rs", line)
+        .iter()
+        .any(|r| r.ends_with("(Exact)")),
+      "line {line}: {out}"
+    );
+  }
+  let out = callees(&r, "hops");
+  for line in 4..=5 {
+    assert!(
+      !rows(&out, "src/c.rs", line)
+        .iter()
+        .any(|r| r.ends_with("(Exact)")),
+      "line {line}: {out}"
+    );
+  }
+}
+
+#[test]
+fn a_bare_path_through_a_module_the_file_declares_reaches_its_file() {
+  // The controls: `mod foo;` and an inline `mod net { pub mod tcp; }`
+  // declare the first segment, so the walk goes on.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write(
+    "src/lib.rs",
+    "mod foo;\nmod net {\n    pub mod tcp;\n}\nmod zz;\n\
+     pub fn go() {\n    foo::x::helper();\n    net::tcp::helper();\n}\n",
+  );
+  r.write("src/foo/mod.rs", "pub mod x;\n");
+  r.write("src/foo/x/mod.rs", "pub fn helper() {}\n");
+  r.write("src/net/tcp.rs", "pub fn helper() {}\n");
+  r.write("src/zz.rs", "pub fn helper() {}\n");
+  let out = callees(&r, "go");
+  assert_eq!(
+    rows(&out, "src/lib.rs", 7),
+    ["src/foo/x/mod.rs::helper  (Exact)"],
+    "{out}"
+  );
+  assert_eq!(
+    rows(&out, "src/lib.rs", 8),
+    ["src/net/tcp.rs::helper  (Exact)"],
+    "{out}"
+  );
+}
