@@ -195,8 +195,10 @@ fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
           // `private def self.x` calls `private(:x)`, which makes the
           // instance method `x` private, and `private_class_method def x`
           // the class method `x`: the name, on the side the keyword names.
+          // The definition itself takes its section's visibility.
           let names = [d.name.clone()];
           _set_visibility_of_names(&mut out, &keyword, &names, !singleton, false);
+          _apply_section(&mut d, &current_vis);
         }
         out.push(d);
       }
@@ -208,26 +210,30 @@ fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
       continue;
     }
     if let Some(mut decl) = _node_to_decl(&child, src) {
-      // A section sets instance methods' visibility, the readers and writers
-      // `attr_*` defines included, and only theirs: `def self.x` after a bare
-      // `private` stays public unless `private_class_method` says otherwise.
-      // After `module_function` a reader is private, with no copy on the
-      // module.
-      let instance_method = matches!(decl.kind, DeclarationKind::Method)
-        && decl.native_kind.as_deref() != Some("singleton_method");
-      if instance_method {
-        _set_visibility(&mut decl, &current_vis);
-      } else if _is_attr(&decl) {
-        let vis = match current_vis.as_str() {
-          "module_function" => "private",
-          vis => vis,
-        };
-        _set_visibility(&mut decl, vis);
-      }
+      _apply_section(&mut decl, &current_vis);
       out.push(decl);
     }
   }
   out
+}
+
+/// Gives a declaration the visibility of the section it is defined in. A
+/// section sets instance methods' visibility, the readers and writers
+/// `attr_*` defines included, and only theirs: `def self.x` after a bare
+/// `private` stays public unless `private_class_method` says otherwise.
+/// After `module_function` a reader is private, with no copy on the module.
+fn _apply_section(decl: &mut Declaration, section: &str) {
+  let instance_method = matches!(decl.kind, DeclarationKind::Method)
+    && decl.native_kind.as_deref() != Some("singleton_method");
+  if instance_method {
+    _set_visibility(decl, section);
+  } else if _is_attr(decl) {
+    let vis = match section {
+      "module_function" => "private",
+      vis => vis,
+    };
+    _set_visibility(decl, vis);
+  }
 }
 
 /// The visibility a bare `private` / `protected` / `public` line sets for
@@ -320,8 +326,13 @@ fn _names_kind(keyword: &str, singleton: bool) -> bool {
 /// The methods an `attr_*` declaration defines: `attr_reader :a` defines
 /// `a`, `attr_writer :a` defines `a=`, `attr_accessor :a` both.
 fn _attr_methods(d: &Declaration) -> Vec<String> {
-  let names = d
-    .name
+  // `attr_reader(:a)` keeps its parentheses in the name.
+  let list = d.name.trim();
+  let list = list
+    .strip_prefix('(')
+    .and_then(|l| l.strip_suffix(')'))
+    .unwrap_or(list);
+  let names = list
     .split(',')
     .map(|a| _literal_name(a.trim()).to_string())
     .filter(|a| !a.is_empty());
@@ -454,10 +465,14 @@ fn _singleton_class_decls<'a, D: Doc>(
       continue;
     }
     // `private :x` inside the block names a method of the block's own,
-    // which is a class method of the enclosing class.
+    // which is a class method of the enclosing class. `private_class_method`
+    // there names a method of the block's own singleton class, which is
+    // none of them.
     if let Some((keyword, names)) = _visibility_of_names(&child) {
-      _set_visibility_of_names(&mut out, &keyword, &names, true, true);
-      named.push((keyword, names));
+      if !keyword.ends_with("_class_method") {
+        _set_visibility_of_names(&mut out, &keyword, &names, true, true);
+        named.push((keyword, names));
+      }
       continue;
     }
     // `private def helper` inside the block: that method's own visibility.
