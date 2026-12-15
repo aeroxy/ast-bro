@@ -799,3 +799,29 @@ fn a_comment_after_an_inline_table_makes_no_path_dependency() {
     "{out}"
   );
 }
+
+#[test]
+fn a_std_type_named_like_a_project_trait_reaches_no_method_of_an_implementer() {
+  // `MyErr` implements `std::error::Error` and has its own `new`:
+  // `std::io::Error` is another std path, a type, so its `new` is std's.
+  // `std::fmt::Display` and `core::fmt::Display` are one trait, so that
+  // call stays a possible call to the project's `fmt`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "#[derive(Debug)]\npub struct MyErr;\n\
+     impl MyErr {\n    pub fn new() -> Self {\n        MyErr\n    }\n}\n\
+     impl core::fmt::Display for MyErr {\n    fn fmt(&self, _f: &mut std::fmt::Formatter) -> std::fmt::Result {\n        Ok(())\n    }\n}\n\
+     impl std::error::Error for MyErr {}\n\
+     pub fn by_path() {\n    let _e = std::io::Error::new(std::io::ErrorKind::Other, \"x\");\n}\n\
+     pub fn shown(e: &MyErr, f: &mut std::fmt::Formatter) -> std::fmt::Result {\n    std::fmt::Display::fmt(e, f)\n}\n",
+  );
+  let out = callees(&r, "by_path");
+  assert!(
+    out.contains("[external] std::io::Error::new  (Exact)"),
+    "{out}"
+  );
+  let out = callees(&r, "shown");
+  assert!(out.contains("[unresolved] fmt  (Ambiguous)"), "{out}");
+}
