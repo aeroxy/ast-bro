@@ -159,7 +159,7 @@ pub fn run_with_table(
     // name apart (`use a::resolve::{self};` beside `use b::resolve;`): a
     // call `resolve()` names the function, and the head of
     // `resolve::run()` the module. Elsewhere the last binding wins.
-    let (import_lookup, rust_heads) = binding_lookups(&fp.imports, lang);
+    let (import_lookup, rust_heads, split_heads) = binding_lookups(&fp.imports, lang);
     let head_lookup = rust_heads.as_ref().unwrap_or(&import_lookup);
     // For pass B's builtin rule (`drop_builtin_namesakes`); the star
     // imports are read only for a call the rule applies to.
@@ -285,6 +285,7 @@ pub fn run_with_table(
           raw.path_root.is_some(),
           raw.receiver_local,
           head_lookup,
+          &split_heads,
           &inline_modules(&raw.source, &namespaces),
         )
       } else {
@@ -862,6 +863,9 @@ pub fn run_with_table(
   }
 }
 
+/// Import bindings by local name.
+type Bindings = HashMap<String, ImportBinding>;
+
 /// The file's bindings by local name: one map for a call of the name
 /// (`resolve()`), one for the head of a receiver (`resolve::run()`). In
 /// Rust a module lives in another namespace than a function, so a binding
@@ -869,26 +873,35 @@ pub fn run_with_table(
 /// its name, and in the second map no other binding of its name replaces
 /// it. Elsewhere one map keeps the last binding of each name and serves
 /// both, so the second is `None`.
+///
+/// The third value holds the Rust names that two bindings of one kind
+/// give to different paths in the head map (`#[cfg(unix)] use
+/// crate::sys::unix as imp;` beside `#[cfg(windows)] use
+/// crate::sys::windows as imp;`). The file alone does not tell which one
+/// compiles, so such a head names no module (`module_ref_of`). The call
+/// map keeps the last binding, as before.
 fn binding_lookups(
   imports: &[ImportBinding],
   lang: Option<Lang>,
-) -> (
-  HashMap<String, ImportBinding>,
-  Option<HashMap<String, ImportBinding>>,
-) {
+) -> (Bindings, Option<Bindings>, HashSet<String>) {
   let rust = lang == Some(Lang::Rust);
-  let mut calls: HashMap<String, ImportBinding> = HashMap::new();
-  let mut heads: HashMap<String, ImportBinding> = HashMap::new();
+  let mut calls = Bindings::new();
+  let mut heads = Bindings::new();
+  let mut split: HashSet<String> = HashSet::new();
   for b in imports {
     if !(rust && b.whole_module) {
       calls.insert(b.local.clone(), b.clone());
     }
-    let held_module = heads.get(&b.local).is_some_and(|k| k.whole_module);
+    let held = heads.get(&b.local);
+    let held_module = held.is_some_and(|k| k.whole_module);
     if rust && (b.whole_module || !held_module) {
+      if held.is_some_and(|k| k.whole_module == b.whole_module && k.module != b.module) {
+        split.insert(b.local.clone());
+      }
       heads.insert(b.local.clone(), b.clone());
     }
   }
-  (calls, rust.then_some(heads))
+  (calls, rust.then_some(heads), split)
 }
 
 /// Pass B's test rule: a production caller does not reach a candidate that
@@ -2171,7 +2184,9 @@ pub(crate) fn inline_modules(caller: &Qn, namespaces: &HashSet<&str>) -> Vec<Str
 
 /// The module a call's receiver names, for pass A's module lookup (#203,
 /// #228); see `ModuleRef`. `heads` holds the file's bindings by the name a
-/// receiver starts with, and `inline` the inline modules around the caller.
+/// receiver starts with, `split_heads` the Rust names that two `use` lines
+/// bind to different paths (see `binding_lookups`), and `inline` the inline
+/// modules around the caller.
 ///
 /// Rust: a receiver that is a plain path starting at `crate`, `self`,
 /// `super`, a `use` binding, or (at the top of the file) any other name,
@@ -2197,6 +2212,7 @@ pub(crate) fn module_ref_of(
   path_call: bool,
   receiver_local: bool,
   heads: &HashMap<String, ImportBinding>,
+  split_heads: &HashSet<String>,
   inline: &[String],
 ) -> Option<ModuleRef> {
   let recv = receiver?;
@@ -2221,6 +2237,9 @@ pub(crate) fn module_ref_of(
         "self" | "super" => Some(path_ref(crate::deps::extract::rust_path_from_file(
           recv, inline,
         ))),
+        // Two `use` lines bind the head to different modules (under
+        // `#[cfg]`): neither is known to compile, so passes B and C decide.
+        head if split_heads.contains(head) => None,
         head => {
           if let Some(b) = heads.get(head) {
             // A `use` sits at the top of the file, so its path starts at

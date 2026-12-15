@@ -1824,6 +1824,44 @@ fn a_rust_bare_module_path_whose_module_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_name_that_two_uses_bind_to_different_modules_comes_and_goes() {
+  // `#[cfg(unix)]` and `#[cfg(windows)]` bind `imp` to two modules, so
+  // `imp::open()` names neither. The second `use` leaves, which makes the
+  // call `src/sys/unix.rs::open`, then comes back.
+  let one = |second: &str| {
+    format!(
+      "#[cfg(unix)]\nuse crate::sys::unix as imp;\n{second}pub fn go() {{\n    imp::open();\n}}\n"
+    )
+  };
+  let setup = move |root: &Path| {
+    write(root, "Cargo.toml", CARGO_X);
+    write(root, "src/lib.rs", "pub mod sys;\npub mod one;\n");
+    write(root, "src/sys.rs", "pub mod unix;\npub mod windows;\n");
+    write(root, "src/sys/unix.rs", "pub fn open() {}\n");
+    write(root, "src/sys/windows.rs", "pub fn open() {}\n");
+    write(
+      root,
+      "src/one.rs",
+      &one("#[cfg(windows)]\nuse crate::sys::windows as imp;\n"),
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &move |r| write(r, "src/one.rs", &one("")),
+      &move |r| {
+        write(
+          r,
+          "src/one.rs",
+          &one("#[cfg(windows)]\nuse crate::sys::windows as imp;\n"),
+        )
+      },
+      &|r| write(r, "src/sys/windows.rs", "pub fn close() {}\n"),
+    ],
+  );
+}
+
+#[test]
 fn a_rust_super_into_an_inline_module_whose_function_comes_and_goes() {
   // `super::f()` in `src/a/child.rs` under `mod a { mod child; }` is
   // `a::f` in `src/lib.rs`, never the crate root's `f`. `a::f` leaves and
