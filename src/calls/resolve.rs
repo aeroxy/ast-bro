@@ -1150,10 +1150,11 @@ pub struct Scopes {
   /// dependency.
   rust_deps: HashSet<String>,
   /// The traits the project's Rust types implement, by name, with the
-  /// types that implement each: the Rust types' bases (`Default` →
-  /// `{Config}` for `impl Default for Config`). An `impl` in another file
-  /// than its type (`impl_Config`) counts for the type.
-  rust_traits: HashMap<String, HashSet<String>>,
+  /// path each impl writes and the type that implements it: the Rust
+  /// types' bases (`Default` → `{("Default", "Config")}` for
+  /// `impl Default for Config`). An `impl` in another file than its type
+  /// (`impl_Config`) counts for the type.
+  rust_traits: HashMap<String, HashSet<(String, String)>>,
 }
 
 /// Every scope path the project declares, with the language that declares
@@ -1177,15 +1178,15 @@ pub(crate) fn scope_paths<'a>(
       .flat_map(|(qn, meta)| {
         let ty = qn.name().strip_prefix("impl_").unwrap_or(qn.name());
         meta.bases.iter().map(move |b| {
-          let b = b.split('<').next().unwrap_or(b);
-          let b = b.rsplit("::").next().unwrap_or(b).trim();
-          (b.to_string(), ty.to_string())
+          let path = b.split('<').next().unwrap_or(b).trim();
+          let name = path.rsplit("::").next().unwrap_or(path).trim();
+          (name.to_string(), (path.to_string(), ty.to_string()))
         })
       })
       .fold(
         HashMap::new(),
-        |mut m: HashMap<String, HashSet<String>>, (t, ty)| {
-          m.entry(t).or_default().insert(ty);
+        |mut m: HashMap<String, HashSet<(String, String)>>, (t, impl_)| {
+          m.entry(t).or_default().insert(impl_);
           m
         },
       ),
@@ -1437,7 +1438,8 @@ pub(crate) fn outside_receiver(receiver: &str, binding: Option<&ImportBinding>) 
 /// the call binds none of them: it stays `Bare`, `Ambiguous`. A std type
 /// named like such a trait (`std::io::Error::new` beside a project
 /// `impl std::error::Error for MyErr`) reaches no method of a type that
-/// does not implement it. A path through a type the project does not declare
+/// does not implement it, nor of one that implements the trait by another
+/// std path (`same_std_path`). A path through a type the project does not declare
 /// (`u8::from(k)`, `String::from(s)`) may reach the project's `impl` for
 /// that type: a possible callee, which pass C decides. Any other such call
 /// reaches no project function and is `External`. The receiver is read
@@ -1461,8 +1463,14 @@ pub(crate) fn resolve_outside(
     .as_deref()
     .and_then(|r| r.rsplit("::").next())
     .filter(|t| !t.is_empty());
-  let implementers = last.and_then(|r| scopes.rust_traits.get(r));
-  if let Some(types) = implementers {
+  let implementers = last.and_then(|r| scopes.rust_traits.get(r)).map(|impls| {
+    impls
+      .iter()
+      .filter(|(path, _)| same_std_path(decided_by.as_deref().unwrap_or_default(), path))
+      .map(|(_, ty)| ty.as_str())
+      .collect::<HashSet<&str>>()
+  });
+  if let Some(types) = implementers.filter(|t| !t.is_empty()) {
     let of_implementer = |qn: &&Qn| {
       enclosing_parts(qn).last().is_some_and(|t| {
         let t = t.strip_prefix("impl_").unwrap_or(t);
@@ -1494,6 +1502,23 @@ pub(crate) fn resolve_outside(
     Scoped::Done(outside_target(receiver, name), Confidence::Exact)
   } else {
     Scoped::Ambiguous(cands)
+  }
+}
+
+/// Whether two Rust paths may name one item: unless both start in the
+/// standard library (`std`, `core` or `alloc`, which re-export one
+/// another), the paths cannot tell, so they may. `std::io::Error` and
+/// `std::error::Error` are two items; `core::fmt::Display` and
+/// `std::fmt::Display` are one.
+fn same_std_path(a: &str, b: &str) -> bool {
+  let in_std = |p: &str| -> Option<Vec<String>> {
+    let mut segs = p.split("::").map(str::trim);
+    matches!(segs.next(), Some("std" | "core" | "alloc"))
+      .then(|| segs.map(str::to_string).collect())
+  };
+  match (in_std(a), in_std(b)) {
+    (Some(a), Some(b)) => a == b,
+    _ => true,
   }
 }
 
