@@ -103,7 +103,7 @@ fn map_levels() -> [(&'static str, crate::core::MapOptions); 4] {
 }
 
 fn render_map_for(path: &Path, budget: Budget) -> Option<String> {
-  let res = crate::main_helpers::parse_file_for_hook(path)?;
+  let res = crate::main_helpers::parse_map_file(path)?;
   let levels = map_levels();
   // Rendered lazily and kept: a level that overflows needs the leaner levels to
   // decide what to keep, and the loop reaches those levels next.
@@ -715,7 +715,7 @@ mod tests {
     std::fs::write(&p, &src).unwrap();
 
     let full = crate::core::render_map(
-      &crate::main_helpers::parse_file_for_hook(&p).unwrap(),
+      &crate::main_helpers::parse_map_file(&p).unwrap(),
       &crate::core::MapOptions::default(),
     );
     assert!(
@@ -983,7 +983,7 @@ mod tests {
     std::fs::write(&p, &src).unwrap();
 
     let full = crate::core::render_map(
-      &crate::main_helpers::parse_file_for_hook(&p).unwrap(),
+      &crate::main_helpers::parse_map_file(&p).unwrap(),
       &crate::core::MapOptions::default(),
     );
     match decide(&ev("Read", Some(p), false), &opts(), replacing()) {
@@ -1174,7 +1174,7 @@ mod tests {
              }\n",
     )
     .unwrap();
-    let res = crate::main_helpers::parse_file_for_hook(&p).unwrap();
+    let res = crate::main_helpers::parse_map_file(&p).unwrap();
     let units = crate::core::render_map_units(&res, &crate::core::MapOptions::default());
     let unit_for = |needle: &str| {
       units
@@ -1221,7 +1221,7 @@ mod tests {
              )\n",
     )
     .unwrap();
-    let res = crate::main_helpers::parse_file_for_hook(&p).unwrap();
+    let res = crate::main_helpers::parse_map_file(&p).unwrap();
     let units = crate::core::render_map_units(&res, &crate::core::MapOptions::default());
     let carrying: Vec<(MapUnitKind, &str)> = units
       .iter()
@@ -1334,7 +1334,7 @@ mod tests {
   fn widest_public_surface_that_fits(path: &std::path::Path) -> usize {
     let fits = |n: usize| {
       write_public_surface(path, n);
-      let res = crate::main_helpers::parse_file_for_hook(path).unwrap();
+      let res = crate::main_helpers::parse_map_file(path).unwrap();
       let units = crate::core::render_map_units(&res, &map_levels()[2].1);
       with_note(
         join_units(&units),
@@ -1373,7 +1373,7 @@ mod tests {
     use crate::core::MapOptions;
     let dir = TempDir::new().unwrap();
     let numbered = |path: &std::path::Path, opts: &MapOptions| -> HashMap<usize, String> {
-      let res = crate::main_helpers::parse_file_for_hook(path).unwrap();
+      let res = crate::main_helpers::parse_map_file(path).unwrap();
       crate::core::render_map_units(&res, opts)
         .iter()
         .filter_map(|u| match u.kind {

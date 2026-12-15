@@ -819,6 +819,72 @@ public class Greeter {
 }
 
 #[test]
+fn csharp_literal_true_prunes_later_alternative_calls() {
+  assert_csharp_preprocessor_callees("(true)", "FEATURE", &["First"]);
+}
+
+#[test]
+fn csharp_literal_true_elif_keeps_calls_from_a_possible_earlier_branch() {
+  assert_csharp_preprocessor_callees("FEATURE", "true", &["First", "Second"]);
+}
+
+#[test]
+fn csharp_literal_false_keeps_calls_from_possible_alternatives() {
+  assert_csharp_preprocessor_callees("false", "FEATURE", &["Fallback", "Second"]);
+}
+
+#[test]
+fn csharp_literal_true_pruning_is_limited_to_preprocessor_calls() {
+  let dir = tempfile::tempdir().unwrap();
+  write(
+    &dir.path().join("Branches.cs"),
+    "class Example {
+       void Caller() { if (true) { First(); } else { Fallback(); } }
+       void First() {}
+       void Fallback() {}
+     }",
+  );
+  assert_eq!(
+    callee_targets(dir.path(), "Caller", true),
+    [
+      (
+        "Branches.cs::Example::Fallback".to_owned(),
+        "Exact".to_owned()
+      ),
+      ("Branches.cs::Example::First".to_owned(), "Exact".to_owned())
+    ]
+  );
+}
+
+fn assert_csharp_preprocessor_callees(initial: &str, alternative: &str, expected: &[&str]) {
+  let dir = tempfile::tempdir().unwrap();
+  write(
+    &dir.path().join("Branches.cs"),
+    &format!(
+      "class Example {{
+  void Caller() {{
+#if {initial}
+    First();
+#elif {alternative}
+    Second();
+#else
+    Fallback();
+#endif
+  }}
+  void First() {{}}
+  void Second() {{}}
+  void Fallback() {{}}
+}}"
+    ),
+  );
+  let expected: Vec<_> = expected
+    .iter()
+    .map(|name| (format!("Branches.cs::Example::{name}"), "Exact".to_owned()))
+    .collect();
+  assert_eq!(callee_targets(dir.path(), "Caller", true), expected);
+}
+
+#[test]
 fn csharp_dotted_namespace_matches_segment_by_segment() {
   // `namespace Shop.Billing` is two scopes, the way the query is split:
   // `Billing.Pricing.Tax` must find the method like `Pricing.Tax` does.

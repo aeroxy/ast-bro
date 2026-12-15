@@ -367,11 +367,8 @@ fn _same_path(a: &Path, b: &Path) -> bool {
 }
 
 fn _resolve_rust_root(m: &CargoManifest) -> Option<PathBuf> {
-  if let Some(p) = &m.lib_path {
-    let abs = m.manifest_dir.join(p);
-    if abs.is_file() {
-      return Some(abs);
-    }
+  if let Some(path) = m.configured_library_path().filter(|path| path.is_file()) {
+    return Some(path);
   }
   let default_lib = m.manifest_dir.join("src/lib.rs");
   if default_lib.is_file() {
@@ -381,15 +378,7 @@ fn _resolve_rust_root(m: &CargoManifest) -> Option<PathBuf> {
   if default_main.is_file() {
     return Some(default_main);
   }
-  for b in &m.bins {
-    if let Some(p) = &b.path {
-      let abs = m.manifest_dir.join(p);
-      if abs.is_file() {
-        return Some(abs);
-      }
-    }
-  }
-  None
+  m.configured_binary_paths().find(|path| path.is_file())
 }
 
 fn _find_nearest_manifest(dir: &Path) -> Option<PathBuf> {

@@ -26,6 +26,10 @@ impl LanguageAdapter for PythonAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties: Vec::new(),
+      default_export: None,
+      hierarchy_imports: Default::default(),
+      java_imports: Vec::new(),
+      type_parameter_counts: Default::default(),
     }
   }
 }
@@ -450,6 +454,7 @@ fn _handle_import_statement<'a, D: Doc>(
         let module = String::from_utf8_lossy(&src[child.range()]).to_string();
         let local = module.split('.').next_back().unwrap_or(&module).to_string();
         out.push(ImportBinding {
+          is_default: false,
           local,
           module,
           imported: None,
@@ -463,6 +468,7 @@ fn _handle_import_statement<'a, D: Doc>(
           let module = String::from_utf8_lossy(&src[n.range()]).to_string();
           let local = String::from_utf8_lossy(&src[a.range()]).to_string();
           out.push(ImportBinding {
+            is_default: false,
             local,
             module,
             imported: None,
@@ -519,6 +525,7 @@ fn _handle_import_from<'a, D: Doc>(
         let bare = String::from_utf8_lossy(&src[child.range()]).to_string();
         let module = joined_module(&module_prefix, &bare);
         out.push(ImportBinding {
+          is_default: false,
           imported: Some(bare.clone()),
           local: bare,
           module,
@@ -533,6 +540,7 @@ fn _handle_import_from<'a, D: Doc>(
           let module = joined_module(&module_prefix, &bare);
           let local = String::from_utf8_lossy(&src[a.range()]).to_string();
           out.push(ImportBinding {
+            is_default: false,
             local,
             module,
             imported: Some(bare),

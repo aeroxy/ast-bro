@@ -67,6 +67,31 @@ fn result_of(resp: &serde_json::Value) -> (&serde_json::Value, bool, &str) {
 }
 
 #[test]
+fn php_statement_namespaces_preserve_the_map_v1_outline() {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::write(
+    tmp.path().join("account.php"),
+    r"<?php namespace App\Billing; class Account extends Base {}",
+  )
+  .unwrap();
+  for tool in ["map", "digest"] {
+    let resp = call_tool(
+      tmp.path(),
+      tool,
+      serde_json::json!({"paths": ["account.php"], "json": true}),
+    );
+    let (_, is_error, text) = result_of(&resp);
+    assert!(!is_error, "{resp}");
+    let doc: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(doc["schema"], "ast-bro.map.v1");
+    assert_eq!(
+      doc["files"][0]["declarations"][1]["signature"],
+      "class Account"
+    );
+  }
+}
+
+#[test]
 fn mcp_map_all_missing_paths_is_an_error() {
   let tmp = tempfile::tempdir().unwrap();
   let resp = call_tool(

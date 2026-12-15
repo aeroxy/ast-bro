@@ -34,6 +34,8 @@ pub struct SymbolCount {
   pub symbol: String,
   pub total: usize,
   pub shown: usize,
+  #[serde(skip)]
+  pub(crate) has_exact_match: bool,
 }
 
 /// The result of a `show` query, rendered by [`render_text`] / [`render_json`].
@@ -84,21 +86,11 @@ pub fn looks_like_glob(p: &Path) -> bool {
   p.to_string_lossy().contains(['*', '?', '['])
 }
 
-/// True if `arg` reads as a path the caller meant to name, whether or not it
-/// exists: it carries a directory separator, or its extension is one an
-/// adapter handles.
-///
-/// Needed because a non-existent path and a symbol are both "not a target",
-/// and collapsing them means `show a.rs missing.rs greet` searches for a
-/// *symbol* called `missing.rs` and reports it as absent — diagnosing the
-/// wrong thing about the wrong argument. A code symbol never contains a
-/// separator, and `Type.method` (the suffix form) has no source extension.
-/// A Markdown heading's name can hold a separator (`Config (src/main.rs)`):
-/// the caller asks `declares_name` before treating such an argument as a
-/// mistyped path (#55).
+/// Whether an unmatched positional contains a directory separator or uses
+/// an extension handled by an adapter.
 pub fn looks_like_path(arg: &Path) -> bool {
   let s = arg.to_string_lossy();
-  if s.contains('/') || s.contains('\\') {
+  if s.contains(std::path::is_separator) {
     return true;
   }
   // `can_parse_for_hook` on a non-existent path answers the extension
@@ -166,49 +158,6 @@ pub fn partition(args: &[String]) -> (Vec<PathBuf>, Vec<String>) {
   (targets, symbols)
 }
 
-/// The first "symbol" that is really a path the caller got wrong, if any.
-///
-/// Partition classifies anything that isn't a usable target as a symbol, which
-/// silently rewrites a mistyped path into an absent symbol: `show a.rs
-/// missing.rs greet` would answer "no symbol matching 'missing.rs'". Naming
-/// the argument as a path restores the right diagnosis — exit 2, path not
-/// found, with a repair hint — instead of a confident claim about a symbol
-/// nobody asked for.
-pub fn misread_path<'a>(symbols: &'a [String], results: &[ParseResult]) -> Option<&'a str> {
-  symbols
-    .iter()
-    .find(|s| {
-      let p = Path::new(s.as_str());
-      !p.exists() && looks_like_path(p) && !declares_name(results, s)
-    })
-    .map(|s| s.as_str())
-}
-
-/// Does any of `results` declare a name exactly equal to `name`? Used to tell
-/// a symbol that holds a separator — a Markdown heading routinely does
-/// (`## Config (src/main.rs)`, a date, `and/or`) — from a mistyped path
-/// (#55). Exact on purpose: a path that only appears inside a heading's text
-/// is still a mistyped path.
-pub fn declares_name(results: &[ParseResult], name: &str) -> bool {
-  // A declaration's own name, or the dotted trail `show` prints for it
-  // (`Title.Config (src/main.rs)`), compared whole.
-  fn walk(decls: &[crate::core::Declaration], trail: &mut Vec<String>, name: &str) -> bool {
-    for d in decls {
-      trail.push(d.name.clone());
-      let hit = (0..trail.len()).any(|i| trail[i..].join(".") == name);
-      let found = hit || walk(&d.children, trail, name);
-      trail.pop();
-      if found {
-        return true;
-      }
-    }
-    false
-  }
-  results
-    .iter()
-    .any(|r| walk(&r.declarations, &mut Vec::new(), name))
-}
-
 /// Parse every target into a `ParseResult`, deduped and in path order.
 ///
 /// Explicitly named files are parsed directly rather than walked: a file the
@@ -265,6 +214,7 @@ pub fn resolve(
 ) -> Outcome {
   let files_scanned = results.len();
   let mut matched_symbols: Vec<bool> = vec![false; symbols.len()];
+  let mut exact_symbols = vec![false; symbols.len()];
   let mut files: Vec<FileMatches> = Vec::new();
   let mut total = 0usize;
 
@@ -283,6 +233,7 @@ pub fn resolve(
       if !found.is_empty() {
         matched_symbols[i] = true;
       }
+      exact_symbols[i] |= found.iter().any(|symbol| symbol.exact);
       for m in found {
         let key = (m.start_line, m.end_line, m.qualified_name.clone());
         match seen.get(&key) {
@@ -353,10 +304,12 @@ pub fn resolve(
   }
   let mut per_symbol: Vec<SymbolCount> = symbols
     .iter()
-    .map(|s| SymbolCount {
+    .zip(exact_symbols)
+    .map(|(s, has_exact_match)| SymbolCount {
       symbol: s.clone(),
       total: 0,
       shown: 0,
+      has_exact_match,
     })
     .collect();
   for (owner, kept) in owners.iter().zip(&keep) {

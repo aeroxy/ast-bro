@@ -307,7 +307,7 @@ impl SurfaceWalker {
       return;
     }
     let path_segments: Vec<String> = u.path.split("::").map(|s| s.to_string()).collect();
-    let resolved = match _resolve_path(&self.crate_name, from_segments, &path_segments) {
+    let resolved = match resolve_path(&self.crate_name, from_segments, &path_segments) {
       Some(r) => r,
       None => return, // External crate or unresolvable.
     };
@@ -450,7 +450,7 @@ impl SurfaceWalker {
       });
       // For a transitive item match, walk into the cited module.
       let nested_segments: Vec<String> = tu.path.split("::").map(|s| s.to_string()).collect();
-      let nested_resolved = match _resolve_path(&self.crate_name, target_module, &nested_segments) {
+      let nested_resolved = match resolve_path(&self.crate_name, target_module, &nested_segments) {
         Some(r) => r,
         None => continue,
       };
@@ -499,7 +499,7 @@ impl SurfaceWalker {
       return;
     }
     let path_segments: Vec<String> = u.path.split("::").map(|s| s.to_string()).collect();
-    let resolved = match _resolve_path(&self.crate_name, upstream_module, &path_segments) {
+    let resolved = match resolve_path(&self.crate_name, upstream_module, &path_segments) {
       Some(r) => r,
       None => return,
     };
@@ -551,7 +551,11 @@ impl SurfaceWalker {
 /// Resolve a `use`-path written in `from_segments` against the module
 /// graph. Returns the absolute module path (segments) the user is
 /// referring to, or `None` if it leaves the crate.
-fn _resolve_path(crate_name: &str, from: &[String], path: &[String]) -> Option<Vec<String>> {
+pub(crate) fn resolve_path(
+  crate_name: &str,
+  from: &[String],
+  path: &[String],
+) -> Option<Vec<String>> {
   if path.is_empty() {
     return None;
   }
@@ -573,7 +577,10 @@ fn _resolve_path(crate_name: &str, from: &[String], path: &[String]) -> Option<V
       out.extend(from.iter().cloned());
       while iter.peek().map(|s| s.as_str()) == Some("super") {
         iter.next();
-        out.pop()?;
+        if out.len() <= 1 {
+          return None;
+        }
+        out.pop();
       }
     }
     other => {

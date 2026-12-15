@@ -3,7 +3,13 @@ use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult,
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
 
-pub struct PhpAdapter;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PhpAdapter {
+  /// Map v1 follows the syntactic outline and omits PHP supertype clauses.
+  MapV1,
+  /// Navigation needs the namespace and supertype of each declaration.
+  Scoped,
+}
 
 impl LanguageAdapter for PhpAdapter {
   fn language_name(&self) -> &'static str {
@@ -12,7 +18,7 @@ impl LanguageAdapter for PhpAdapter {
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
-    _walk_program(&root, source, &mut decls);
+    _walk_program(&root, source, &mut decls, *self);
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -22,36 +28,66 @@ impl LanguageAdapter for PhpAdapter {
       error_count: count_parse_errors(root.clone()),
       imports: Vec::new(),
       object_properties: Vec::new(),
+      default_export: None,
+      hierarchy_imports: Default::default(),
+      java_imports: Vec::new(),
+      type_parameter_counts: Default::default(),
     }
   }
 }
 
-fn _walk_program<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
+fn _walk_program<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  out: &mut Vec<Declaration>,
+  adapter: PhpAdapter,
+) {
+  // The grammar puts declarations following `namespace X;` at the top level,
+  // as map v1 renders them. Navigation groups them under their namespace.
+  let mut open: Option<Declaration> = None;
   for child in node.children() {
     if !child.is_named() {
       continue;
     }
-    if let Some(decl) = _node_to_decl(&child, src, false) {
+    let statement_namespace = adapter == PhpAdapter::Scoped
+      && child.kind() == "namespace_definition"
+      && child.field("body").is_none();
+    let Some(decl) = _node_to_decl(&child, src, adapter) else {
+      continue;
+    };
+    if statement_namespace {
+      if let Some(previous) = open.take() {
+        out.push(previous);
+      }
+      open = Some(decl);
+    } else if let Some(ns) = &mut open {
+      ns.end_line = decl.end_line;
+      ns.end_byte = decl.end_byte;
+      ns.children.push(decl);
+    } else {
       out.push(decl);
     }
+  }
+  if let Some(ns) = open {
+    out.push(ns);
   }
 }
 
 fn _node_to_decl<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
-  inside_class: bool,
+  adapter: PhpAdapter,
 ) -> Option<Declaration> {
   let kind = node.kind();
 
   if kind == "class_declaration" || kind == "interface_declaration" || kind == "trait_declaration" {
-    return _class_to_decl(node, src);
+    return _class_to_decl(node, src, adapter);
   } else if kind == "function_definition" {
-    return _function_to_decl(node, src, inside_class);
+    return _function_to_decl(node, src);
   } else if kind == "method_declaration" {
     return _method_to_decl(node, src);
   } else if kind == "namespace_definition" {
-    return _namespace_to_decl(node, src);
+    return _namespace_to_decl(node, src, adapter);
   } else if kind == "const_declaration" || kind == "class_const_declaration" {
     return _const_to_decl(node, src);
   } else if kind == "property_declaration" {
@@ -61,7 +97,11 @@ fn _node_to_decl<'a, D: Doc>(
   None
 }
 
-fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
+fn _class_to_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  adapter: PhpAdapter,
+) -> Option<Declaration> {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
 
   let kind = node.kind();
@@ -73,9 +113,6 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
     "class"
   };
 
-  let extends = _class_extends(node);
-  let implements = _class_implements(node);
-
   let body = node.field("body");
   let mut children = Vec::new();
 
@@ -84,7 +121,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
       if !child.is_named() {
         continue;
       }
-      if let Some(decl) = _node_to_decl(&child, src, true) {
+      if let Some(decl) = _node_to_decl(&child, src, adapter) {
         children.push(decl);
       }
     }
@@ -93,16 +130,20 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
   let mut sig = format!("{} {}", kind_str, name);
   let mut bases = Vec::new();
 
-  if !extends.is_empty() {
-    sig.push_str(" extends ");
-    sig.push_str(&extends.join(", "));
-    bases.extend(extends);
-  }
+  if adapter == PhpAdapter::Scoped {
+    let extends = _class_extends(node);
+    let implements = _class_implements(node);
+    if !extends.is_empty() {
+      sig.push_str(" extends ");
+      sig.push_str(&extends.join(", "));
+      bases.extend(extends);
+    }
 
-  if !implements.is_empty() {
-    sig.push_str(" implements ");
-    sig.push_str(&implements.join(", "));
-    bases.extend(implements);
+    if !implements.is_empty() {
+      sig.push_str(" implements ");
+      sig.push_str(&implements.join(", "));
+      bases.extend(implements);
+    }
   }
 
   let range = node.range();
@@ -129,11 +170,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
   })
 }
 
-fn _function_to_decl<'a, D: Doc>(
-  node: &Node<'a, D>,
-  src: &[u8],
-  _inside_class: bool,
-) -> Option<Declaration> {
+fn _function_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
   let params = _function_params(node, src);
 
@@ -244,8 +281,15 @@ fn _php_modifiers<'a, D: Doc>(node: &Node<'a, D>) -> (String, Vec<String>) {
   (visibility, modifiers)
 }
 
-fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
-  let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
+fn _namespace_to_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  adapter: PhpAdapter,
+) -> Option<Declaration> {
+  let name = field_text(node, "name").unwrap_or_else(|| match adapter {
+    PhpAdapter::Scoped => String::new(),
+    PhpAdapter::MapV1 => "?".to_string(),
+  });
   let body = node.field("body");
   let mut children = Vec::new();
 
@@ -254,13 +298,17 @@ fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Decl
       if !child.is_named() {
         continue;
       }
-      if let Some(decl) = _node_to_decl(&child, src, false) {
+      if let Some(decl) = _node_to_decl(&child, src, adapter) {
         children.push(decl);
       }
     }
   }
 
-  let sig = format!("namespace {}", name);
+  let sig = if name.is_empty() {
+    "namespace".to_string()
+  } else {
+    format!("namespace {name}")
+  };
   let range = node.range();
   Some(Declaration {
     kind: DeclarationKind::Namespace,
@@ -368,36 +416,41 @@ fn _property_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Decl
   })
 }
 
+/// Supertypes named by `extends`, which is one class or several
+/// interfaces.
 fn _class_extends<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
-  let mut extends = Vec::new();
-  let base_clause = node.field("extends");
-  if let Some(bc) = base_clause {
-    for child in bc.children() {
-      if child.is_named() {
-        let text = collapse_ws(&child.text()).trim().to_string();
-        if !text.is_empty() {
-          extends.push(text);
-        }
-      }
-    }
-  }
-  extends
+  _clause_type_names(node, "base_clause")
 }
 
+/// Supertypes named by `implements`.
 fn _class_implements<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
-  let mut implements = Vec::new();
-  let impl_clause = node.field("implements");
-  if let Some(ic) = impl_clause {
-    for child in ic.children() {
-      if child.is_named() {
-        let text = collapse_ws(&child.text()).trim().to_string();
-        if !text.is_empty() {
-          implements.push(text);
-        }
+  _clause_type_names(node, "class_interface_clause")
+}
+
+/// The type names inside a supertype clause.
+///
+/// The clause is an ordinary child of the declaration, not a field on it —
+/// asking for `node.field("extends")` returned nothing, so PHP recorded no
+/// supertypes at all and `implements` had no PHP edges to walk. What is
+/// left after the parts that are not types is the answer: the `extends` /
+/// `implements` keywords and the separating commas are anonymous, and a
+/// comment is the one named child that names nothing. Listing what to drop
+/// rather than the name kinds to keep is deliberate — a kind such a list
+/// forgets is dropped in silence, which reads as "this class has no base".
+fn _clause_type_names<'a, D: Doc>(node: &Node<'a, D>, clause: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  for c in node.children().filter(|c| c.kind() == clause) {
+    for name in c.children() {
+      if !name.is_named() || name.kind() == "comment" {
+        continue;
+      }
+      let text = collapse_ws(&name.text()).trim().to_string();
+      if !text.is_empty() {
+        out.push(text);
       }
     }
   }
-  implements
+  out
 }
 
 fn _function_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {

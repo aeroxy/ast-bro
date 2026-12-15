@@ -33,6 +33,7 @@ pub struct UseItem {
   pub alias: Option<String>,
   pub kind: UseSegmentKind,
   pub line: usize,
+  pub start_byte: usize,
   pub statement: String,
 }
 
@@ -45,6 +46,7 @@ pub struct ModRef {
   pub is_external_file: bool,
   #[allow(dead_code)]
   pub line: usize,
+  pub start_byte: usize,
   /// `#[path = "..."]` override, if present on the immediately-preceding
   /// attribute. `None` means standard resolution rules apply.
   pub path_attr: Option<String>,
@@ -61,9 +63,12 @@ pub fn extract_rust_imports(src: &str) -> RustImports {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return RustImports::default();
   };
-  let root = ast.root();
+  rust_imports_from_tree(&ast.root(), src)
+}
+
+pub(crate) fn rust_imports_from_tree<D: Doc>(root: &Node<'_, D>, src: &str) -> RustImports {
   let mut out = RustImports::default();
-  _walk_rust(&root, src, &mut out);
+  _walk_rust(root, src, &mut out);
   out
 }
 
@@ -152,6 +157,7 @@ fn _flatten_use_tree<'a, D: Doc>(
         alias: None,
         kind: UseSegmentKind::Glob,
         line,
+        start_byte: node.range().start,
         statement: stmt.to_string(),
       });
     }
@@ -172,6 +178,7 @@ fn _flatten_use_tree<'a, D: Doc>(
         alias,
         kind: UseSegmentKind::Item,
         line,
+        start_byte: node.range().start,
         statement: stmt.to_string(),
       });
     }
@@ -188,6 +195,7 @@ fn _flatten_use_tree<'a, D: Doc>(
         alias: None,
         kind: UseSegmentKind::Item,
         line,
+        start_byte: node.range().start,
         statement: stmt.to_string(),
       });
     }
@@ -207,6 +215,7 @@ fn _consume_mod<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut RustImports
     name,
     is_external_file,
     line: node.start_pos().line() + 1,
+    start_byte: node.range().start,
     path_attr,
   });
 }
@@ -290,9 +299,12 @@ pub fn extract_python_imports(src: &str) -> PythonImports {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return PythonImports::default();
   };
-  let root = ast.root();
+  python_imports_from_tree(&ast.root(), src)
+}
+
+pub(crate) fn python_imports_from_tree<D: Doc>(root: &Node<'_, D>, src: &str) -> PythonImports {
   let mut out = PythonImports::default();
-  _walk_python(&root, src, &mut out);
+  _walk_python(root, src, &mut out);
   out
 }
 
@@ -458,17 +470,48 @@ pub fn extract_ts_exports(src: &str, ts_kind: TsKind) -> TsExports {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return TsExports { items: Vec::new() };
   };
-  let root = ast.root();
+  ts_exports_from_tree(&ast.root(), src)
+}
+
+pub(crate) fn ts_exports_from_tree<D: Doc>(root: &Node<'_, D>, src: &str) -> TsExports {
   let mut items = Vec::new();
-  for child in root.children() {
-    if !child.is_named() {
-      continue;
-    }
-    if child.kind() == "export_statement" {
-      _consume_export(&child, src, &mut items);
-    }
+  for child in root
+    .children()
+    .filter(|child| child.kind() == "export_statement")
+  {
+    _consume_export(&child, src, &mut items);
   }
   TsExports { items }
+}
+
+/// The local name supplied by a default export. Re-exports and expressions
+/// whose value has no local name cannot identify a declaration in this file.
+pub(crate) fn ts_local_default<'a, D: Doc>(root: &Node<'a, D>) -> Option<String> {
+  for node in root.children().filter(|n| n.kind() == "export_statement") {
+    if node.children().any(|c| c.kind() == "default") {
+      return _ts_default_name(&node);
+    }
+    if node.field("source").is_some() {
+      continue;
+    }
+    if let Some(clause) = node.children().find(|c| c.kind() == "export_clause") {
+      if let Some(binding) = _parse_export_clause(&clause)
+        .into_iter()
+        .find(|b| b.alias.as_deref() == Some("default"))
+      {
+        return Some(binding.name);
+      }
+    }
+  }
+  None
+}
+
+fn _ts_default_name<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
+  node
+    .field("declaration")
+    .and_then(|d| d.field("name"))
+    .or_else(|| node.field("value").filter(|v| v.kind() == "identifier"))
+    .map(|name| name.text().into_owned())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -494,40 +537,32 @@ fn _consume_export<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut Vec<TsEx
   let line = node.start_pos().line() + 1;
   let stmt = _line_text(src, node.range().start, node.range().end);
 
-  // Find the "from '...'" string sibling, if any.
-  let mut from_module: Option<String> = None;
-  for c in node.children() {
-    if c.kind() == "string" {
-      let raw = c.text().into_owned();
-      from_module = Some(
-        raw
-          .trim_matches(|ch: char| ch == '\'' || ch == '"')
-          .to_string(),
-      );
-      break;
+  let from_module = node
+    .field("source")
+    .map(|from| from.text().trim_matches(['\'', '"']).to_owned());
+
+  if let Some(namespace) = node
+    .children()
+    .find(|child| child.kind() == "namespace_export")
+  {
+    if let (Some(from), Some(name)) = (
+      from_module,
+      namespace
+        .children()
+        .find(|child| matches!(child.kind().as_ref(), "identifier" | "string")),
+    ) {
+      out.push(TsExportItem::NamespaceFrom {
+        ns: name.text().trim_matches(['\'', '"']).to_owned(),
+        from,
+        line,
+        statement: stmt,
+      });
     }
+    return;
   }
 
-  // Detect `default` keyword for `export default ...`.
-  let mut is_default = false;
-  let mut star_seen = false;
-  let mut star_alias: Option<String> = None;
-  let mut after_star_as = false;
-  for c in node.children() {
-    let k = c.kind();
-    let k = k.as_ref();
-    if k == "default" {
-      is_default = true;
-    } else if k == "*" {
-      star_seen = true;
-      after_star_as = false;
-    } else if k == "as" && star_seen {
-      after_star_as = true;
-    } else if after_star_as && c.is_named() {
-      star_alias = Some(c.text().into_owned());
-      after_star_as = false;
-    }
-  }
+  let is_default = node.children().any(|child| child.kind() == "default");
+  let star_seen = node.children().any(|child| child.kind() == "*");
 
   // Collect `export_clause` if present.
   let clause = node.children().find(|c| c.kind() == "export_clause");
@@ -552,46 +587,18 @@ fn _consume_export<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut Vec<TsEx
 
   if star_seen {
     if let Some(from) = from_module {
-      if let Some(ns) = star_alias {
-        out.push(TsExportItem::NamespaceFrom {
-          ns,
-          from,
-          line,
-          statement: stmt,
-        });
-      } else {
-        out.push(TsExportItem::StarFrom {
-          from,
-          line,
-          statement: stmt,
-        });
-      }
+      out.push(TsExportItem::StarFrom {
+        from,
+        line,
+        statement: stmt,
+      });
     }
     return;
   }
 
   if is_default {
     // `export default class Foo {}` — try to name it.
-    let name = node
-      .children()
-      .filter(|c| c.is_named())
-      .find_map(|c| {
-        let kind = c.kind();
-        if matches!(
-          kind.as_ref(),
-          "class_declaration"
-            | "function_declaration"
-            | "abstract_class_declaration"
-            | "identifier"
-        ) {
-          c.field("name")
-            .map(|f| f.text().into_owned())
-            .or_else(|| Some(c.text().into_owned()))
-        } else {
-          None
-        }
-      })
-      .unwrap_or_else(|| "default".to_string());
+    let name = _ts_default_name(node).unwrap_or_else(|| "default".to_string());
     out.push(TsExportItem::Default { name, line });
     return;
   }

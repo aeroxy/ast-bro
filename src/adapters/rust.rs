@@ -27,6 +27,10 @@ impl LanguageAdapter for RustAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties: Vec::new(),
+      default_export: None,
+      hierarchy_imports: Default::default(),
+      java_imports: Vec::new(),
+      type_parameter_counts: Default::default(),
     }
   }
 }
@@ -928,6 +932,7 @@ fn _expand_use_tree<'a, D: Doc>(
       let mut full = prefix.clone();
       full.push(name.clone());
       out.push(ImportBinding {
+        is_default: false,
         imported: Some(name.clone()),
         local: name,
         module: full.join("::"),
@@ -944,6 +949,7 @@ fn _expand_use_tree<'a, D: Doc>(
         let local = String::from_utf8_lossy(&src[name_node.range()]).to_string();
         full.push(local.clone());
         out.push(ImportBinding {
+          is_default: false,
           imported: Some(local.clone()),
           local,
           module: full.join("::"),
@@ -967,6 +973,7 @@ fn _expand_use_tree<'a, D: Doc>(
         .map(|a| String::from_utf8_lossy(&src[a.range()]).to_string())
         .unwrap_or_else(|| full.last().cloned().unwrap_or_default());
       out.push(ImportBinding {
+        is_default: false,
         local,
         module,
         imported,

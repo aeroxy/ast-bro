@@ -56,6 +56,7 @@ mod graph_cache;
 mod history;
 mod hook;
 mod impact;
+mod implements;
 mod installers;
 mod main_helpers;
 mod mcp;
@@ -72,6 +73,7 @@ mod show;
 mod squeeze;
 mod surface;
 mod test_marks;
+mod type_reference;
 
 use crate::core::{DigestOptions, MapOptions, ParseResult};
 
@@ -1123,6 +1125,22 @@ pub(crate) fn dedup_walk_results<T>(results: &mut Vec<T>, path_of: impl Fn(&T) -
 }
 
 pub(crate) fn walk_and_parse(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<ParseResult> {
+  walk_with_parser(paths, glob_str, parse_file)
+}
+
+pub(crate) fn walk_for_implements(paths: &[PathBuf]) -> Vec<ParseResult> {
+  walk_with_parser(paths, None, main_helpers::parse_hierarchy_file)
+}
+
+fn walk_map_files(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<ParseResult> {
+  walk_with_parser(paths, glob_str, main_helpers::parse_map_file)
+}
+
+fn walk_with_parser(
+  paths: &[PathBuf],
+  glob_str: Option<&str>,
+  parse: fn(&Path) -> Option<ParseResult>,
+) -> Vec<ParseResult> {
   let (tx, rx) = std::sync::mpsc::channel();
   let Some((builder, existing)) = build_filtered_walker(paths, glob_str) else {
     return Vec::new();
@@ -1138,7 +1156,7 @@ pub(crate) fn walk_and_parse(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<P
         if entry.file_type().is_some_and(|ft| ft.is_file())
           && !file_filter::should_skip_path(entry.path(), &root)
         {
-          if let Some(parsed) = parse_file(entry.path()) {
+          if let Some(parsed) = parse(entry.path()) {
             let _ = tx.send(parsed);
           }
         }
@@ -1766,7 +1784,7 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
   let (paths, results, single_dir) = match &a.rev {
     None => {
       let paths = require_paths(command, &a.paths, a.json);
-      let results = walk_and_parse(&paths, a.glob.as_deref());
+      let results = walk_map_files(&paths, a.glob.as_deref());
       let single_dir = paths.len() == 1 && paths[0].is_dir();
       (paths, results, single_dir)
     }
@@ -1775,7 +1793,7 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
         Ok(found) => found,
         Err(e) => e.exit(a.json),
       };
-      let mut results = walk_and_parse(&resolved.mirrored, a.glob.as_deref());
+      let mut results = walk_map_files(&resolved.mirrored, a.glob.as_deref());
       tree.remap(&mut results);
       results.sort_by(|x, y| x.path.cmp(&y.path));
       let single_dir = resolved.typed.len() == 1 && resolved.kinds[0] == crate::rev::At::Dir;
@@ -2013,10 +2031,6 @@ fn run_show(
       .extra("targets", serde_json::json!(targets.len())),
     );
   }
-  // A mistyped path in the symbol slot must be diagnosed as a path,
-  // not answered as an absent symbol. At a revision, "mistyped" means
-  // absent there, or a glob that matched nothing there (one that matched
-  // would be a target).
   // Multi-target mode: anything other than one explicit file. Its
   // answer carries a coverage header, because a caller who did not
   // name the file cannot otherwise tell an absent symbol from a
@@ -2027,21 +2041,25 @@ fn run_show(
     t.remap(&mut results);
     results.sort_by(|a, b| a.path.cmp(&b.path));
   }
-  // A "path" the targets declare as a name is a symbol after all: a
-  // Markdown heading carries slashes routinely, and `map` lists it (#55).
-  // The first path-like argument they do not declare is the mistyped one.
-  let misread = match &tree {
-    None => crate::show::misread_path(&symbols, &results),
-    Some(_) => symbols
-      .iter()
-      .enumerate()
-      .find(|(j, s)| {
-        matches!(kinds[targets.len() + j], At::Missing | At::Glob)
-          && crate::show::looks_like_path(Path::new(s.as_str()))
-          && !crate::show::declares_name(&results, s)
-      })
-      .map(|(_, s)| s.as_str()),
-  };
+  let outcome = crate::show::resolve(results, &symbols, limit, multi);
+  // Check paths after lookup so a namespace or heading can contain a
+  // directory separator. Missing paths keep their path diagnostic.
+  let misread = outcome
+    .per_symbol
+    .iter()
+    .enumerate()
+    .find_map(|(i, count)| {
+      let name = count.symbol.as_str();
+      let path = Path::new(name);
+      if count.has_exact_match || !crate::show::looks_like_path(path) {
+        return None;
+      }
+      let missing = match &tree {
+        None => !path.exists(),
+        Some(_) => matches!(kinds[targets.len() + i], At::Missing | At::Glob),
+      };
+      missing.then_some(name)
+    });
   if let Some(bad) = misread {
     let mut hint = "This argument reads as a path, not a symbol, so it was not searched for.\n\
                      Fix the path, or drop it if you meant a symbol."
@@ -2063,6 +2081,7 @@ fn run_show(
       .hint(hint),
     );
   }
+
   if targets.len() > 1 && targets.iter().all(|t| t.is_file()) {
     eprintln!(
       "# note: {} file argument(s) — searching '{}' across all of them. \
@@ -2072,7 +2091,7 @@ fn run_show(
     );
   }
 
-  if results.is_empty() {
+  if outcome.files_scanned == 0 {
     return Err(
       CliError::new(
         "show",
@@ -2086,7 +2105,6 @@ fn run_show(
     );
   }
 
-  let outcome = crate::show::resolve(results, &symbols, limit, multi);
   if outcome.total == 0 {
     // No requested symbol exists anywhere in scope: the query
     // could not run as asked. An empty payload would read as
@@ -2343,14 +2361,15 @@ pub fn run() {
       compact,
     } => {
       let paths = require_paths("implements", paths, *json);
-      let results = walk_and_parse(&paths, None);
+      let results = walk_for_implements(&paths);
       let transitive = !direct;
-      let matches = crate::core::find_implementations(&results, target, transitive);
+      let report = crate::implements::find_implementations(&results, target, transitive);
+      let matches = &report.matches;
       if matches.is_empty() {
         // Distinguish "this type has no implementations" (a real,
         // interesting answer: exit 0) from "no such type anywhere"
         // (the query could not run as asked: exit 2) — issue #36.
-        if !crate::core::implements_target_exists(&results, target) {
+        if !crate::implements::target_exists(&results, &report, target) {
           crate::cli_error::CliError::new(
                         "implements",
                         crate::cli_error::ErrorKind::SymbolNotFound,
@@ -2360,10 +2379,15 @@ pub fn run() {
                     .exit(*json);
         }
       }
+      for note in
+        crate::implements::implements_notes(&report, target, crate::implements::NoteSurface::Cli)
+      {
+        eprintln!("{}", note);
+      }
       if *json {
         println!(
           "{}",
-          crate::core::render_json_implements(target, &matches, transitive, !(*compact),)
+          crate::implements::render_json_implements(target, &report, transitive, !(*compact),)
         );
       } else {
         // Same header as the MCP tool: "(incl. transitive)" only when the
