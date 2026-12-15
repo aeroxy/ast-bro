@@ -137,6 +137,10 @@ pub struct SuffixIndex {
   /// `[[bin]]`), as absolute paths. The module walk takes each for a crate
   /// root, beside Cargo's default files.
   pub rust_targets: HashSet<PathBuf>,
+  /// The `[lib] path` of each `Cargo.toml` that sets one: the manifest's
+  /// folder → the library's crate root, both absolute. Each is also in
+  /// `rust_targets`.
+  pub rust_libs: HashMap<PathBuf, PathBuf>,
   /// Elixir module name (`Foo.Bar`) → the files that define it.
   pub elixir_modules: HashMap<String, Vec<PathBuf>>,
   pub root: PathBuf,
@@ -166,12 +170,15 @@ pub fn build_suffix_index(root: &Path) -> SuffixIndex {
     }
     if path.file_name().is_some_and(|n| n == "Cargo.toml") && !should_skip_path(path, root) {
       let dir = path.parent().unwrap_or(root);
-      for target in parse_cargo_target_paths(path) {
+      for (target, is_lib) in parse_cargo_target_paths(path) {
         let file: PathBuf = dir
           .join(target)
           .components()
           .filter(|c| !matches!(c, std::path::Component::CurDir))
           .collect();
+        if is_lib {
+          idx.rust_libs.insert(dir.to_path_buf(), file.clone());
+        }
         idx.rust_targets.insert(file);
       }
       continue;
