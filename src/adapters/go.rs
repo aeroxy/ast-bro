@@ -7,6 +7,41 @@ use std::path::Path;
 
 pub struct GoAdapter;
 
+/// The qualified path of a method declared apart from its receiver type. Go
+/// declares a method beside its type or in any other file of the package
+/// (`server_ops.go` beside `server.go`), and the adapter, which reads one
+/// file, can attach it to the type only where the file declares the type. A
+/// method written at package level is the type's all the same (#183):
+/// `parents` + the receiver type + its name, so `show`, `context` and the
+/// call graph name it `srv.Server.listen`. The declaration stays where it is
+/// written, as `map` outlines the source; `None` for anything else.
+pub(crate) fn qualified_path(parents: &[String], d: &Declaration) -> Option<Vec<String>> {
+  if d.kind != DeclarationKind::Method {
+    return None;
+  }
+  let receiver = receiver_type(&d.signature)?;
+  if parents.last() == Some(&receiver) {
+    return None;
+  }
+  let mut path = parents.to_vec();
+  path.push(receiver);
+  path.push(d.name.clone());
+  Some(path)
+}
+
+/// The receiver type a method's signature names, as the adapter writes it
+/// (`func (s *Server) listen()`, `func (*Box[T]) Get() T`): `Server`, `Box`.
+fn receiver_type(signature: &str) -> Option<String> {
+  let rest = signature
+    .strip_prefix("func")?
+    .trim_start()
+    .strip_prefix('(')?;
+  let inner = &rest[..rest.find(')')?];
+  let inner = inner.split('[').next()?;
+  let ty = inner.split_whitespace().last()?.trim_start_matches('*');
+  (!ty.is_empty()).then(|| ty.to_string())
+}
+
 /// The node `tree-sitter-go` wraps a `var ( … )` block's specs in.
 ///
 /// The parens live inside it rather than on the declaration, so it is a
