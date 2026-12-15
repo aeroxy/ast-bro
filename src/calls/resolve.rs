@@ -1539,12 +1539,15 @@ pub(crate) fn outside_impl_target(
 /// standard library (`std`, `core` or `alloc`, which re-export one
 /// another), the paths cannot tell, so they may. `std::io::Error` and
 /// `std::error::Error` are two items; `core::fmt::Display` and
-/// `std::fmt::Display` are one.
+/// `std::fmt::Display` are one. A path through a `prelude` module cannot
+/// tell either: `std::prelude::v1::Default` re-exports
+/// `std::default::Default`.
 fn same_std_path(a: &str, b: &str) -> bool {
   let in_std = |p: &str| -> Option<Vec<String>> {
     let mut segs = p.split("::").map(str::trim);
     matches!(segs.next(), Some("std" | "core" | "alloc"))
-      .then(|| segs.map(str::to_string).collect())
+      .then(|| segs.map(str::to_string).collect::<Vec<_>>())
+      .filter(|segs| !segs.iter().any(|s| s == "prelude"))
   };
   match (in_std(a), in_std(b)) {
     (Some(a), Some(b)) => a == b,

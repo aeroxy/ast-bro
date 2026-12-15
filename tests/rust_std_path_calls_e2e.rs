@@ -852,6 +852,42 @@ fn a_std_type_named_like_a_project_trait_reaches_no_method_of_an_implementer() {
 }
 
 #[test]
+fn a_std_trait_through_a_prelude_path_is_a_possible_caller() {
+  // A `prelude` module re-exports items of other std paths:
+  // `std::prelude::v1::Default` is `std::default::Default`. The paths
+  // cannot tell, so the call stays a possible call to the project's
+  // method, on the call side and on the impl side.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub struct K;\n\
+     impl std::default::Default for K {\n    fn default() -> Self {\n        K\n    }\n}\n\
+     impl std::prelude::v1::Clone for K {\n    fn clone(&self) -> Self {\n        K\n    }\n}\n\
+     pub struct Sink;\n\
+     impl std::io::Write for Sink {\n    fn write(&mut self, _b: &[u8]) -> std::io::Result<usize> {\n        Ok(0)\n    }\n    fn flush(&mut self) -> std::io::Result<()> {\n        Ok(())\n    }\n}\n\
+     pub fn by_v1() {\n    let _k: K = std::prelude::v1::Default::default();\n}\n\
+     pub fn by_edition() {\n    let _k: K = std::prelude::rust_2021::Default::default();\n}\n\
+     pub fn by_io_prelude(s: &mut Sink) {\n    let _ = std::io::prelude::Write::flush(s);\n}\n\
+     pub fn by_clone(k: &K) {\n    let _ = std::clone::Clone::clone(k);\n}\n",
+  );
+  for (f, name) in [
+    ("by_v1", "default"),
+    ("by_edition", "default"),
+    ("by_io_prelude", "flush"),
+    ("by_clone", "clone"),
+  ] {
+    let out = callees(&r, f);
+    assert!(
+      out.contains(&format!("[unresolved] {name}  (Ambiguous)")),
+      "{f}: {out}"
+    );
+  }
+  let out = callers(&r, "Sink.flush");
+  assert!(out.contains("by_io_prelude"), "{out}");
+}
+
+#[test]
 fn a_std_trait_call_left_unresolved_is_no_use_of_a_project_type_of_its_name() {
   // `std::default::Default::default()` stays a possible call to
   // `Opts::default`, but it neither constructs nor names the project's
