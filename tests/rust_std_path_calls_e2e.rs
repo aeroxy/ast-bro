@@ -554,9 +554,23 @@ fn a_path_dependency_is_a_crate_of_the_project() {
      fn through_rename() {\n    kernel::read();\n}\n\
      fn main() {}\n",
   );
-  for f in ["through_facade", "through_use", "through_rename"] {
+  // In the project, the calls go through passes B and C, as on main.
+  for (f, calls) in [
+    (
+      "through_facade",
+      &[
+        "[unresolved] read  (Ambiguous)",
+        "[unresolved] new  (Ambiguous)",
+      ][..],
+    ),
+    ("through_use", &["[unresolved] new  (Ambiguous)"]),
+    ("through_rename", &["[unresolved] read  (Ambiguous)"]),
+  ] {
     let out = callees(&r, f);
     assert!(!out.contains("[external]"), "{f}: {out}");
+    for call in calls {
+      assert!(out.contains(call), "{f}: {out}");
+    }
   }
 }
 
@@ -580,16 +594,27 @@ fn a_path_outside_the_project_reaches_no_project_impl_by_its_last_name() {
     "use crate::a::{Error, Mutex};\nimpl Mutex {\n    pub fn new(_n: u8) -> Self { Mutex }\n}\n\
      impl Error {\n    pub fn other(_s: &str) -> Self { Error }\n}\n",
   );
-  for (caller, target) in [
-    ("lock", "src/b.rs::impl_Mutex::new"),
-    ("other", "src/b.rs::impl_Error::other"),
-    ("used", "src/b.rs::impl_Error::other"),
+  for (caller, target, external) in [
+    (
+      "lock",
+      "src/b.rs::impl_Mutex::new",
+      "[external] std::sync::Mutex::new  (Exact)",
+    ),
+    (
+      "other",
+      "src/b.rs::impl_Error::other",
+      "[external] std::io::Error::other  (Exact)",
+    ),
+    (
+      "used",
+      "src/b.rs::impl_Error::other",
+      "[external] Error::other  (Exact)",
+    ),
   ] {
     let out = callees(&r, caller);
-    assert!(
-      !out.contains(&format!("{target}  (Exact)")),
-      "{caller}: {out}"
-    );
+    assert!(out.contains(external), "{caller}: {out}");
+    // No edge to the project's impl, at any confidence.
+    assert!(!out.contains(&format!("{target}  (")), "{caller}: {out}");
   }
 }
 
@@ -852,4 +877,24 @@ fn a_std_trait_call_left_unresolved_is_no_use_of_a_project_type_of_its_name() {
     "{out}"
   );
   assert!(!out.contains("by_trait"), "{out}");
+}
+
+#[test]
+fn a_member_reached_only_by_its_package_name_is_a_crate_of_the_project() {
+  // No manifest names `foo-core` as a dependency: only its own package
+  // name makes `foo_core::read()` in its integration test start in the
+  // project.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[workspace]\nmembers = [\"crates/core\"]\n");
+  r.write(
+    "crates/core/Cargo.toml",
+    "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\n",
+  );
+  r.write("crates/core/src/lib.rs", "pub fn read() {}\n");
+  r.write(
+    "crates/core/tests/it.rs",
+    "fn reads() {\n    foo_core::read();\n}\n",
+  );
+  let out = callees(&r, "reads");
+  assert!(out.contains("[unresolved] read  (Ambiguous)"), "{out}");
 }
