@@ -33,25 +33,14 @@ pub(crate) fn qualified_path(parents: &[String], d: &Declaration) -> Option<Vec<
 }
 
 /// The receiver type a method's signature names, as the adapter writes it
-/// (`func (s *Server) listen()`, `func (*Box[T]) Get() T`): `Server`, `Box`.
-/// A comment inside the receiver is no part of it.
+/// with the receiver's comments blanked out (`func (s *Server) listen()`,
+/// `func (*Box[T]) Get() T`): `Server`, `Box`.
 fn receiver_type(signature: &str) -> Option<String> {
   let rest = signature
     .strip_prefix("func")?
     .trim_start()
     .strip_prefix('(')?;
-  // Comments go first, as one may hold a `)`: `(s /* c ) */ *Server)`.
-  let mut clean = String::new();
-  let mut text = rest;
-  while let Some(start) = text.find("/*") {
-    clean.push_str(&text[..start]);
-    text = text[start..]
-      .find("*/")
-      .map_or("", |end| &text[start + end + 2..]);
-  }
-  clean.push_str(text);
-  let receiver = &clean[..clean.find(')')?];
-  let receiver = receiver.split("//").next().unwrap_or_default();
+  let receiver = &rest[..rest.find(')')?];
   let receiver = receiver.split('[').next()?;
   // A receiver over several lines may end in a comma: `(\n s *Server,\n)`.
   let ty = receiver
@@ -621,7 +610,22 @@ fn _method_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
   let docs = _go_docs(node);
   let body = node.field("body");
   let end = body.map(|b| b.range().start).unwrap_or(node.range().end);
-  let sig = collapse_ws(&String::from_utf8_lossy(&src[node.range().start..end]))
+  // The receiver's comments are blanked out, so the signature names the
+  // receiver plainly for `qualified_path`: a comment can sit anywhere in it,
+  // hold a `)`, or run to the end of a line the signature joins.
+  let start = node.range().start;
+  let mut text = src[start..end].to_vec();
+  if let Some(receiver) = node.field("receiver") {
+    crate::adapters::base::walk_preorder(&receiver, |n| {
+      if n.kind() == "comment" {
+        for b in &mut text[n.range().start - start..n.range().end - start] {
+          *b = b' ';
+        }
+      }
+      true
+    });
+  }
+  let sig = collapse_ws(&String::from_utf8_lossy(&text))
     .trim_end_matches('{')
     .trim()
     .to_string();
@@ -1153,10 +1157,7 @@ mod receiver_tests {
       ("func (s Server) Value() int", Some("Server")),
       ("func (*Server) Stop()", Some("Server")),
       ("func (b *Box[K, V]) Get() V", Some("Box")),
-      ("func (s *Server /* note */) m()", Some("Server")),
-      ("func (s /* the server */ *Server) m()", Some("Server")),
       ("func ( s *Server, ) listen()", Some("Server")),
-      ("func (s /* c ) */ *Server) m()", Some("Server")),
       ("func plain()", None),
     ] {
       assert_eq!(receiver_type(sig).as_deref(), want, "{sig}");

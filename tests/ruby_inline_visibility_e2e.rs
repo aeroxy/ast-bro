@@ -31,7 +31,8 @@ fn repo() -> Repo {
      \x20   def selfish\n      11\n    end\n    private :selfish\n  end\n\n\
      \x20 public\n\n  class Inner\n  end\n\n\
      \x20 def Inner\n    10\n  end\n  private :Inner\n\n\
-     \x20 attr_reader :solo_attr\n  private :solo_attr\nend\n\n\
+     \x20 attr_reader :solo_attr\n  private :solo_attr\n\n\
+     \x20 attr_reader :token\n  def self.token\n    12\n  end\n  private_class_method :token\nend\n\n\
      module Util\n  module_function def slug(text)\n    text\n  end\n\n\
      \x20 module_function\n\n  def pad(text)\n    text\n  end\n\n\
      \x20 private\n\n  def normalize(text)\n    text\n  end\nend\n",
@@ -114,6 +115,10 @@ fn private_with_names_marks_the_methods_it_names_alone() {
   ] {
     assert!(map.contains(line), "{line}: {map}");
   }
+  // `private_class_method :token` names the class method, not the reader.
+  assert!(map.contains("private def self.token()"), "{map}");
+  assert!(map.contains("    attr_reader :token"), "{map}");
+  assert!(!map.contains("private attr_reader :token"), "{map}");
   assert!(map.contains("    class Inner"), "{map}");
   assert!(!map.contains("private class Inner"), "{map}");
 }
