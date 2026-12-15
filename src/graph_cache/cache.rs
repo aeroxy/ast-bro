@@ -509,8 +509,10 @@ fn write_gitignore(dir: &Path) -> std::io::Result<()> {
 /// - Contents: every deps input (`deps_walk` + `is_deps_input`, the walk
 ///   and rule `build_suffix_index` uses), every file `detect_aliases`
 ///   reads (`alias_sources`: the root manifests and the configs a root
-///   `tsconfig.json` extends), whatever the ignore files say, and every
-///   walked `Cargo.toml`, whose package name the call graph reads.
+///   `tsconfig.json` extends), whatever the ignore files say, every
+///   walked `Cargo.toml`, whose package name the call graph reads, and
+///   every `Cargo.toml` above a walked Rust file up to the root, which the
+///   call graph reads whatever the ignore files say.
 /// - Existence: every other walked file. A relative import may name any
 ///   file, and the resolver checks that it exists (`./data.json`,
 ///   `./logo.svg`), so adding or deleting one can move an edge, while
@@ -523,9 +525,18 @@ fn graph_inputs(root: &Path) -> Vec<(PathBuf, Option<fs::Metadata>)> {
   let mut out = Vec::new();
   let sources = alias_sources(root);
   let mut manifests_walked = HashSet::new();
+  let mut rust_dirs: HashSet<PathBuf> = HashSet::new();
   for entry in deps_walk(root).flatten() {
     if !entry.file_type().is_some_and(|t| t.is_file()) || should_skip_path(entry.path(), root) {
       continue;
+    }
+    if entry.path().extension().is_some_and(|e| e == "rs") {
+      if let Some(dir) = entry.path().parent() {
+        rust_dirs.insert(dir.to_path_buf());
+      }
+    }
+    if entry.file_name() == "Cargo.toml" {
+      manifests_walked.insert(entry.path().to_path_buf());
     }
     if !tracks_contents(entry.path(), root, &sources) {
       out.push((entry.into_path(), None));
@@ -539,8 +550,18 @@ fn graph_inputs(root: &Path) -> Vec<(PathBuf, Option<fs::Metadata>)> {
     }
     out.push((entry.into_path(), Some(meta)));
   }
-  for path in sources {
-    if manifests_walked.contains(&path) {
+  // The call graph reads each `Cargo.toml` above a Rust file up to the
+  // root (`resolve::scope_paths`), also one the ignore files leave out of
+  // the walk.
+  let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+  let manifests_above = rust_dirs
+    .iter()
+    .flat_map(|d| d.ancestors().take_while(|a| a.starts_with(root)))
+    .filter(|d| seen_dirs.insert(d.to_path_buf()))
+    .map(|d| d.join("Cargo.toml"))
+    .collect::<Vec<_>>();
+  for path in sources.into_iter().chain(manifests_above) {
+    if !manifests_walked.insert(path.clone()) {
       continue;
     }
     if let Some(meta) = fs::metadata(&path).ok().filter(|m| m.is_file()) {
@@ -996,6 +1017,31 @@ mod tests {
     want.sort();
     assert_eq!(contents, want);
     assert_eq!(existence, vec!["README.md"]);
+  }
+
+  /// A `Cargo.toml` the ignore files leave out of the walk is still
+  /// fingerprinted when it sits above a walked Rust file, since the call
+  /// graph reads it; one above no Rust file is not.
+  #[test]
+  fn records_cover_an_ignored_manifest_above_a_rust_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    write(
+      &root.join(".ast-bro-ignore"),
+      "crates/core/Cargo.toml\ndocs/Cargo.toml\n",
+    );
+    write(
+      &root.join("crates/core/Cargo.toml"),
+      "[package]\nname = \"x-core\"\n",
+    );
+    write(&root.join("crates/core/src/lib.rs"), "pub fn read() {}\n");
+    write(&root.join("docs/Cargo.toml"), "[package]\nname = \"d\"\n");
+    write(&root.join("docs/a.md"), "# A\n");
+    let records = collect_file_records(&root).unwrap();
+    let paths: Vec<&str> = records.iter().map(|r| r.path.as_str()).collect();
+    assert!(paths.contains(&"crates/core/Cargo.toml"), "{paths:?}");
+    assert!(!paths.contains(&"docs/Cargo.toml"), "{paths:?}");
   }
 
   /// An edit to a file whose existence alone counts is no change; adding

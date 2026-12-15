@@ -1272,6 +1272,46 @@ fn a_rust_lib_name_that_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_lib_name_in_an_ignored_manifest_that_changes() {
+  // `.ast-bro-ignore` leaves `crates/core/Cargo.toml` out of the walk,
+  // and the call graph still reads it, as the nearest manifest above
+  // `crates/core/src/lib.rs`: an edit to its `[lib] name` has to reach
+  // the cache too.
+  let core = |name: &'static str| {
+    move |r: &Path| {
+      write(
+        r,
+        "crates/core/Cargo.toml",
+        &format!(
+          "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"{name}\"\n"
+        ),
+      )
+    }
+  };
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[workspace]\nmembers = [\"crates/app\", \"crates/core\"]\n",
+    );
+    write(root, ".ast-bro-ignore", "crates/core/Cargo.toml\n");
+    core("kern")(root);
+    write(root, "crates/core/src/lib.rs", "pub fn read() {}\n");
+    write(
+      root,
+      "crates/app/Cargo.toml",
+      "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "crates/app/src/main.rs",
+      "fn main() {\n    newname::read();\n}\n",
+    );
+  };
+  incremental_matches_cold(&setup, &[&core("newname"), &core("kern")]);
+}
+
+#[test]
 fn a_rust_trait_call_whose_impl_arrives_and_leaves() {
   // `let o: Opts = Default::default();` names the project's `default`
   // methods while a file implements `Default`, is `External` without it,
