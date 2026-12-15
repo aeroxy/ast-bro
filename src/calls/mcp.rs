@@ -48,7 +48,7 @@ pub fn run_callers_text(
     .calls
     .as_ref()
     .ok_or_else(|| "call graph unavailable".to_string())?;
-  let candidates = crate::calls::cli_helpers::resolve_target_full(calls, target);
+  let candidates = crate::calls::cli_helpers::resolve_call_targets(calls, target);
   if candidates.is_empty() {
     return Err(no_symbol(target));
   }

@@ -50,6 +50,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
     for (qn, meta) in fp.defined.iter().zip(fp.callable_locations.iter()) {
       add_callable(&mut callable_meta, qn, meta);
     }
+    add_members(&mut callable_meta, &fp.members);
     for (qn, meta) in &fp.types {
       types.insert(qn.clone(), meta.clone());
       let lang = qn_lang(qn);
@@ -123,6 +124,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
   let mut raw_edges = Vec::new();
   let mut types = Vec::new();
   let mut namespaces = Vec::new();
+  let mut members = Vec::new();
   let mut marks = Marks {
     source: &parse.source,
     rust: parse.language == "rust",
@@ -139,6 +141,7 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     &mut raw_edges,
     &mut types,
     &mut namespaces,
+    &mut members,
     &mut marks,
   );
   // Two definitions can share a qn (`#[cfg(test)] fn now()` beside
@@ -165,7 +168,22 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     namespaces,
     tests,
     external_modules,
+    members,
   })
+}
+
+/// Record a file's `members` (see `FilePass::members`) after its callables.
+/// A Java field and a method can share a name, and so a qn: the method's
+/// entry stays, and the field's calls join the method's edges.
+pub(crate) fn add_members(
+  callable_meta: &mut HashMap<Qn, CallableMeta>,
+  members: &[(Qn, CallableMeta)],
+) {
+  for (qn, meta) in members {
+    callable_meta
+      .entry(qn.clone())
+      .or_insert_with(|| meta.clone());
+  }
 }
 
 /// The scopes enclosing a declaration as written, outermost first, each
@@ -212,6 +230,7 @@ fn walk(
   raw_edges: &mut Vec<RawEdge>,
   types: &mut Vec<(Qn, TypeMeta)>,
   namespaces: &mut Vec<Qn>,
+  members: &mut Vec<(Qn, CallableMeta)>,
   marks: &mut Marks,
 ) {
   for d in decls {
@@ -227,7 +246,8 @@ fn walk(
     });
 
     let named =
-      (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace) && !d.name.is_empty();
+      (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace || !d.calls.is_empty())
+        && !d.name.is_empty();
     if named {
       let qn = qn_from(rel_file, &next_parents);
       if marks.rust
@@ -273,6 +293,24 @@ fn walk(
       ));
     } else if d.kind == DeclarationKind::Namespace && !d.name.is_empty() {
       namespaces.push(qn_from(rel_file, &next_parents));
+    } else if !d.calls.is_empty() && !d.name.is_empty() {
+      // A field, property, variable or constant whose initializer or
+      // accessors call something (#181): the source of those calls' edges,
+      // and no definition a call can bind to.
+      let qn = qn_from(rel_file, &next_parents);
+      members.push((
+        qn.clone(),
+        CallableMeta {
+          file: PathBuf::from(rel_file),
+          line: d.start_line as u32,
+          kind: d.kind.to_string(),
+          arities: Vec::new(),
+          file_local: false,
+        },
+      ));
+      for cs in &d.calls {
+        raw_edges.push(call_to_raw(qn.clone(), cs, nesting));
+      }
     }
 
     if !d.children.is_empty() {
@@ -293,6 +331,7 @@ fn walk(
         raw_edges,
         types,
         namespaces,
+        members,
         marks,
       );
     }

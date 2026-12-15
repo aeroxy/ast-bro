@@ -689,7 +689,7 @@ fn _const_var_to_decls<'a, D: Doc>(
 
 fn _spec_to_field<'a, D: Doc>(
   node: &Node<'a, D>,
-  _src: &[u8],
+  src: &[u8],
   kind_name: &str,
   outer_doc_anchor: Option<&Node<'a, D>>,
 ) -> Option<Declaration> {
@@ -705,6 +705,9 @@ fn _spec_to_field<'a, D: Doc>(
     sig_text = format!("{} {}", kind_name, sig_text);
   }
 
+  // A package-level `var`'s value runs when the package is initialized, as
+  // the variable's (#181).
+  let calls = _extract_calls(node, src);
   let range = node.range();
   Some(Declaration {
     kind: DeclarationKind::Field,
@@ -725,7 +728,7 @@ fn _spec_to_field<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children: Vec::new(),
-    calls: Vec::new(),
+    calls,
   })
 }
 

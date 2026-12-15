@@ -1222,6 +1222,12 @@ fn _const_or_static_to_field<'a, D: Doc>(
   ))
   .trim_end_matches(';')
   .to_string();
+  // The value of a `const` or `static` is evaluated, at compile time or on
+  // first use, as the item's (#181).
+  let mut calls = Vec::new();
+  if let Some(value) = node.field("value") {
+    _walk_calls_in_body(&value, src, &mut calls);
+  }
 
   Some(Declaration {
     kind: DeclarationKind::Field,
@@ -1245,7 +1251,7 @@ fn _const_or_static_to_field<'a, D: Doc>(
     native_kind: None,
     modifiers: Vec::new(),
     children: Vec::new(),
-    calls: Vec::new(),
+    calls,
   })
 }
 

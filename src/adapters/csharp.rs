@@ -237,6 +237,11 @@ fn _member_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
       | DeclarationKind::Constructor
       | DeclarationKind::Destructor
       | DeclarationKind::Operator
+      // A field's or a property's initializer, a property's arrow body and
+      // its accessors' bodies make calls too, as the member's (#181).
+      | DeclarationKind::Field
+      | DeclarationKind::Property
+      | DeclarationKind::Indexer
   ) {
     _extract_calls(node, src)
   } else {

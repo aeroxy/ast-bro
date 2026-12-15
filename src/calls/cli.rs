@@ -12,7 +12,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::calls::cli_helpers::{resolve_target_full, stands_for_type, ResolvedTarget, SymbolKind};
+use crate::calls::cli_helpers::{
+  resolve_call_targets, resolve_target_full, stands_for_type, ResolvedTarget, SymbolKind,
+};
 use crate::calls::graph::{
   same_type_space, type_key, type_key_of, CallEdge, CallGraph, CallKindCompat, CallTarget,
   Confidence, Qn,
@@ -41,7 +43,7 @@ pub fn run_callers(
   };
   let calls = graph.calls();
 
-  let candidates = resolve_target_full(calls, target);
+  let candidates = resolve_call_targets(calls, target);
   if candidates.is_empty() {
     return crate::cli_error::symbol_not_found("callers", target, json);
   }

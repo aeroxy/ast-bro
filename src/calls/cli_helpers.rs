@@ -56,18 +56,48 @@ pub fn resolve_target_qns(calls: &CallGraph, target: &str) -> Vec<Qn> {
 
 /// Kind-aware resolution: returns every matching qn paired with whether
 /// it's a callable or a type. Both halves are searched and deduped together.
+/// A field, property or constant whose initializer calls something is a
+/// match too, as the source of those calls; see [`is_member`].
 pub fn resolve_target_full(calls: &CallGraph, target: &str) -> Vec<ResolvedTarget> {
+  resolve_with(calls, target, true)
+}
+
+/// [`resolve_target_full`] without the fields, properties and constants
+/// that are only the source of their initializers' calls: no call reaches
+/// one, so as a target of `callers` or `impact` it is a definition with
+/// nothing to report.
+pub fn resolve_call_targets(calls: &CallGraph, target: &str) -> Vec<ResolvedTarget> {
+  resolve_with(calls, target, false)
+}
+
+/// Whether `qn` is a member whose initializer or accessors call something
+/// (#181): the graph locates it like a callable, but no call can bind to
+/// it, so it never joins the symbol table the way every callable does.
+pub fn is_member(calls: &CallGraph, qn: &Qn) -> bool {
+  calls.callable_meta.contains_key(qn)
+    && !calls
+      .symbol_table
+      .get(qn.name())
+      .is_some_and(|defs| defs.contains(qn))
+}
+
+fn resolve_with(calls: &CallGraph, target: &str, members: bool) -> Vec<ResolvedTarget> {
   let (file_filter, symbol) = split_file_filter(target);
-  let out = resolve_in(calls, file_filter, symbol);
+  let out = resolve_in(calls, file_filter, symbol, members);
   // A free-text name holds a `:` of its own (ExUnit's `test returns :ok`),
   // so a split that finds nothing is tried again whole.
   if out.is_empty() && file_filter.is_some() {
-    return resolve_in(calls, None, target);
+    return resolve_in(calls, None, target, members);
   }
   out
 }
 
-fn resolve_in(calls: &CallGraph, file_filter: Option<&str>, symbol: &str) -> Vec<ResolvedTarget> {
+fn resolve_in(
+  calls: &CallGraph,
+  file_filter: Option<&str>,
+  symbol: &str,
+  members: bool,
+) -> Vec<ResolvedTarget> {
   let parts: Vec<&str> = symbol.split('.').collect();
 
   // Each match with whether it starts at a declaration's name rather than
@@ -84,6 +114,7 @@ fn resolve_in(calls: &CallGraph, file_filter: Option<&str>, symbol: &str) -> Vec
     !(calls.types.contains_key(q)
       && !calls.callable_meta.contains_key(q)
       && matches!(qn_lang(q), Some(Lang::Elixir | Lang::Go)))
+      && (members || !is_member(calls, q))
   }) {
     if let Some(filter) = file_filter {
       if !file_matches(&qn, filter) {
