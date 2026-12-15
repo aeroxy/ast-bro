@@ -1019,6 +1019,54 @@ fn a_rust_std_trait_impl_that_arrives_beside_a_std_type_of_its_name() {
 }
 
 #[test]
+fn a_rust_std_type_with_a_project_impl_that_becomes_a_project_alias() {
+  // `String::make()` starts outside the project, and the project's
+  // `impl Factory for String` is its one possible callee, until a file
+  // declares `type String`: then passes B and C decide it, which also see
+  // `Other::make`. The impl sits in another file (`a.rs`) and in the
+  // caller's own file (`b.rs`).
+  for (impl_file, user) in [
+    ("src/a.rs", "use crate::a::Factory;\npub fn go() {\n    let _s = String::make();\n}\n"),
+    (
+      "src/b.rs",
+      "use crate::a::Factory;\nimpl Factory for String {\n    fn make() -> String { String::new() }\n}\n\
+       pub fn go() {\n    let _s = String::make();\n}\n",
+    ),
+  ] {
+    let setup = move |root: &Path| {
+      write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+      );
+      write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+      let factory = "pub trait Factory {\n    fn make() -> Self;\n}\n\
+                     pub struct Other;\nimpl Other {\n    pub fn make() {}\n}\n";
+      let a = if impl_file == "src/a.rs" {
+        format!("{factory}impl Factory for String {{\n    fn make() -> String {{ String::new() }}\n}}\n")
+      } else {
+        factory.to_string()
+      };
+      write(root, "src/a.rs", &a);
+      write(root, "src/b.rs", user);
+    };
+    incremental_matches_cold(
+      &setup,
+      &[
+        &|r| {
+          write(r, "src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+          write(r, "src/c.rs", "pub type String = std::string::String;\n");
+        },
+        &|r| {
+          remove(r, "src/c.rs");
+          write(r, "src/lib.rs", "pub mod a;\npub mod b;\n");
+        },
+      ],
+    );
+  }
+}
+
+#[test]
 fn a_rust_workspace_member_that_arrives_and_leaves() {
   // `foo_core::read()` starts outside the project until a member named
   // `foo-core` has a library root, with no edit to the caller (#145).

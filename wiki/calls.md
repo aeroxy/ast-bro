@@ -266,7 +266,7 @@ The rule reads the path text and the project's declarations only, never the dep 
 
 The names are generous: a module anywhere in the project counts at the start of every path, although Rust looks a bare path up from the caller's module. `src/core.rs` makes `core::mem::swap()` start in the project. That keeps the old name match, which is the safe direction.
 
-The incremental update decides every edge with a `path_root` again by the same rule: a delta can declare or remove the name a path starts at with no edit to the caller. An edge that starts in the project again goes through passes B and C; pass A reads only the caller's own file, which has not changed.
+The incremental update decides every edge with a `path_root` again by the same rule: a delta can declare or remove the name a path starts at with no edit to the caller. An edge that starts in the project again goes through passes B and C; pass A reads only the caller's own file, which has not changed. That includes an edge `resolve_outside` bound to the project's `impl` for the type the path names (`impl_String::make` for `String::make()` until `pub type String = …;` arrives; `resolve::outside_impl_target`), not only an `External` one.
 
 ### Confidence
 

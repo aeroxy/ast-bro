@@ -575,8 +575,17 @@ pub fn apply_delta_to_calls(
           };
           continue;
         }
-        // Back in the project: passes B and C decide, as on a cold build.
-        if matches!(e.target, CallTarget::External(_)) {
+        // Back in the project: passes B and C decide, as on a cold build,
+        // also where `resolve_outside` bound the project's `impl` for the
+        // type the path names.
+        if matches!(e.target, CallTarget::External(_))
+          || resolve::outside_impl_target(
+            &e.target,
+            e.confidence,
+            e.receiver.as_deref(),
+            e.receiver_import.as_ref(),
+          )
+        {
           e.target = CallTarget::Bare(name);
           e.confidence = crate::calls::graph::Confidence::Ambiguous;
           e.candidates.clear();
