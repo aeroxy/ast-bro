@@ -727,15 +727,13 @@ fn collect_type_callees(calls: &CallGraph, type_qn: &Qn, max_depth: usize) -> Ty
 /// Returns `MethodInfo` (file/line for each method) from the graph's
 /// per-callable metadata so the renderer can jump straight to source.
 fn methods_of_type(calls: &CallGraph, type_qn: &Qn) -> Vec<MethodInfo> {
-  let prefix = format!("{}::", type_qn.as_str());
-  let mut out: Vec<MethodInfo> = calls
-    .forward
-    .keys()
-    .filter(|qn| qn.as_str().starts_with(&prefix) && !qn.as_str()[prefix.len()..].contains("::"))
+  let mut out: Vec<MethodInfo> = crate::calls::cli_helpers::methods_of(calls, type_qn, false)
+    .into_iter()
+    .filter(|qn| calls.forward.contains_key(qn))
     .map(|m_qn| {
       let (file, line) = calls
         .callable_meta
-        .get(m_qn)
+        .get(&m_qn)
         .map(|m| (m.file.clone(), m.line))
         .unwrap_or_else(|| {
           // Last-resort fallback for stale caches without metadata.
@@ -746,7 +744,7 @@ fn methods_of_type(calls: &CallGraph, type_qn: &Qn) -> Vec<MethodInfo> {
             .unwrap_or((PathBuf::new(), 0))
         });
       MethodInfo {
-        qn: m_qn.clone(),
+        qn: m_qn,
         file,
         line,
       }

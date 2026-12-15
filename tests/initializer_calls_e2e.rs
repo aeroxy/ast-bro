@@ -126,3 +126,29 @@ fn a_member_in_test_code_is_a_test_caller() {
   assert!(!production.contains("PROBE"), "{production}");
   assert!(production.contains("rs/src/lib.rs::BASE"), "{production}");
 }
+
+#[test]
+fn a_member_is_no_method_of_its_type() {
+  // `callees <Type>` lists the methods its ancestors declare, and `context
+  // <Type>` the type's methods: a property or field that only calls
+  // something in its initializer is neither.
+  let r = repo();
+  r.write(
+    "Kid.cs",
+    "class Base { public int Lim => Pricing.Rate(); public void Go() {} }\nclass Kid : Base {}\n",
+  );
+  let ancestors = ok(&r, &["callees", "Kid", "."]);
+  assert!(ancestors.contains("fn Go"), "{ancestors}");
+  assert!(!ancestors.contains("Lim"), "{ancestors}");
+  // The type's own body names them; no entry of its own does.
+  let context = ok(&r, &["context", "Shop", ".", "--json"]);
+  let report: serde_json::Value = serde_json::from_str(&context).unwrap();
+  let methods: Vec<&str> = report["report"]["entries"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter(|e| e["label"].as_str().is_some_and(|l| l.starts_with("method")))
+    .filter_map(|e| e["qn"].as_str())
+    .collect();
+  assert!(methods.is_empty(), "{methods:?}");
+}

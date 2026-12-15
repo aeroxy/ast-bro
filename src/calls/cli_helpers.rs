@@ -70,6 +70,29 @@ pub fn resolve_call_targets(calls: &CallGraph, target: &str) -> Vec<ResolvedTarg
   resolve_with(calls, target, false)
 }
 
+/// The methods a type declares: the callables one `::` segment under
+/// `type_qn`, or at any depth under it with `any_depth` (a nested type's
+/// too), without the fields and properties that are only the source of
+/// their initializers' calls (see [`is_member`]).
+pub fn methods_of(calls: &CallGraph, type_qn: &Qn, any_depth: bool) -> Vec<Qn> {
+  let prefix = format!("{}::", type_qn.as_str());
+  let mut out: Vec<Qn> = calls
+    .forward
+    .keys()
+    .chain(calls.callable_meta.keys())
+    .filter(|q| {
+      q.as_str()
+        .strip_prefix(&prefix)
+        .is_some_and(|rest| any_depth || !rest.contains("::"))
+        && !is_member(calls, q)
+    })
+    .cloned()
+    .collect();
+  out.sort_by(|a, b| a.0.cmp(&b.0));
+  out.dedup();
+  out
+}
+
 /// Whether `qn` is a member whose initializer or accessors call something
 /// (#181): the graph locates it like a callable, but no call can bind to
 /// it, so it never joins the symbol table the way every callable does.
