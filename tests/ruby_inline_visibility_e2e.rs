@@ -21,6 +21,7 @@ fn repo() -> Repo {
      \x20 private def helper\n    1\n  end\n\n\
      \x20 protected def guarded\n    2\n  end\n\n\
      \x20 private\n\n\
+     \x20 attr_reader :hidden_attr\n\n\
      \x20 public def opened\n    3\n  end\n\n\
      \x20 def hidden\n    4\n  end\n\n\
      \x20 def named\n    5\n  end\n  public :named\n\n\
@@ -32,7 +33,12 @@ fn repo() -> Repo {
      \x20 public\n\n  class Inner\n  end\n\n\
      \x20 def Inner\n    10\n  end\n  private :Inner\n\n\
      \x20 attr_reader :solo_attr\n  private :solo_attr\n\n\
-     \x20 attr_reader :token\n  def self.token\n    12\n  end\n  private_class_method :token\nend\n\n\
+     \x20 attr_reader :token\n  def self.token\n    12\n  end\n  private_class_method :token\n\n\
+     \x20 private def self.loud\n    13\n  end\n\n\
+     \x20 private attr_reader :inline_attr\n\n\
+     \x20 attr_writer :pen\n  private :pen=\n\n\
+     \x20 attr_accessor :both\n  private :both\n\n\
+     \x20 attr_accessor :pair\n  private :pair, :pair=\nend\n\n\
      module Util\n  module_function def slug(text)\n    text\n  end\n\n\
      \x20 module_function\n\n  def pad(text)\n    text\n  end\n\n\
      \x20 private\n\n  def normalize(text)\n    text\n  end\nend\n",
@@ -121,4 +127,28 @@ fn private_with_names_marks_the_methods_it_names_alone() {
   assert!(!map.contains("private attr_reader :token"), "{map}");
   assert!(map.contains("    class Inner"), "{map}");
   assert!(!map.contains("private class Inner"), "{map}");
+}
+
+#[test]
+fn visibility_reaches_accessors_and_names_the_kind_it_says() {
+  let r = repo();
+  let map = ok(&r, &["map", "lib/a.rb"]);
+  for line in [
+    // A section's visibility reaches the readers `attr_*` defines.
+    "private attr_reader :hidden_attr",
+    // The keyword in front of an `attr_*` call.
+    "private attr_reader :inline_attr",
+    // `:pen=` is the writer `attr_writer :pen` defines.
+    "private attr_writer :pen",
+    "private attr_accessor :pair",
+    // `private def self.x` names an instance method: the class method stays
+    // public.
+    "    def self.loud()",
+    // `private :both` names the reader alone, and the writer stays public.
+    "    attr_accessor :both",
+  ] {
+    assert!(map.contains(line), "{line}: {map}");
+  }
+  assert!(!map.contains("private def self.loud"), "{map}");
+  assert!(!map.contains("private attr_accessor :both"), "{map}");
 }
