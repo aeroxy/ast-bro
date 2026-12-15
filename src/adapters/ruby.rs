@@ -190,7 +190,7 @@ fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
     }
     if let Some((keyword, names)) = _visibility_of_names(&child) {
       let singleton = keyword.ends_with("_class_method");
-      _set_visibility_of_names(&mut out, &keyword, &names, singleton);
+      _set_visibility_of_names(&mut out, &keyword, &names, singleton, false);
       continue;
     }
     if let Some(mut decl) = _node_to_decl(&child, src) {
@@ -283,13 +283,15 @@ fn _visibility_of_names<'a, D: Doc>(node: &Node<'a, D>) -> Option<(String, Vec<S
 /// Applies `private :a, :b` (or `public :`, `private_class_method :`) to the
 /// declarations above it that it names: the methods of the kind it names,
 /// instance or class methods (`singleton`), and an `attr_*` whose every
-/// reader it lists, since one declaration stands for all of them. A class or
-/// constant of that name is not a method, and is left alone.
+/// reader it lists, since one declaration stands for all of them, when its
+/// readers are of that kind too (`attrs_singleton`: inside `class << self`).
+/// A class or constant of that name is not a method, and is left alone.
 fn _set_visibility_of_names(
   out: &mut [Declaration],
   keyword: &str,
   names: &[String],
   singleton: bool,
+  attrs_singleton: bool,
 ) {
   for d in out.iter_mut() {
     let named = match d.kind {
@@ -298,10 +300,11 @@ fn _set_visibility_of_names(
           && (d.native_kind.as_deref() == Some("singleton_method")) == singleton
       }
       DeclarationKind::Field
-        if d
-          .native_kind
-          .as_deref()
-          .is_some_and(|k| k.starts_with("attr_")) =>
+        if singleton == attrs_singleton
+          && d
+            .native_kind
+            .as_deref()
+            .is_some_and(|k| k.starts_with("attr_")) =>
       {
         let readers: Vec<&str> = d
           .name
@@ -368,7 +371,7 @@ fn _singleton_class_decls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Dec
     // `private :x` inside the block names a method of the block's own,
     // which is a class method of the enclosing class.
     if let Some((keyword, names)) = _visibility_of_names(&child) {
-      _set_visibility_of_names(&mut out, &keyword, &names, true);
+      _set_visibility_of_names(&mut out, &keyword, &names, true, true);
       continue;
     }
     // `private def helper` inside the block: that method's own visibility.

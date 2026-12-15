@@ -143,3 +143,18 @@ fn a_type_named_like_its_package_takes_its_methods_from_other_files() {
   let show = ok(&r, &["show", ".", "foo.m"]);
   assert!(show.contains("foo.foo.m (method)"), "{show}");
 }
+
+#[test]
+fn a_comment_in_the_receiver_hides_no_method() {
+  // Glued to the names around it, or a line comment in a receiver written
+  // over several lines: the method is still its type's.
+  let r = repo();
+  r.write(
+    "server_more.go",
+    "package srv\n\nfunc (s/* receiver */*Server) Glued() {}\n\nfunc (\n\t// the server\n\ts *Server,\n) Lined() {}\n",
+  );
+  for method in ["Server.Glued", "Server.Lined"] {
+    let show = ok(&r, &["show", ".", method]);
+    assert!(show.contains(&format!("srv.{method} (method)")), "{show}");
+  }
+}
