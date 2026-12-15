@@ -3,6 +3,7 @@ use crate::core::{
   CallKind, CallSite, Declaration, DeclarationGroup, DeclarationKind, ParseResult, ReceiverScope,
 };
 use ast_grep_core::{Doc, Node};
+use std::collections::HashSet;
 use std::path::Path;
 
 pub struct GoAdapter;
@@ -775,7 +776,8 @@ fn _spec_to_field<'a, D: Doc>(
 
   // A package-level `var`'s value runs when the package is initialized, as
   // the variable's (#181).
-  let calls = _extract_calls(node, src);
+  let mut calls = Vec::new();
+  _walk_calls_in_body(node, src, true, &mut calls);
   let range = node.range();
   Some(Declaration {
     kind: DeclarationKind::Field,
@@ -954,11 +956,20 @@ fn _slice_until_brace<'a, D: Doc>(
 fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
   let body = node.field("body").unwrap_or_else(|| node.clone());
-  _walk_calls_in_body(&body, src, &mut out);
+  _walk_calls_in_body(&body, src, false, &mut out);
   out
 }
 
-fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
+/// The calls under `node`. In a package-level `table`, a collection literal
+/// constructs each element type it elides once: the variable is one row of
+/// `callers`, and a generated table of 18,000 elements would hide the
+/// functions that build the type among as many.
+fn _walk_calls_in_body<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  table: bool,
+  out: &mut Vec<CallSite>,
+) {
   crate::adapters::base::walk_preorder(node, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
@@ -973,7 +984,17 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
         out.push(cs);
       }
     } else if kind == "composite_literal" {
+      let start = out.len();
       _call_sites_from_composite_go(node, src, out);
+      if table {
+        let mut seen = HashSet::new();
+        let elided = out.split_off(start);
+        out.extend(
+          elided
+            .into_iter()
+            .filter(|c| seen.insert((c.name.clone(), c.receiver.clone()))),
+        );
+      }
     }
     true
   });

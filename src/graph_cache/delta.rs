@@ -34,7 +34,7 @@ use crate::calls::resolve;
 use crate::deps::extract::{extract, RawImport};
 use crate::deps::manifest::{detect_aliases, ProjectAliases};
 use crate::deps::resolver::{build_suffix_index, SuffixIndex};
-use crate::deps::{resolve_all, DepError, DepGraph};
+use crate::deps::{resolve_all, DepEdge, DepError, DepGraph};
 use crate::search::cache::{hash_file, Delta, FileRecord};
 
 /// Parse the added and modified files again, keep the cached imports of
@@ -76,14 +76,12 @@ pub fn apply_delta_to_deps(
   deps.imports = imports;
 
   // `build_ms` keeps the cold build's time.
-  let before = import_targets(deps);
+  let before = std::mem::take(&mut deps.forward);
   resolve_all(deps, &idx, &aliases);
-  let after = import_targets(deps);
-  let none = HashSet::new();
   let rerouted = before
     .keys()
-    .chain(after.keys())
-    .filter(|f| before.get(*f).unwrap_or(&none) != after.get(*f).unwrap_or(&none))
+    .chain(deps.forward.keys())
+    .filter(|f| !same_targets(before.get(*f), deps.forward.get(*f)))
     .cloned()
     .collect();
   Ok(ImportResolver {
@@ -93,18 +91,22 @@ pub fn apply_delta_to_deps(
   })
 }
 
-/// The files each file's imports resolve to.
-fn import_targets(deps: &DepGraph) -> HashMap<PathBuf, HashSet<PathBuf>> {
-  deps
-    .forward
-    .iter()
-    .map(|(file, edges)| {
-      (
-        file.clone(),
-        edges.iter().map(|e| e.target.clone()).collect(),
-      )
-    })
-    .collect()
+/// Whether a file's imports resolve to the same files in both edge lists.
+fn same_targets(before: Option<&Vec<DepEdge>>, after: Option<&Vec<DepEdge>>) -> bool {
+  let targets = |edges: Option<&Vec<DepEdge>>| -> HashSet<PathBuf> {
+    edges
+      .into_iter()
+      .flatten()
+      .map(|e| e.target.clone())
+      .collect()
+  };
+  // The same imports resolve in the same order, so most files stop here.
+  let in_order = before
+    .into_iter()
+    .flatten()
+    .map(|e| &e.target)
+    .eq(after.into_iter().flatten().map(|e| &e.target));
+  in_order || targets(before) == targets(after)
 }
 
 /// What an import resolves against after an update: the project's

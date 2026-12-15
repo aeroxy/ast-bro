@@ -1566,12 +1566,12 @@ pub(crate) fn disambiguate(
   // answered (`lib.X.Read()`, beside a `Read` of the caller's package)
   // keeps its answer, and never for a receiver that names an import
   // (`http.Get()`, whose package is outside the project).
-  if filtered.is_empty() && !crate::calls::go::names_an_import(deps, src_file, receiver) {
-    filtered = cands
-      .iter()
-      .filter(|qn| crate::calls::go::same_package(root, src_file, source, qn))
-      .cloned()
-      .collect();
+  if filtered.is_empty() && Lang::from_path(src_file) == Some(Lang::Go) {
+    let own = crate::calls::go::in_package_of(source);
+    filtered = cands.iter().filter(|qn| own(qn)).cloned().collect();
+    if !filtered.is_empty() && crate::calls::go::names_an_import(deps, src_file, receiver) {
+      filtered.clear();
+    }
   }
 
   if filtered.len() == 1 {

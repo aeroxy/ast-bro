@@ -102,6 +102,32 @@ fn a_setter_and_a_static_are_callers() {
 }
 
 #[test]
+fn a_go_table_builds_each_type_it_elides_once() {
+  // A generated table of thousands of elements would bury the functions
+  // that build the type. Elements that name their type keep their lines, and
+  // so do the calls in the table and a literal in a function.
+  let r = Repo::new();
+  r.write("go.mod", "module example.com/m\n\ngo 1.21\n");
+  r.write(
+    "t/t.go",
+    "package t\n\ntype Sym struct{ N int }\n\ntype Key struct{ N int }\n\nfunc num() int { return 1 }\n\n\
+     var table = map[Key][]Sym{\n\t{1}: {{num()}, {2}},\n\t{2}: {{num()}},\n}\n\n\
+     var named = []Sym{\n\tSym{1},\n\tSym{2},\n}\n\n\
+     func build() []Sym {\n\treturn []Sym{\n\t\t{1},\n\t\t{2},\n\t}\n}\n",
+  );
+  let rows = |target: &str, caller: &str| {
+    let out = ok(&r, &["callers", target, "."]);
+    out.lines().filter(|l| l.contains(caller)).count()
+  };
+  assert_eq!(rows("Sym", "t::table"), 1);
+  assert_eq!(rows("Key", "t::table"), 1);
+  assert_eq!(rows("Sym", "t::named"), 2);
+  assert_eq!(rows("Sym", "t::build"), 2);
+  let callees = ok(&r, &["callees", "t.table", "."]);
+  assert_eq!(callees.matches("t::num").count(), 2, "{callees}");
+}
+
+#[test]
 fn a_member_answers_callees_but_is_no_target_of_callers() {
   let r = repo();
   let callees = ok(&r, &["callees", "Shop.Value", "."]);
@@ -115,6 +141,22 @@ fn a_member_answers_callees_but_is_no_target_of_callers() {
   assert!(callers.contains("Conf.scala::Conf::port"), "{callers}");
   let out = r.run(&["callers", "Conf.port", "."]);
   assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+}
+
+#[test]
+fn a_python_property_is_a_definition_not_a_member() {
+  // A `@property` is a `def` of kind `property`: the kind alone would make
+  // it a member, which `callers` refuses as a target.
+  let r = Repo::new();
+  r.write(
+    "shop.py",
+    "def rate():\n    return 1\n\nclass Shop:\n    @property\n    def total(self):\n        return rate()\n",
+  );
+  let callers = ok(&r, &["callers", "Shop.total", "."]);
+  assert!(
+    callers.contains("0 caller(s) for 'Shop.total'"),
+    "{callers}"
+  );
 }
 
 #[test]

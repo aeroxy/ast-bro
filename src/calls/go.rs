@@ -222,7 +222,7 @@ struct Scope<'a> {
   /// the first import's name, so `u "shop/a"` before `. "shop/a"` leaves
   /// no `.` edge (see [`aliased_dirs`]).
   dot_dirs: Vec<PathBuf>,
-  own_package: Option<&'a str>,
+  source: &'a Qn,
   in_test: bool,
 }
 
@@ -233,7 +233,7 @@ impl<'a> Scope<'a> {
       file,
       imports: deps.forward.get(file).map_or(&[][..], Vec::as_slice),
       dot_dirs: aliased_dirs(deps, file, Some(".")),
-      own_package: source.0.split("::").nth(1),
+      source,
       in_test: file.to_string_lossy().ends_with("_test.go"),
     }
   }
@@ -248,7 +248,7 @@ impl<'a> Scope<'a> {
 
   /// Whether `qn` is declared in the file's own package.
   fn own(&self, qn: &Qn) -> bool {
-    in_package(self.root, self.file, self.own_package, qn)
+    in_package_of(self.source)(qn)
   }
 
   /// Whether an import of `qn`'s package sees it. A `_test.go` file's
@@ -260,7 +260,7 @@ impl<'a> Scope<'a> {
     !qn.file().ends_with("_test.go")
       || (self.in_test
         && self.dir_of(qn).as_deref() == self.file.parent()
-        && package_of(qn) != self.own_package)
+        && package_of(qn) != package_of(self.source))
   }
 
   /// Whether a bare name finds `qn`: declared in the file's own package, or
@@ -303,7 +303,12 @@ fn aliased_dirs(deps: &DepGraph, file: &Path, receiver: Option<&str>) -> Vec<Pat
 /// `gopkg.in/yaml.v3` binds `yaml`). Such a call is that package's, never
 /// one of the caller's own package.
 pub(crate) fn names_an_import(deps: &DepGraph, file: &Path, receiver: Option<&str>) -> bool {
-  let Some(first) = receiver.and_then(|r| r.split('.').next()) else {
+  // `(http.DefaultClient).Get()` names `http` too.
+  let Some(first) = receiver.and_then(|r| {
+    r.trim_start_matches(['(', '*', '&'])
+      .split(['.', ')'])
+      .next()
+  }) else {
     return false;
   };
   deps.imports.get(file).is_some_and(|imports| {
@@ -334,22 +339,25 @@ fn package_name(spec: &str) -> &str {
   }
 }
 
-/// Whether `qn` is declared in the package of `source`, a function in the Go
-/// file `file`: a Go file sees every name its package declares, in any of
-/// its files, without an import, as pass C's import closure holds the
-/// caller's own file (#183). A method split from its type across the
-/// package's files is the common case: `s.listen()` in `server.go`, with
-/// `listen` in `server_ops.go`.
-pub(crate) fn same_package(root: &Path, file: &Path, source: &Qn, qn: &Qn) -> bool {
-  Lang::from_path(file) == Some(Lang::Go) && in_package(root, file, source.0.split("::").nth(1), qn)
-}
-
-/// Whether `qn` is declared in the package `package` of the directory that
-/// holds `file`: a directory can hold two, `models` and its external test
-/// package `models_test`.
-fn in_package(root: &Path, file: &Path, package: Option<&str>, qn: &Qn) -> bool {
-  let declared = root.join(qn.file().replace('/', std::path::MAIN_SEPARATOR_STR));
-  declared.parent() == file.parent() && package.is_some() && package_of(qn) == package
+/// Tells whether a qn is declared in the package of `source`, a Go qn: a Go
+/// file sees every name its package declares, in any of its files, without
+/// an import, as pass C's import closure holds the caller's own file (#183).
+/// A method split from its type across the package's files is the common
+/// case: `s.listen()` in `server.go`, with `listen` in `server_ops.go`. A
+/// package is a directory and a name, since one directory can hold two:
+/// `models` and its external test package `models_test`.
+///
+/// Reads the two qns alone, and turns most away on the directory: pass C
+/// asks it of every candidate of every call the imports do not answer.
+pub(crate) fn in_package_of(source: &Qn) -> impl Fn(&Qn) -> bool + '_ {
+  let dir = &source.0[..source.file().rfind('/').map_or(0, |i| i + 1)];
+  let package = package_of(source);
+  move |qn| {
+    let rest = qn.0.strip_prefix(dir).and_then(|r| r.split_once("::"));
+    rest.is_some_and(|(file, _)| !file.contains('/'))
+      && package.is_some()
+      && package_of(qn) == package
+  }
 }
 
 /// The package a Go qn declares it in (`a/a.go::a::Config` → `a`).
