@@ -281,6 +281,14 @@ pub fn apply_delta_to_calls(
     .chain(calls.types.keys())
     .cloned()
     .collect();
+  // The qns that are only an initializer member now (#181), which no call
+  // binds to; a type that shares one stays a construction's target.
+  let member_only: HashSet<crate::calls::graph::Qn> = calls
+    .callable_meta
+    .keys()
+    .filter(|qn| crate::calls::cli_helpers::is_member(calls, qn) && !calls.types.contains_key(qn))
+    .cloned()
+    .collect();
   //    An edge pass A looked up through an import resolves that import
   //    again, stale or not, as a cold build does: the module may since
   //    declare the name, no longer declare it, be gone, or be back. While
@@ -340,6 +348,9 @@ pub fn apply_delta_to_calls(
       let demote = match &e.target {
         CallTarget::Resolved(qn) => {
           !known_targets.contains(qn)
+            // A target that is now only an initializer member (#181): a
+            // method turned into a field of its qn, which no call binds to.
+            || member_only.contains(qn)
             // A homonym of the target that this update adds: pass B bound
             // the call to the one function of its name, and a cold build
             // sees two candidates now (#239). Step 9 resolves it again by

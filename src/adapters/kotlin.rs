@@ -884,8 +884,9 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
         | "object_declaration"
         | "secondary_constructor"
         // An accessor's calls are its property's, which `_property_calls`
-        // walks into; inside a callable, an accessor belongs to a local
-        // object's property, a declaration of its own.
+        // walks into. One met inside a callable or an initializer belongs to
+        // a local or anonymous object's property, which reaches no
+        // declaration of the graph: its calls are lost.
         | "getter"
         | "setter"
     ) {

@@ -242,6 +242,8 @@ fn _member_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
       | DeclarationKind::Field
       | DeclarationKind::Property
       | DeclarationKind::Indexer
+      // An event field's initializer runs too.
+      | DeclarationKind::Event
   ) {
     _extract_calls(node, src)
   } else {

@@ -214,14 +214,15 @@ fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
 }
 
 /// The visibility a bare `private` / `protected` / `public` line sets for
-/// the methods after it: empty for `public`.
+/// the methods after it, empty for `public`; a bare `module_function` makes
+/// them module functions, as the keyword in front of one definition does.
 fn _visibility_scope<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
   if node.kind() != "identifier" {
     return None;
   }
   match collapse_ws(&node.text()).trim() {
     "public" => Some(String::new()),
-    vis @ ("private" | "protected") => Some(vis.to_string()),
+    vis @ ("private" | "protected" | "module_function") => Some(vis.to_string()),
     _ => None,
   }
 }

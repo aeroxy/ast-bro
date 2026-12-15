@@ -251,7 +251,11 @@ fn _member_to_decl<'a, D: Doc>(
   // field, once per class: its calls are the field's (#181).
   let calls = if matches!(
     kind,
-    DeclarationKind::Method | DeclarationKind::Constructor | DeclarationKind::Field
+    DeclarationKind::Method
+      | DeclarationKind::Constructor
+      | DeclarationKind::Field
+      // An enum constant's arguments run when the enum is initialized.
+      | DeclarationKind::EnumMember
   ) {
     _extract_calls(node, src)
   } else {
