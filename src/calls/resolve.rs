@@ -645,6 +645,7 @@ pub fn run_with_table(
       root,
       &src_file,
       &raw.source,
+      raw.receiver.as_deref(),
       &raw.bare_name,
       &cands,
       &mut closures,
@@ -1519,7 +1520,7 @@ fn rust_path_ends_at_file(module: &str, name: &str, rel: &str) -> bool {
 pub(crate) struct ClosureCache(HashMap<PathBuf, HashSet<PathBuf>>);
 
 impl ClosureCache {
-  fn get(&mut self, deps: &DepGraph, from: &Path) -> &HashSet<PathBuf> {
+  pub(crate) fn get(&mut self, deps: &DepGraph, from: &Path) -> &HashSet<PathBuf> {
     self
       .0
       .entry(from.to_path_buf())
@@ -1538,11 +1539,13 @@ impl ClosureCache {
 /// gave every `Vec::new()` in the project a candidate the dep filter had
 /// ruled out — inflating `callers CliError.new`'s unresolved-site count from
 /// 1023 to 1073 with no source change behind it.
+#[allow(clippy::too_many_arguments)] // resolution context is genuinely wide
 pub(crate) fn disambiguate(
   deps: &DepGraph,
   root: &Path,
   src_file: &Path,
   source: &Qn,
+  receiver: Option<&str>,
   bare_name: &str,
   cands: &[Qn],
   closures: &mut ClosureCache,
@@ -1561,8 +1564,9 @@ pub(crate) fn disambiguate(
   // `s.listen()` in `server.go` reaches `listen` in `server_ops.go`. They
   // count only when the imports offer none, so a call the closure already
   // answered (`lib.X.Read()`, beside a `Read` of the caller's package)
-  // keeps its answer.
-  if filtered.is_empty() {
+  // keeps its answer, and never for a receiver that names an import
+  // (`http.Get()`, whose package is outside the project).
+  if filtered.is_empty() && !crate::calls::go::names_an_import(deps, src_file, receiver) {
     filtered = cands
       .iter()
       .filter(|qn| crate::calls::go::same_package(root, src_file, source, qn))

@@ -22,6 +22,7 @@ fn repo() -> Repo {
      \x20 protected def guarded\n    2\n  end\n\n\
      \x20 private\n\n\
      \x20 attr_reader :hidden_attr\n\n\
+     \x20 attr_accessor :mixed\n  public :mixed\n\n\
      \x20 public def opened\n    3\n  end\n\n\
      \x20 def hidden\n    4\n  end\n\n\
      \x20 def named\n    5\n  end\n  public :named\n\n\
@@ -38,9 +39,13 @@ fn repo() -> Repo {
      \x20 private attr_reader :inline_attr\n\n\
      \x20 attr_writer :pen\n  private :pen=\n\n\
      \x20 attr_accessor :both\n  private :both\n\n\
-     \x20 attr_accessor :pair\n  private :pair, :pair=\nend\n\n\
+     \x20 attr_accessor :pair\n  private :pair, :pair=\n\n\
+     \x20 def twin\n    14\n  end\n  private def self.twin\n    15\n  end\n\n\
+     \x20 attr_reader 'quoted'\n  private :quoted\n\n\
+     \x20 attr_reader :spelled\n  private 'spelled'\n\n\
+     \x20 def self.later\n    16\n  end\n  class << self\n    private :later\n  end\nend\n\n\
      module Util\n  module_function def slug(text)\n    text\n  end\n\n\
-     \x20 module_function\n\n  def pad(text)\n    text\n  end\n\n\
+     \x20 module_function\n\n  def pad(text)\n    text\n  end\n\n  attr_reader :config\n\n\
      \x20 private\n\n  def normalize(text)\n    text\n  end\nend\n",
   );
   r
@@ -150,5 +155,18 @@ fn visibility_reaches_accessors_and_names_the_kind_it_says() {
     assert!(map.contains(line), "{line}: {map}");
   }
   assert!(!map.contains("private def self.loud"), "{map}");
+  // `private def self.twin` makes the instance method `twin` private.
+  assert!(map.contains("private def twin()"), "{map}");
+  assert!(map.contains("    def self.twin()"), "{map}");
+  // `public :mixed` makes the reader of a private section's accessor
+  // public: the declaration stays shown.
+  assert!(map.contains("    attr_accessor :mixed"), "{map}");
   assert!(!map.contains("private attr_accessor :both"), "{map}");
+  // A string names an accessor as a symbol does.
+  assert!(map.contains("private attr_reader 'quoted'"), "{map}");
+  assert!(map.contains("private attr_reader :spelled"), "{map}");
+  // `private :later` in `class << self` reaches the `def self.later` above.
+  assert!(map.contains("private def self.later()"), "{map}");
+  // After `module_function` a reader is private, not a module function.
+  assert!(map.contains("private attr_reader :config"), "{map}");
 }

@@ -76,8 +76,35 @@ pub fn apply_delta_to_deps(
   deps.imports = imports;
 
   // `build_ms` keeps the cold build's time.
+  let before = import_targets(deps);
   resolve_all(deps, &idx, &aliases);
-  Ok(ImportResolver { aliases, idx })
+  let after = import_targets(deps);
+  let none = HashSet::new();
+  let rerouted = before
+    .keys()
+    .chain(after.keys())
+    .filter(|f| before.get(*f).unwrap_or(&none) != after.get(*f).unwrap_or(&none))
+    .cloned()
+    .collect();
+  Ok(ImportResolver {
+    aliases,
+    idx,
+    rerouted,
+  })
+}
+
+/// The files each file's imports resolve to.
+fn import_targets(deps: &DepGraph) -> HashMap<PathBuf, HashSet<PathBuf>> {
+  deps
+    .forward
+    .iter()
+    .map(|(file, edges)| {
+      (
+        file.clone(),
+        edges.iter().map(|e| e.target.clone()).collect(),
+      )
+    })
+    .collect()
 }
 
 /// What an import resolves against after an update: the project's
@@ -86,6 +113,9 @@ pub fn apply_delta_to_deps(
 pub struct ImportResolver {
   aliases: ProjectAliases,
   idx: SuffixIndex,
+  /// The files whose imports resolve to other files after the update than
+  /// before it. A closure that holds one may have gained or lost files.
+  rerouted: HashSet<PathBuf>,
 }
 
 /// Patch the call graph for the same delta: drop everything anchored to
@@ -297,6 +327,9 @@ pub fn apply_delta_to_calls(
   //    target alone cannot say when.
   // Test marks as this update leaves them: a module a parent now loads under
   // `#[cfg(test)]` makes its functions test code without any edit to them.
+  let mut closures = crate::calls::resolve::ClosureCache::default();
+  // Whether a caller file's closure holds a file in `imports.rerouted`.
+  let mut reaches_rerouted: HashMap<PathBuf, bool> = HashMap::new();
   let step8_marks = crate::test_marks::TestMarks::of(
     root,
     &calls.tests,
@@ -351,6 +384,22 @@ pub fn apply_delta_to_calls(
             // A target that is now only an initializer member (#181): a
             // method turned into a field of its qn, which no call binds to.
             || member_only.contains(qn)
+            // A call pass C answered from the files the caller's imports
+            // reach, when one of those files now imports others: the
+            // closure can have gained a candidate or lost the one it had
+            // with no edit to the caller or the target, and a Go call its
+            // package answered can find one through the imports (#183).
+            // Step 9 resolves it again by the cold rules. Only when some
+            // import lands elsewhere, so an edit to a body stays cheap.
+            || (e.confidence == crate::calls::graph::Confidence::Inferred
+              && Path::new(qn.file()) != e.file
+              && !imports.rerouted.is_empty()
+              && *reaches_rerouted.entry(e.file.clone()).or_insert_with(|| {
+                closures
+                  .get(deps, &root.join(&e.file))
+                  .iter()
+                  .any(|f| imports.rerouted.contains(f))
+              }))
             // A homonym of the target that this update adds: pass B bound
             // the call to the one function of its name, and a cold build
             // sees two candidates now (#239). Step 9 resolves it again by
@@ -427,7 +476,6 @@ pub fn apply_delta_to_calls(
   //    entry here instead (what this used to do) handed every bare edge in
   //    the project candidates the dep filter had ruled out, so one
   //    unrelated file edit changed answers everywhere.
-  let mut closures = crate::calls::resolve::ClosureCache::default();
   let marks = crate::test_marks::TestMarks::of(
     root,
     &calls.tests,
@@ -468,6 +516,7 @@ pub fn apply_delta_to_calls(
             root,
             &src_file,
             &e.source,
+            e.receiver.as_deref(),
             &name,
             &cands,
             &mut closures,
@@ -609,6 +658,7 @@ pub fn apply_delta_to_calls(
         root,
         &src_file,
         &e.source,
+        e.receiver.as_deref(),
         name,
         &cands,
         &mut closures,

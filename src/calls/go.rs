@@ -297,6 +297,43 @@ fn aliased_dirs(deps: &DepGraph, file: &Path, receiver: Option<&str>) -> Vec<Pat
     .collect()
 }
 
+/// Whether a Go call's `receiver` starts with a name an import of `file`
+/// binds (`http.Get`, `lib.X.Read`): its alias, or the package name its path
+/// ends in (`net/http` binds `http`, `github.com/go-chi/chi/v5` binds `chi`,
+/// `gopkg.in/yaml.v3` binds `yaml`). Such a call is that package's, never
+/// one of the caller's own package.
+pub(crate) fn names_an_import(deps: &DepGraph, file: &Path, receiver: Option<&str>) -> bool {
+  let Some(first) = receiver.and_then(|r| r.split('.').next()) else {
+    return false;
+  };
+  deps.imports.get(file).is_some_and(|imports| {
+    imports.iter().any(|i| match i.local_name.as_deref() {
+      Some(alias) => alias == first,
+      None => package_name(&i.spec) == first,
+    })
+  })
+}
+
+/// The package name an import path conventionally binds: its last segment,
+/// or the one before a major version (`/v5`), without a `.v3` suffix.
+fn package_name(spec: &str) -> &str {
+  let mut segments = spec.trim_matches('"').rsplit('/');
+  let last = segments.next().unwrap_or_default();
+  let is_version = |s: &str| {
+    s.strip_prefix('v')
+      .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+  };
+  let name = if is_version(last) {
+    segments.next().unwrap_or(last)
+  } else {
+    last
+  };
+  match name.rsplit_once('.') {
+    Some((stem, suffix)) if is_version(suffix) => stem,
+    _ => name,
+  }
+}
+
 /// Whether `qn` is declared in the package of `source`, a function in the Go
 /// file `file`: a Go file sees every name its package declares, in any of
 /// its files, without an import, as pass C's import closure holds the
@@ -321,4 +358,18 @@ fn package_of(qn: &Qn) -> Option<&str> {
   segments.next()?;
   let package = segments.next()?;
   segments.next().map(|_| package)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::package_name;
+
+  #[test]
+  fn an_import_path_binds_its_package_name() {
+    assert_eq!(package_name("\"net/http\""), "http");
+    assert_eq!(package_name("github.com/go-chi/chi/v5"), "chi");
+    assert_eq!(package_name("gopkg.in/yaml.v3"), "yaml");
+    assert_eq!(package_name("github.com/x/go.vim"), "go.vim");
+    assert_eq!(package_name("example.com/m/v2go"), "v2go");
+  }
 }

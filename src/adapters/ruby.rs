@@ -174,7 +174,12 @@ fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
       continue;
     }
     if child.kind() == "singleton_class" {
-      out.extend(_singleton_class_decls(&child, src));
+      let (decls, named) = _singleton_class_decls(&child, src);
+      // `private :x` inside the block reaches a `def self.x` above it too.
+      for (keyword, names) in &named {
+        _set_visibility_of_names(&mut out, keyword, names, true, false);
+      }
+      out.extend(decls);
       continue;
     }
     if let Some(vis) = _visibility_scope(&child) {
@@ -182,12 +187,19 @@ fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
       continue;
     }
     if let Some((def, keyword)) = _modified_def(&child) {
-      out.extend(_node_to_decl(&def, src).map(|mut d| {
-        if _names_kind(&keyword, def.kind() == "singleton_method") {
+      let singleton = def.kind() == "singleton_method";
+      if let Some(mut d) = _node_to_decl(&def, src) {
+        if _names_kind(&keyword, singleton) {
           _set_visibility(&mut d, &keyword);
+        } else {
+          // `private def self.x` calls `private(:x)`, which makes the
+          // instance method `x` private, and `private_class_method def x`
+          // the class method `x`: the name, on the side the keyword names.
+          let names = [d.name.clone()];
+          _set_visibility_of_names(&mut out, &keyword, &names, !singleton, false);
         }
-        d
-      }));
+        out.push(d);
+      }
       continue;
     }
     if let Some((keyword, names)) = _visibility_of_names(&child) {
@@ -199,10 +211,18 @@ fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
       // A section sets instance methods' visibility, the readers and writers
       // `attr_*` defines included, and only theirs: `def self.x` after a bare
       // `private` stays public unless `private_class_method` says otherwise.
+      // After `module_function` a reader is private, with no copy on the
+      // module.
       let instance_method = matches!(decl.kind, DeclarationKind::Method)
         && decl.native_kind.as_deref() != Some("singleton_method");
-      if instance_method || (_is_attr(&decl) && current_vis != "module_function") {
+      if instance_method {
         _set_visibility(&mut decl, &current_vis);
+      } else if _is_attr(&decl) {
+        let vis = match current_vis.as_str() {
+          "module_function" => "private",
+          vis => vis,
+        };
+        _set_visibility(&mut decl, vis);
       }
       out.push(decl);
     }
@@ -303,7 +323,7 @@ fn _attr_methods(d: &Declaration) -> Vec<String> {
   let names = d
     .name
     .split(',')
-    .map(|a| a.trim().trim_start_matches(':').to_string())
+    .map(|a| _literal_name(a.trim()).to_string())
     .filter(|a| !a.is_empty());
   match d.native_kind.as_deref() {
     Some("attr_reader") => names.collect(),
@@ -312,8 +332,19 @@ fn _attr_methods(d: &Declaration) -> Vec<String> {
   }
 }
 
-/// The method names a visibility keyword is called with (`private :a, :b`),
-/// and the keyword. `None` unless every argument is a symbol.
+/// The name a symbol or string literal spells: `:token`, `'token'` and
+/// `"token"` are all `token`.
+fn _literal_name(text: &str) -> &str {
+  let text = text.trim_start_matches(':');
+  ['\'', '"']
+    .iter()
+    .find_map(|q| text.strip_prefix(*q)?.strip_suffix(*q))
+    .unwrap_or(text)
+}
+
+/// The method names a visibility keyword is called with (`private :a, :b`,
+/// `private 'a'`), and the keyword. `None` unless every argument is a symbol
+/// or a plain string.
 fn _visibility_of_names<'a, D: Doc>(node: &Node<'a, D>) -> Option<(String, Vec<String>)> {
   let (keyword, args) = _visibility_call(node)?;
   if args.is_empty() {
@@ -321,7 +352,10 @@ fn _visibility_of_names<'a, D: Doc>(node: &Node<'a, D>) -> Option<(String, Vec<S
   }
   let names = args
     .iter()
-    .map(|a| (a.kind() == "simple_symbol").then(|| a.text().trim_start_matches(':').to_string()))
+    .map(|a| {
+      let plain_string = a.kind() == "string" && a.children().all(|c| c.kind() != "interpolation");
+      (a.kind() == "simple_symbol" || plain_string).then(|| _literal_name(&a.text()).to_string())
+    })
     .collect::<Option<Vec<_>>>()?;
   Some((keyword, names))
 }
@@ -347,8 +381,16 @@ fn _set_visibility_of_names(
           && (d.native_kind.as_deref() == Some("singleton_method")) == singleton
       }
       DeclarationKind::Field if singleton == attrs_singleton && _is_attr(d) => {
+        // One declaration stands for a reader and a writer: it is hidden
+        // only when all it defines is, and shown when any of it is public.
         let defined = _attr_methods(d);
-        !defined.is_empty() && defined.iter().all(|m| names.contains(m))
+        let mut named = defined.iter().map(|m| names.contains(m));
+        !defined.is_empty()
+          && if keyword.starts_with("public") {
+            named.any(|n| n)
+          } else {
+            named.all(|n| n)
+          }
       }
       _ => false,
     };
@@ -388,13 +430,19 @@ fn _set_visibility(decl: &mut Declaration, keyword: &str) {
 /// methods that follow, as in a class body. `class << other` opens another
 /// object's singleton class, and a `def self.x` inside the block defines a
 /// method on the singleton class itself: both are left out, as before.
-fn _singleton_class_decls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
+/// Returned beside the declarations: the `private :x` calls of the block,
+/// which reach a `def self.x` above it as well.
+fn _singleton_class_decls<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+) -> (Vec<Declaration>, Vec<(String, Vec<String>)>) {
   let mut out = Vec::new();
+  let mut named = Vec::new();
   if node.field("value").is_none_or(|v| v.kind() != "self") {
-    return out;
+    return (out, named);
   }
   let Some(body) = node.field("body") else {
-    return out;
+    return (out, named);
   };
   let mut current_vis = String::new();
   for child in body.children() {
@@ -409,6 +457,7 @@ fn _singleton_class_decls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Dec
     // which is a class method of the enclosing class.
     if let Some((keyword, names)) = _visibility_of_names(&child) {
       _set_visibility_of_names(&mut out, &keyword, &names, true, true);
+      named.push((keyword, names));
       continue;
     }
     // `private def helper` inside the block: that method's own visibility.
@@ -440,7 +489,7 @@ fn _singleton_class_decls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Dec
       out.push(decl);
     }
   }
-  out
+  (out, named)
 }
 
 fn _method_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
