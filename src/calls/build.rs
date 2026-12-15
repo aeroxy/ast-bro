@@ -16,7 +16,7 @@ use crate::calls::graph::{
 };
 use crate::calls::pass::{file_rel, qn_from, FilePass, RawEdge};
 use crate::calls::resolve::{self, qn_lang};
-use crate::core::{CallSite, Declaration, DeclarationKind, ReceiverScope};
+use crate::core::{CallSite, Declaration, DeclarationKind, ImportBinding, ReceiverScope};
 use crate::deps::DepGraph;
 use crate::main_helpers::parse_file_for_hook;
 use rayon::prelude::*;
@@ -160,6 +160,9 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     .collect();
   let external_modules = marks.external_modules;
   let type_aliases = marks.type_aliases;
+  if parse.language == "rust" {
+    rename_rust_bases(&parse.imports, &mut types);
+  }
 
   Some(FilePass {
     file: file.to_path_buf(),
@@ -188,6 +191,29 @@ pub(crate) fn add_members(
     callable_meta
       .entry(qn.clone())
       .or_insert_with(|| meta.clone());
+  }
+}
+
+/// Record each Rust base that a top-level `use … as` of the file renames,
+/// with the path it renames (`TypeMeta::base_renames`): `impl StdError
+/// for MyErr` after `use std::error::Error as StdError;` implements
+/// `std::error::Error`, whose last name a call through the outside path
+/// reads (`resolve::outside_receiver`).
+fn rename_rust_bases(imports: &[ImportBinding], types: &mut [(Qn, TypeMeta)]) {
+  for (_, meta) in types.iter_mut() {
+    for base in &meta.bases {
+      let written = base.split('<').next().unwrap_or(base).trim();
+      let renamed = imports
+        .iter()
+        .filter(|b| b.local == written)
+        .find(|b| b.imported.as_deref().is_some_and(|name| name != written))
+        .map(|b| b.module.as_str());
+      if let Some(renamed) = renamed {
+        meta
+          .base_renames
+          .push((written.to_string(), renamed.to_string()));
+      }
+    }
   }
 }
 
@@ -299,6 +325,7 @@ fn walk(
           file: PathBuf::from(rel_file),
           line: d.start_line as u32,
           bases: d.bases.clone(),
+          base_renames: Vec::new(),
         },
       ));
     } else if d.kind == DeclarationKind::Namespace && !d.name.is_empty() {

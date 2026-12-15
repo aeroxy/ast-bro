@@ -1179,6 +1179,13 @@ pub(crate) fn scope_paths<'a>(
         let ty = qn.name().strip_prefix("impl_").unwrap_or(qn.name());
         meta.bases.iter().map(move |b| {
           let path = b.split('<').next().unwrap_or(b).trim();
+          // `impl StdError for MyErr` after `use std::error::Error as
+          // StdError;` implements `std::error::Error`.
+          let path = meta
+            .base_renames
+            .iter()
+            .find(|(written, _)| written == path)
+            .map_or(path, |(_, renamed)| renamed.as_str());
           let name = path.rsplit("::").next().unwrap_or(path).trim();
           (name.to_string(), (path.to_string(), ty.to_string()))
         })

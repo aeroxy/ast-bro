@@ -54,8 +54,8 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// `--tests` can judge a caller its file's path does not give away (#186);
 /// v15 adds `CallableMeta::file_local`, so no other file's call binds to a
 /// C++ function with internal linkage (#172); v16 adds
-/// `CallEdge::path_root` and
-/// `CallGraph::type_aliases`, so an update
+/// `CallEdge::path_root`, `CallGraph::type_aliases` and
+/// `TypeMeta::base_renames`, so an update
 /// decides whether a Rust path starts in the project as a cold build does
 /// (#145).
 ///
