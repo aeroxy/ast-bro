@@ -285,13 +285,34 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
         let impls = foreign_impls(lang, &key, tables);
         let (levels, _) = ancestry(lang, &impls, tables);
         let (subtypes, _) = descendants(lang, &key, tables);
+        // In Python and TypeScript such a subtype also inherits from its
+        // other bases (`class Child(Mixin, External)`): an `External` value
+        // may run `Mixin.foo`. A Rust `dyn Write` has only `Write`'s
+        // methods, whatever else its implementor implements.
+        let inherited: HashSet<String> = if lang == Some(Lang::Rust) {
+          HashSet::new()
+        } else {
+          let qns: Vec<Qn> = subtypes
+            .iter()
+            .flat_map(|k| tables.type_by_name.get(k).into_iter().flatten())
+            .filter(|qn| can_reach(lang, qn))
+            .cloned()
+            .collect();
+          ancestry(lang, &qns, tables)
+            .0
+            .into_iter()
+            .flatten()
+            .collect()
+        };
         let cands = cands
           .into_iter()
           .filter(|qn| {
             (!impls.is_empty() && impl_owner(qn).map(|o| type_key(lang, o)) == Some(key.clone()))
               || owner_type(qn).is_some_and(|o| {
                 let o = type_key(lang, o);
-                subtypes.contains(&o) || levels.iter().skip(1).any(|l| l.contains(&o))
+                subtypes.contains(&o)
+                  || inherited.contains(&o)
+                  || levels.iter().skip(1).any(|l| l.contains(&o))
               })
           })
           .collect();

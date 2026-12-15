@@ -1543,3 +1543,41 @@ fn a_rust_receiver_type_through_a_chain_of_uses_is_the_project_s() {
   let out = callees(&r, "fail");
   assert!(!out.contains("src/error.rs::Error::kind"), "{out}");
 }
+
+#[test]
+fn an_outside_type_s_project_subtype_keeps_the_methods_of_its_other_bases() {
+  // `Child` extends the outside `External` and the project `Mixin`: an
+  // `x: External` may be a `Child`, so `x.foo()` may run `Mixin.foo`.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "from ext import External\n\nclass Mixin:\n    def foo(self): pass\n\n\
+     class Child(Mixin, External):\n    pass\n\ndef go(x: External):\n    x.foo()\n",
+  );
+  let out = callers(&r, "Mixin.foo");
+  assert_eq!(edge(&out, "m.py:10"), Some("Inferred"), "{out}");
+  r.write(
+    "t.ts",
+    "import { TExternal } from \"ext\";\nexport class TMixin { tfoo() {} }\n\
+     export class TChild extends TMixin implements TExternal {}\n\
+     export function tgo(x: TExternal) { x.tfoo(); }\n",
+  );
+  let out = callers(&r, "TMixin.tfoo");
+  assert_eq!(edge(&out, "t.ts:4"), Some("Inferred"), "{out}");
+  // A Rust `dyn Write` has only `Write`'s methods: the other trait of its
+  // implementor adds no candidate, so the answer does not change.
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub trait Other { fn foo(&self); }\npub struct Sink;\nimpl std::io::Write for Sink {\n    \
+     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) }\n    \
+     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }\n}\n\
+     impl Other for Sink { fn foo(&self) {} }\npub fn rgo(w: &dyn std::io::Write) { w.foo(); }\n",
+  );
+  let out = callees(&r, "rgo");
+  assert_eq!(
+    edge(&out, "src/lib.rs::Sink::foo"),
+    Some("Inferred"),
+    "{out}"
+  );
+}
