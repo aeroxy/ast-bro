@@ -3191,10 +3191,10 @@ fn go_composite_literal_never_binds_to_a_function_of_its_name() {
 
 #[test]
 fn go_composite_literal_is_no_call_of_a_getter_of_the_same_qn() {
-  // A method whose receiver type is declared in another file sits at
-  // package level, so `(d *DB) Message()` in message.go has the qn of the
-  // type `Message` declared beside it. The literal in `Build` constructs
-  // the type; only `Use` calls the getter.
+  // `(d *DB) Message()` is declared in message.go, apart from its type, and
+  // beside the type `Message`. It used to take a package-level qn, the
+  // type's own; since #183 it is named under `DB`. The literal in `Build`
+  // constructs the type; only `Use` calls the getter.
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path();
   write(&root.join("go.mod"), "module shop\n\ngo 1.21\n");
@@ -3260,11 +3260,14 @@ fn go_composite_literal_is_no_call_of_a_getter_of_the_same_qn() {
   assert_eq!(code, 0, "{out}");
   assert!(out.contains("no static call path found"), "trace: {out}");
 
-  // The literal keeps the type as its one candidate, as the qn alone would
-  // name the method, and `context` does not inline the getter for it.
+  // The literal is the type's, and `context` does not inline the getter
+  // for it.
   assert_eq!(
     callee_targets(root, "Build", false),
-    vec![("[unresolved] Message".to_string(), "Ambiguous".to_string())]
+    vec![(
+      "store/message.go::store::Message".to_string(),
+      "Exact".to_string()
+    )]
   );
   let (out, code) = run_in(root, &["context", "Build", "."]);
   assert_eq!(code, 0, "{out}");

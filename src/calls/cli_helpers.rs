@@ -76,15 +76,40 @@ pub fn resolve_call_targets(calls: &CallGraph, target: &str) -> Vec<ResolvedTarg
 /// their initializers' calls (see [`is_member`]).
 pub fn methods_of(calls: &CallGraph, type_qn: &Qn, any_depth: bool) -> Vec<Qn> {
   let prefix = format!("{}::", type_qn.as_str());
+  // A Go type's methods can be declared in any file of its package, its
+  // directory: `server_ops.go::srv::Server::listen` is `server.go`'s
+  // `Server`'s (#183). A type's name is the package's alone.
+  let go_package = (qn_lang(type_qn) == Some(Lang::Go)).then(|| {
+    let dir = std::path::Path::new(type_qn.file())
+      .parent()
+      .map(std::path::Path::to_path_buf);
+    let scoped = format!("{}::", &type_qn.as_str()[type_qn.file().len() + 2..]);
+    (dir, scoped)
+  });
+  let under_type = |q: &Qn| -> Option<String> {
+    if let Some(rest) = q.as_str().strip_prefix(&prefix) {
+      return Some(rest.to_string());
+    }
+    let (dir, scoped) = go_package.as_ref()?;
+    if q.file().len() + 2 > q.as_str().len()
+      || std::path::Path::new(q.file())
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        != *dir
+      || qn_lang(q) != Some(Lang::Go)
+    {
+      return None;
+    }
+    q.as_str()[q.file().len() + 2..]
+      .strip_prefix(scoped.as_str())
+      .map(str::to_string)
+  };
   let mut out: Vec<Qn> = calls
     .forward
     .keys()
     .chain(calls.callable_meta.keys())
     .filter(|q| {
-      q.as_str()
-        .strip_prefix(&prefix)
-        .is_some_and(|rest| any_depth || !rest.contains("::"))
-        && !is_member(calls, q)
+      under_type(q).is_some_and(|rest| any_depth || !rest.contains("::")) && !is_member(calls, q)
     })
     .cloned()
     .collect();

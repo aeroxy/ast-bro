@@ -344,6 +344,51 @@ fn a_field_initializer_s_calls_change_and_leave() {
 }
 
 #[test]
+fn a_go_method_moves_between_the_files_of_its_package() {
+  // `s.listen()` reaches `listen` in whichever file of the package declares
+  // it (#183): beside its type, in another file, then gone.
+  let setup = |root: &Path| {
+    write(root, "go.mod", "module example.com/srv\n\ngo 1.21\n");
+    write(
+      root,
+      "server.go",
+      "package srv\n\ntype Server struct{}\n\nfunc (s *Server) Start() { s.listen() }\n",
+    );
+    write(
+      root,
+      "server_ops.go",
+      "package srv\n\nfunc (s *Server) listen() {}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "server.go",
+          "package srv\n\ntype Server struct{}\n\nfunc (s *Server) Start() { s.listen() }\n\nfunc (s *Server) listen() {}\n",
+        );
+        write(r, "server_ops.go", "package srv\n");
+      },
+      &|r| {
+        write(
+          r,
+          "server.go",
+          "package srv\n\ntype Server struct{}\n\nfunc (s *Server) Start() { s.listen() }\n",
+        );
+        write(
+          r,
+          "server_ops.go",
+          "package srv\n\nfunc (s *Server) listen() {}\n",
+        );
+      },
+      &|r| remove(r, "server_ops.go"),
+    ],
+  );
+}
+
+#[test]
 fn a_python_bare_call_whose_only_function_arrives_and_leaves() {
   // A method of the name stays throughout; a bare call never reaches it,
   // so the call binds only while the function exists (#167, #109).

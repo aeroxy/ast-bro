@@ -640,8 +640,15 @@ pub fn run_with_table(
   // ---------- Pass C: dep-graph disambiguation for ambiguous bares. ----------
   let mut closures = ClosureCache::default();
   for (raw, src_file, cands) in ambiguous_buffer {
-    let (target, confidence, candidates) =
-      disambiguate(deps, root, &src_file, &raw.bare_name, &cands, &mut closures);
+    let (target, confidence, candidates) = disambiguate(
+      deps,
+      root,
+      &src_file,
+      &raw.source,
+      &raw.bare_name,
+      &cands,
+      &mut closures,
+    );
     let edge = raw_to_edge(
       raw,
       target,
@@ -1535,6 +1542,7 @@ pub(crate) fn disambiguate(
   deps: &DepGraph,
   root: &Path,
   src_file: &Path,
+  source: &Qn,
   bare_name: &str,
   cands: &[Qn],
   closures: &mut ClosureCache,
@@ -1544,7 +1552,7 @@ pub(crate) fn disambiguate(
     .iter()
     .filter(|qn| {
       let cand_file = root.join(qn.file().replace('/', std::path::MAIN_SEPARATOR_STR));
-      closure.contains(&cand_file)
+      closure.contains(&cand_file) || crate::calls::go::same_package(root, src_file, source, qn)
     })
     .cloned()
     .collect();

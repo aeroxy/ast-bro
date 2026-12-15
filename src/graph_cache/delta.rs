@@ -440,9 +440,15 @@ pub fn apply_delta_to_calls(
           &scopes,
         ) {
           resolve::Scoped::Done(target, confidence) => (target, confidence, Vec::new()),
-          resolve::Scoped::Ambiguous(cands) => {
-            resolve::disambiguate(deps, root, &src_file, &name, &cands, &mut closures)
-          }
+          resolve::Scoped::Ambiguous(cands) => resolve::disambiguate(
+            deps,
+            root,
+            &src_file,
+            &e.source,
+            &name,
+            &cands,
+            &mut closures,
+          ),
         };
         continue;
       }
@@ -575,8 +581,15 @@ pub fn apply_delta_to_calls(
         continue;
       }
       let src_file = root.join(&e.file);
-      let (target, confidence, candidates) =
-        crate::calls::resolve::disambiguate(deps, root, &src_file, name, &cands, &mut closures);
+      let (target, confidence, candidates) = crate::calls::resolve::disambiguate(
+        deps,
+        root,
+        &src_file,
+        &e.source,
+        name,
+        &cands,
+        &mut closures,
+      );
       e.target = target;
       e.confidence = confidence;
       e.candidates = candidates;

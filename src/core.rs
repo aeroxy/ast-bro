@@ -1594,6 +1594,7 @@ pub(crate) fn qualified_path(
 ) -> Option<Vec<String>> {
   match language {
     "elixir" => crate::adapters::elixir::qualified_path(parents, d),
+    "go" => crate::adapters::go::qualified_path(parents, d),
     "ruby" => crate::adapters::ruby::qualified_path(parents, d),
     _ => None,
   }

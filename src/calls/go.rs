@@ -296,6 +296,22 @@ fn aliased_dirs(deps: &DepGraph, file: &Path, receiver: Option<&str>) -> Vec<Pat
     .collect()
 }
 
+/// Whether `qn` is declared in the package of `source`, a function in the Go
+/// file `file`: a Go file sees every name its package declares, in any of
+/// its files, without an import, as pass C's import closure holds the
+/// caller's own file (#183). A method split from its type across the
+/// package's files is the common case: `s.listen()` in `server.go`, with
+/// `listen` in `server_ops.go`.
+pub(crate) fn same_package(root: &Path, file: &Path, source: &Qn, qn: &Qn) -> bool {
+  if Lang::from_path(file) != Some(Lang::Go) {
+    return false;
+  }
+  let declared = root.join(qn.file().replace('/', std::path::MAIN_SEPARATOR_STR));
+  declared.parent() == file.parent()
+    && package_of(qn).is_some()
+    && package_of(qn) == source.0.split("::").nth(1)
+}
+
 /// The package a Go qn declares it in (`a/a.go::a::Config` → `a`).
 fn package_of(qn: &Qn) -> Option<&str> {
   let mut segments = qn.0.split("::");
