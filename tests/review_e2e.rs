@@ -377,6 +377,47 @@ fn a_removed_module_named_like_a_std_module_is_not_called_by_std_paths() {
 }
 
 #[test]
+fn a_std_module_reached_by_a_use_is_no_removed_module() {
+  let r = Repo::new();
+  let b = "use std::fs;\n\npub fn load() {\n  let _ = fs::read(\"file\");\n}\n";
+  r.write("src/lib.rs", "mod fs;\nmod b;\n");
+  r.write("src/fs.rs", "pub fn read() {}\n");
+  r.write("src/b.rs", b);
+  r.commit("one");
+  // `fs` in `src/b.rs` is `std::fs` by its `use`, not the removed module.
+  std::fs::remove_file(r.path().join("src/fs.rs")).unwrap();
+  r.write("src/lib.rs", "mod b;\n");
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(!s.contains("still called by a name that is gone"), "{s}");
+}
+
+#[test]
+fn a_removed_module_reached_by_a_use_is_still_called_by_it() {
+  let r = Repo::new();
+  let app = "use a::b;\n\npub fn run() {\n  b::read();\n}\n";
+  r.write("src/lib.rs", &format!("mod a;\n\n{app}"));
+  r.write("src/a.rs", "pub mod b;\n");
+  r.write("src/a/b.rs", "pub fn read() {}\n");
+  r.commit("one");
+  // `b` is the removed `src/a/b.rs` by its `use`.
+  std::fs::remove_file(r.path().join("src/a/b.rs")).unwrap();
+  std::fs::remove_file(r.path().join("src/a.rs")).unwrap();
+  r.write("src/lib.rs", app);
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("## still called by a name that is gone: 1\n"),
+    "{s}"
+  );
+  assert!(s.contains("src/lib.rs:4  run"), "{s}");
+}
+
+#[test]
 fn a_call_through_another_crates_path_is_not_a_project_call() {
   let r = Repo::new();
   let lib = |work: &str| {
