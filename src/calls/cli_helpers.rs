@@ -123,12 +123,20 @@ pub fn methods_of(calls: &CallGraph, type_qn: &Qn, any_depth: bool) -> Vec<Qn> {
 /// Whether `qn` is a member whose initializer or accessors call something
 /// (#181): the graph locates it like a callable, but no call can bind to
 /// it, so it never joins the symbol table the way every callable does.
+///
+/// A Python `@property` is a callable of kind `property`, so the kind alone
+/// does not tell; it spares every function the scan of its name's list,
+/// which generated code can make thousands long.
 pub fn is_member(calls: &CallGraph, qn: &Qn) -> bool {
-  calls.callable_meta.contains_key(qn)
-    && !calls
-      .symbol_table
-      .get(qn.name())
-      .is_some_and(|defs| defs.contains(qn))
+  calls.callable_meta.get(qn).is_some_and(|meta| {
+    !matches!(
+      meta.kind.as_str(),
+      "function" | "method" | "constructor" | "destructor" | "operator"
+    )
+  }) && !calls
+    .symbol_table
+    .get(qn.name())
+    .is_some_and(|defs| defs.contains(qn))
 }
 
 fn resolve_with(calls: &CallGraph, target: &str, members: bool) -> Vec<ResolvedTarget> {

@@ -355,7 +355,7 @@ fn _literal_name(text: &str) -> &str {
 
 /// The method names a visibility keyword is called with (`private :a, :b`,
 /// `private 'a'`), and the keyword. `None` unless every argument is a symbol
-/// or a plain string.
+/// or a string that interpolates nothing.
 fn _visibility_of_names<'a, D: Doc>(node: &Node<'a, D>) -> Option<(String, Vec<String>)> {
   let (keyword, args) = _visibility_call(node)?;
   if args.is_empty() {
@@ -364,8 +364,12 @@ fn _visibility_of_names<'a, D: Doc>(node: &Node<'a, D>) -> Option<(String, Vec<S
   let names = args
     .iter()
     .map(|a| {
-      let plain_string = a.kind() == "string" && a.children().all(|c| c.kind() != "interpolation");
-      (a.kind() == "simple_symbol" || plain_string).then(|| _literal_name(&a.text()).to_string())
+      // `:a`, `'a'` or `:"a"`, with nothing interpolated.
+      let literal = matches!(
+        a.kind().as_ref(),
+        "simple_symbol" | "string" | "delimited_symbol"
+      ) && a.children().all(|c| c.kind() != "interpolation");
+      literal.then(|| _literal_name(&a.text()).to_string())
     })
     .collect::<Option<Vec<_>>>()?;
   Some((keyword, names))
@@ -388,7 +392,10 @@ fn _set_visibility_of_names(
   for d in out.iter_mut() {
     let named = match d.kind {
       DeclarationKind::Method => {
+        // `private :x` after `module_function :x` hides the instance method
+        // alone: `M.x`, the copy this declaration stands for, stays.
         names.contains(&d.name)
+          && !d.signature.starts_with("module_function ")
           && (d.native_kind.as_deref() == Some("singleton_method")) == singleton
       }
       DeclarationKind::Field if singleton == attrs_singleton && _is_attr(d) => {

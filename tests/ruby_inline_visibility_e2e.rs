@@ -43,13 +43,14 @@ fn repo() -> Repo {
      \x20 def twin\n    14\n  end\n  private def self.twin\n    15\n  end\n\n\
      \x20 attr_reader 'quoted'\n  private :quoted\n\n\
      \x20 attr_reader :spelled\n  private 'spelled'\n\n\
+     \x20 attr_reader :symbolic\n  private :\"symbolic\"\n\n\
      \x20 def self.later\n    16\n  end\n  def self.kept\n    19\n  end\n\
      \x20 class << self\n    private :later\n    def self.kept\n      20\n    end\n    private_class_method :kept\n  end\n\n\
      \x20 attr_reader(\"paren\")\n  private :paren\n\n\
      \x20 def self.pair_up\n    17\n  end\n\n  private\n\n\
      \x20 private_class_method def pair_up\n    18\n  end\n\n\
      \x20 protected\n\n  def sheltered\n    21\n  end\nend\n\n\
-     module Util\n  module_function def slug(text)\n    text\n  end\n\n\
+     module Util\n  module_function def slug(text)\n    text\n  end\n  private :slug\n\n\
      \x20 module_function\n\n  def pad(text)\n    text\n  end\n\n  attr_reader :config\n\n\
      \x20 private\n\n  def normalize(text)\n    text\n  end\nend\n",
   );
@@ -170,6 +171,7 @@ fn visibility_reaches_accessors_and_names_the_kind_it_says() {
   // A string names an accessor as a symbol does.
   assert!(map.contains("private attr_reader 'quoted'"), "{map}");
   assert!(map.contains("private attr_reader :spelled"), "{map}");
+  assert!(map.contains("private attr_reader :symbolic"), "{map}");
   // `private :later` in `class << self` reaches the `def self.later` above.
   assert!(map.contains("private def self.later()"), "{map}");
   // `private_class_method :kept` in the block names the block's own
