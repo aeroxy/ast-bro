@@ -303,12 +303,12 @@ fn aliased_dirs(deps: &DepGraph, file: &Path, receiver: Option<&str>) -> Vec<Pat
 /// `gopkg.in/yaml.v3` binds `yaml`). Such a call is that package's, never
 /// one of the caller's own package.
 pub(crate) fn names_an_import(deps: &DepGraph, file: &Path, receiver: Option<&str>) -> bool {
-  // `(http.DefaultClient).Get()` names `http` too.
-  let Some(first) = receiver.and_then(|r| {
-    r.trim_start_matches(['(', '*', '&'])
-      .split(['.', ')'])
-      .next()
-  }) else {
+  // `(http.DefaultClient).Get()` names `http` too, and so does
+  // `( http.DefaultClient ).Get()`.
+  let not_a_name = |c: char| !c.is_alphanumeric() && c != '_';
+  let Some(first) =
+    receiver.and_then(|r| r.trim_start_matches(not_a_name).split(not_a_name).next())
+  else {
     return false;
   };
   deps.imports.get(file).is_some_and(|imports| {

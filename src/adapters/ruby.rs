@@ -187,20 +187,22 @@ fn _body_decls<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
       continue;
     }
     if let Some((def, keyword)) = _modified_def(&child) {
-      let singleton = def.kind() == "singleton_method";
       if let Some(mut d) = _node_to_decl(&def, src) {
-        if _names_kind(&keyword, singleton) {
-          _set_visibility(&mut d, &keyword);
+        // Ruby defines the method first, in its section, and then calls the
+        // keyword with its name: `private def self.x` makes the instance
+        // method `x` private, `private_class_method def x` the class method.
+        _apply_section(&mut d, &current_vis);
+        let singleton = keyword.ends_with("_class_method");
+        if _is_attr(&d) {
+          if !singleton {
+            _set_visibility(&mut d, &keyword);
+          }
+          out.push(d);
         } else {
-          // `private def self.x` calls `private(:x)`, which makes the
-          // instance method `x` private, and `private_class_method def x`
-          // the class method `x`: the name, on the side the keyword names.
-          // The definition itself takes its section's visibility.
           let names = [d.name.clone()];
-          _set_visibility_of_names(&mut out, &keyword, &names, !singleton, false);
-          _apply_section(&mut d, &current_vis);
+          out.push(d);
+          _set_visibility_of_names(&mut out, &keyword, &names, singleton, false);
         }
-        out.push(d);
       }
       continue;
     }
@@ -279,7 +281,7 @@ fn _visibility_call<'a, D: Doc>(node: &Node<'a, D>) -> Option<(String, Vec<Node<
   let args = node
     .field("arguments")?
     .children()
-    .filter(|c| c.is_named())
+    .filter(|c| c.is_named() && c.kind() != "comment")
     .collect();
   Some((keyword, args))
 }
@@ -316,14 +318,6 @@ fn _is_attr(d: &Declaration) -> bool {
       .native_kind
       .as_deref()
       .is_some_and(|k| ATTR_MACROS.contains(&k))
-}
-
-/// Whether `keyword` sets the visibility of a method of this kind: the
-/// `*_class_method` keywords name class methods (`def self.x`), and the
-/// others instance methods. `private def self.x` calls `private(:x)`, which
-/// names an instance method `x`, so it leaves the class method public.
-fn _names_kind(keyword: &str, singleton: bool) -> bool {
-  keyword.ends_with("_class_method") == singleton
 }
 
 /// The methods an `attr_*` declaration defines: `attr_reader :a` defines
@@ -395,11 +389,12 @@ fn _set_visibility_of_names(
   for d in out.iter_mut() {
     let named = match d.kind {
       DeclarationKind::Method => {
-        // `private :x` after `module_function :x` hides the instance method
-        // alone: `M.x`, the copy this declaration stands for, stays.
-        names.contains(&d.name)
-          && !d.signature.starts_with("module_function ")
-          && (d.native_kind.as_deref() == Some("singleton_method")) == singleton
+        // A module function stands for `M.x`, the copy on the module:
+        // `private :x` hides the instance method alone, and only
+        // `private_class_method :x` hides the copy.
+        let on_the_class = d.native_kind.as_deref() == Some("singleton_method")
+          || d.signature.starts_with("module_function ");
+        names.contains(&d.name) && on_the_class == singleton
       }
       DeclarationKind::Field if singleton == attrs_singleton && _is_attr(d) => {
         // One declaration stands for a reader and a writer: it is hidden

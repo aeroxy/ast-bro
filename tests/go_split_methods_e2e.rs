@@ -168,14 +168,14 @@ fn a_call_through_an_import_is_no_call_of_the_package_s_own_method() {
   r.write("go.mod", "module example.com/app\n\ngo 1.21\n");
   r.write(
     "app/app.go",
-    "package app\n\nimport (\n\t\"net/http\"\n\t\"github.com/go-chi/chi/v5\"\n\ty \"gopkg.in/yaml.v3\"\n)\n\nfunc use() { http.Get(\"x\"); chi.NewRouter(); y.Unmarshal(); (http.DefaultClient).Head() }\n",
+    "package app\n\nimport (\n\t\"net/http\"\n\t\"github.com/go-chi/chi/v5\"\n\ty \"gopkg.in/yaml.v3\"\n)\n\nfunc use() { http.Get(\"x\"); chi.NewRouter(); y.Unmarshal(); (http.DefaultClient).Head(); ( http.DefaultClient ).Do() }\n",
   );
   r.write(
     "app/local.go",
-    "package app\n\ntype Local struct{}\n\nfunc (l *Local) Get(u string) {}\n\nfunc (l *Local) NewRouter() {}\n\nfunc (l *Local) Unmarshal() {}\n\nfunc (l *Local) Head() {}\n",
+    "package app\n\ntype Local struct{}\n\nfunc (l *Local) Get(u string) {}\n\nfunc (l *Local) NewRouter() {}\n\nfunc (l *Local) Unmarshal() {}\n\nfunc (l *Local) Head() {}\n\nfunc (l *Local) Do() {}\n",
   );
   let callees = ok(&r, &["callees", "use", "."]);
-  for name in ["Get", "NewRouter", "Unmarshal", "Head"] {
+  for name in ["Get", "NewRouter", "Unmarshal", "Head", "Do"] {
     assert!(callees.contains(name), "{name}: {callees}");
   }
   assert!(!callees.contains("Local"), "{callees}");
