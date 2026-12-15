@@ -27,7 +27,11 @@ fn repo() -> Repo {
      \x20 def self.factory\n    6\n  end\n  private_class_method :factory\n\n\
      \x20 def self.catalog\n    9\n  end\n\n\
      \x20 private_class_method def self.build\n    7\n  end\n\n\
-     \x20 class << self\n    private def secret\n      8\n    end\n  end\nend\n\n\
+     \x20 class << self\n    private def secret\n      8\n    end\n\n\
+     \x20   def selfish\n      11\n    end\n    private :selfish\n  end\n\n\
+     \x20 public\n\n  class Inner\n  end\n\n\
+     \x20 def Inner\n    10\n  end\n  private :Inner\n\n\
+     \x20 attr_reader :solo_attr\n  private :solo_attr\nend\n\n\
      module Util\n  module_function def slug(text)\n    text\n  end\n\n\
      \x20 module_function\n\n  def pad(text)\n    text\n  end\n\n\
      \x20 private\n\n  def normalize(text)\n    text\n  end\nend\n",
@@ -94,4 +98,22 @@ fn no_private_keeps_the_public_ones() {
   ] {
     assert!(!public.contains(name), "{name}: {public}");
   }
+}
+
+#[test]
+fn private_with_names_marks_the_methods_it_names_alone() {
+  // `private :Inner` names the method `Inner`, not the class beside it; it
+  // reaches a reader `attr_reader` made, and a class method inside
+  // `class << self`.
+  let r = repo();
+  let map = ok(&r, &["map", "lib/a.rb"]);
+  for line in [
+    "private def Inner()",
+    "private attr_reader :solo_attr",
+    "private def self.selfish()",
+  ] {
+    assert!(map.contains(line), "{line}: {map}");
+  }
+  assert!(map.contains("    class Inner"), "{map}");
+  assert!(!map.contains("private class Inner"), "{map}");
 }
