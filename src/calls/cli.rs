@@ -534,14 +534,14 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
   // type, or, unresolved, name it. Caller-side metadata (source qn, file,
   // line) already lives on the edge.
   let mut constructions: Vec<CallEdge> = Vec::new();
+  // Built on the first call through a path that needs it.
+  let scopes = std::cell::OnceCell::new();
+  let outside = |e: &CallEdge| outside_the_project(calls, &scopes, e);
   // A call from another language does not name an Elixir module, nor
   // an Elixir struct another language's type (`same_type_space`).
   for edges in calls.forward.values() {
     for e in edges {
-      if !matches!(e.kind, CallKindCompat::Construct)
-        || !same_type_space(&e.source, type_qn)
-        || outside_the_project(e)
-      {
+      if !matches!(e.kind, CallKindCompat::Construct) || !same_type_space(&e.source, type_qn) {
         continue;
       }
       // An unresolved Go literal was already looked up in its package: it
@@ -572,7 +572,7 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
         CallTarget::Resolved(qn) => qn.name().to_string(),
         CallTarget::External(s) | CallTarget::Bare(s) => trailing_segment(s),
       };
-      if target_name == bare {
+      if target_name == bare && !outside(e) {
         constructions.push(e.clone());
       }
     }
@@ -589,7 +589,7 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
       if matches!(e.kind, CallKindCompat::Construct) {
         continue; // already counted above
       }
-      if !same_type_space(&e.source, type_qn) || outside_the_project(e) {
+      if !same_type_space(&e.source, type_qn) {
         continue;
       }
       let recv_matches = e
@@ -597,7 +597,7 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
         .as_deref()
         .map(|r| trailing_segment(r) == bare)
         .unwrap_or(false);
-      if recv_matches {
+      if recv_matches && !outside(e) {
         constructions.push(e.clone());
       }
     }
@@ -620,9 +620,39 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
 
 /// Whether a call goes through a Rust path that starts outside the project
 /// (`resolve::path_outside`): `std::io::Error::other()` neither constructs
-/// nor names a project `Error`, whatever its last segment says (#145).
-fn outside_the_project(e: &CallEdge) -> bool {
-  e.path_root.is_some() && matches!(e.target, CallTarget::External(_))
+/// nor names a project `Error`, whatever its last segment says (#145). Nor
+/// does `std::default::Default::default()`, which `resolve_outside` leaves
+/// unresolved beside a project `impl Default`, name a project
+/// `struct Default`. `scopes` holds the names a path into the project
+/// starts with, built as the cold build builds them, once, and only for a
+/// `Bare` edge.
+fn outside_the_project(
+  calls: &CallGraph,
+  scopes: &std::cell::OnceCell<crate::calls::resolve::Scopes>,
+  e: &CallEdge,
+) -> bool {
+  if e.path_root.is_none() {
+    return false;
+  }
+  match e.target {
+    CallTarget::External(_) => return true,
+    // A call bound to a project callable counts by its target, as before.
+    CallTarget::Resolved(_) => return false,
+    CallTarget::Bare(_) => {}
+  }
+  let scopes = scopes.get_or_init(|| {
+    crate::calls::resolve::scope_paths(
+      &calls.root,
+      calls.callable_meta.keys(),
+      calls
+        .types
+        .keys()
+        .chain(&calls.namespaces)
+        .chain(&calls.type_aliases),
+      calls.types.iter(),
+    )
+  });
+  crate::calls::resolve::path_outside(e.path_root.as_deref(), scopes)
 }
 
 fn trailing_segment(s: &str) -> String {

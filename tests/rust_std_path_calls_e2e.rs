@@ -825,3 +825,31 @@ fn a_std_type_named_like_a_project_trait_reaches_no_method_of_an_implementer() {
   let out = callees(&r, "shown");
   assert!(out.contains("[unresolved] fmt  (Ambiguous)"), "{out}");
 }
+
+#[test]
+fn a_std_trait_call_left_unresolved_is_no_use_of_a_project_type_of_its_name() {
+  // `std::default::Default::default()` stays a possible call to
+  // `Opts::default`, but it neither constructs nor names the project's
+  // `struct Default`. `m::Default::build()` and `m::Default { n: 1 }`,
+  // unresolved too, go through a path in the project, and do.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod m;\npub struct Opts;\n\
+     impl std::default::Default for Opts {\n    fn default() -> Opts {\n        Opts\n    }\n}\n\
+     pub fn by_trait() {\n    let _o: Opts = std::default::Default::default();\n}\n\
+     pub fn by_type() {\n    let _d = m::Default::build();\n}\n\
+     pub fn by_literal() {\n    let _d = m::Default { n: 1 };\n}\n",
+  );
+  r.write("src/m.rs", "pub struct Default {\n    pub n: u8,\n}\n");
+  let out = callees(&r, "by_trait");
+  assert!(out.contains("[unresolved] default  (Ambiguous)"), "{out}");
+  let out = callers(&r, "Default");
+  assert!(out.contains("in src/lib.rs::by_type  (Ambiguous)"), "{out}");
+  assert!(
+    out.contains("in src/lib.rs::by_literal  (Ambiguous)"),
+    "{out}"
+  );
+  assert!(!out.contains("by_trait"), "{out}");
+}
