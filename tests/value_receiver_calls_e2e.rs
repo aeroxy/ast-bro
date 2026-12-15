@@ -1581,3 +1581,51 @@ fn an_outside_type_s_project_subtype_keeps_the_methods_of_its_other_bases() {
     "{out}"
   );
 }
+
+#[test]
+fn a_rust_impl_for_an_outside_type_named_like_a_project_type_keeps_its_methods() {
+  // The project has a `struct Path` and an `impl PathExt for
+  // std::path::Path`: `p.ext()` on a `std::path::Path` may run
+  // `PathExt::ext`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod ext;\npub mod other;\npub mod user;\n",
+  );
+  r.write(
+    "src/other.rs",
+    "pub struct Path;\nimpl Path { pub fn new() -> Path { Path } }\n",
+  );
+  r.write(
+    "src/ext.rs",
+    "pub trait PathExt { fn ext(&self); }\nimpl PathExt for std::path::Path { fn ext(&self) {} }\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::ext::PathExt;\npub fn go(p: &std::path::Path) { p.ext(); }\n",
+  );
+  let out = callers(&r, "PathExt.ext");
+  assert_eq!(edge(&out, "src/user.rs:2"), Some("Ambiguous"), "{out}");
+  // An `impl` written with a path takes the type's name, also with no
+  // project `struct Path`.
+  r.write("src/lib.rs", "pub mod ext;\npub mod user;\n");
+  std::fs::remove_file(r.path().join("src/other.rs")).unwrap();
+  let out = callers(&r, "PathExt.ext");
+  assert_eq!(edge(&out, "src/user.rs:2"), Some("Ambiguous"), "{out}");
+  r.write(
+    "src/lib.rs",
+    "pub mod ext;\npub mod other;\npub mod user;\n",
+  );
+  r.write(
+    "src/other.rs",
+    "pub struct Path;\nimpl Path { pub fn new() -> Path { Path } }\n",
+  );
+  // The same with the outside type imported by name (`impl_Path`).
+  r.write(
+    "src/ext.rs",
+    "use std::path::Path;\npub trait PathExt { fn ext(&self); }\nimpl PathExt for Path { fn ext(&self) {} }\n",
+  );
+  let out = callers(&r, "PathExt.ext");
+  assert_eq!(edge(&out, "src/user.rs:2"), Some("Ambiguous"), "{out}");
+}
