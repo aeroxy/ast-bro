@@ -175,5 +175,8 @@ fn a_call_through_an_import_is_no_call_of_the_package_s_own_method() {
     "package app\n\ntype Local struct{}\n\nfunc (l *Local) Get(u string) {}\n\nfunc (l *Local) NewRouter() {}\n\nfunc (l *Local) Unmarshal() {}\n",
   );
   let callees = ok(&r, &["callees", "use", "."]);
+  for name in ["Get", "NewRouter", "Unmarshal"] {
+    assert!(callees.contains(name), "{name}: {callees}");
+  }
   assert!(!callees.contains("Local"), "{callees}");
 }
