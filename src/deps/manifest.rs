@@ -145,162 +145,79 @@ pub fn parse_go_module(path: &Path) -> Option<String> {
   None
 }
 
-/// A TOML table header without the spaces inside its brackets and the
-/// comment after them: `[ lib ] # c` is `[lib]`, `[[bin]]` stays `[[bin]]`.
-/// `None` for a line that is no header.
-fn toml_header(line: &str) -> Option<String> {
-  let t = line.trim();
-  let (open, close) = if t.starts_with("[[") {
-    ("[[", "]]")
-  } else if t.starts_with('[') {
-    ("[", "]")
-  } else {
-    return None;
-  };
-  let name = t[open.len()..].split(close).next().unwrap_or("").trim();
-  Some(format!("{open}{name}{close}"))
-}
-
-/// The lines of a TOML file that are not inside a multiline string
-/// (`'''…'''` or `"""…"""`): a `[lib]` line in a description is text,
-/// not a table header. The line that opens such a string is kept, for its
-/// key.
-fn toml_lines(s: &str) -> impl Iterator<Item = &str> {
-  let mut open: Option<&str> = None;
-  s.lines().filter(move |line| {
-    if let Some(q) = open {
-      if line.contains(q) {
-        open = None;
-      }
-      return false;
-    }
-    let first = ["'''", "\"\"\""]
-      .into_iter()
-      .filter_map(|q| line.find(q).map(|i| (i, q)))
-      .min();
-    if let Some((i, q)) = first {
-      if !line[i + q.len()..].contains(q) {
-        open = Some(q);
-      }
-    }
-    true
-  })
-}
-
-/// `line` without a `#` comment outside quotes.
-fn without_toml_comment(line: &str) -> &str {
-  let mut quote: Option<char> = None;
-  for (i, c) in line.char_indices() {
-    match (quote, c) {
-      (None, '"' | '\'') => quote = Some(c),
-      (Some(q), _) if c == q => quote = None,
-      (None, '#') => return &line[..i],
-      _ => {}
-    }
-  }
-  line
-}
-
-/// The library's crate name from a Cargo.toml, without depending on
-/// `toml`: `[lib].name` when the manifest sets one, else `[package].name`,
-/// with hyphens as underscores. The package's other crates (`main.rs`,
-/// `src/bin/`, `tests/`) write that name to reach the library.
-pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
+/// A `Cargo.toml` as `toml_edit` reads it. `None` when the file cannot be
+/// read or is not valid TOML: such a manifest names no crate and no
+/// dependency.
+pub(crate) fn read_cargo_manifest(path: &Path) -> Option<toml_edit::ImDocument<String>> {
   let s = crate::file_filter::read_regular_to_string(path).ok()?;
-  let (mut section, mut package, mut lib) = (String::new(), None, None);
-  for line in toml_lines(&s) {
-    let t = line.trim();
-    if let Some(header) = toml_header(t) {
-      section = header;
-      continue;
-    }
-    let slot = match section.as_str() {
-      "[package]" => &mut package,
-      "[lib]" => &mut lib,
-      _ => continue,
-    };
-    if let Some(rest) = t.strip_prefix("name") {
-      if let Some(eq) = rest.find('=') {
-        // The quoted value only: TOML allows a comment after it.
-        let val = rest[eq + 1..].trim();
-        let val = match val.chars().next() {
-          Some(q @ ('"' | '\'')) => val[1..].split(q).next().unwrap_or(""),
-          _ => val,
-        };
-        if !val.is_empty() && slot.is_none() {
-          *slot = Some(val.replace('-', "_"));
-        }
-      }
-    }
-  }
-  lib.or(package)
+  toml_edit::ImDocument::parse(s).ok()
+}
+
+/// The library's crate name from a Cargo.toml: `[lib].name` when the
+/// manifest sets one, else `[package].name`, with hyphens as underscores.
+/// The package's other crates (`main.rs`, `src/bin/`, `tests/`) write that
+/// name to reach the library.
+pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
+  let doc = read_cargo_manifest(path)?;
+  let name = |table: &str| {
+    let name = doc.get(table)?.get("name")?.as_str()?;
+    (!name.is_empty()).then(|| name.replace('-', "_"))
+  };
+  name("lib").or_else(|| name("package"))
 }
 
 /// The names a `Cargo.toml` gives its dependencies at the start of a path,
-/// with hyphens as underscores: each key of a `[dependencies]` table, a
-/// `[dev-dependencies]` or `[build-dependencies]` one, their `[target.…]`
-/// forms, and `[dependencies.foo]`. A key is the name the code writes, also
-/// when `package = "…"` renames the crate. `true` beside a name marks a
-/// `path` dependency, a crate in the project's own tree.
+/// with hyphens as underscores, in file order, once each: each key of a
+/// `[dependencies]` table, a `[dev-dependencies]` or `[build-dependencies]`
+/// one, and their `[target.…]` and `[workspace.…]` forms. A key is the name
+/// the code writes, also when `package = "…"` renames the crate. `true`
+/// beside a name marks a `path` dependency, a crate in the project's own
+/// tree.
 pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<(String, bool)> {
-  let Ok(s) = crate::file_filter::read_regular_to_string(path) else {
+  let Some(doc) = read_cargo_manifest(path) else {
     return Vec::new();
   };
-  let is_deps = |t: &str| {
-    matches!(
-      t.rsplit('.').next(),
-      Some("dependencies" | "dev-dependencies" | "build-dependencies")
-    )
-  };
-  let is_path = |v: &str| {
-    v.trim_start_matches(['{', ' '])
-      .split(',')
-      .any(|kv| kv.split('=').next().is_some_and(|k| k.trim() == "path"))
-  };
+  let mut found: Vec<(usize, String, bool)> = Vec::new();
+  dependency_keys(doc.as_table(), &mut found);
+  found.sort_by_key(|(at, _, _)| *at);
   let mut out: Vec<(String, bool)> = Vec::new();
-  let mut in_deps = false;
-  // The index in `out` of a `[dependencies.foo]` table's dependency.
-  let mut table: Option<usize> = None;
-  for line in toml_lines(&s) {
-    // A comment is no key: `{ version = "1" } # was: path = "../v"`.
-    let t = without_toml_comment(line).trim();
-    if let Some(header) = t.strip_prefix('[') {
-      let header = header.split(']').next().unwrap_or("").trim();
-      in_deps = is_deps(header);
-      table = None;
-      // `[dependencies.foo]` names one dependency.
-      if let Some((name_table, name)) = header.rsplit_once('.') {
-        if is_deps(name_table) {
-          out.push((name.trim_matches(['"', '\'']).replace('-', "_"), false));
-          table = Some(out.len() - 1);
-        }
-      }
-      continue;
-    }
-    let Some((key, value)) = t.split_once('=') else {
-      continue;
-    };
-    if let Some(i) = table {
-      if key.trim() == "path" {
-        out[i].1 = true;
-      }
-    } else if in_deps {
-      // `foo.workspace = true` names `foo`, and `foo.path = "…"` makes it a
-      // path dependency. One dependency may take several dotted keys.
-      let mut parts = key.trim().splitn(2, '.');
-      let name = parts.next().unwrap_or("").trim_matches(['"', '\'']);
-      if name.is_empty() || name.starts_with('#') {
-        continue;
-      }
-      let path = is_path(value) || parts.next().is_some_and(|sub| sub.trim() == "path");
-      let name = name.replace('-', "_");
-      match out.iter_mut().find(|(n, _)| *n == name) {
-        Some(dep) => dep.1 |= path,
-        None => out.push((name, path)),
-      }
+  for (_, name, path) in found {
+    match out.iter_mut().find(|(n, _)| *n == name) {
+      Some(dep) => dep.1 |= path,
+      None => out.push((name, path)),
     }
   }
   out
+}
+
+/// The dependencies of every dependency table below `table`, each with
+/// the offset of its key in the file. A dependency is a `path` dependency
+/// when its value is a table with a `path` key: `{ path = "…" }`,
+/// `foo.path = "…"` or `[dependencies.foo]` with `path = "…"`.
+fn dependency_keys(table: &toml_edit::Table, found: &mut Vec<(usize, String, bool)>) {
+  for (key, item) in table.iter() {
+    let Some(sub) = item.as_table() else {
+      continue;
+    };
+    if !matches!(
+      key,
+      "dependencies" | "dev-dependencies" | "build-dependencies"
+    ) {
+      dependency_keys(sub, found);
+      continue;
+    }
+    for (name, dep) in sub.iter() {
+      if name.is_empty() {
+        continue;
+      }
+      let at = sub
+        .key(name)
+        .and_then(|k| k.span())
+        .map_or(usize::MAX, |span| span.start);
+      let path = dep.as_table_like().is_some_and(|t| t.contains_key("path"));
+      found.push((at, name.replace('-', "_"), path));
+    }
+  }
 }
 
 /// The TS resolver settings of a project: the root `tsconfig.json`, or
@@ -747,6 +664,41 @@ mod tests {
        [dependencies]\nreal = \"1\"\n",
     );
     assert_eq!(got, vec![("real".to_string(), false)]);
+  }
+
+  #[test]
+  fn a_lone_triple_quote_in_a_comment_or_a_one_line_string_opens_no_string() {
+    let kernel = vec![("kernel".to_string(), true)];
+    for line in [
+      "# TOML has a ''' literal form",
+      "description = \"reads the ''' form\"",
+    ] {
+      let toml = format!(
+        "[package]\nname = \"app\"\n{line}\n\n[dependencies]\n\
+         kernel = {{ path = \"../core\", package = \"zreal\" }}\n"
+      );
+      assert_eq!(deps(&toml), kernel, "{toml}");
+    }
+    assert_eq!(
+      cargo_name("# a \"\"\" block is not used here\n[package]\nname = \"zreal\"\n").as_deref(),
+      Some("zreal")
+    );
+  }
+
+  #[test]
+  fn an_escaped_quote_in_a_string_ends_no_string() {
+    let got = deps(
+      "[package]\nname = \"app\"\n\n[dependencies]\n\
+       kernel = { package = \"zreal\", features = [\"a\\\"#b\"], path = \"../core\" }\n",
+    );
+    assert_eq!(got, vec![("kernel".to_string(), true)]);
+  }
+
+  #[test]
+  fn a_manifest_that_does_not_parse_names_nothing() {
+    let toml = "[package]\nname = \"app\"\n\n[dependencies]\nkernel = { path = \"../core\"\n";
+    assert_eq!(deps(toml), Vec::new());
+    assert_eq!(cargo_name(toml), None);
   }
 
   fn cargo_name(toml: &str) -> Option<String> {
