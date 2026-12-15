@@ -161,6 +161,46 @@ fn toml_header(line: &str) -> Option<String> {
   Some(format!("{open}{name}{close}"))
 }
 
+/// The lines of a TOML file that are not inside a multiline string
+/// (`'''…'''` or `"""…"""`): a `[lib]` line in a description is text,
+/// not a table header. The line that opens such a string is kept, for its
+/// key.
+fn toml_lines(s: &str) -> impl Iterator<Item = &str> {
+  let mut open: Option<&str> = None;
+  s.lines().filter(move |line| {
+    if let Some(q) = open {
+      if line.contains(q) {
+        open = None;
+      }
+      return false;
+    }
+    let first = ["'''", "\"\"\""]
+      .into_iter()
+      .filter_map(|q| line.find(q).map(|i| (i, q)))
+      .min();
+    if let Some((i, q)) = first {
+      if !line[i + q.len()..].contains(q) {
+        open = Some(q);
+      }
+    }
+    true
+  })
+}
+
+/// `line` without a `#` comment outside quotes.
+fn without_toml_comment(line: &str) -> &str {
+  let mut quote: Option<char> = None;
+  for (i, c) in line.char_indices() {
+    match (quote, c) {
+      (None, '"' | '\'') => quote = Some(c),
+      (Some(q), _) if c == q => quote = None,
+      (None, '#') => return &line[..i],
+      _ => {}
+    }
+  }
+  line
+}
+
 /// The library's crate name from a Cargo.toml, without depending on
 /// `toml`: `[lib].name` when the manifest sets one, else `[package].name`,
 /// with hyphens as underscores. The package's other crates (`main.rs`,
@@ -168,7 +208,7 @@ fn toml_header(line: &str) -> Option<String> {
 pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
   let s = crate::file_filter::read_regular_to_string(path).ok()?;
   let (mut section, mut package, mut lib) = (String::new(), None, None);
-  for line in s.lines() {
+  for line in toml_lines(&s) {
     let t = line.trim();
     if let Some(header) = toml_header(t) {
       section = header;
@@ -221,8 +261,9 @@ pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<(String, bool)> {
   let mut in_deps = false;
   // The index in `out` of a `[dependencies.foo]` table's dependency.
   let mut table: Option<usize> = None;
-  for line in s.lines() {
-    let t = line.trim();
+  for line in toml_lines(&s) {
+    // A comment is no key: `{ version = "1" } # was: path = "../v"`.
+    let t = without_toml_comment(line).trim();
     if let Some(header) = t.strip_prefix('[') {
       let header = header.split(']').next().unwrap_or("").trim();
       in_deps = is_deps(header);
@@ -685,6 +726,29 @@ mod tests {
     assert_eq!(got, want);
   }
 
+  #[test]
+  fn a_comment_after_an_inline_table_is_no_key_of_it() {
+    let got = deps(
+      "[package]\nname = \"app\"\n\n[dependencies]\n\
+       vendor = { version = \"1\" } # previously, path = \"../vendor\"\n\
+       hash = { version = \"1\", features = [\"a#b\"] }\n",
+    );
+    let want: Vec<(String, bool)> = [("vendor", false), ("hash", false)]
+      .into_iter()
+      .map(|(n, p)| (n.to_string(), p))
+      .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn a_table_header_inside_a_multiline_string_is_text() {
+    let got = deps(
+      "[package]\nname = \"app\"\ndescription = \"\"\"\n[dependencies]\nfake = { path = \"x\" }\n\"\"\"\n\
+       [dependencies]\nreal = \"1\"\n",
+    );
+    assert_eq!(got, vec![("real".to_string(), false)]);
+  }
+
   fn cargo_name(toml: &str) -> Option<String> {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join(CARGO_TOML);
@@ -726,6 +790,18 @@ mod tests {
       cargo_name("[[bin]]\nname = \"tool\"\n[package]\nname = \"b\"\n").as_deref(),
       Some("b")
     );
+    // A header inside a multiline string is text, not a table; a string
+    // that closes on its own line opens none.
+    for quote in ["'''", "\"\"\""] {
+      let toml = format!(
+        "[package]\nname = \"actual_crate\"\ndescription = {quote}\nA crate.\n[lib]\nname = \"wrong\"\n{quote}\n"
+      );
+      assert_eq!(cargo_name(&toml).as_deref(), Some("actual_crate"), "{toml}");
+      let toml = format!(
+        "[package]\nname = \"pkg\"\ndescription = {quote}one line{quote}\n[lib]\nname = \"lib_name\"\n"
+      );
+      assert_eq!(cargo_name(&toml).as_deref(), Some("lib_name"), "{toml}");
+    }
   }
 
   fn base_url(json: &str) -> Option<String> {
