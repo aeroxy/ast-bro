@@ -1629,3 +1629,36 @@ fn a_rust_impl_for_an_outside_type_named_like_a_project_type_keeps_its_methods()
   let out = callers(&r, "PathExt.ext");
   assert_eq!(edge(&out, "src/user.rs:2"), Some("Ambiguous"), "{out}");
 }
+
+#[test]
+fn a_block_local_named_like_a_class_does_not_change_the_call_after_the_block() {
+  // The class `Service` binds the name in the module, so the `const
+  // Service` in the `if` block gives no type after the block: the call on
+  // line 6 runs the static `Service.work`, not `Other.work`.
+  let r = Repo::new();
+  r.write(
+    "a.ts",
+    "export class Service { static work() {} }\nexport class Other { work() {} }\n\
+     declare const c: boolean;\nexport function go() {\n\
+     \x20 if (c) { const Service = new Other(); Service.work(); }\n  Service.work();\n}\n\
+     export abstract class Base { static work() {} }\nexport function ab() {\n\
+     \x20 if (c) { const Base = new Other(); Base.work(); }\n  Base.work();\n}\n",
+  );
+  let row = |out: &str, line: &str| -> String {
+    out
+      .lines()
+      .find(|l| l.trim_start().starts_with(line))
+      .unwrap_or_else(|| panic!("no row {line}: {out}"))
+      .to_string()
+  };
+  let out = callees(&r, "go");
+  let after = row(&out, "a.ts:6 ");
+  assert!(after.contains("a.ts::Service::work"), "{out}");
+  assert_eq!(edge(&after, "a.ts::Service::work"), Some("Exact"), "{out}");
+  let out = callers(&r, "Service.work");
+  assert!(out.contains("a.ts::go"), "{out}");
+  let out = callees(&r, "ab");
+  let after = row(&out, "a.ts:11 ");
+  assert!(after.contains("a.ts::Base::work"), "{out}");
+  assert_eq!(edge(&after, "a.ts::Base::work"), Some("Exact"), "{out}");
+}
