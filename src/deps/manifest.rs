@@ -910,6 +910,36 @@ mod tests {
         ("src/b.rs".to_string(), false)
       ]
     );
+    // A header inside a multiline string is text, not a table.
+    for quote in ["'''", "\"\"\""] {
+      std::fs::write(
+        &path,
+        format!("[package]\nname = \"x\"\ndescription = {quote}\n[lib]\npath = \"src/wrong.rs\"\n{quote}\n"),
+      )
+      .unwrap();
+      assert_eq!(parse_cargo_target_paths(&path), vec![], "{quote}");
+    }
+    // A lone triple quote in a comment or in a one-line string opens no
+    // multiline string, so the `[lib]` table after it still counts.
+    for before in [
+      "# use \"\"\" for long text\n",
+      "description = \"it's '''quoted'''\"\nkeywords = [\"'''\"]\n",
+      "keywords = [\"a\"] # see '''\n",
+    ] {
+      std::fs::write(
+        &path,
+        format!("[package]\nname = \"demo\"\n{before}[lib]\npath = \"src/api.rs\"\n"),
+      )
+      .unwrap();
+      assert_eq!(
+        parse_cargo_target_paths(&path),
+        vec![("src/api.rs".to_string(), true)],
+        "{before}"
+      );
+    }
+    // A manifest that is not valid TOML names no path.
+    std::fs::write(&path, "[lib]\npath = \"src/api.rs\"\n[lib\n").unwrap();
+    assert_eq!(parse_cargo_target_paths(&path), vec![]);
   }
 
   fn base_url(json: &str) -> Option<String> {
