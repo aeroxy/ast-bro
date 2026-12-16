@@ -148,9 +148,9 @@ pub fn parse_go_module(path: &Path) -> Option<String> {
 /// A `Cargo.toml` as `toml_edit` reads it. `None` when the file cannot be
 /// read or is not valid TOML: such a manifest names no crate and no
 /// dependency.
-pub(crate) fn read_cargo_manifest(path: &Path) -> Option<toml_edit::ImDocument<String>> {
+pub(crate) fn read_cargo_manifest(path: &Path) -> Option<toml_edit::Document<String>> {
   let s = crate::file_filter::read_regular_to_string(path).ok()?;
-  toml_edit::ImDocument::parse(s).ok()
+  toml_edit::Document::parse(s).ok()
 }
 
 /// The library's crate name from a Cargo.toml: `[lib].name` when the
@@ -699,6 +699,14 @@ mod tests {
     let toml = "[package]\nname = \"app\"\n\n[dependencies]\nkernel = { path = \"../core\"\n";
     assert_eq!(deps(toml), Vec::new());
     assert_eq!(cargo_name(toml), None);
+  }
+
+  #[test]
+  fn a_toml_1_1_inline_table_names_its_dependency() {
+    let toml = "[package]\nname = \"app\"\n\n[dependencies]\n\
+                kernel = { path = \"../core\",\n  package = \"zreal\", }\n";
+    assert_eq!(deps(toml), vec![("kernel".to_string(), true)]);
+    assert_eq!(cargo_name(toml).as_deref(), Some("app"));
   }
 
   fn cargo_name(toml: &str) -> Option<String> {
