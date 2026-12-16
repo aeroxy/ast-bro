@@ -32,6 +32,7 @@ impl LanguageAdapter for PythonAdapter {
       imports,
       object_properties: Vec::new(),
       local_classes,
+      inner_imports: Vec::new(),
     }
   }
 }

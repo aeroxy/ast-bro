@@ -159,7 +159,8 @@ pub fn run_with_table(
     // name apart (`use a::resolve::{self};` beside `use b::resolve;`): a
     // call `resolve()` names the function, and the head of
     // `resolve::run()` the module. Elsewhere the last binding wins.
-    let (import_lookup, rust_heads, split_heads) = binding_lookups(&fp.imports, lang);
+    let (import_lookup, rust_heads, split_heads) =
+      binding_lookups(&fp.imports, &fp.inner_imports, lang);
     let head_lookup = rust_heads.as_ref().unwrap_or(&import_lookup);
     // For pass B's builtin rule (`drop_builtin_namesakes`); the star
     // imports are read only for a call the rule applies to.
@@ -880,9 +881,14 @@ type Bindings = HashMap<String, ImportBinding>;
 /// crate::sys::unix as imp;` beside `#[cfg(windows)] use
 /// crate::sys::windows as imp;`). The file alone does not tell which one
 /// compiles, so such a head names no module (`module_ref_of`). The call
-/// map keeps the last binding, as before.
+/// map keeps the last binding, as before. A `use` below the top of the
+/// file (`inner`, in a function body or an inline `mod`) that binds a head
+/// to another path than the top-level binding does the same: the resolver
+/// keeps no scope of a `use`, so the file does not tell which one a call
+/// sees.
 fn binding_lookups(
   imports: &[ImportBinding],
+  inner: &[ImportBinding],
   lang: Option<Lang>,
 ) -> (Bindings, Option<Bindings>, HashSet<String>) {
   let rust = lang == Some(Lang::Rust);
@@ -900,6 +906,13 @@ fn binding_lookups(
         split.insert(b.local.clone());
       }
       heads.insert(b.local.clone(), b.clone());
+    }
+  }
+  if rust {
+    for b in inner {
+      if heads.get(&b.local).is_some_and(|k| k.module != b.module) {
+        split.insert(b.local.clone());
+      }
     }
   }
   (calls, rust.then_some(heads), split)

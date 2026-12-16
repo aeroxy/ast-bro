@@ -1888,6 +1888,36 @@ fn a_rust_name_that_two_uses_bind_to_different_modules_comes_and_goes() {
 }
 
 #[test]
+fn a_rust_nested_use_that_binds_a_head_to_another_module_comes_and_goes() {
+  // `use crate::other::b;` in `f` binds `b` to another module than the
+  // top-level `use crate::a::b;`, so `b::run()` names neither. The nested
+  // `use` leaves, which makes the call `src/a/b.rs::run`, then comes back,
+  // and the other module's function changes with no edit to the caller.
+  let lib = |inner: &str| {
+    format!(
+      "pub mod a;\npub mod other;\nuse crate::a::b;\npub fn f() {{\n{inner}    b::run();\n}}\n"
+    )
+  };
+  let setup = move |root: &Path| {
+    write(root, "Cargo.toml", CARGO_X);
+    write(root, "src/lib.rs", &lib("    use crate::other::b;\n"));
+    write(root, "src/a/mod.rs", "pub mod b;\n");
+    write(root, "src/a/b.rs", "pub fn run() {}\n");
+    write(root, "src/other/mod.rs", "pub mod b;\n");
+    write(root, "src/other/b.rs", "pub fn run() {}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &move |r| write(r, "src/lib.rs", &lib("")),
+      &move |r| write(r, "src/lib.rs", &lib("    use crate::other::b;\n")),
+      &|r| write(r, "src/other/b.rs", "pub fn close() {}\n"),
+      &|r| write(r, "src/other/b.rs", "pub fn run() {}\n"),
+    ],
+  );
+}
+
+#[test]
 fn a_rust_super_into_an_inline_module_whose_function_comes_and_goes() {
   // `super::f()` in `src/a/child.rs` under `mod a { mod child; }` is
   // `a::f` in `src/lib.rs`, never the crate root's `f`. `a::f` leaves and

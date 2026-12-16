@@ -22,6 +22,8 @@ impl LanguageAdapter for RustAdapter {
     SUPER_GLOBS.with(|c| c.borrow_mut().clear());
     let mut imports = Vec::new();
     _walk_imports(&root, source, &mut imports);
+    let mut inner_imports = Vec::new();
+    _walk_inner_imports(&root, source, &mut inner_imports);
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -32,6 +34,7 @@ impl LanguageAdapter for RustAdapter {
       imports,
       object_properties: Vec::new(),
       local_classes: Vec::new(),
+      inner_imports,
     }
   }
 }
@@ -1671,6 +1674,22 @@ fn _walk_imports<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Impor
       }
     }
   }
+}
+
+/// The `use` bindings below the top of the file: in a function body, an
+/// inline `mod` or any other block. `_walk_imports` reads the top only.
+fn _walk_inner_imports<'a, D: Doc>(root: &Node<'a, D>, src: &[u8], out: &mut Vec<ImportBinding>) {
+  crate::adapters::base::walk_preorder(root, |n| {
+    if n.kind() != "use_declaration" {
+      return true;
+    }
+    let top = n.parent().is_some_and(|p| p.range() == root.range());
+    if let Some(arg) = n.field("argument").filter(|_| !top) {
+      let line = n.start_pos().line() as u32 + 1;
+      _expand_use_tree(&arg, src, &Vec::new(), line, out);
+    }
+    false
+  });
 }
 
 fn _expand_use_tree<'a, D: Doc>(

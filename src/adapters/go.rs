@@ -100,6 +100,7 @@ impl LanguageAdapter for GoAdapter {
       imports: Vec::new(),
       object_properties: Vec::new(),
       local_classes: Vec::new(),
+      inner_imports: Vec::new(),
     }
   }
 }

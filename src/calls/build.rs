@@ -237,6 +237,7 @@ pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePas
     defined,
     callable_locations,
     imports: parse.imports,
+    inner_imports: parse.inner_imports,
     object_properties: parse.object_properties,
     raw_edges,
     types,

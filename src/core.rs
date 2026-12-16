@@ -555,6 +555,11 @@ pub struct ParseResult {
   /// Resolver input only.
   #[serde(skip)]
   pub local_classes: Vec<LocalClass>,
+  /// Rust `use` bindings below the top of the file (in a function body or
+  /// an inline `mod`), which `imports` leaves out. Resolver input only:
+  /// see `binding_lookups`.
+  #[serde(skip)]
+  pub inner_imports: Vec<ImportBinding>,
 }
 
 /// A class with a base declared inside a function (Python and
