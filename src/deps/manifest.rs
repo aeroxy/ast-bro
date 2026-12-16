@@ -888,6 +888,16 @@ mod tests {
       parse_cargo_target_paths(&path),
       vec!["src/mylib.rs".to_string(), "src/server.rs".to_string()]
     );
+    // A header with a comment or spaces is still that table.
+    std::fs::write(
+      &path,
+      "[lib] # the library\npath = \"src/a.rs\"\n[[ bin ]] # c\npath = \"src/b.rs\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+      parse_cargo_target_paths(&path),
+      vec!["src/a.rs".to_string(), "src/b.rs".to_string()]
+    );
   }
 
   fn base_url(json: &str) -> Option<String> {
