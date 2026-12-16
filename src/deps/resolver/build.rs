@@ -141,6 +141,11 @@ pub struct SuffixIndex {
   /// folder → the library's crate root, both absolute. Each is also in
   /// `rust_targets`.
   pub rust_libs: HashMap<PathBuf, PathBuf>,
+  /// The `rust_libs` crate roots by the folder they sit in, sorted by
+  /// name, so `folder_owner` reads one folder's without a scan.
+  pub rust_libs_in: HashMap<PathBuf, Vec<PathBuf>>,
+  /// The `rust_targets` by the folder they sit in, sorted by name.
+  pub rust_targets_in: HashMap<PathBuf, Vec<PathBuf>>,
   /// Elixir module name (`Foo.Bar`) → the files that define it.
   pub elixir_modules: HashMap<String, Vec<PathBuf>>,
   pub root: PathBuf,
@@ -301,6 +306,31 @@ pub fn build_suffix_index(root: &Path) -> SuffixIndex {
     v.dedup();
   }
 
+  // The Rust target files by folder, for `folder_owner`.
+  for lib in idx.rust_libs.values() {
+    if let Some(folder) = lib.parent() {
+      let libs = idx.rust_libs_in.entry(folder.to_path_buf()).or_default();
+      if !libs.contains(lib) {
+        libs.push(lib.clone());
+      }
+    }
+  }
+  for target in &idx.rust_targets {
+    if let Some(folder) = target.parent() {
+      idx
+        .rust_targets_in
+        .entry(folder.to_path_buf())
+        .or_default()
+        .push(target.clone());
+    }
+  }
+  for files in idx
+    .rust_libs_in
+    .values_mut()
+    .chain(idx.rust_targets_in.values_mut())
+  {
+    files.sort();
+  }
   // Longest module path first: `example.com/app/tools` must be tried
   // before `example.com/app`, which is a prefix of it.
   idx.go_modules.sort_by(|a, b| {

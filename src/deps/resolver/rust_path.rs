@@ -180,16 +180,7 @@ fn folder_owner(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
     if target_folder(folder, idx) {
       return None;
     }
-    let in_folder = |t: &&PathBuf| t.parent() == Some(folder);
-    let bin = || {
-      idx
-        .rust_targets
-        .iter()
-        .filter(in_folder)
-        .filter(|t| idx.by_file.contains_key(*t))
-        .min()
-        .cloned()
-    };
+    let bin = || first_indexed(idx.rust_targets_in.get(folder), idx);
     let found = [
       beside(folder),
       Some(folder.join("mod.rs")),
@@ -238,11 +229,14 @@ fn target_folder(folder: &Path, idx: &SuffixIndex) -> bool {
 /// The `[lib] path` in `folder` (the first by name), when a `Cargo.toml`
 /// names one there and the index holds the file.
 fn lib_path_in(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
-  idx
-    .rust_libs
-    .values()
-    .filter(|t| t.parent() == Some(folder) && idx.by_file.contains_key(*t))
-    .min()
+  first_indexed(idx.rust_libs_in.get(folder), idx)
+}
+
+/// The first of `files` (sorted by name) that the index holds.
+fn first_indexed(files: Option<&Vec<PathBuf>>, idx: &SuffixIndex) -> Option<PathBuf> {
+  files?
+    .iter()
+    .find(|f| idx.by_file.contains_key(*f))
     .cloned()
 }
 
