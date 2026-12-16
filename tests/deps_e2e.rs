@@ -2680,3 +2680,57 @@ fn rust_a_lib_path_owns_its_folder_before_a_lib_rs_module() {
     "{edges}"
   );
 }
+
+#[test]
+fn rust_an_example_bench_or_test_path_is_a_crate_root() {
+  // `[[example]]` and `[[bench]]` paths in one folder: each is a crate root
+  // with its children beside it (#281 review 3, winnow's layout).
+  let (_tmp, edges, external) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"demo\"\n\n[[example]]\nname = \"arith\"\npath = \"examples/arith/main.rs\"\n\n\
+       [[bench]]\nname = \"arith\"\npath = \"examples/arith/bench.rs\"\n\n\
+       [[test]]\nname = \"it\"\npath = \"checks/it.rs\"\n",
+    ),
+    ("src/lib.rs", "pub fn f() {}\n"),
+    (
+      "examples/arith/main.rs",
+      "mod parser;\nfn main() { parser::parse(); }\n",
+    ),
+    (
+      "examples/arith/bench.rs",
+      "mod parser;\nfn main() { parser::parse(); }\n",
+    ),
+    ("examples/arith/parser.rs", "pub fn parse() {}\n"),
+    ("checks/it.rs", "mod common;\n"),
+    ("checks/common.rs", "pub fn c() {}\n"),
+  ]);
+  for from in ["examples/arith/main.rs", "examples/arith/bench.rs"] {
+    assert!(
+      has_edge(&edges, from, "examples/arith/parser.rs"),
+      "{from}: {edges}"
+    );
+    assert!(externals_of(&external, from).is_empty(), "{external}");
+  }
+  assert!(
+    has_edge(&edges, "checks/it.rs", "checks/common.rs"),
+    "{edges}"
+  );
+  // Without the `[[bench]]` table, `bench.rs` is a module of `main.rs` again,
+  // in a cold build and in an update.
+  let edges = incremental_matches_cold(_tmp.path(), |root| {
+    write_in(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"demo\"\n\n[[example]]\nname = \"arith\"\npath = \"examples/arith/main.rs\"\n",
+    );
+  });
+  assert!(
+    !has_edge(
+      &edges,
+      "examples/arith/bench.rs",
+      "examples/arith/parser.rs"
+    ),
+    "{edges}"
+  );
+}

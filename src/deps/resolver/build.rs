@@ -134,7 +134,7 @@ pub struct SuffixIndex {
   /// its module in a subdirectory (or hold several modules).
   pub go_modules: Vec<(String, String)>,
   /// The Rust crate roots a `Cargo.toml` names by `path` (`[lib]`,
-  /// `[[bin]]`), as absolute paths. The module walk takes each for a crate
+  /// `[[bin]]`, `[[example]]`, `[[test]]`, `[[bench]]`), as absolute paths. The module walk takes each for a crate
   /// root, beside Cargo's default files.
   pub rust_targets: HashSet<PathBuf>,
   /// The `[lib] path` of each `Cargo.toml` that sets one: the manifest's
