@@ -26,6 +26,7 @@ impl LanguageAdapter for CSharpAdapter {
       imports: Vec::new(),
       object_properties: Vec::new(),
       local_classes: Vec::new(),
+      inner_imports: Vec::new(),
     }
   }
 }

@@ -23,6 +23,9 @@ pub struct FilePass {
   pub callable_locations: Vec<CallableMeta>,
   /// `local_name → module spec` from `use`/`import`/`using` statements.
   pub imports: Vec<ImportBinding>,
+  /// The Rust `use` bindings below the top of the file; see
+  /// `ParseResult::inner_imports`.
+  pub inner_imports: Vec<ImportBinding>,
   /// The properties of the file's module-level objects that hold a name;
   /// see `ObjectProperty`.
   pub object_properties: Vec<ObjectProperty>,

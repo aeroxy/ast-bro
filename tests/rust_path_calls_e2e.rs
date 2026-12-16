@@ -692,6 +692,55 @@ fn two_uses_that_bind_one_name_to_different_modules_name_no_module() {
 }
 
 #[test]
+fn a_nested_use_that_binds_a_head_to_another_module_names_no_module() {
+  // `use crate::other::b;` in an inline `mod` or a function body hides the
+  // top-level `use crate::a::b;` there. The file keeps no scope of a
+  // `use`, so `b::run()` names neither module. A nested `use` of the same
+  // path, and another head, still name their module.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write(
+    "src/lib.rs",
+    "pub mod a;\npub mod other;\npub mod same;\nuse crate::a::b;\nuse crate::other as o;\n\
+     pub mod inner {\n    use crate::other::b;\n    pub fn go() { b::run(); }\n}\n\
+     pub fn f() {\n    use crate::other::b;\n    b::run();\n}\n\
+     pub fn g() { o::b::run(); }\n",
+  );
+  r.write("src/a/mod.rs", "pub mod b;\n");
+  r.write("src/a/b.rs", "pub fn run() {}\n");
+  r.write("src/other/mod.rs", "pub mod b;\n");
+  r.write("src/other/b.rs", "pub fn run() {}\n");
+  r.write(
+    "src/same.rs",
+    "use crate::a::b;\nmod tests {\n    use crate::a::b;\n    pub fn t() { b::run(); }\n}\n\
+     pub fn h() { b::run(); }\n",
+  );
+  for (symbol, line) in [("src/lib.rs:inner.go", 8), ("src/lib.rs:f", 12)] {
+    let out = callees(&r, symbol);
+    let row = rows(&out, "src/lib.rs", line);
+    assert!(!row.is_empty(), "{symbol}: {out}");
+    assert!(
+      !row.iter().any(|r| r.ends_with("(Exact)")),
+      "{symbol}: {out}"
+    );
+  }
+  let out = callees(&r, "src/lib.rs:g");
+  assert_eq!(
+    rows(&out, "src/lib.rs", 14),
+    ["src/other/b.rs::run  (Exact)"],
+    "{out}"
+  );
+  for (symbol, line) in [("src/same.rs:tests.t", 4), ("src/same.rs:h", 6)] {
+    let out = callees(&r, symbol);
+    assert_eq!(
+      rows(&out, "src/same.rs", line),
+      ["src/a/b.rs::run  (Exact)"],
+      "{symbol}: {out}"
+    );
+  }
+}
+
+#[test]
 fn a_bare_path_whose_first_segment_the_file_does_not_declare_names_no_module() {
   // `foo` is a dependency, not a module: no `mod foo;` declares it, so
   // `foo::x::helper()` is not `src/foo/x/mod.rs::helper`. The same holds
