@@ -997,6 +997,42 @@ fn a_javascript_receiver_follows_the_rules_of_typescript() {
 }
 
 #[test]
+fn a_destructuring_or_logical_assignment_binds_the_name_again() {
+  // `[x] = xs`, `({ x } = o)`, `x &&= y`, `x ||= y`, `x ??= y` and
+  // `x += y` assign `x` again, as `x = other` does, so after them `x` has
+  // no type. A name the target only reads (the object of `[a.b] = xs`, a
+  // default, a computed key) keeps its type.
+  for ext in ["js", "ts"] {
+    let r = Repo::new();
+    r.write(
+      &format!("a.{ext}"),
+      "export class A {\n  work() {}\n}\nexport class B {\n  work() {}\n}\n\
+       export function typed() {\n  let x = new A();\n  x.work();\n}\n\
+       export function m1(xs) {\n  let a = new A();\n  [a.b] = xs;\n  a.work();\n}\n\
+       export function m2(xs) {\n  let d = new A();\n  let x;\n  [x = d] = xs;\n  d.work();\n}\n\
+       export function m3(o) {\n  let d = new A();\n  let x;\n  ({ x = d } = o);\n  d.work();\n}\n\
+       export function m4(xs, k) {\n  let a = new A();\n  let x;\n  ({ [a]: x, y: a[k] } = xs);\n  a.work();\n}\n\
+       export function d1(xs) {\n  let x = new A();\n  [x] = xs;\n  x.work();\n}\n\
+       export function d2(o) {\n  let x = new A();\n  ({ x } = o);\n  x.work();\n}\n\
+       export function d3(o) {\n  let x = new A();\n  ({ k: x } = o);\n  x.work();\n}\n\
+       export function l1(y) {\n  let x = new A();\n  x &&= y;\n  x.work();\n}\n\
+       export function l2(y) {\n  let x = new A();\n  x ||= y;\n  x.work();\n}\n\
+       export function l3(y) {\n  let x = new A();\n  x ??= y;\n  x.work();\n}\n\
+       export function p1(y) {\n  let x = new A();\n  x += y;\n  x.work();\n}\n",
+    );
+    let target = format!("a.{ext}::A::work");
+    for f in ["typed", "m1", "m2", "m3", "m4"] {
+      let out = callees(&r, &format!("a.{ext}:{f}"));
+      assert_eq!(edge(&out, &target), Some("Exact"), "{ext} {f}: {out}");
+    }
+    for f in ["d1", "d2", "d3", "l1", "l2", "l3", "p1"] {
+      let out = callees(&r, &format!("a.{ext}:{f}"));
+      assert_ne!(edge(&out, &target), Some("Exact"), "{ext} {f}: {out}");
+    }
+  }
+}
+
+#[test]
 fn a_field_two_structs_of_one_name_type_apart_has_no_type() {
   // `Handle` is declared twice, once per platform, with another type for
   // `inner`, so `self.inner` has no one type.

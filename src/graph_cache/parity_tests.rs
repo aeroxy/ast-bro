@@ -2410,6 +2410,38 @@ fn a_block_local_named_like_a_class_through_edits() {
 }
 
 #[test]
+fn a_destructuring_or_logical_assignment_through_edits() {
+  // `[x] = xs` and `x &&= y` bind `x` again, so `x.work()` has no type,
+  // in a cold build and after edits (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "a.js",
+      "export class A { work() {} }\n\
+       export function d1(xs) { let x = new A(); [x] = xs; x.work(); }\n\
+       export function d2(y) { let x = new A(); x &&= y; x.work(); }\n",
+    );
+    write(root, "b.js", "export function other() {}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "b.js", "export class B { work() {} }\n"),
+      &|r| {
+        write(
+          r,
+          "a.js",
+          "export class A { work() {} }\n\
+           export function d1(xs) { let x = new A(); x.work(); }\n\
+           export function d2(y) { let x = new A(); x ??= y; x.work(); }\n",
+        )
+      },
+      &|r| remove(r, "b.js"),
+    ],
+  );
+}
+
+#[test]
 fn a_rust_receiver_type_through_a_chain_of_uses_that_arrives_and_leaves() {
   // `c.load()` with `c: Config` after `use crate::config as cfg; use
   // cfg::Config;` reaches `Config::load` while the project declares it

@@ -886,9 +886,10 @@ fn _receiver_types<'a, D: Doc>(
         }
       }
       // A name assigned again is bound again (`x = other`), so a name of
-      // two types has none.
-      "assignment_expression" => {
-        if let Some(left) = n.field("left").filter(|l| l.kind() == "identifier") {
+      // two types has none. A destructuring assignment (`[x] = xs`,
+      // `({ x } = o)`) binds each of its names with no type.
+      "assignment_expression" => match n.field("left") {
+        Some(left) if left.kind() == "identifier" => {
           let t = n.field("right").and_then(|v| _ts_new_type(&v));
           called.extend(
             t.as_ref()
@@ -896,6 +897,16 @@ fn _receiver_types<'a, D: Doc>(
               .map(str::to_string),
           );
           out.bind(&left.text(), t);
+        }
+        Some(left) if matches!(left.kind().as_ref(), "array_pattern" | "object_pattern") => {
+          _ts_bind_assigned(&mut out, &left);
+        }
+        _ => {}
+      },
+      // `x &&= y`, `x ??= y` and `x += y` may leave another value in `x`.
+      "augmented_assignment_expression" => {
+        if let Some(left) = n.field("left").filter(|l| l.kind() == "identifier") {
+          out.bind(&left.text(), None);
         }
       }
       "for_in_statement" => {
@@ -1065,6 +1076,33 @@ fn _ts_bind_pattern<'a, D: Doc>(
       out.bind(&n.text(), None);
     }
     true
+  });
+}
+
+/// Bind with no type each name a destructuring assignment assigns: not
+/// the object of a member target (`a` of `[a.b] = xs`), a computed key,
+/// or a name a default reads (`d` of `[x = d] = xs`).
+fn _ts_bind_assigned<'a, D: Doc>(out: &mut super::base::ReceiverTypes, pat: &Node<'a, D>) {
+  let mut defaults = Vec::new();
+  crate::adapters::base::walk_preorder(pat, |n| {
+    if defaults
+      .iter()
+      .any(|r: &std::ops::Range<usize>| r.contains(&n.range().start))
+    {
+      return false;
+    }
+    match n.kind().as_ref() {
+      "identifier" | "shorthand_property_identifier_pattern" => {
+        out.bind(&n.text(), None);
+        false
+      }
+      "member_expression" | "subscript_expression" | "computed_property_name" => false,
+      "assignment_pattern" | "object_assignment_pattern" => {
+        defaults.extend(n.field("right").map(|r| r.range()));
+        true
+      }
+      _ => true,
+    }
   });
 }
 
