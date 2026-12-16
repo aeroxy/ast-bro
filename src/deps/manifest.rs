@@ -167,11 +167,12 @@ pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
 }
 
 /// The files a `Cargo.toml` names as crate roots: the `path` of its `[lib]`
-/// table and of each `[[bin]]` table, relative to the manifest's folder.
-/// `true` beside a path marks the `[lib]` one. A target without `path`
-/// takes Cargo's default file (`src/lib.rs`, `src/main.rs`, `src/bin/…`),
-/// which the module walk knows already. A manifest `read_cargo_manifest`
-/// cannot read names no path.
+/// table and of each `[[bin]]`, `[[example]]`, `[[test]]` and `[[bench]]`
+/// table, relative to the manifest's folder. `true` beside a path marks
+/// the `[lib]` one. A target without `path` takes Cargo's default file
+/// (`src/lib.rs`, `src/main.rs`, `src/bin/…`, `tests/…`), which the module
+/// walk knows already. A manifest `read_cargo_manifest` cannot read names
+/// no path.
 pub(crate) fn parse_cargo_target_paths(path: &Path) -> Vec<(String, bool)> {
   let Some(doc) = read_cargo_manifest(path) else {
     return Vec::new();
@@ -180,19 +181,21 @@ pub(crate) fn parse_cargo_target_paths(path: &Path) -> Vec<(String, bool)> {
   if let Some(lib) = doc.get("lib").and_then(|l| l.as_table_like()) {
     out.extend(target_path(lib).map(|p| (p, true)));
   }
-  if let Some(bins) = doc.get("bin") {
-    out.extend(
-      target_list(bins)
-        .into_iter()
-        .filter_map(target_path)
-        .map(|p| (p, false)),
-    );
+  for kind in ["bin", "example", "test", "bench"] {
+    if let Some(targets) = doc.get(kind) {
+      out.extend(
+        target_list(targets)
+          .into_iter()
+          .filter_map(target_path)
+          .map(|p| (p, false)),
+      );
+    }
   }
   out
 }
 
 /// The tables of an array of target tables: `[[bin]]` tables, or the
-/// inline tables of `bin = [{ … }]`.
+/// inline tables of `bin = [{ … }]` (the same for the other target kinds).
 fn target_list(item: &toml_edit::Item) -> Vec<&dyn toml_edit::TableLike> {
   if let Some(tables) = item.as_array_of_tables() {
     return tables
@@ -894,7 +897,8 @@ mod tests {
       parse_cargo_target_paths(&path),
       vec![
         ("src/mylib.rs".to_string(), true),
-        ("src/server.rs".to_string(), false)
+        ("src/server.rs".to_string(), false),
+        ("ex/e.rs".to_string(), false)
       ]
     );
     // A header with a comment or spaces is still that table.
