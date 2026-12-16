@@ -324,10 +324,33 @@ fn at_import_root(file: &Path, key: &str, idx: &SuffixIndex) -> bool {
 /// Resolve a Rust `mod x;`, whose spec is `self::x`: it names a module
 /// file, so it resolves only when the last segment finds one. A missing
 /// file stays external instead of falling back to the importer itself.
+/// A `mod x;` with `#[path = "…"]` (spec `MOD_PATH_ATTR` and the path)
+/// is the file at that path from the importer's folder, when the index
+/// holds it.
 pub fn resolve_mod(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<PathBuf> {
+  if let Some(rel) = spec.strip_prefix(crate::deps::extract::MOD_PATH_ATTR) {
+    let file = lexical_join(ctx.from_file.parent()?, rel);
+    return idx.by_file.contains_key(&file).then_some(file);
+  }
   resolve_rust(spec.trim(), ctx, idx)
     .filter(|(_, names_a_file)| *names_a_file)
     .map(|(file, _)| file)
+}
+
+/// `dir` joined with the relative path `rel`, with `.` and `..` folded
+/// away as text, not through the disk.
+fn lexical_join(dir: &Path, rel: &str) -> PathBuf {
+  let mut out = dir.to_path_buf();
+  for part in Path::new(rel).components() {
+    match part {
+      std::path::Component::CurDir => {}
+      std::path::Component::ParentDir => {
+        out.pop();
+      }
+      other => out.push(other),
+    }
+  }
+  out
 }
 
 /// Resolve a Python `from a.b import c`, whose spec is `a.b.c`: `c` may be

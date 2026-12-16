@@ -97,8 +97,16 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
     if !m.is_external_file {
       continue;
     }
+    // `#[path = "…"]` on a `mod x;` at the top of the file names the file,
+    // relative to the importer's folder. Inside an inline module the
+    // folder also depends on the inline modules, so that form keeps the
+    // module walk.
+    let spec = match &m.path_attr {
+      Some(rel) if m.inline.is_empty() => format!("{MOD_PATH_ATTR}{rel}"),
+      _ => rust_path_from_file(&format!("self::{}", m.name), &m.inline),
+    };
     out.push(RawImport {
-      spec: rust_path_from_file(&format!("self::{}", m.name), &m.inline),
+      spec,
       kind: ImportKind::Mod,
       line: m.line as u32,
       statement: format!("mod {};", m.name),
@@ -108,6 +116,10 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
   }
   out
 }
+
+/// The start of the spec of a Rust `mod x;` with `#[path = "…"]`: the
+/// rest is the path as written (`resolver::resolve_mod`).
+pub const MOD_PATH_ATTR: &str = "#[path]";
 
 /// Whether `mods` holds an inline module `name` declared in the inline
 /// modules `inline` (the same level as a `use` there), with a module
