@@ -2618,3 +2618,65 @@ fn incremental_update_moves_a_package_name_path_to_a_new_child_module() {
   });
   assert!(!has_edge(&edges, "src/lib.rs", "src/engine.rs"), "{edges}");
 }
+
+#[test]
+fn rust_a_lib_path_owns_its_folder_before_a_lib_rs_module() {
+  // `[lib] path = "src/api.rs"` declares `pub mod lib;`, so `src/lib.rs` is
+  // a child module of the library, not a crate root (#281 review 3).
+  let (_tmp, edges, _) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"demo\"\n\n[lib]\npath = \"src/api.rs\"\n",
+    ),
+    (
+      "src/api.rs",
+      "pub mod lib;\npub mod sub;\npub fn top() {}\n",
+    ),
+    ("src/lib.rs", "pub mod inner;\npub fn top() {}\n"),
+    ("src/lib/inner.rs", "use super::super::top;\n"),
+    ("src/inner.rs", "pub fn decoy() {}\n"),
+    ("src/sub/mod.rs", "pub mod child;\n"),
+    (
+      "src/sub/child.rs",
+      "use crate::top;\npub fn go() { top(); }\n",
+    ),
+  ]);
+  assert!(
+    has_use_edge(&edges, "src/sub/child.rs", "src/api.rs"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "src/sub/child.rs", "src/lib.rs"),
+    "{edges}"
+  );
+  // `src/lib.rs` is the module `lib`: its child lives in `src/lib/`, and
+  // `super::super` there is the library's root.
+  assert!(
+    has_edge(&edges, "src/lib.rs", "src/lib/inner.rs"),
+    "{edges}"
+  );
+  assert!(!has_edge(&edges, "src/lib.rs", "src/inner.rs"), "{edges}");
+  assert!(
+    has_use_edge(&edges, "src/lib/inner.rs", "src/api.rs"),
+    "{edges}"
+  );
+  // An update that removes and adds the `[lib] path` gives the cold answer.
+  let edges = incremental_matches_cold(_tmp.path(), |root| {
+    write_in(root, "Cargo.toml", "[package]\nname = \"demo\"\n");
+  });
+  assert!(
+    has_use_edge(&edges, "src/sub/child.rs", "src/lib.rs"),
+    "{edges}"
+  );
+  let edges = incremental_matches_cold(_tmp.path(), |root| {
+    write_in(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"demo\"\n\n[lib]\npath = \"src/api.rs\"\n",
+    );
+  });
+  assert!(
+    has_use_edge(&edges, "src/sub/child.rs", "src/api.rs"),
+    "{edges}"
+  );
+}

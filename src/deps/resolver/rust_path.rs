@@ -127,7 +127,8 @@ fn module_of(file: PathBuf, idx: &SuffixIndex) -> Module {
 }
 
 /// Whether `file` is a crate root. `lib.rs` and `main.rs` are, unless a
-/// module file owns their folder (`src/feature.rs` with `mod lib;`). Any
+/// module file owns their folder (`src/feature.rs` with `mod lib;`) or,
+/// for `lib.rs`, a `[lib] path` names another file in it. Any
 /// other file but `mod.rs` is one when no module owns its folder, as
 /// `src/bin/tool.rs` or `tests/it.rs`.
 fn is_crate_root(file: &Path, idx: &SuffixIndex) -> bool {
@@ -140,6 +141,9 @@ fn is_crate_root(file: &Path, idx: &SuffixIndex) -> bool {
   };
   match file_name(file) {
     "mod.rs" => false,
+    // A `[lib] path` that names another file in the folder is the
+    // library's root, so `lib.rs` there is a module of it.
+    "lib.rs" if lib_path_in(folder, idx).is_some_and(|lib| lib != file) => false,
     "lib.rs" | "main.rs" => ![beside(folder), Some(folder.join("mod.rs"))]
       .into_iter()
       .flatten()
@@ -160,10 +164,12 @@ fn parent_module(module: &Module, idx: &SuffixIndex) -> Option<Module> {
 }
 
 /// The module file that owns `folder`: `<folder>.rs` beside it, `mod.rs`
-/// in it, or a crate root in it: `lib.rs`, a `[lib] path`, `main.rs`, then
+/// in it, or a crate root in it: a `[lib] path`, `lib.rs`, `main.rs`, then
 /// a `[[bin]] path` (the first by name). A library comes before a binary
-/// whatever its file name. A module comes first: `src/feature.rs` with `mod lib;` owns `src/feature/`, and its
-/// `lib.rs` is a child module (`is_crate_root`). A folder with
+/// whatever its file name, and the `[lib] path` is the library's root
+/// also beside a `lib.rs`. A module comes first: `src/feature.rs` with
+/// `mod lib;` owns `src/feature/`, and its `lib.rs` is a child module
+/// (`is_crate_root`). A folder with
 /// none of them belongs to an inline module (`mod checks { mod x; }`), so
 /// the file one folder up owns it. Each file in a Cargo target folder is a
 /// crate root (`target_folder`), so no file owns one, and the search stops
@@ -175,7 +181,6 @@ fn folder_owner(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
       return None;
     }
     let in_folder = |t: &&PathBuf| t.parent() == Some(folder);
-    let lib = idx.rust_libs.values().filter(in_folder).min().cloned();
     let bin = || {
       idx
         .rust_targets
@@ -188,8 +193,8 @@ fn folder_owner(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
     let found = [
       beside(folder),
       Some(folder.join("mod.rs")),
+      lib_path_in(folder, idx),
       Some(folder.join("lib.rs")),
-      lib,
       Some(folder.join("main.rs")),
     ]
     .into_iter()
@@ -228,6 +233,17 @@ fn target_folder(folder: &Path, idx: &SuffixIndex) -> bool {
     }
     _ => false,
   }
+}
+
+/// The `[lib] path` in `folder` (the first by name), when a `Cargo.toml`
+/// names one there and the index holds the file.
+fn lib_path_in(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
+  idx
+    .rust_libs
+    .values()
+    .filter(|t| t.parent() == Some(folder) && idx.by_file.contains_key(*t))
+    .min()
+    .cloned()
 }
 
 /// `<folder>.rs` beside `folder`.
