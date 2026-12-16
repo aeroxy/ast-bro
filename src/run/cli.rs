@@ -356,6 +356,7 @@ pub fn parse_lang(s: &str) -> Option<SupportLang> {
     "java" => Some(SupportLang::Java),
     "kt" | "kotlin" => Some(SupportLang::Kotlin),
     "scala" => Some(SupportLang::Scala),
+    "c" => Some(SupportLang::C),
     "cpp" | "c++" => Some(SupportLang::Cpp),
     "rb" | "ruby" => Some(SupportLang::Ruby),
     "php" => Some(SupportLang::Php),

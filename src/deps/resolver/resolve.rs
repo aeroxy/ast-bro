@@ -279,9 +279,9 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
     return None;
   }
 
-  // C++: only relative includes resolve. System headers (`<vector>` etc.)
+  // C / C++: only relative includes resolve. System headers (`<vector>` etc.)
   // arrive here without a `./` prefix and have no project-local target.
-  if ctx.lang == Lang::Cpp {
+  if matches!(ctx.lang, Lang::C | Lang::Cpp) {
     return None;
   }
 
