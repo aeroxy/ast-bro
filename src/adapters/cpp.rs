@@ -190,24 +190,45 @@ impl LanguageAdapter for CppAdapter {
   }
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
-    let mut decls = Vec::new();
-    _walk_namespace(&root, source, &mut Prototypes::default(), &mut decls);
-    // What has internal linkage in a header is copied into every file that
-    // includes it and is callable from each, so the walk's `private` on it
-    // stands only in a translation unit (#172).
-    if !_is_translation_unit(path) {
-      _clear_internal(&mut decls);
-    }
-    ParseResult {
-      path: path.to_path_buf(),
-      language: self.language_name(),
-      source: source.to_vec(),
-      line_count: source.iter().filter(|&&b| b == b'\n').count() + 1,
-      declarations: decls,
-      error_count: count_parse_errors(root.clone()),
-      imports: Vec::new(),
-      object_properties: Vec::new(),
-    }
+    parse_c_family(self.language_name(), path, source, root)
+  }
+}
+
+pub struct CAdapter;
+
+impl LanguageAdapter for CAdapter {
+  fn language_name(&self) -> &'static str {
+    "c"
+  }
+
+  fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
+    parse_c_family(self.language_name(), path, source, root)
+  }
+}
+
+fn parse_c_family<'a, D: Doc>(
+  language: &'static str,
+  path: &Path,
+  source: &[u8],
+  root: Node<'a, D>,
+) -> ParseResult {
+  let mut decls = Vec::new();
+  _walk_namespace(&root, source, &mut Prototypes::default(), &mut decls);
+  // What has internal linkage in a header is copied into every file that
+  // includes it and is callable from each, so the walk's `private` on it
+  // stands only in a translation unit (#172).
+  if !_is_translation_unit(path) {
+    _clear_internal(&mut decls);
+  }
+  ParseResult {
+    path: path.to_path_buf(),
+    language,
+    source: source.to_vec(),
+    line_count: source.iter().filter(|&&b| b == b'\n').count() + 1,
+    declarations: decls,
+    error_count: count_parse_errors(root.clone()),
+    imports: Vec::new(),
+    object_properties: Vec::new(),
   }
 }
 
@@ -481,7 +502,7 @@ fn _mark_internal(decls: &mut [Declaration]) {
 /// file, which the build joins with the sketch's others.
 fn _is_translation_unit(path: &Path) -> bool {
   path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-    ["cpp", "cc", "cxx", "c++", "cu"]
+    ["c", "cpp", "cc", "cxx", "c++", "cu"]
       .iter()
       .any(|unit| e.eq_ignore_ascii_case(unit))
   })

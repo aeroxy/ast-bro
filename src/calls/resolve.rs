@@ -1042,7 +1042,7 @@ pub(crate) fn drop_free_functions(
 ) -> Vec<Qn> {
   if matches!(
     lang,
-    Some(Lang::Kotlin | Lang::Scala | Lang::Elixir | Lang::Cpp)
+    Some(Lang::Kotlin | Lang::Scala | Lang::Elixir | Lang::C | Lang::Cpp)
   ) {
     return cands;
   }

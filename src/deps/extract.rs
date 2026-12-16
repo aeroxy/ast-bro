@@ -52,7 +52,8 @@ pub fn extract(path: &Path, lang: Lang) -> Vec<RawImport> {
     Lang::Kotlin => extract_kotlin(&src),
     Lang::CSharp => extract_csharp(&src),
     Lang::Go => extract_go(&src),
-    Lang::Cpp => extract_cpp(&src),
+    Lang::C => extract_c_family(&src, SupportLang::C),
+    Lang::Cpp => extract_c_family(&src, SupportLang::Cpp),
     Lang::Php => extract_php(&src),
     Lang::Ruby => extract_ruby(&src),
     Lang::Elixir => extract_elixir(&src),
@@ -747,10 +748,9 @@ fn consume_go_spec<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
   });
 }
 
-// ---- C++ ----
+// ---- C / C++ ----
 
-fn extract_cpp(src: &str) -> Vec<RawImport> {
-  let lang = SupportLang::Cpp;
+fn extract_c_family(src: &str, lang: SupportLang) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return Vec::new();
   };

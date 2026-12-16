@@ -4,7 +4,7 @@ use ast_grep_core::Language;
 use ast_grep_language::SupportLang;
 
 use crate::adapters::base::LanguageAdapter;
-use crate::adapters::cpp::CppAdapter;
+use crate::adapters::cpp::{CAdapter, CppAdapter};
 use crate::adapters::csharp::CSharpAdapter;
 use crate::adapters::elixir::ElixirAdapter;
 use crate::adapters::go::GoAdapter;
@@ -75,6 +75,7 @@ fn is_supported_adapter(lang: SupportLang) -> bool {
       | SupportLang::Java
       | SupportLang::Kotlin
       | SupportLang::Scala
+      | SupportLang::C
       | SupportLang::Cpp
       | SupportLang::Ruby
       | SupportLang::Php
@@ -118,9 +119,9 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
   }
 
   let lang = tree_language(path, source.as_bytes())?;
-  // C++ is parsed with its export macros blanked (#184); the adapter reads
+  // C and C++ are parsed with export macros blanked (#184); the adapter reads
   // the file's own bytes, which keep every offset.
-  let blanked = matches!(lang, SupportLang::Cpp)
+  let blanked = matches!(lang, SupportLang::C | SupportLang::Cpp)
     .then(|| crate::adapters::cpp::blank_export_macros(&source))
     .flatten();
   let Some(ast) = crate::parse::ast_grep(lang, blanked.as_deref().unwrap_or(&source)) else {
@@ -139,6 +140,7 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
     SupportLang::Java => JavaAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Kotlin => KotlinAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Scala => ScalaAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::C => CAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Cpp => CppAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Ruby => RubyAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Php => PhpAdapter.parse(path, source.as_bytes(), root),

@@ -62,3 +62,47 @@ fn top_level_free_function_surfaced() {
   let s = run(&["map", FIXTURE]);
   assert!(s.contains("free_function"), "free function missing:\n{s}");
 }
+
+#[test]
+fn c_file_maps_structs_enums_static_and_c_identifiers() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let c_path = dir.path().join("sample.c");
+  std::fs::write(
+    &c_path,
+    r#"#include <stdio.h>
+#include "local.h"
+
+struct Point {
+  int x;
+  int y;
+};
+
+enum Color {
+  RED,
+  BLUE
+};
+
+static int helper(int class) {
+  return class + 1;
+}
+
+int compute(struct Point *new) {
+  return helper(new->x + new->y);
+}
+"#,
+  )
+  .expect("write sample.c");
+
+  let path_str = c_path.to_str().expect("utf8 path");
+  let s = run(&["map", path_str]);
+  assert!(s.contains("struct Point"), "struct missing:\n{s}");
+  assert!(s.contains("enum Color"), "enum missing:\n{s}");
+  assert!(s.contains("helper"), "static function missing:\n{s}");
+  assert!(s.contains("compute"), "function missing:\n{s}");
+
+  let json = run(&["map", "--json", path_str]);
+  assert!(
+    json.contains("\"language\": \"c\""),
+    "expected language \"c\" in json:\n{json}"
+  );
+}
