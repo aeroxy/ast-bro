@@ -169,11 +169,11 @@ fn parent_module(module: &Module, idx: &SuffixIndex) -> Option<Module> {
 /// whatever its file name, and the `[lib] path` is the library's root
 /// also beside a `lib.rs`. A module comes first: `src/feature.rs` with
 /// `mod lib;` owns `src/feature/`, and its `lib.rs` is a child module
-/// (`is_crate_root`). A folder with
-/// none of them belongs to an inline module (`mod checks { mod x; }`), so
-/// the file one folder up owns it. Each file in a Cargo target folder is a
-/// crate root (`target_folder`), so no file owns one, and the search stops
-/// there, at a folder named `bin`, and at the project root.
+/// (`is_crate_root`). A folder with none of them belongs to an inline
+/// module (`mod checks { mod x; }`), so the file one folder up owns it.
+/// Each file in a Cargo target folder is a crate root (`target_folder`),
+/// so no file owns one, and the search stops there, at a folder named
+/// `bin`, and at the project root.
 fn folder_owner(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
   let mut folder = folder;
   loop {
