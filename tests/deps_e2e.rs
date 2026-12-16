@@ -2682,6 +2682,58 @@ fn rust_a_lib_path_owns_its_folder_before_a_lib_rs_module() {
 }
 
 #[test]
+fn rust_a_mod_with_a_path_attribute_reaches_that_file() {
+  // `#[path = "…"]` names the module file relative to the folder of the
+  // file that declares the module (#281 review 3).
+  let (_tmp, edges, external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+    (
+      "src/lib.rs",
+      "pub mod parse;\n#[path = \"arch/general.rs\"]\npub mod general;\n",
+    ),
+    (
+      "src/parse.rs",
+      "#[path = \"discouraged.rs\"]\npub mod discouraged;\npub fn go() { discouraged::risky(); }\n",
+    ),
+    ("src/discouraged.rs", "pub fn risky() {}\n"),
+    ("src/arch/general.rs", "pub fn g() {}\n"),
+    (
+      "tests/it.rs",
+      "#[path = \"../src/discouraged.rs\"]\nmod discouraged;\n#[test]\nfn t() { discouraged::risky(); }\n",
+    ),
+  ]);
+  assert!(
+    has_edge(&edges, "src/parse.rs", "src/discouraged.rs"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "src/lib.rs", "src/arch/general.rs"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "tests/it.rs", "src/discouraged.rs"),
+    "{edges}"
+  );
+  assert!(
+    externals_of(&external, "src/parse.rs").is_empty(),
+    "{external}"
+  );
+  // A path attribute that names no file stays external.
+  let (_tmp, edges, external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+    ("src/lib.rs", "#[path = \"gone.rs\"]\nmod util;\n"),
+    ("src/util.rs", "pub fn f() {}\n"),
+  ]);
+  assert!(!has_edge(&edges, "src/lib.rs", "src/util.rs"), "{edges}");
+  assert_eq!(externals_of(&external, "src/lib.rs"), vec!["util"]);
+  // The file the attribute names arrives in an update.
+  let edges = incremental_matches_cold(_tmp.path(), |root| {
+    write_in(root, "src/gone.rs", "pub fn f() {}\n");
+  });
+  assert!(has_edge(&edges, "src/lib.rs", "src/gone.rs"), "{edges}");
+}
+
+#[test]
 fn rust_an_example_bench_or_test_path_is_a_crate_root() {
   // `[[example]]` and `[[bench]]` paths in one folder: each is a crate root
   // with its children beside it (#281 review 3, winnow's layout).
