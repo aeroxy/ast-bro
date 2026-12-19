@@ -266,17 +266,25 @@ fn collect_where(targets: &[PathBuf], test: Option<crate::TextTest<'_>>) -> Coll
 
   // `walk_and_parse` dedups within its own walk; this call is what spans the
   // two routes, which no single walk can see — `show src/a.rs ./src Sym`
-  // reaches one file twice and used to answer as if it were two. A file
-  // skipped on one route is skipped on the other, so the two lists never
-  // share a file.
-  results.sort_by(|a, b| a.path.cmp(&b.path));
-  crate::dedup_walk_results(&mut results, |r| r.path.as_path());
-  skipped.sort();
-  crate::dedup_walk_results(&mut skipped, |p| p.as_path());
-  Collected {
-    results,
-    skipped: skipped.len(),
+  // reaches one file twice and used to answer as if it were two. Parsed and
+  // skipped files go through it together: one file can take both branches
+  // when its spellings differ in kind (`a.md` linked to `a.rs`).
+  let mut read: Vec<(PathBuf, Option<ParseResult>)> = results
+    .into_iter()
+    .map(|r| (r.path.clone(), Some(r)))
+    .chain(skipped.into_iter().map(|p| (p, None)))
+    .collect();
+  read.sort_by(|a, b| a.0.cmp(&b.0));
+  crate::dedup_walk_results(&mut read, |(p, _)| p.as_path());
+  let mut results: Vec<ParseResult> = Vec::new();
+  let mut skipped = 0usize;
+  for (_, parsed) in read {
+    match parsed {
+      Some(r) => results.push(r),
+      None => skipped += 1,
+    }
   }
+  Collected { results, skipped }
 }
 
 /// What each of `unmatched` could have been (#297): the near misses among
@@ -1007,6 +1015,20 @@ mod tests {
     let symbols = vec!["greet".to_string(), "impl_Widget".to_string()];
     let c = collect(&[dir.path().to_path_buf()], &symbols);
     assert_eq!((c.results.len(), c.skipped), (4, 0));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn one_file_parsed_by_one_spelling_and_skipped_by_another_counts_once() {
+    // `a.md` is Markdown, so it is parsed; `a.rs` lacks the name, so it is
+    // skipped. They are one file.
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("a.rs");
+    std::fs::write(&real, "fn other() {}\n").unwrap();
+    let link = dir.path().join("a.md");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let c = collect(&[real, link], &["nonexistent".to_string()]);
+    assert_eq!(c.results.len() + c.skipped, 1);
   }
 
   #[test]

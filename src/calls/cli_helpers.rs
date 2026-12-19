@@ -232,11 +232,22 @@ pub fn near_misses(
     .collect();
   let (file_filter, symbol) = split_file_filter(target);
   if let Some(filter) = file_filter {
-    let mut near = near_in(pool.iter().filter(|t| file_matches(&t.qn, filter)), symbol);
+    let scoped: Vec<&ResolvedTarget> = pool
+      .iter()
+      .filter(|t| file_matches(&t.qn, filter))
+      .collect();
+    let mut near = near_in(scoped.iter().copied(), symbol);
     if !near.is_empty() {
       for name in &mut near.names {
         *name = format!("{filter}:{name}");
       }
+      return near;
+    }
+    // The whole target only when the split cannot be what was meant: its
+    // file part names no file (a free-text name holding a `:`, which the
+    // lookup retries whole too), or it is a qualified name with one `:`
+    // where `::` belongs. Otherwise a scoped miss stays scoped.
+    if !scoped.is_empty() && !target.contains("::") {
       return near;
     }
   }
@@ -247,9 +258,15 @@ fn near_in<'a>(
   pool: impl Iterator<Item = &'a ResolvedTarget>,
   symbol: &str,
 ) -> crate::near_miss::Suggestions {
-  // An explicit qualified name is compared whole, as the lookup reads it.
+  // An explicit qualified name is compared whole, as the lookup reads it,
+  // but its own name must be near on its own terms: the whole string's
+  // budget would let `src/a.rs::new` reach `src/a.rs::now`.
   if symbol.contains("::") {
-    let whole: Vec<[&str; 1]> = pool.map(|t| [t.qn.0.as_str()]).collect();
+    let last = symbol.rsplit("::").next().unwrap_or(symbol);
+    let whole: Vec<[&str; 1]> = pool
+      .filter(|t| crate::near_miss::is_near(last, t.qn.name()))
+      .map(|t| [t.qn.0.as_str()])
+      .collect();
     return crate::near_miss::suggest_parts(&[symbol], whole);
   }
   let trails: Vec<Vec<&str>> = pool

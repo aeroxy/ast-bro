@@ -12,7 +12,7 @@ fn project() -> Repo {
   let r = Repo::new();
   r.write(
     "src/main_helpers.rs",
-    "pub fn run_impact() {}\n\npub fn render_text() -> u32 {\n  0\n}\n",
+    "pub fn run_impact() {}\n\npub fn render_text() -> u32 {\n  0\n}\n\npub fn now() {}\n",
   );
   r.write(
     "src/player.rs",
@@ -149,6 +149,34 @@ fn a_file_filter_stays_on_the_suggestion() {
   let o = r.run(&["callers", "src/main_helpers.rs:run_impact"]);
   assert!(o.status.success(), "{}", stderr(&o));
   assert!(stdout(&o).contains("take_damage"), "{}", stdout(&o));
+}
+
+#[test]
+fn a_scoped_miss_stays_in_its_file() {
+  let r = project();
+  // `run_impact` exists, but not in `shapes.rs`: no suggestion from elsewhere.
+  let err = rejected(&r, &["callers", "src/shapes.rs:Foo.run_impact"]);
+  assert!(!err.contains("run_impact` is declared"), "{err}");
+  assert!(!err.contains("Did you mean"), "{err}");
+}
+
+#[test]
+fn a_qualified_name_with_one_colon_slipped_finds_the_full_name() {
+  let r = project();
+  let err = rejected(&r, &["callers", "src/player.rs:Player::take_damage"]);
+  assert!(
+    err.contains("Did you mean `src/player.rs::Player::take_damage`?"),
+    "{err}"
+  );
+}
+
+#[test]
+fn a_qualified_name_keeps_the_short_name_rule() {
+  let r = project();
+  // `new` and `now` are one edit apart, which says nothing at three letters,
+  // however long the path in front of them.
+  let err = rejected(&r, &["callers", "src/main_helpers.rs::new"]);
+  assert!(!err.contains("Did you mean"), "{err}");
 }
 
 #[test]

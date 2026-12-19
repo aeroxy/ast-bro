@@ -1141,16 +1141,20 @@ pub(crate) enum Read {
 }
 
 /// [`parse_file`], with the text put to `test` first. Only a file the parser
-/// takes can be skipped, so a skip never hides a file that would not have
-/// parsed anyway.
+/// takes is read and can be skipped, so a skip never stands for a file that
+/// would not have parsed anyway.
 pub(crate) fn parse_file_where(path: &Path, test: Option<TextTest<'_>>) -> Read {
   let Some(test) = test else {
     return parse_file(path).map_or(Read::Nothing, Read::Parsed);
   };
+  // What `parse_source` would turn down is not read at all.
+  if !crate::main_helpers::can_parse_for_hook(path) {
+    return Read::Nothing;
+  }
   let Ok(source) = file_filter::read_source(path) else {
     return Read::Nothing;
   };
-  if crate::main_helpers::can_parse_for_hook(path) && !test(path, &source) {
+  if !test(path, &source) {
     return Read::Skipped;
   }
   crate::main_helpers::parse_source(path, source).map_or(Read::Nothing, Read::Parsed)

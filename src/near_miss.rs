@@ -92,10 +92,18 @@ pub fn lines(per_name: &[(String, Suggestions)]) -> Option<String> {
 /// Every suggested name, in order, for the `suggestions` array of an
 /// `ast-bro.error.v1` envelope.
 pub fn all_names(per_name: &[(String, Suggestions)]) -> Vec<String> {
-  per_name
-    .iter()
-    .flat_map(|(_, s)| s.names.iter().cloned())
-    .collect()
+  let mut out: Vec<String> = Vec::new();
+  for name in per_name.iter().flat_map(|(_, s)| &s.names) {
+    if !out.contains(name) {
+      out.push(name.clone());
+    }
+  }
+  out
+}
+
+/// Whether `name` is near `typed`, or the same name.
+pub fn is_near(typed: &str, name: &str) -> bool {
+  Typed::new(typed).distance(name).is_some()
 }
 
 /// [`lines`] folded onto the end of a one-line note, or nothing.
@@ -253,7 +261,14 @@ impl Typed {
   /// [`Self::distance`] is `Some`, with a length check first that settles
   /// most words without building their loose key.
   fn near(&self, word: &str) -> bool {
-    let len = word.chars().filter(|c| *c != '_' && *c != '-').count();
+    let loose = word.chars().filter(|c| *c != '_' && *c != '-');
+    // Lowercasing can change the length (`İ` is two characters lowered),
+    // so only an ASCII word is measured without it.
+    let len = if word.is_ascii() {
+      loose.count()
+    } else {
+      loose.flat_map(char::to_lowercase).count()
+    };
     len.abs_diff(self.loose.len()) <= self.budget && self.distance(word).is_some()
   }
 
@@ -262,6 +277,10 @@ impl Typed {
   fn distance(&self, name: &str) -> Option<usize> {
     if self.raw.as_str() == name {
       return Some(0);
+    }
+    // A name of nothing but separators has no loose key to compare.
+    if self.loose.is_empty() {
+      return None;
     }
     let other: Vec<char> = loose_key(name).chars().collect();
     if self.loose == other {
@@ -404,6 +423,27 @@ mod tests {
     assert!(Probe::new(&["render"]).in_text("fn render() {}"));
     // A PHP property is a `$` word.
     assert!(Probe::new(&["totl"]).in_text("public $total;"));
+  }
+
+  #[test]
+  fn a_name_of_only_separators_is_near_nothing_else() {
+    assert!(names("_", &["__", "-"]).is_empty());
+  }
+
+  #[test]
+  fn a_case_fold_that_changes_length_still_compares() {
+    // `İ` lowers to two characters; the length check must agree.
+    assert!(Probe::new(&["İD"]).in_text("export function İd() {}"));
+  }
+
+  #[test]
+  fn the_json_names_hold_each_name_once() {
+    let a = suggest("run_impcat", trails(&["run_impact"]));
+    let b = suggest("run_impac", trails(&["run_impact"]));
+    assert_eq!(
+      all_names(&[("run_impcat".into(), a), ("run_impac".into(), b)]),
+      vec!["run_impact"]
+    );
   }
 
   #[test]
