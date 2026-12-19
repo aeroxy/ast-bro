@@ -109,23 +109,25 @@ pub fn rank_whole<'a>(
   pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Suggestions {
   let t = Typed::new(typed);
-  let mut near: HashMap<&str, usize> = HashMap::new();
+  let mut near: HashMap<String, usize> = HashMap::new();
   for (compare, name) in pairs {
     if let Some(d) = t.distance(compare) {
-      let slot = near.entry(name).or_insert(d);
+      let slot = near.entry(name.to_string()).or_insert(d);
       *slot = (*slot).min(d);
     }
   }
-  let mut ranked: Vec<(&str, usize)> = near.into_iter().collect();
+  closest(near, None)
+}
+
+/// `near`'s names closest first (then shorter, then in order), at most
+/// [`MAX_SHOWN`], with how many there were.
+fn closest(near: HashMap<String, usize>, declared_as: Option<String>) -> Suggestions {
+  let mut ranked: Vec<(String, usize)> = near.into_iter().collect();
   ranked.sort_by(|(a, x), (b, y)| x.cmp(y).then(a.len().cmp(&b.len())).then(a.cmp(b)));
   Suggestions {
     total: ranked.len(),
-    names: ranked
-      .into_iter()
-      .take(MAX_SHOWN)
-      .map(|(n, _)| n.to_string())
-      .collect(),
-    declared_as: None,
+    names: ranked.into_iter().take(MAX_SHOWN).map(|(n, _)| n).collect(),
+    declared_as,
   }
 }
 
@@ -202,26 +204,15 @@ where
   }
 
   if !near.is_empty() {
-    let mut ranked: Vec<(String, usize)> = near.into_iter().collect();
-    ranked.sort_by(|(a, x), (b, y)| x.cmp(y).then(a.len().cmp(&b.len())).then(a.cmp(b)));
-    let total = ranked.len();
-    return Suggestions {
-      names: ranked.into_iter().take(MAX_SHOWN).map(|(n, _)| n).collect(),
-      total,
-      declared_as: None,
-    };
+    return closest(near, None);
   }
   if declared.is_empty() {
     return Suggestions::default();
   }
-  let mut ranked: Vec<String> = declared.into_iter().collect();
-  ranked.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
-  let total = ranked.len();
-  Suggestions {
-    names: ranked.into_iter().take(MAX_SHOWN).collect(),
-    total,
-    declared_as: Some(last.to_string()),
-  }
+  closest(
+    declared.into_iter().map(|n| (n, 0)).collect(),
+    Some(last.to_string()),
+  )
 }
 
 fn join<S: AsRef<str>>(segments: &[S]) -> String {

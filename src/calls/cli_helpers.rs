@@ -237,10 +237,11 @@ pub fn near_misses(
     .iter()
     .filter(|t| file_matches(&t.qn, filter))
     .collect();
-  // A "file" part that names no file and holds a space is the front of a
-  // free-text name holding a `:` (ExUnit's `test returns :ok`), which the
-  // lookup retries whole too. Any other miss stays in the scope it named.
-  if scoped.is_empty() && filter.contains(' ') {
+  // A "file" part that names no file, holds a space and reads as no path is
+  // the front of a free-text name holding a `:` (ExUnit's `test returns
+  // :ok`), which the lookup retries whole too. Any other miss stays in the
+  // scope it named, `src/my dir/gone.rs:` included.
+  if scoped.is_empty() && filter.contains(' ') && !filter.contains(['/', '.']) {
     return near_in(pool.iter(), target);
   }
   // The lookup takes a qualified name only whole, file and all, so under a

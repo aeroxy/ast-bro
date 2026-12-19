@@ -23,12 +23,7 @@ use crate::core::ParseResult;
 /// For extensionless files, peeks at the shebang line before reading the
 /// full content — so scripts (#!/usr/bin/env python3, etc.) are detected.
 pub fn can_parse_for_hook(path: &Path) -> bool {
-  let ext = path
-    .extension()
-    .and_then(|o| o.to_str())
-    .unwrap_or("")
-    .to_ascii_lowercase();
-  if matches!(ext.as_str(), "sql" | "ddl" | "dml") || is_markdown_path(path) {
+  if is_sql_path(path) || is_markdown_path(path) {
     return true;
   }
   if let Some(lang) = SupportLang::from_path(path) {
@@ -63,11 +58,7 @@ pub(crate) fn tree_language(path: &Path, source: &[u8]) -> Option<SupportLang> {
 /// by extension, any other language through [`tree_language`], a shebang in
 /// the decoded text included.
 pub(crate) fn takes_source(path: &Path, source: &str) -> bool {
-  let sql = path
-    .extension()
-    .and_then(|e| e.to_str())
-    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "sql" | "ddl" | "dml"));
-  sql || is_markdown_path(path) || tree_language(path, source.as_bytes()).is_some()
+  is_sql_path(path) || is_markdown_path(path) || tree_language(path, source.as_bytes()).is_some()
 }
 
 fn is_supported_adapter(lang: SupportLang) -> bool {
@@ -90,6 +81,14 @@ fn is_supported_adapter(lang: SupportLang) -> bool {
   )
 }
 
+/// Whether `path` is parsed as SQL, by its extension, whatever the case.
+pub fn is_sql_path(path: &Path) -> bool {
+  path
+    .extension()
+    .and_then(|e| e.to_str())
+    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "sql" | "ddl" | "dml"))
+}
+
 /// Whether `path` is parsed as Markdown, by its extension, whatever the case.
 pub fn is_markdown_path(path: &Path) -> bool {
   path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -110,18 +109,12 @@ pub fn parse_file_for_hook(path: &Path) -> Option<ParseResult> {
 /// `source`) and names the result. The file need not exist, which is how
 /// `diff`, `log` and `blame` parse a file as it was at a revision.
 pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
-  // Lowercase to match can_parse_for_hook, so uppercase extensions
-  // (README.MD, schema.SQL) aren't accepted there yet rejected here.
-  let ext = path
-    .extension()
-    .and_then(|e| e.to_str())
-    .unwrap_or("")
-    .to_ascii_lowercase();
-  let ext = ext.as_str();
-
+  // `is_sql_path` and `is_markdown_path` ignore case, as can_parse_for_hook
+  // does, so uppercase extensions (README.MD, schema.SQL) are accepted in
+  // both places.
   // Handle SQL files (regex-based parsing). `parse_sql` takes `&str`
   // directly — UTF-8 was already validated by `read_to_string` above.
-  if matches!(ext, "sql" | "ddl" | "dml") {
+  if is_sql_path(path) {
     let mut r = crate::adapters::sql::parse_sql(path, &source);
     crate::core::populate_markers(&mut r.declarations, r.language);
     crate::core::normalize_doc_line_endings(&mut r.declarations);
