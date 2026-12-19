@@ -206,6 +206,12 @@ fn a_bare_file_part_stays_scoped() {
     !err.contains("declared as") && !err.contains("Did you mean"),
     "{err}"
   );
+  // A path with a space is still a path, not a free-text name.
+  let err = rejected(&r, &["callers", "src/my dir/gone.rs:Foo.run_impact"]);
+  assert!(
+    !err.contains("declared as") && !err.contains("Did you mean"),
+    "{err}"
+  );
 }
 
 #[test]
