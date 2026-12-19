@@ -1093,22 +1093,32 @@ pub(crate) fn walk_paths(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<PathB
 /// results are already collected and sorted here, so filtering costs one
 /// [`file_filter::file_identity`] per file and nothing in contention.
 pub(crate) fn dedup_walk_results<T>(results: &mut Vec<T>, path_of: impl Fn(&T) -> &Path) {
-  // (identity -> winning index, its spelling length). Recording the length
-  // beside the index keeps the comparison from having to borrow `results`
-  // again while it is already being iterated.
-  let mut best: std::collections::HashMap<PathBuf, (usize, usize)> =
+  dedup_walk_results_ranked(results, path_of, |_| 0);
+}
+
+/// [`dedup_walk_results`], where a lower `rank` wins before a shorter
+/// spelling does: `show` keeps the spelling it parsed over one it skipped.
+pub(crate) fn dedup_walk_results_ranked<T>(
+  results: &mut Vec<T>,
+  path_of: impl Fn(&T) -> &Path,
+  rank: impl Fn(&T) -> u8,
+) {
+  // (identity -> winning index, its rank and spelling length). Recording
+  // them beside the index keeps the comparison from having to borrow
+  // `results` again while it is already being iterated.
+  let mut best: std::collections::HashMap<PathBuf, (usize, (u8, usize))> =
     std::collections::HashMap::new();
   for (i, item) in results.iter().enumerate() {
     let path = path_of(item);
-    let len = path.as_os_str().len();
+    let key = (rank(item), path.as_os_str().len());
     best
       .entry(file_filter::file_identity(path))
       .and_modify(|slot| {
-        if len < slot.1 {
-          *slot = (i, len);
+        if key < slot.1 {
+          *slot = (i, key);
         }
       })
-      .or_insert((i, len));
+      .or_insert((i, key));
   }
   if best.len() == results.len() {
     return; // nothing overlapped, which is the overwhelmingly common case

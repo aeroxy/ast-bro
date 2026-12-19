@@ -275,7 +275,12 @@ fn collect_where(targets: &[PathBuf], test: Option<crate::TextTest<'_>>) -> Coll
     .chain(skipped.into_iter().map(|p| (p, None)))
     .collect();
   read.sort_by(|a, b| a.0.cmp(&b.0));
-  crate::dedup_walk_results(&mut read, |(p, _)| p.as_path());
+  // The parsed spelling wins: dropping it would drop its matches.
+  crate::dedup_walk_results_ranked(
+    &mut read,
+    |(p, _)| p.as_path(),
+    |(_, r)| u8::from(r.is_none()),
+  );
   let mut results: Vec<ParseResult> = Vec::new();
   let mut skipped = 0usize;
   for (_, parsed) in read {
@@ -306,17 +311,14 @@ pub fn suggestions(
     let w: Vec<&str> = w.iter().map(String::as_str).collect();
     crate::near_miss::Probe::new(&w)
   });
-  let test = probe.as_ref().map(|p| {
-    move |path: &Path, source: &str| {
-      !crate::main_helpers::is_markdown_path(path) && p.in_text(source)
-    }
-  });
-  let trails: Vec<Vec<String>> =
-    collect_where(targets, test.as_ref().map(|t| t as crate::TextTest<'_>))
-      .results
-      .iter()
-      .flat_map(crate::core::symbol_trails)
-      .collect();
+  let test = |path: &Path, source: &str| {
+    !crate::main_helpers::is_markdown_path(path) && probe.as_ref().is_none_or(|p| p.in_text(source))
+  };
+  let trails: Vec<Vec<String>> = collect_where(targets, Some(&test))
+    .results
+    .iter()
+    .flat_map(crate::core::symbol_trails)
+    .collect();
   unmatched
     .iter()
     .map(|name| (name.clone(), crate::near_miss::suggest(name, &trails)))
@@ -389,7 +391,14 @@ fn needle(symbol: &str) -> Option<&str> {
 /// compared whole, so no shorter run will do.
 fn probe_word(symbol: &str) -> Option<String> {
   let word = read_part(symbol)?.replace('-', "_");
-  (!word.is_empty() && word.chars().all(is_word_char)).then_some(word)
+  // A built name is not in the text, so the probe cannot vouch for one a
+  // query is near: `implWidget` for `impl_Widget`, `Companio` for Kotlin's
+  // `Companion`.
+  let loose = crate::near_miss::loose_key(&word);
+  let near_built = loose.starts_with("impl")
+    || loose.starts_with("operator")
+    || crate::near_miss::is_near(&word, "Companion");
+  (!word.is_empty() && !near_built && word.chars().all(is_word_char)).then_some(word)
 }
 
 /// The last dotted part of `symbol`, unless it has the shape of a name an
@@ -953,6 +962,9 @@ mod tests {
     assert_eq!(probe_word("run-impact").as_deref(), Some("run_impact"));
     assert_eq!(probe_word("empty?"), None);
     assert_eq!(probe_word("impl_Widget"), None);
+    assert_eq!(probe_word("implWidget"), None);
+    assert_eq!(probe_word("Operator_Int"), None);
+    assert_eq!(probe_word("Companio"), None);
   }
 
   /// `a.rs` declares `greet`; `b.rs` and `c.py` never mention it; `notes.md`
@@ -1029,6 +1041,63 @@ mod tests {
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let c = collect(&[real, link], &["nonexistent".to_string()]);
     assert_eq!(c.results.len() + c.skipped, 1);
+  }
+
+  fn suggested(dir: &Path, typed: &str) -> Vec<String> {
+    suggestions(&[dir.to_path_buf()], &[typed.to_string()])
+      .into_iter()
+      .flat_map(|(_, s)| s.names)
+      .collect()
+  }
+
+  #[test]
+  fn a_built_name_is_still_suggested() {
+    // An impl of a type the file does not declare is `impl_Gadget`, a name
+    // not in the text, so the probe must not decide.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+      dir.path().join("w.rs"),
+      "impl Clone for Gadget {\n  fn clone(&self) -> Self { todo!() }\n}\n",
+    )
+    .unwrap();
+    assert_eq!(suggested(dir.path(), "implGadget"), vec!["impl_Gadget"]);
+  }
+
+  #[test]
+  fn a_quoted_name_joined_by_hyphens_is_still_suggested() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+      dir.path().join("w.ts"),
+      "export class W {\n  'run-impact'() {}\n}\n",
+    )
+    .unwrap();
+    assert!(!suggested(dir.path(), "run_impact").is_empty());
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn the_parsed_spelling_of_a_file_wins_over_the_skipped_one() {
+    // `a.py` lacks `Title` exactly, so it is skipped; `docs/n.md` is the same
+    // file read as Markdown, where the heading matches. The shorter `a.py`
+    // must not take its place.
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("a.py");
+    std::fs::write(&real, "# Title\n").unwrap();
+    std::fs::create_dir(dir.path().join("docs")).unwrap();
+    let link = dir.path().join("docs/n.md");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let symbols = vec!["title".to_string()];
+    let c = collect(&[real, link.clone()], &symbols);
+    assert_eq!((c.results.len(), c.skipped), (1, 0));
+    assert_eq!(c.results[0].path, link);
+    let o = resolve(
+      c.results,
+      c.skipped,
+      &symbols,
+      crate::defaults::SHOW_LIMIT,
+      true,
+    );
+    assert_eq!(o.total, 1);
   }
 
   #[test]

@@ -222,8 +222,9 @@ impl Probe {
   }
 
   pub fn in_text(&self, text: &str) -> bool {
-    text
-      .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+    let word_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let near_word = text
+      .split(|c: char| !word_char(c))
       .filter(|word| !word.is_empty())
       .any(|word| {
         // `$total` may be declared as `total`, or the other way round.
@@ -232,7 +233,14 @@ impl Probe {
           .names
           .iter()
           .any(|n| n.near(word) || (bare.len() < word.len() && n.near(bare)))
-      })
+      });
+    // A quoted name may hold a `-` (`'run-impact'() {}`): a run joined by
+    // hyphens is a word too, beside the pieces it splits into.
+    near_word
+      || text
+        .split(|c: char| !(word_char(c) || c == '-'))
+        .filter(|run| run.contains('-'))
+        .any(|run| self.names.iter().any(|n| n.near(run)))
   }
 }
 
@@ -423,6 +431,8 @@ mod tests {
     assert!(Probe::new(&["render"]).in_text("fn render() {}"));
     // A PHP property is a `$` word.
     assert!(Probe::new(&["totl"]).in_text("public $total;"));
+    // A quoted name joined by hyphens.
+    assert!(Probe::new(&["run_impact"]).in_text("class W { 'run-impact'() {} }"));
   }
 
   #[test]

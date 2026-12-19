@@ -159,7 +159,7 @@ Stop at the step that answers the question:
     sb map --rev HEAD~5 src/
     ```
 
-**Wrong-path and wrong-name recovery**: a path or a symbol that doesn't resolve is rejected with exit 2, and the stderr hint offers a repair when one is verifiable on disk — the same file name found elsewhere in the tree (or one that differs only in case or `-`/`_`), the quoted form when an unquoted path with spaces got split into several arguments, or `Did you mean …?` naming declared symbols a typo or a naming convention away from what you typed (`suggestions` in the `--json` envelope). No hint means nothing on disk corroborated a guess, so re-read the path or name rather than retrying blind.
+**Wrong-path and wrong-name recovery**: a path or a symbol that doesn't resolve is rejected with exit 2, and the stderr hint offers a repair when one is verifiable on disk — the same file name found elsewhere in the tree (or one that differs only in case or `-`/`_`), the quoted form when an unquoted path with spaces got split into several arguments, or `Did you mean …?` naming declared symbols a typo or a naming convention away from what you typed (`suggestions` in the `--json` envelope). When `show` finds some of several symbols, it answers with exit 0 and puts the rest, with their suggestions, on a `# note:`. The repair search is bounded, so no hint means none was found, not that none exists: re-read the path or name rather than retrying blind.
 
 Path / argument expectations:
 - `show` → expects a file, directory, or quoted glob, then one or more symbol names

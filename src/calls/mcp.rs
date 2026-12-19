@@ -47,7 +47,7 @@ pub fn no_call_target(calls: &crate::calls::graph::CallGraph, target: &str) -> S
     Some(reason) => format!("# note: {reason}; `callees` lists the calls it makes."),
     None => no_symbol(
       target,
-      &crate::calls::cli_helpers::near_misses(calls, target, false, true),
+      &crate::calls::cli_helpers::near_misses(calls, target, false, |_| true),
     ),
   }
 }
@@ -151,7 +151,9 @@ pub fn run_trace_text(
         "no callable symbol matches '{}' (try a more specific suffix like 'Type.method')",
         missing
       );
-      let near = crate::calls::cli_helpers::near_misses(calls, &missing, true, false);
+      let near = crate::calls::cli_helpers::near_misses(calls, &missing, true, |t| {
+        t.kind == crate::calls::cli_helpers::SymbolKind::Callable
+      });
       if let Some(line) = near.line() {
         msg.push('\n');
         msg.push_str(&line);
@@ -179,7 +181,7 @@ pub fn run_callees_text(
     .ok_or_else(|| "call graph unavailable".to_string())?;
   let candidates = crate::calls::cli_helpers::resolve_target_full(calls, target);
   if candidates.is_empty() {
-    let near = crate::calls::cli_helpers::near_misses(calls, target, true, true);
+    let near = crate::calls::cli_helpers::near_misses(calls, target, true, |_| true);
     return Err(no_symbol(target, &near));
   }
   // The CLI's own collection, so a type target gets its ancestors here too

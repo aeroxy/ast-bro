@@ -161,6 +161,21 @@ fn a_scoped_miss_stays_in_its_file() {
 }
 
 #[test]
+fn a_scoped_qualified_name_stays_in_its_file_too() {
+  let r = project();
+  // `take_damage` is `Player`'s in `player.rs`, not in `shapes.rs`.
+  let err = rejected(&r, &["callers", "src/shapes.rs:Player::take_damage"]);
+  assert!(!err.contains("Did you mean"), "{err}");
+  // A file the graph holds nothing for is still a file, not free text.
+  r.write("src/empty.rs", "\n");
+  let err = rejected(&r, &["callers", "src/empty.rs:Foo.run_impact"]);
+  assert!(
+    !err.contains("declared as") && !err.contains("Did you mean"),
+    "{err}"
+  );
+}
+
+#[test]
 fn a_qualified_name_with_one_colon_slipped_finds_the_full_name() {
   let r = project();
   let err = rejected(&r, &["callers", "src/player.rs:Player::take_damage"]);
@@ -194,6 +209,18 @@ fn every_command_suggests_only_what_it_can_resolve() {
     let err = rejected(&r, &[cmd, "run_impcat"]);
     assert!(err.contains("Did you mean `run_impact`?"), "{cmd}: {err}");
   }
+}
+
+#[test]
+fn context_suggests_only_the_kind_it_was_asked_for() {
+  let r = project();
+  let err = rejected(&r, &["context", "Playr", "--kind", "type"]);
+  assert!(err.contains("Did you mean `Player`?"), "{err}");
+  // `run_impact` is a function: `--kind type` would refuse it on retry.
+  let err = rejected(&r, &["context", "run_impcat", "--kind", "type"]);
+  assert!(!err.contains("Did you mean"), "{err}");
+  let err = rejected(&r, &["context", "run_impcat", "--kind", "callable"]);
+  assert!(err.contains("Did you mean `run_impact`?"), "{err}");
 }
 
 #[test]
