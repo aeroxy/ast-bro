@@ -126,11 +126,21 @@ Want to see exactly what ast-bro walks? Compare `ast-bro digest some/dir` with `
 
 ## Install
 
-### Homebrew (macOS)
+### Homebrew (macOS, Linux)
+
+```bash
+brew install ast-bro
+```
+
+ast-bro is in homebrew-core, with pre-built bottles for Apple Silicon macOS and for Linux on ARM64 and x86_64.
+
+If you already use the `aeroxy/tap` tap, you can keep installing from it:
 
 ```bash
 brew install aeroxy/tap/ast-bro
 ```
+
+The tap ships the macOS ARM64 release binary. Install from one or the other, not both: each puts the same `ast-bro`, `ast-outline`, and `sb` commands on your `PATH`.
 
 ### npm
 
