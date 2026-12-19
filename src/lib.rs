@@ -59,6 +59,7 @@ mod impact;
 mod installers;
 mod main_helpers;
 mod mcp;
+mod near_miss;
 mod parse;
 mod path_glob;
 mod path_repair;
@@ -1123,9 +1124,49 @@ pub(crate) fn dedup_walk_results<T>(results: &mut Vec<T>, path_of: impl Fn(&T) -
 }
 
 pub(crate) fn walk_and_parse(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<ParseResult> {
+  walk_and_parse_where(paths, glob_str, None).0
+}
+
+/// A test a file's text must pass before it is parsed: `false` when the text
+/// alone shows the file holds nothing the caller wants (#298).
+pub(crate) type TextTest<'a> = &'a (dyn Fn(&Path, &str) -> bool + Sync);
+
+/// What reading one file under a [`TextTest`] came to.
+pub(crate) enum Read {
+  Parsed(ParseResult),
+  /// A file the parser takes, whose text the test turned away unparsed.
+  Skipped,
+  /// Unreadable, not a language the parser takes, or given up on.
+  Nothing,
+}
+
+/// [`parse_file`], with the text put to `test` first. Only a file the parser
+/// takes can be skipped, so a skip never hides a file that would not have
+/// parsed anyway.
+pub(crate) fn parse_file_where(path: &Path, test: Option<TextTest<'_>>) -> Read {
+  let Some(test) = test else {
+    return parse_file(path).map_or(Read::Nothing, Read::Parsed);
+  };
+  let Ok(source) = file_filter::read_source(path) else {
+    return Read::Nothing;
+  };
+  if crate::main_helpers::can_parse_for_hook(path) && !test(path, &source) {
+    return Read::Skipped;
+  }
+  crate::main_helpers::parse_source(path, source).map_or(Read::Nothing, Read::Parsed)
+}
+
+/// [`walk_and_parse`], putting each file's text to `test` before parsing it.
+/// Returns the parsed files and the paths of the files `test` turned away,
+/// both in path order and deduplicated the way the walk dedups.
+pub(crate) fn walk_and_parse_where(
+  paths: &[PathBuf],
+  glob_str: Option<&str>,
+  test: Option<TextTest<'_>>,
+) -> (Vec<ParseResult>, Vec<PathBuf>) {
   let (tx, rx) = std::sync::mpsc::channel();
   let Some((builder, existing)) = build_filtered_walker(paths, glob_str) else {
-    return Vec::new();
+    return (Vec::new(), Vec::new());
   };
   let walker = builder.build_parallel();
   let root = existing[0].clone();
@@ -1138,9 +1179,12 @@ pub(crate) fn walk_and_parse(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<P
         if entry.file_type().is_some_and(|ft| ft.is_file())
           && !file_filter::should_skip_path(entry.path(), &root)
         {
-          if let Some(parsed) = parse_file(entry.path()) {
-            let _ = tx.send(parsed);
-          }
+          let read = match parse_file_where(entry.path(), test) {
+            Read::Parsed(parsed) => Ok(parsed),
+            Read::Skipped => Err(entry.path().to_path_buf()),
+            Read::Nothing => return ignore::WalkState::Continue,
+          };
+          let _ = tx.send(read);
         }
       }
       ignore::WalkState::Continue
@@ -1148,10 +1192,18 @@ pub(crate) fn walk_and_parse(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<P
   });
 
   drop(tx);
-  let mut results: Vec<_> = rx.into_iter().collect();
+  let (mut results, mut skipped): (Vec<_>, Vec<_>) = (Vec::new(), Vec::new());
+  for read in rx {
+    match read {
+      Ok(parsed) => results.push(parsed),
+      Err(path) => skipped.push(path),
+    }
+  }
   results.sort_by(|a, b| a.path.cmp(&b.path));
   dedup_walk_results(&mut results, |r| r.path.as_path());
-  results
+  skipped.sort();
+  dedup_walk_results(&mut skipped, |p| p.as_path());
+  (results, skipped)
 }
 
 /// Rejected argument list → stderr + exit 2 (issue #36). Keeps clap's own
@@ -2022,7 +2074,10 @@ fn run_show(
   // name the file cannot otherwise tell an absent symbol from a
   // capped display.
   let multi = targets.len() > 1 || targets.iter().any(|t| !t.is_file());
-  let mut results = crate::show::collect(&targets);
+  let crate::show::Collected {
+    mut results,
+    skipped,
+  } = crate::show::collect(&targets, &symbols);
   if let Some(t) = &tree {
     t.remap(&mut results);
     results.sort_by(|a, b| a.path.cmp(&b.path));
@@ -2072,7 +2127,7 @@ fn run_show(
     );
   }
 
-  if results.is_empty() {
+  if results.is_empty() && skipped == 0 {
     return Err(
       CliError::new(
         "show",
@@ -2086,32 +2141,46 @@ fn run_show(
     );
   }
 
-  let outcome = crate::show::resolve(results, &symbols, limit, multi);
+  let outcome = crate::show::resolve(results, skipped, &symbols, limit, multi);
+  // What each unmatched name could have been (#297), from every
+  // declaration in scope.
+  let near = crate::show::suggestions(&targets, &outcome.unmatched);
   if outcome.total == 0 {
     // No requested symbol exists anywhere in scope: the query
     // could not run as asked. An empty payload would read as
     // "these files have no such declarations", which is a
     // different claim (#36).
-    return Err(
-      CliError::new(
-        "show",
-        CliErrorKind::SymbolNotFound,
-        format!(
-          "no symbol matching '{}' in {} file(s) searched{}",
-          symbols.join(", "),
-          outcome.files_scanned,
-          tree.as_ref().map(|t| format!(" at {}", t.label())).unwrap_or_default()
-        ),
-      )
-      .hint("Suffix matching is supported: try 'Type.method' or check `ast-bro map <target>` for the declared names.")
-      .extra("files_scanned", serde_json::json!(outcome.files_scanned)),
-    );
+    let generic = "Suffix matching is supported: try 'Type.method' or check `ast-bro map <target>` for the declared names.";
+    let mut err = CliError::new(
+      "show",
+      CliErrorKind::SymbolNotFound,
+      format!(
+        "no symbol matching '{}' in {} file(s) searched{}",
+        symbols.join(", "),
+        outcome.files_scanned,
+        tree
+          .as_ref()
+          .map(|t| format!(" at {}", t.label()))
+          .unwrap_or_default()
+      ),
+    )
+    .hint(match crate::near_miss::lines(&near) {
+      Some(lines) => format!("{lines}\n{generic}"),
+      None => generic.to_string(),
+    })
+    .extra("files_scanned", serde_json::json!(outcome.files_scanned));
+    let names = crate::near_miss::all_names(&near);
+    if !names.is_empty() {
+      err = err.extra("suggestions", serde_json::json!(names));
+    }
+    return Err(err);
   }
   if !outcome.unmatched.is_empty() {
     eprintln!(
-      "# note: no symbol matching '{}' in {} file(s) searched (other symbol(s) shown)",
+      "# note: no symbol matching '{}' in {} file(s) searched (other symbol(s) shown){}",
       outcome.unmatched.join(", "),
-      outcome.files_scanned
+      outcome.files_scanned,
+      crate::near_miss::note_suffix(&near)
     );
   }
   if json {
@@ -2351,13 +2420,21 @@ pub fn run() {
         // interesting answer: exit 0) from "no such type anywhere"
         // (the query could not run as asked: exit 2) — issue #36.
         if !crate::core::implements_target_exists(&results, target) {
-          crate::cli_error::CliError::new(
-                        "implements",
-                        crate::cli_error::ErrorKind::SymbolNotFound,
-                        format!("no type named '{}' in the given path(s)", target),
-                    )
-                    .hint("A 0-match answer is only reported for types that exist. Check the spelling or widen the search path.")
-                    .exit(*json);
+          let generic = "A 0-match answer is only reported for types that exist. Check the spelling or widen the search path.";
+          let near = crate::core::implements_near_misses(&results, target);
+          let mut err = crate::cli_error::CliError::new(
+            "implements",
+            crate::cli_error::ErrorKind::SymbolNotFound,
+            format!("no type named '{}' in the given path(s)", target),
+          )
+          .hint(match near.line() {
+            Some(line) => format!("{line}\n{generic}"),
+            None => generic.to_string(),
+          });
+          if !near.is_empty() {
+            err = err.extra("suggestions", serde_json::json!(near.names));
+          }
+          err.exit(*json);
         }
       }
       if *json {

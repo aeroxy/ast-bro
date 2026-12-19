@@ -1,0 +1,245 @@
+//! A name or a path that almost resolves names what does (#297), and `show`
+//! leaves unparsed the files whose text cannot declare the name (#298).
+//!
+//! A near miss never turns into an answer: the call is still rejected, and
+//! the names ride on its hint, its JSON envelope, or its MCP error text.
+
+mod common;
+
+use common::{mcp_call, stderr, stdout, tool_text, Repo};
+
+fn project() -> Repo {
+  let r = Repo::new();
+  r.write(
+    "src/main_helpers.rs",
+    "pub fn run_impact() {}\n\npub fn render_text() -> u32 {\n  0\n}\n",
+  );
+  r.write(
+    "src/player.rs",
+    "use crate::main_helpers::run_impact;\n\npub struct Player;\n\nimpl Player {\n  pub fn take_damage(&self) {\n    run_impact();\n  }\n}\n",
+  );
+  r.write(
+    "src/shapes.rs",
+    "pub trait LanguageAdapter {\n  fn parse(&self);\n}\n\npub struct Rust;\n\nimpl LanguageAdapter for Rust {\n  fn parse(&self) {}\n}\n",
+  );
+  r.write("src/other.py", "def unrelated():\n    pass\n");
+  r.commit("start");
+  r
+}
+
+/// The hint of a rejected call, which must leave stdout empty and exit 2.
+fn rejected(r: &Repo, args: &[&str]) -> String {
+  let o = r.run(args);
+  assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+  assert!(stdout(&o).is_empty(), "{args:?}: {}", stdout(&o));
+  stderr(&o)
+}
+
+/// The `ast-bro.error.v1` envelope a rejected `--json` call prints last.
+fn envelope(r: &Repo, args: &[&str]) -> serde_json::Value {
+  let err = rejected(r, args);
+  serde_json::from_str(err.lines().last().unwrap()).unwrap()
+}
+
+#[test]
+fn show_names_the_symbol_a_typo_meant() {
+  let r = project();
+  let err = rejected(&r, &["show", "src", "run_impcat"]);
+  assert!(err.contains("Did you mean `run_impact`?"), "{err}");
+}
+
+#[test]
+fn show_sets_case_and_separators_aside() {
+  let r = project();
+  for typed in ["RunImpact", "Run_Impact", "run-impact"] {
+    let err = rejected(&r, &["show", "src", typed]);
+    assert!(err.contains("Did you mean `run_impact`?"), "{typed}: {err}");
+  }
+}
+
+#[test]
+fn show_lists_where_a_name_on_the_wrong_type_is_declared() {
+  let r = project();
+  let err = rejected(&r, &["show", "src", "Enemy.take_damage"]);
+  assert!(
+    err.contains("`take_damage` is declared as `Player.take_damage`"),
+    "{err}"
+  );
+}
+
+#[test]
+fn show_carries_the_names_in_its_json_envelope() {
+  let r = project();
+  let v = envelope(&r, &["show", "src", "run_impcat", "--json"]);
+  assert_eq!(v["kind"], "symbol_not_found");
+  assert_eq!(v["suggestions"], serde_json::json!(["run_impact"]));
+}
+
+#[test]
+fn an_unrelated_name_gets_no_suggestion() {
+  let r = project();
+  let err = rejected(&r, &["show", "src", "parse_config_file"]);
+  assert!(!err.contains("Did you mean"), "{err}");
+  let v = envelope(&r, &["show", "src", "parse_config_file", "--json"]);
+  assert!(v.get("suggestions").is_none(), "{v}");
+}
+
+#[test]
+fn a_partial_miss_puts_the_suggestion_on_its_note() {
+  let r = project();
+  let o = r.run(&["show", "src", "run_impact", "rendr_text"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  assert!(stdout(&o).contains("pub fn run_impact"), "{}", stdout(&o));
+  let err = stderr(&o);
+  assert!(
+    err.contains("no symbol matching 'rendr_text'") && err.contains("Did you mean `render_text`?"),
+    "{err}"
+  );
+}
+
+#[test]
+fn files_left_unparsed_still_count_as_searched() {
+  let r = project();
+  let o = r.run(&["show", "src", "take_damage"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  assert!(
+    stdout(&o).starts_with("# 1 match(es) for 'take_damage' in 1 of 4 file(s) searched"),
+    "{}",
+    stdout(&o)
+  );
+}
+
+#[test]
+fn an_explicit_file_without_the_name_is_a_missing_symbol_not_an_unparseable_file() {
+  let r = project();
+  let err = rejected(&r, &["show", "src/shapes.rs", "run_impact"]);
+  assert!(
+    err.contains("no symbol matching 'run_impact' in 1 file(s) searched"),
+    "{err}"
+  );
+}
+
+#[test]
+fn log_names_the_symbol_a_typo_meant() {
+  let r = project();
+  let err = rejected(&r, &["log", "run_impcat"]);
+  assert!(err.contains("Did you mean `run_impact`?"), "{err}");
+  let v = envelope(&r, &["log", "run_impcat", "--json"]);
+  assert_eq!(v["suggestions"], serde_json::json!(["run_impact"]));
+}
+
+#[test]
+fn callers_names_the_symbol_a_typo_meant() {
+  let r = project();
+  let err = rejected(&r, &["callers", "run_impcat"]);
+  assert!(err.contains("Did you mean `run_impact`?"), "{err}");
+  let v = envelope(&r, &["callers", "run_impcat", "--json"]);
+  assert_eq!(v["suggestions"], serde_json::json!(["run_impact"]));
+}
+
+#[test]
+fn a_file_filter_stays_on_the_suggestion() {
+  let r = project();
+  let err = rejected(&r, &["callers", "src/main_helpers.rs:run_impcat"]);
+  assert!(
+    err.contains("Did you mean `src/main_helpers.rs:run_impact`?"),
+    "{err}"
+  );
+  // And the suggestion resolves.
+  let o = r.run(&["callers", "src/main_helpers.rs:run_impact"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  assert!(stdout(&o).contains("take_damage"), "{}", stdout(&o));
+}
+
+#[test]
+fn every_command_suggests_only_what_it_can_resolve() {
+  let r = project();
+  // `callers` takes a type, so a misspelled type is suggested...
+  let err = rejected(&r, &["callers", "Playr"]);
+  assert!(err.contains("Did you mean `Player`?"), "{err}");
+  // ...but a `trace` endpoint is a callable, so it is not.
+  let err = rejected(&r, &["trace", "take_damage", "Playr"]);
+  assert!(!err.contains("Did you mean"), "{err}");
+  let err = rejected(&r, &["trace", "take_damage", "run_impcat"]);
+  assert!(err.contains("Did you mean `run_impact`?"), "{err}");
+  for cmd in ["callees", "impact", "context"] {
+    let err = rejected(&r, &[cmd, "run_impcat"]);
+    assert!(err.contains("Did you mean `run_impact`?"), "{cmd}: {err}");
+  }
+}
+
+#[test]
+fn implements_names_the_type_a_typo_meant() {
+  let r = project();
+  let err = rejected(&r, &["implements", "LanguageAdaptor", "src"]);
+  assert!(err.contains("Did you mean `LanguageAdapter`?"), "{err}");
+  // A function is no type `implements` can take.
+  let err = rejected(&r, &["implements", "run_impcat", "src"]);
+  assert!(!err.contains("Did you mean"), "{err}");
+}
+
+#[test]
+fn a_path_spelled_with_the_other_separator_is_repaired() {
+  let r = project();
+  let err = rejected(&r, &["map", "src/main-helpers.rs"]);
+  assert!(
+    err.contains("found a file named like it, case or `-`/`_` aside, at: src/main_helpers.rs"),
+    "{err}"
+  );
+}
+
+#[test]
+fn a_path_in_the_wrong_case_is_repaired_where_case_matters() {
+  let r = project();
+  // On a file system that ignores case the path simply resolves, and there
+  // is nothing to repair.
+  if r.path().join("SRC/MAIN_HELPERS.RS").exists() {
+    return;
+  }
+  let err = rejected(&r, &["map", "src/Main_Helpers.rs"]);
+  assert!(err.contains("at: src/main_helpers.rs"), "{err}");
+}
+
+#[test]
+fn mcp_carries_the_same_suggestions() {
+  let r = project();
+  let (is_error, text) = tool_text(&mcp_call(
+    &r,
+    "show",
+    serde_json::json!({"path": "src", "symbols": ["run_impcat"]}),
+  ));
+  assert!(
+    is_error && text.contains("Did you mean `run_impact`?"),
+    "{text}"
+  );
+
+  let (is_error, text) = tool_text(&mcp_call(
+    &r,
+    "callers",
+    serde_json::json!({"target": "run_impcat"}),
+  ));
+  assert!(
+    is_error && text.contains("Did you mean `run_impact`?"),
+    "{text}"
+  );
+
+  let (is_error, text) = tool_text(&mcp_call(
+    &r,
+    "implements",
+    serde_json::json!({"target": "LanguageAdaptor", "paths": ["src"]}),
+  ));
+  assert!(
+    is_error && text.contains("Did you mean `LanguageAdapter`?"),
+    "{text}"
+  );
+
+  let (is_error, text) = tool_text(&mcp_call(
+    &r,
+    "show",
+    serde_json::json!({"path": "src", "symbols": ["run_impact", "rendr_text"]}),
+  ));
+  assert!(
+    !is_error && text.contains("Did you mean `render_text`?"),
+    "{text}"
+  );
+}

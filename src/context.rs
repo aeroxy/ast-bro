@@ -249,7 +249,8 @@ pub fn run_context(target: &str, path: &Path, opts: &ContextOptions, rebuild: bo
   let calls = graph.calls();
   let candidates = resolve_target_full(calls, target);
   if candidates.is_empty() {
-    return crate::cli_error::symbol_not_found("context", target, opts.json);
+    let near = crate::calls::cli_helpers::near_misses(calls, target, true, true);
+    return crate::cli_error::symbol_not_found("context", target, &near, opts.json);
   }
   let candidates = select(calls, candidates, opts.kind);
   if let (true, Some(kind)) = (candidates.is_empty(), opts.kind) {
@@ -973,10 +974,13 @@ pub mod mcp {
     };
     let candidates = resolve_target_full(calls, &a.target);
     if candidates.is_empty() {
-      return crate::mcp::tools::CallResult::Error(format!(
-        "# note: no symbol matches '{}'.",
-        a.target,
-      ));
+      let mut msg = format!("# note: no symbol matches '{}'.", a.target);
+      let near = crate::calls::cli_helpers::near_misses(calls, &a.target, true, true);
+      if let Some(line) = near.line() {
+        msg.push('\n');
+        msg.push_str(&line);
+      }
+      return crate::mcp::tools::CallResult::Error(msg);
     }
     let candidates = select(calls, candidates, a.kind);
     if let (true, Some(kind)) = (candidates.is_empty(), a.kind) {

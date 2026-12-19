@@ -1077,11 +1077,14 @@ fn run_show(args: Value) -> CallResult {
     return CallResult::Error(msg);
   }
   let targets = vec![target.clone()];
-  let mut results = crate::show::collect(&targets);
+  let crate::show::Collected {
+    mut results,
+    skipped,
+  } = crate::show::collect(&targets, &a.symbols);
   if let Some(t) = &tree {
     t.remap(&mut results);
   }
-  if results.is_empty() {
+  if results.is_empty() && skipped == 0 {
     return CallResult::Error(format!(
       "no parseable file at: {} (no file of a supported language, not a missing symbol)",
       a.path.display()
@@ -1091,14 +1094,20 @@ fn run_show(args: Value) -> CallResult {
   // Same engine as the CLI, so the two cannot drift on what a target is or
   // on how a capped answer reports its total.
   let multi = !target.is_file();
-  let outcome = crate::show::resolve(results, &a.symbols, a.limit, multi);
+  let outcome = crate::show::resolve(results, skipped, &a.symbols, a.limit, multi);
+  let near = crate::show::suggestions(&targets, &outcome.unmatched);
   if outcome.total == 0 {
-    return CallResult::Error(format!(
+    let mut msg = format!(
       "no symbol matching '{}' in {} file(s) searched under {}",
       a.symbols.join(", "),
       outcome.files_scanned,
       a.path.display()
-    ));
+    );
+    if let Some(lines) = crate::near_miss::lines(&near) {
+      msg.push('\n');
+      msg.push_str(&lines);
+    }
+    return CallResult::Error(msg);
   }
 
   let out = if a.json {
@@ -1109,9 +1118,10 @@ fn run_show(args: Value) -> CallResult {
     let mut out = String::new();
     if !outcome.unmatched.is_empty() {
       out.push_str(&format!(
-        "# note: no symbol matching '{}' in {} file(s) searched (other symbol(s) shown)\n",
+        "# note: no symbol matching '{}' in {} file(s) searched (other symbol(s) shown){}\n",
         outcome.unmatched.join(", "),
-        outcome.files_scanned
+        outcome.files_scanned,
+        crate::near_miss::note_suffix(&near)
       ));
     }
     out.push_str(&crate::show::render_text(&outcome));
@@ -1202,10 +1212,15 @@ fn run_implements(args: Value) -> CallResult {
   // types that exist — "no such type anywhere" is a rejected call, and
   // MCP's one error channel is `isError`.
   if matches.is_empty() && !core::implements_target_exists(&results, &a.target) {
-    return CallResult::Error(format!(
+    let mut msg = format!(
       "no type named '{}' in the given path(s); check the spelling or widen the search path",
       a.target
-    ));
+    );
+    if let Some(line) = core::implements_near_misses(&results, &a.target).line() {
+      msg.push('\n');
+      msg.push_str(&line);
+    }
+    return CallResult::Error(msg);
   }
 
   if a.json {

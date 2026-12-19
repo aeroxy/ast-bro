@@ -166,42 +166,13 @@ fn resolve_in(
   // inside a dotted one: `Shop.Money` names `Shop.Money` in full, and only
   // ends `Inspect.Shop.Money`.
   let mut matches: Vec<(ResolvedTarget, bool)> = Vec::new();
-  // A Go or Elixir struct literal's edge targets its type, which stays a
-  // type: the type's constructions list the literal. (An import-bound Rust
-  // literal, a tuple-struct call or a TS `new` also targets its type, and
-  // `context`, `trace` and `--depth` still reach those through the
-  // function side.) A function and a type may share a qn (PHP `function
-  // Foo` beside `class Foo`), and then both are matched.
-  for qn in collect_callable_qns(calls).into_iter().filter(|q| {
-    !(calls.types.contains_key(q)
-      && !calls.callable_meta.contains_key(q)
-      && matches!(qn_lang(q), Some(Lang::Elixir | Lang::Go)))
-      && (members || !is_member(calls, q))
-  }) {
+  for target in candidates(calls, members) {
     if let Some(filter) = file_filter {
-      if !file_matches(&qn, filter) {
+      if !file_matches(&target.qn, filter) {
         continue;
       }
     }
-    if let Some(whole) = qn_matches(&qn, symbol, &parts) {
-      let target = ResolvedTarget {
-        qn,
-        kind: SymbolKind::Callable,
-      };
-      matches.push((target, whole));
-    }
-  }
-  for qn in calls.types.keys() {
-    if let Some(filter) = file_filter {
-      if !file_matches(qn, filter) {
-        continue;
-      }
-    }
-    if let Some(whole) = qn_matches(qn, symbol, &parts) {
-      let target = ResolvedTarget {
-        qn: qn.clone(),
-        kind: SymbolKind::Type,
-      };
+    if let Some(whole) = qn_matches(&target.qn, symbol, &parts) {
       matches.push((target, whole));
     }
   }
@@ -214,6 +185,83 @@ fn resolve_in(
   out.sort_by(|a, b| a.qn.0.cmp(&b.qn.0));
   out.dedup_by(|a, b| a.qn == b.qn && a.kind == b.kind);
   out
+}
+
+/// Every qn a target can resolve to: the callables, members only when
+/// `members` says so, then the types. The lookup and its near misses (#297)
+/// share it, so a suggested name always resolves.
+///
+/// A Go or Elixir struct literal's edge targets its type, which stays a
+/// type: the type's constructions list the literal. (An import-bound Rust
+/// literal, a tuple-struct call or a TS `new` also targets its type, and
+/// `context`, `trace` and `--depth` still reach those through the
+/// function side.) A function and a type may share a qn (PHP `function
+/// Foo` beside `class Foo`), and then both are listed.
+fn candidates(calls: &CallGraph, members: bool) -> impl Iterator<Item = ResolvedTarget> + '_ {
+  let callables = collect_callable_qns(calls)
+    .into_iter()
+    .filter(move |q| {
+      !(calls.types.contains_key(q)
+        && !calls.callable_meta.contains_key(q)
+        && matches!(qn_lang(q), Some(Lang::Elixir | Lang::Go)))
+        && (members || !is_member(calls, q))
+    })
+    .map(|qn| ResolvedTarget {
+      qn,
+      kind: SymbolKind::Callable,
+    });
+  let types = calls.types.keys().map(|qn| ResolvedTarget {
+    qn: qn.clone(),
+    kind: SymbolKind::Type,
+  });
+  callables.chain(types)
+}
+
+/// The names `target` could have meant when it resolves to nothing (#297):
+/// near misses among the same qns the lookup searched, with its `file:`
+/// filter. `members` is the lookup's; `types` is false for `trace`, whose
+/// endpoints are callables only.
+pub fn near_misses(
+  calls: &CallGraph,
+  target: &str,
+  members: bool,
+  types: bool,
+) -> crate::near_miss::Suggestions {
+  let pool: Vec<ResolvedTarget> = candidates(calls, members)
+    .filter(|t| types || t.kind == SymbolKind::Callable)
+    .collect();
+  let (file_filter, symbol) = split_file_filter(target);
+  if let Some(filter) = file_filter {
+    let mut near = near_in(pool.iter().filter(|t| file_matches(&t.qn, filter)), symbol);
+    if !near.is_empty() {
+      for name in &mut near.names {
+        *name = format!("{filter}:{name}");
+      }
+      return near;
+    }
+  }
+  near_in(pool.iter(), target)
+}
+
+fn near_in<'a>(
+  pool: impl Iterator<Item = &'a ResolvedTarget>,
+  symbol: &str,
+) -> crate::near_miss::Suggestions {
+  // An explicit qualified name is compared whole, as the lookup reads it.
+  if symbol.contains("::") {
+    let whole: Vec<[&str; 1]> = pool.map(|t| [t.qn.0.as_str()]).collect();
+    return crate::near_miss::suggest_parts(&[symbol], whole);
+  }
+  let trails: Vec<Vec<&str>> = pool
+    .map(|t| {
+      qn_segments(&t.qn)
+        .into_iter()
+        .skip(1)
+        .map(|(s, _)| s)
+        .collect()
+    })
+    .collect();
+  crate::near_miss::suggest(symbol, trails)
 }
 
 /// `src/foo.rs:bar` → `(Some("src/foo.rs"), "bar")`. Plain symbol → `(None, target)`.
@@ -269,13 +317,28 @@ fn qn_matches(qn: &Qn, raw: &str, parts: &[&str]) -> Option<bool> {
   if qn.0 == raw {
     return Some(true);
   }
-  // A dotted name (`namespace Shop.Billing`) is one qn segment but one
-  // query part per dot, as `show` reads it. The file stays whole, and so
-  // do a name that is nothing but dots and a free-text label with a space
-  // (ExUnit's `test reads map.field`).
+  let segments = qn_segments(qn);
+  if parts.len() > segments.len() {
+    return None;
+  }
+  let start = segments.len() - parts.len();
+  parts
+    .iter()
+    .enumerate()
+    .all(|(i, p)| segments[start + i].0 == *p)
+    .then_some(segments[start].1)
+}
+
+/// The segments a query's dotted parts are matched against: the file, then
+/// one segment per name, each with whether it starts a qn segment. A dotted
+/// name (`namespace Shop.Billing`) is one qn segment but one query part per
+/// dot, as `show` reads it. The file stays whole, and so do a name that is
+/// nothing but dots and a free-text label with a space (ExUnit's `test
+/// reads map.field`).
+fn qn_segments(qn: &Qn) -> Vec<(&str, bool)> {
   let mut split = qn.0.split("::");
   let file = split.next();
-  let segments: Vec<(&str, bool)> = file
+  file
     .into_iter()
     .map(|f| (f, true))
     .chain(split.flat_map(|s| {
@@ -290,16 +353,7 @@ fn qn_matches(qn: &Qn, raw: &str, parts: &[&str]) -> Option<bool> {
           .collect()
       }
     }))
-    .collect();
-  if parts.len() > segments.len() {
-    return None;
-  }
-  let start = segments.len() - parts.len();
-  parts
-    .iter()
-    .enumerate()
-    .all(|(i, p)| segments[start + i].0 == *p)
-    .then_some(segments[start].1)
+    .collect()
 }
 
 #[cfg(test)]

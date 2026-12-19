@@ -11,7 +11,10 @@
 //!    the arguments reproduces a real path, so the repair is certain.
 //! 2. **A file that exists somewhere else** — right name, wrong directory.
 //!    Found by a bounded walk over the same filter pipeline the commands
-//!    use, so it never suggests something `map` would refuse to read.
+//!    use, so it never suggests something `map` would refuse to read. When
+//!    no file has the name exactly, one whose name differs only in case or
+//!    in `-` against `_` is offered instead (`main-helpers.rs` for
+//!    `main_helpers.rs`, #297), labelled as such.
 //!
 //! Only verifiable repairs are offered. A wrong suggestion costs more than
 //! no suggestion — it sends the caller down a second dead end and reads as
@@ -76,18 +79,7 @@ pub fn hints(args: &[String]) -> Option<String> {
       } else {
         String::new()
       };
-      if found.len() == 1 {
-        lines.push(format!(
-          "{}found the same file name at: {}",
-          prefix, found[0]
-        ));
-      } else {
-        lines.push(format!(
-          "{}that file name exists at: {} (pick one)",
-          prefix,
-          found.join(", ")
-        ));
-      }
+      lines.push(format!("{}{}", prefix, found.line()));
     }
   }
 
@@ -102,12 +94,35 @@ pub fn hints(args: &[String]) -> Option<String> {
 /// command still has other paths to work with. Skips the rejoin check: with
 /// something else resolving, an unquoted-spaces split is not the story.
 pub fn hint_for_one(missing: &str) -> Option<String> {
-  let found = elsewhere(Path::new(missing))?;
-  Some(if found.len() == 1 {
-    format!("found the same file name at: {}", found[0])
-  } else {
-    format!("that file name exists at: {} (pick one)", found.join(", "))
-  })
+  Some(elsewhere(Path::new(missing))?.line())
+}
+
+/// Where a missing path's file was found instead.
+struct Found {
+  paths: Vec<String>,
+  /// Whether the files have its name exactly, rather than once case, `_`
+  /// and `-` are set aside.
+  same_name: bool,
+}
+
+impl Found {
+  fn line(&self) -> String {
+    match (self.same_name, self.paths.len()) {
+      (true, 1) => format!("found the same file name at: {}", self.paths[0]),
+      (true, _) => format!(
+        "that file name exists at: {} (pick one)",
+        self.paths.join(", ")
+      ),
+      (false, 1) => format!(
+        "found a file named like it, case or `-`/`_` aside, at: {}",
+        self.paths[0]
+      ),
+      (false, _) => format!(
+        "files named like it, case or `-`/`_` aside, exist at: {} (pick one)",
+        self.paths.join(", ")
+      ),
+    }
+  }
 }
 
 /// If a leading run of `args` rejoins into an existing path, return it and how
@@ -136,8 +151,10 @@ fn rejoined(args: &[String]) -> Option<(String, usize)> {
 
 /// Search the project for files sharing `missing`'s basename, returning
 /// posix-spelled paths relative to the search root. Bounded by
-/// [`MAX_ENTRIES`] and [`MAX_CANDIDATES`].
-fn elsewhere(missing: &Path) -> Option<Vec<String>> {
+/// [`MAX_ENTRIES`] and [`MAX_CANDIDATES`]. Files whose name matches only
+/// once case, `_` and `-` are set aside are returned when no file has the
+/// name exactly.
+fn elsewhere(missing: &Path) -> Option<Found> {
   let name = missing.file_name()?;
   // A glob that matched nothing is not a misplaced file: this walk compares
   // basenames literally, so `*.rs` can only ever match a file *named* `*.rs`.
@@ -163,7 +180,12 @@ fn elsewhere(missing: &Path) -> Option<Vec<String>> {
   builder.hidden(false);
   crate::file_filter::add_filters(&mut builder, &root);
 
+  let loose = name
+    .to_str()
+    .map(crate::near_miss::loose_key)
+    .filter(|k| !k.is_empty());
   let mut found: Vec<String> = Vec::new();
+  let mut alike: Vec<String> = Vec::new();
   let mut visited = 0usize;
   for entry in builder.build() {
     visited += 1;
@@ -175,22 +197,42 @@ fn elsewhere(missing: &Path) -> Option<Vec<String>> {
       continue;
     }
     let path = entry.path();
-    if path.file_name() != Some(name) {
+    let Some(file_name) = path.file_name() else {
+      continue;
+    };
+    let same = file_name == name;
+    let like = !same
+      && alike.len() < MAX_CANDIDATES
+      && loose.as_deref().is_some_and(|k| {
+        file_name
+          .to_str()
+          .is_some_and(|f| crate::near_miss::loose_key(f) == k)
+      });
+    if !(same || like) || crate::file_filter::should_skip_path(path, &root) {
       continue;
     }
-    if crate::file_filter::should_skip_path(path, &root) {
-      continue;
-    }
-    found.push(display_path(path, &root));
-    if found.len() >= MAX_CANDIDATES {
-      break;
+    if same {
+      found.push(display_path(path, &root));
+      if found.len() >= MAX_CANDIDATES {
+        break;
+      }
+    } else {
+      alike.push(display_path(path, &root));
     }
   }
 
-  if found.is_empty() {
-    None
+  if !found.is_empty() {
+    Some(Found {
+      paths: found,
+      same_name: true,
+    })
+  } else if !alike.is_empty() {
+    Some(Found {
+      paths: alike,
+      same_name: false,
+    })
   } else {
-    Some(found)
+    None
   }
 }
 
