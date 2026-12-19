@@ -1095,7 +1095,12 @@ fn run_show(args: Value) -> CallResult {
   // on how a capped answer reports its total.
   let multi = !target.is_file();
   let outcome = crate::show::resolve(results, skipped, &a.symbols, a.limit, multi);
-  let near = crate::show::suggestions(&targets, &outcome.unmatched);
+  // JSON carries no partial-miss note, so a hit needs no suggestions there.
+  let near = if outcome.total == 0 || !a.json {
+    crate::show::suggestions(&targets, &outcome.unmatched)
+  } else {
+    Vec::new()
+  };
   if outcome.total == 0 {
     let mut msg = format!(
       "no symbol matching '{}' in {} file(s) searched under {}",

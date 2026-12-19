@@ -46,14 +46,12 @@ pub fn run_callers(
 
   let candidates = resolve_call_targets(calls, target);
   if candidates.is_empty() {
-    let near = crate::calls::cli_helpers::near_misses(calls, target, false, true);
-    return crate::cli_error::no_call_target(
-      "callers",
-      target,
-      never_called(calls, target),
-      &near,
-      json,
-    );
+    let reason = never_called(calls, target);
+    let near = match reason {
+      Some(_) => Default::default(),
+      None => crate::calls::cli_helpers::near_misses(calls, target, false, true),
+    };
+    return crate::cli_error::no_call_target("callers", target, reason, &near, json);
   }
   let answer = collect_callers(
     calls,
