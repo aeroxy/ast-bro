@@ -26,11 +26,18 @@ fn load_calls_graph(
 /// A target that matches nothing is a rejected call, not "0 callers": MCP's
 /// one error channel is `isError`, worded as `impact` and `context` word it
 /// (#97).
-fn no_symbol(target: &str) -> String {
-  format!(
+/// The near misses go on a line of their own (#297), as the CLI's hint
+/// puts them.
+fn no_symbol(target: &str, near: &crate::near_miss::Suggestions) -> String {
+  let mut msg = format!(
     "# note: no symbol matches '{}' (try a more specific suffix like 'Type.method').",
     target
-  )
+  );
+  if let Some(line) = near.line() {
+    msg.push('\n');
+    msg.push_str(&line);
+  }
+  msg
 }
 
 /// [`no_symbol`] for a target of `callers` or `impact`, which can be known
@@ -38,7 +45,10 @@ fn no_symbol(target: &str) -> String {
 pub fn no_call_target(calls: &crate::calls::graph::CallGraph, target: &str) -> String {
   match crate::calls::cli_helpers::never_called(calls, target) {
     Some(reason) => format!("# note: {reason}; `callees` lists the calls it makes."),
-    None => no_symbol(target),
+    None => no_symbol(
+      target,
+      &crate::calls::cli_helpers::near_misses(calls, target, false, true),
+    ),
   }
 }
 
@@ -136,10 +146,18 @@ pub fn run_trace_text(
     // An endpoint that matches no symbol is a rejected call, not an
     // answer — the CLI exits 2 (#36), and MCP's one error channel is
     // `isError`, same as `map`/`digest` missing-input handling.
-    crate::calls::trace::TraceOutcome::Unresolved(missing) => Err(format!(
-      "no callable symbol matches '{}' (try a more specific suffix like 'Type.method')",
-      missing
-    )),
+    crate::calls::trace::TraceOutcome::Unresolved(missing) => {
+      let mut msg = format!(
+        "no callable symbol matches '{}' (try a more specific suffix like 'Type.method')",
+        missing
+      );
+      let near = crate::calls::cli_helpers::near_misses(calls, &missing, true, false);
+      if let Some(line) = near.line() {
+        msg.push('\n');
+        msg.push_str(&line);
+      }
+      Err(msg)
+    }
     _ => Ok(out),
   }
 }
@@ -161,7 +179,8 @@ pub fn run_callees_text(
     .ok_or_else(|| "call graph unavailable".to_string())?;
   let candidates = crate::calls::cli_helpers::resolve_target_full(calls, target);
   if candidates.is_empty() {
-    return Err(no_symbol(target));
+    let near = crate::calls::cli_helpers::near_misses(calls, target, true, true);
+    return Err(no_symbol(target, &near));
   }
   // The CLI's own collection, so a type target gets its ancestors here too
   // (#97), with the same frontier accounting and `hide_external` filter.

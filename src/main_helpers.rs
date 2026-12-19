@@ -82,6 +82,16 @@ fn is_supported_adapter(lang: SupportLang) -> bool {
   )
 }
 
+/// Whether `path` is parsed as Markdown, by its extension, whatever the case.
+pub fn is_markdown_path(path: &Path) -> bool {
+  path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+    matches!(
+      e.to_ascii_lowercase().as_str(),
+      "md" | "markdown" | "mdx" | "mdown"
+    )
+  })
+}
+
 pub fn parse_file_for_hook(path: &Path) -> Option<ParseResult> {
   let source = crate::file_filter::read_source(path).ok()?;
   parse_source(path, source)
@@ -110,7 +120,7 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
     return Some(r);
   }
 
-  if matches!(ext, "md" | "markdown" | "mdx" | "mdown") {
+  if is_markdown_path(path) {
     let mut r = crate::adapters::markdown::parse_markdown(path, source.as_bytes())?;
     crate::core::populate_markers(&mut r.declarations, r.language);
     crate::core::normalize_doc_line_endings(&mut r.declarations);

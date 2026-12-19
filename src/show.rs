@@ -224,7 +224,21 @@ pub fn declares_name(results: &[ParseResult], name: &str) -> bool {
 /// picks between two of its own roots — shortest spelling wins, which is also
 /// what keeps an explicitly typed `src/a.rs` from being displayed as the
 /// walk's `./src/a.rs`.
-pub fn collect(targets: &[PathBuf]) -> Vec<ParseResult> {
+///
+/// With `symbols` given, a file is parsed only when its text could declare
+/// one of them ([`TextFilter`], #298); the files turned away are counted in
+/// [`Collected::skipped`], since reading their text is what searched them.
+/// With none, every file is parsed.
+pub fn collect(targets: &[PathBuf], symbols: &[String]) -> Collected {
+  let filter = TextFilter::new(symbols);
+  let test = filter
+    .as_ref()
+    .map(|f| move |path: &Path, source: &str| f.keeps(path, source));
+  collect_where(targets, test.as_ref().map(|t| t as crate::TextTest<'_>))
+}
+
+/// [`collect`] under any text test, or none.
+fn collect_where(targets: &[PathBuf], test: Option<crate::TextTest<'_>>) -> Collected {
   let mut explicit: Vec<&PathBuf> = Vec::new();
   let mut walked: Vec<PathBuf> = Vec::new();
   for t in targets {
@@ -236,34 +250,171 @@ pub fn collect(targets: &[PathBuf]) -> Vec<ParseResult> {
   }
 
   let mut results: Vec<ParseResult> = Vec::new();
+  let mut skipped: Vec<PathBuf> = Vec::new();
   for f in explicit {
-    if let Some(r) = crate::parse_file(f) {
-      results.push(r);
+    match crate::parse_file_where(f, test) {
+      crate::Read::Parsed(r) => results.push(r),
+      crate::Read::Skipped => skipped.push(f.clone()),
+      crate::Read::Nothing => {}
     }
   }
   if !walked.is_empty() {
-    results.extend(crate::walk_and_parse(&walked, None));
+    let (parsed, turned_away) = crate::walk_and_parse_where(&walked, None, test);
+    results.extend(parsed);
+    skipped.extend(turned_away);
   }
 
   // `walk_and_parse` dedups within its own walk; this call is what spans the
   // two routes, which no single walk can see — `show src/a.rs ./src Sym`
-  // reaches one file twice and used to answer as if it were two.
+  // reaches one file twice and used to answer as if it were two. A file
+  // skipped on one route is skipped on the other, so the two lists never
+  // share a file.
   results.sort_by(|a, b| a.path.cmp(&b.path));
   crate::dedup_walk_results(&mut results, |r| r.path.as_path());
-  results
+  skipped.sort();
+  crate::dedup_walk_results(&mut skipped, |p| p.as_path());
+  Collected {
+    results,
+    skipped: skipped.len(),
+  }
+}
+
+/// What each of `unmatched` could have been (#297): the near misses among
+/// every code declaration under `targets`. Reads the targets again, and
+/// parses only the files holding a word near one of the names
+/// ([`crate::near_miss::Probe`]), the way [`collect`] parses only the files
+/// that hold the name itself; all of them when a name has no part a text
+/// test can vouch for. Markdown is never a candidate, so it is never parsed.
+/// Runs only when a name matched nowhere.
+pub fn suggestions(
+  targets: &[PathBuf],
+  unmatched: &[String],
+) -> Vec<(String, crate::near_miss::Suggestions)> {
+  if unmatched.is_empty() {
+    return Vec::new();
+  }
+  let words: Option<Vec<String>> = unmatched.iter().map(|s| probe_word(s)).collect();
+  let probe = words.map(|w| {
+    let w: Vec<&str> = w.iter().map(String::as_str).collect();
+    crate::near_miss::Probe::new(&w)
+  });
+  let test = probe.as_ref().map(|p| {
+    move |path: &Path, source: &str| {
+      !crate::main_helpers::is_markdown_path(path) && p.in_text(source)
+    }
+  });
+  let trails: Vec<Vec<String>> =
+    collect_where(targets, test.as_ref().map(|t| t as crate::TextTest<'_>))
+      .results
+      .iter()
+      .flat_map(crate::core::symbol_trails)
+      .collect();
+  unmatched
+    .iter()
+    .map(|name| (name.clone(), crate::near_miss::suggest(name, &trails)))
+    .collect()
+}
+
+/// What [`collect`] read: the files it parsed, and how many it searched by
+/// their text alone.
+pub struct Collected {
+  pub results: Vec<ParseResult>,
+  pub skipped: usize,
+}
+
+/// The text test that lets [`collect`] skip parsing a file (#298).
+///
+/// Code symbols match exactly (`core::_trail_matches`): a declaration that
+/// `a.b.c` names has `c` as the last segment of its trail, and an adapter
+/// that takes a name from the source puts that name, and so each run of word
+/// characters in it, in the text. So a file whose text lacks the [`needle`]
+/// of every requested symbol cannot declare any of them, and parsing it can
+/// only confirm as much.
+///
+/// The exceptions are the names an adapter builds rather than reads: a Rust
+/// impl block (`impl_Option<T>`), a C# operator (`operator+`,
+/// `operator_int`), Kotlin's unnamed `companion object` (`Companion`, the
+/// name Kotlin itself gives it), a tuple field's position (`Pair.0`) and the
+/// `?` placeholder for a missing name; and in Markdown, `frontmatter`, code
+/// blocks and headings, which match by case-insensitive substring on
+/// purpose. Markdown files are always parsed, and a query part shaped like
+/// one of the others turns the test off.
+/// `a_skipped_file_declares_nothing_its_names_match` holds every adapter to
+/// this over the fixtures.
+struct TextFilter {
+  needles: Vec<String>,
+}
+
+impl TextFilter {
+  /// `None` when no test is sound: no symbols, or one whose last part may
+  /// name a declaration whose name is not in its file's text.
+  fn new(symbols: &[String]) -> Option<Self> {
+    if symbols.is_empty() {
+      return None;
+    }
+    let needles = symbols
+      .iter()
+      .map(|s| needle(s).map(str::to_string))
+      .collect::<Option<Vec<_>>>()?;
+    Some(Self { needles })
+  }
+
+  fn keeps(&self, path: &Path, source: &str) -> bool {
+    crate::main_helpers::is_markdown_path(path)
+      || self.needles.iter().any(|n| source.contains(n.as_str()))
+  }
+}
+
+/// Text a file must hold to declare what `symbol` names: the longest run of
+/// word characters in its last dotted part (`empty` for `empty?`, `impact`
+/// for a quoted SQL `run-impact`), unless an adapter builds names of that
+/// shape rather than reading them.
+fn needle(symbol: &str) -> Option<&str> {
+  read_part(symbol)?
+    .split(|c: char| !is_word_char(c))
+    .max_by_key(|run| run.len())
+    .filter(|run| !run.is_empty())
+}
+
+/// [`crate::near_miss::Probe`]'s word for `symbol`: its last dotted part,
+/// `-` read as `_`, when that is all word characters. A near name is
+/// compared whole, so no shorter run will do.
+fn probe_word(symbol: &str) -> Option<String> {
+  let word = read_part(symbol)?.replace('-', "_");
+  (!word.is_empty() && word.chars().all(is_word_char)).then_some(word)
+}
+
+/// The last dotted part of `symbol`, unless it has the shape of a name an
+/// adapter builds instead of reading from the source: an impl block, an
+/// operator, Kotlin's `Companion`, or a tuple field's position (`Pair.0`).
+fn read_part(symbol: &str) -> Option<&str> {
+  let last = symbol.rsplit('.').next()?;
+  let built = last.starts_with("impl_")
+    || last.starts_with("operator")
+    || last == "Companion"
+    || last.starts_with(|c: char| c.is_ascii_digit());
+  (!built).then_some(last)
+}
+
+fn is_word_char(c: char) -> bool {
+  c == '_' || c == '$' || c.is_alphanumeric()
 }
 
 /// Match `symbols` against every parsed file and assemble the [`Outcome`].
 ///
 /// `limit` caps rendered bodies in multi-target mode only; `total` still
 /// counts every match, so a capped answer reports what it left out.
+///
+/// `skipped` counts the files [`collect`] searched by their text alone, which
+/// are part of the ground covered.
 pub fn resolve(
   results: Vec<ParseResult>,
+  skipped: usize,
   symbols: &[String],
   limit: usize,
   multi: bool,
 ) -> Outcome {
-  let files_scanned = results.len();
+  let files_scanned = results.len() + skipped;
   let mut matched_symbols: Vec<bool> = vec![false; symbols.len()];
   let mut files: Vec<FileMatches> = Vec::new();
   let mut total = 0usize;
@@ -583,9 +734,10 @@ mod tests {
     let b = dir.path().join("b.rs");
     std::fs::write(&a, "fn greet() { }\n").unwrap();
     std::fs::write(&b, "fn greet() { }\n").unwrap();
-    let results = collect(&[a, b]);
+    let results = collect(&[a, b], &[]).results;
     let o = resolve(
       results,
+      0,
       &["greet".to_string()],
       crate::defaults::SHOW_LIMIT,
       true,
@@ -603,8 +755,8 @@ mod tests {
     for i in 0..5 {
       std::fs::write(dir.path().join(format!("f{}.rs", i)), "fn greet() { }\n").unwrap();
     }
-    let results = collect(&[dir.path().to_path_buf()]);
-    let o = resolve(results, &["greet".to_string()], 2, true);
+    let results = collect(&[dir.path().to_path_buf()], &[]).results;
+    let o = resolve(results, 0, &["greet".to_string()], 2, true);
     assert_eq!(o.total, 5, "total counts the full search, not the display");
     assert_eq!(o.shown, 2);
     assert!(o.truncated);
@@ -621,9 +773,10 @@ mod tests {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.rs");
     std::fs::write(&a, "fn one() {}\nfn two() {}\nfn three() {}\n").unwrap();
-    let results = collect(&[a]);
+    let results = collect(&[a], &[]).results;
     let o = resolve(
       results,
+      0,
       &["one".to_string(), "two".to_string(), "three".to_string()],
       1,
       false,
@@ -637,9 +790,10 @@ mod tests {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.rs");
     std::fs::write(&a, "fn greet() {}\n").unwrap();
-    let results = collect(&[a]);
+    let results = collect(&[a], &[]).results;
     let o = resolve(
       results,
+      0,
       &["greet".to_string(), "absent".to_string()],
       crate::defaults::SHOW_LIMIT,
       false,
@@ -656,7 +810,7 @@ mod tests {
     std::fs::write(dir.path().join("c.py"), "def greet(): pass\n").unwrap();
     let pattern = dir.path().join("*.rs");
     assert!(is_target(&pattern), "a matching glob is a valid target");
-    let results = collect(&[pattern]);
+    let results = collect(&[pattern], &[]).results;
     assert_eq!(results.len(), 2, "only the .rs files");
   }
 
@@ -673,10 +827,11 @@ mod tests {
     let traversed = dir.path().join("sub").join("..").join("a.rs");
     assert_ne!(bare, traversed, "the two spellings must compare unequal");
 
-    let results = collect(&[bare, traversed]);
+    let results = collect(&[bare, traversed], &[]).results;
     assert_eq!(results.len(), 1, "one file, one parse");
     let o = resolve(
       results,
+      0,
       &["greet".to_string()],
       crate::defaults::SHOW_LIMIT,
       true,
@@ -700,7 +855,7 @@ mod tests {
     let explicit = dir.path().join("a.rs");
     let walked = dir.path().join("sub").join("..");
 
-    let results = collect(&[explicit.clone(), walked]);
+    let results = collect(&[explicit.clone(), walked], &[]).results;
     assert_eq!(results.len(), 2, "two files on disk, two results");
     assert_eq!(
       results.iter().filter(|r| r.path == explicit).count(),
@@ -709,6 +864,7 @@ mod tests {
     );
     let o = resolve(
       results,
+      0,
       &["greet".to_string()],
       crate::defaults::SHOW_LIMIT,
       true,
@@ -733,7 +889,7 @@ mod tests {
 
     let direct = real.join("a.rs");
     let via_link = link.join("a.rs");
-    let results = collect(&[direct.clone(), via_link.clone()]);
+    let results = collect(&[direct.clone(), via_link.clone()], &[]).results;
     assert_eq!(results.len(), 1, "one file, two routes to it");
     // `real` and `link` are the same length, so which spelling survives is
     // the documented tie-break (sort order), not the point of this test.
@@ -756,9 +912,252 @@ mod tests {
     let long = dir.path().join("sub").join("..").join("a.rs");
 
     // Given long-first, so passing order cannot be what decides it.
-    let results = collect(&[long, short.clone()]);
+    let results = collect(&[long, short.clone()], &[]).results;
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].path, short, "shortest spelling wins");
+  }
+
+  #[test]
+  fn the_needle_is_the_longest_word_of_the_last_part() {
+    assert_eq!(needle("greet"), Some("greet"));
+    assert_eq!(needle("Player.take_damage"), Some("take_damage"));
+    assert_eq!(needle("$el"), Some("$el"));
+    assert_eq!(needle("größe"), Some("größe"));
+    assert_eq!(needle("empty?"), Some("empty"));
+    assert_eq!(needle("run-impact"), Some("impact"));
+    assert_eq!(needle("test reads map"), Some("reads"));
+    // Names an adapter builds, and names with no word to look for.
+    assert_eq!(needle("impl_Widget"), None);
+    assert_eq!(needle("operator+"), None);
+    assert_eq!(needle("operator_int"), None);
+    assert_eq!(needle("Box.Companion"), None);
+    assert_eq!(needle("Pair.0"), None);
+    assert_eq!(needle("?"), None);
+    assert_eq!(needle("Foo."), None);
+  }
+
+  #[test]
+  fn the_probe_word_is_the_whole_last_part() {
+    assert_eq!(
+      probe_word("Player.take_damage").as_deref(),
+      Some("take_damage")
+    );
+    assert_eq!(probe_word("run-impact").as_deref(), Some("run_impact"));
+    assert_eq!(probe_word("empty?"), None);
+    assert_eq!(probe_word("impl_Widget"), None);
+  }
+
+  /// `a.rs` declares `greet`; `b.rs` and `c.py` never mention it; `notes.md`
+  /// does not either, but Markdown is always parsed; `x.txt` is no language.
+  fn mixed_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn greet() {}\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "fn other() {}\n").unwrap();
+    std::fs::write(dir.path().join("c.py"), "def other():\n    pass\n").unwrap();
+    std::fs::write(dir.path().join("notes.md"), "# Notes\n\ntext\n").unwrap();
+    std::fs::write(dir.path().join("x.txt"), "greet\n").unwrap();
+    dir
+  }
+
+  #[test]
+  fn collect_skips_a_file_whose_text_lacks_the_name_and_counts_it_as_searched() {
+    let dir = mixed_dir();
+    let all = collect(&[dir.path().to_path_buf()], &[]);
+    assert_eq!((all.results.len(), all.skipped), (4, 0));
+
+    let symbols = vec!["greet".to_string()];
+    let c = collect(&[dir.path().to_path_buf()], &symbols);
+    assert_eq!(c.skipped, 2, "b.rs and c.py");
+    let parsed: Vec<String> = c
+      .results
+      .iter()
+      .map(|r| r.path.file_name().unwrap().to_string_lossy().into_owned())
+      .collect();
+    assert_eq!(parsed, vec!["a.rs", "notes.md"]);
+    let o = resolve(
+      c.results,
+      c.skipped,
+      &symbols,
+      crate::defaults::SHOW_LIMIT,
+      true,
+    );
+    assert_eq!(
+      o.files_scanned, 4,
+      "the same ground an unfiltered run covers"
+    );
+    assert_eq!(o.total, 1);
+  }
+
+  #[test]
+  fn an_explicit_file_is_skipped_the_same_way() {
+    let dir = mixed_dir();
+    let c = collect(&[dir.path().join("b.rs")], &["greet".to_string()]);
+    assert_eq!((c.results.len(), c.skipped), (0, 1));
+    let c = collect(&[dir.path().join("x.txt")], &["greet".to_string()]);
+    assert_eq!(
+      (c.results.len(), c.skipped),
+      (0, 0),
+      "no language, nothing searched"
+    );
+  }
+
+  #[test]
+  fn a_symbol_with_no_sound_needle_parses_everything() {
+    let dir = mixed_dir();
+    let symbols = vec!["greet".to_string(), "impl_Widget".to_string()];
+    let c = collect(&[dir.path().to_path_buf()], &symbols);
+    assert_eq!((c.results.len(), c.skipped), (4, 0));
+  }
+
+  #[test]
+  fn a_utf16_file_is_checked_as_text_not_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in "fn greet() {}\n".encode_utf16() {
+      bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(dir.path().join("wide.rs"), bytes).unwrap();
+    let symbols = vec!["greet".to_string()];
+    let c = collect(&[dir.path().to_path_buf()], &symbols);
+    assert_eq!((c.results.len(), c.skipped), (1, 0));
+    let o = resolve(
+      c.results,
+      c.skipped,
+      &symbols,
+      crate::defaults::SHOW_LIMIT,
+      true,
+    );
+    assert_eq!(o.total, 1);
+  }
+
+  /// Every adapter's names against the text test: a file the test would
+  /// skip for one of its own declared names must have no match for it. A new
+  /// adapter that builds a name instead of reading it fails here rather than
+  /// hiding a declaration from `show` (#298).
+  #[test]
+  fn a_skipped_file_declares_nothing_its_names_match() {
+    let snippets = tempfile::tempdir().unwrap();
+    let files: &[(&str, &str)] = &[
+      (
+        "lib.rs",
+        "pub struct Widget<T>(T);\nimpl<T> Widget<T> { pub fn new(t: T) -> Self { Widget(t) } }\n\
+         impl std::fmt::Display for Widget<u8> { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } }\n\
+         impl<'a> From<&'a str> for &'a dyn Base {}\nimpl (u32, u32) {}\npub trait Base { fn r#type(&self); }\n\
+         mod inner { pub enum Kind { A, B(u8) } macro_rules! m { () => {} } }\n",
+      ),
+      (
+        "Ops.cs",
+        "namespace App.Core {\n  public class Money {\n    public static Money operator +(Money a, Money b) => a;\n    \
+         public static implicit operator int(Money m) => 0;\n    public int @class { get; set; }\n    \
+         public event System.EventHandler Changed;\n    public int this[int i] => i;\n    public Money() {}\n  }\n  \
+         public delegate void Handler();\n  public record Point(int X, int Y);\n}\n",
+      ),
+      (
+        "Shapes.kt",
+        "class Box(val w: Int) {\n  constructor() : this(0)\n  init { }\n  fun `odd name`() {}\n  companion object { fun make() = Box() }\n}\n\
+         object Registry { val items = listOf<Int>() }\nenum class Color { RED, GREEN }\ntypealias Boxes = List<Box>\n",
+      ),
+      (
+        "shop.rb",
+        "module Shop\n  class Cart\n    attr_accessor :total\n    def empty?; true; end\n    def save!; end\n    \
+         def +(o); self; end\n    def [](k); end\n    class << self\n      def build; new; end\n    end\n    \
+         def self.plain; end\n  end\nend\n",
+      ),
+      (
+        "shop_test.exs",
+        "defmodule ShopTest do\n  use ExUnit.Case\n  describe \"totals\" do\n    test \"adds up\" do\n    end\n  end\n\
+         defmodule Sub do\n    def run, do: :ok\n  end\nend\ndefimpl String.Chars, for: ShopTest do\n  def to_string(_), do: \"\"\nend\n",
+      ),
+      (
+        "shapes.py",
+        "class Shape:\n    def __init__(self):\n        self.x = 1\n    @property\n    def area(self):\n        return 0\n\
+         def helper(*args):\n    lambda: 0\n",
+      ),
+      (
+        "widget.ts",
+        "export default function () {}\nexport class Widget {\n  constructor() {}\n  'quoted-key'() {}\n  \
+         [Symbol.iterator]() {}\n  get size() { return 0 }\n}\nexport const make = () => new Widget();\n\
+         export interface Shape { area(): number }\nexport enum Dir { Up }\nnamespace NS { export function f() {} }\n",
+      ),
+      (
+        "Main.java",
+        "package app;\npublic class Main {\n  public Main() {}\n  record Pair(int a, int b) {}\n  enum E { A }\n  \
+         @interface Ann {}\n  static <T> T id(T t) { return t; }\n}\n",
+      ),
+      (
+        "srv.go",
+        "package srv\n\ntype Server struct{ addr string }\n\nfunc (s *Server) Listen() error { return nil }\n\n\
+         type Handler interface{ Serve() }\n\nconst (\n\tA = iota\n\tB\n)\n\nfunc New() *Server { return &Server{} }\n",
+      ),
+      (
+        "ops.cpp",
+        "namespace {\nint hidden() { return 0; }\n}\nnamespace geo {\nstruct Vec {\n  Vec();\n  ~Vec();\n  \
+         bool operator==(const Vec&) const;\n  int x;\n};\nVec::Vec() {}\nVec::~Vec() {}\n}\nclass { int y; } anon;\n",
+      ),
+      (
+        "app.php",
+        "<?php\nnamespace App;\nclass Cart {\n  public $total;\n  const MAX = 3;\n  public function add($x) {}\n}\n\
+         function helper() {}\ninterface Shape {}\ntrait Logs {}\n",
+      ),
+      (
+        "App.scala",
+        "package app\nobject App {\n  def main(args: Array[String]): Unit = ()\n  val x = 1\n}\n\
+         case class Point(x: Int)\ntrait Shape { def area: Double }\n",
+      ),
+      (
+        "schema.sql",
+        "CREATE TABLE users (id INT);\nCREATE TABLE [dbo].[orders] (id INT);\nCREATE VIEW \"My View\" AS SELECT 1;\n\
+         CREATE FUNCTION total() RETURNS INT AS $$ SELECT 1 $$ LANGUAGE sql;\nCREATE INDEX idx_users ON users(id);\n",
+      ),
+    ];
+    for (name, text) in files {
+      std::fs::write(snippets.path().join(name), text).unwrap();
+    }
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let results = collect(&[snippets.path().to_path_buf(), fixtures], &[]).results;
+
+    let mut checked = 0usize;
+    let mut languages = std::collections::BTreeSet::new();
+    for r in &results {
+      let source = crate::file_filter::read_source(&r.path).unwrap();
+      for trail in crate::core::symbol_trails(r) {
+        let name = trail.last().unwrap();
+        let Some(filter) = TextFilter::new(std::slice::from_ref(name)) else {
+          continue;
+        };
+        checked += 1;
+        languages.insert(r.language);
+        assert!(
+          filter.keeps(&r.path, &source) || crate::core::find_symbols(r, name).is_empty(),
+          "{}: the text test would skip the file declaring `{}` ({})",
+          r.path.display(),
+          name,
+          trail.join(".")
+        );
+      }
+    }
+    // Every language with names the test can vouch for took part.
+    for lang in [
+      "rust",
+      "csharp",
+      "kotlin",
+      "ruby",
+      "elixir",
+      "python",
+      "typescript",
+      "java",
+      "go",
+      "cpp",
+      "php",
+      "scala",
+      "sql",
+    ] {
+      assert!(
+        languages.contains(lang),
+        "no `{lang}` declaration was checked"
+      );
+    }
+    assert!(checked > 200, "only {checked} names checked");
   }
 
   #[test]
@@ -767,7 +1166,8 @@ mod tests {
     let a = dir.path().join("a.rs");
     std::fs::write(&a, "fn greet() {}\n").unwrap();
     let o = resolve(
-      collect(&[a]),
+      collect(&[a], &[]).results,
+      0,
       &["greet".to_string()],
       crate::defaults::SHOW_LIMIT,
       true,

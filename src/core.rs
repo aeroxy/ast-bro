@@ -1754,35 +1754,7 @@ fn _search_walk(
   out: &mut Vec<SymbolMatch>,
 ) {
   for d in decls {
-    let mut new_trail = trail.clone();
-    if let Some(path) = qualified_path(language, &trail, d) {
-      new_trail = path
-        .iter()
-        .flat_map(|p| p.split('.').filter(|s| !s.is_empty()))
-        .map(str::to_string)
-        .collect();
-    } else if d.kind == DeclarationKind::Heading {
-      // A heading is prose: `v1.2 Release` is one segment.
-      if !d.name.is_empty() {
-        new_trail.push(d.name.clone());
-      }
-    } else {
-      // A dotted declaration name (Elixir `defmodule Foo.Bar`, C#
-      // `namespace A.B`) is one segment per dot, the way the query is
-      // split — otherwise `Foo.Bar` and `Bar.baz` can never match it.
-      // A name that is nothing but dots (Elixir's `..` operator) stays
-      // whole, so it cannot collapse onto its parent's trail.
-      let before = new_trail.len();
-      new_trail.extend(
-        d.name
-          .split('.')
-          .filter(|s| !s.is_empty())
-          .map(str::to_string),
-      );
-      if new_trail.len() == before && !d.name.is_empty() {
-        new_trail.push(d.name.clone());
-      }
-    }
+    let new_trail = _child_trail(language, &trail, d);
 
     // For markdown headings, fall back to case-insensitive substring
     // per dotted part so `show README.md install` matches `## Installation`.
@@ -1822,6 +1794,77 @@ fn _search_walk(
       );
     }
   }
+}
+
+/// The trail `show` matches `d` by: the names it is nested in and its own,
+/// one segment per dotted part, outermost first. `trail` is its parent's.
+fn _child_trail(language: &str, trail: &[String], d: &Declaration) -> Vec<String> {
+  if let Some(path) = qualified_path(language, trail, d) {
+    return path
+      .iter()
+      .flat_map(|p| p.split('.').filter(|s| !s.is_empty()))
+      .map(str::to_string)
+      .collect();
+  }
+  let mut new_trail = trail.to_vec();
+  if d.kind == DeclarationKind::Heading {
+    // A heading is prose: `v1.2 Release` is one segment.
+    if !d.name.is_empty() {
+      new_trail.push(d.name.clone());
+    }
+    return new_trail;
+  }
+  // A dotted declaration name (Elixir `defmodule Foo.Bar`, C#
+  // `namespace A.B`) is one segment per dot, the way the query is
+  // split — otherwise `Foo.Bar` and `Bar.baz` can never match it.
+  // A name that is nothing but dots (Elixir's `..` operator) stays
+  // whole, so it cannot collapse onto its parent's trail.
+  let before = new_trail.len();
+  new_trail.extend(
+    d.name
+      .split('.')
+      .filter(|s| !s.is_empty())
+      .map(str::to_string),
+  );
+  if new_trail.len() == before && !d.name.is_empty() {
+    new_trail.push(d.name.clone());
+  }
+  new_trail
+}
+
+/// Every code declaration's trail in `result`, as [`find_symbols`] matches
+/// it: the names a rejected `show` query could have meant (#297). Markdown
+/// is left out, since its headings already match loosely and `frontmatter`
+/// and code blocks are names no one mistypes.
+pub fn symbol_trails(result: &ParseResult) -> Vec<Vec<String>> {
+  symbol_trails_where(result, |_| true)
+}
+
+/// [`symbol_trails`] for the declarations `keep` accepts.
+fn symbol_trails_where(
+  result: &ParseResult,
+  keep: impl Fn(&Declaration) -> bool,
+) -> Vec<Vec<String>> {
+  fn walk(
+    language: &str,
+    decls: &[Declaration],
+    trail: &[String],
+    keep: &dyn Fn(&Declaration) -> bool,
+    out: &mut Vec<Vec<String>>,
+  ) {
+    for d in decls {
+      let child = _child_trail(language, trail, d);
+      if !d.name.is_empty() && d.kind != DeclarationKind::Heading && keep(d) {
+        out.push(child.clone());
+      }
+      walk(language, &d.children, &child, keep, out);
+    }
+  }
+  let mut out = Vec::new();
+  if result.language != "markdown" {
+    walk(result.language, &result.declarations, &[], &keep, &mut out);
+  }
+  out
 }
 
 /// Do the query's dotted `parts` match the end of `trail`? Each segment
@@ -1888,13 +1931,30 @@ fn _trail_matches(trail: &[String], parts: &[&str], substring: bool) -> bool {
 /// so a 0-match answer on one is legitimate.
 pub fn implements_target_exists(results: &[ParseResult], target: &str) -> bool {
   results.iter().any(|r| {
-    find_symbols(r, target).iter().any(|m| {
-      matches!(
-        m.kind.as_str(),
-        "class" | "struct" | "interface" | "record" | "enum" | "delegate"
-      )
-    })
+    find_symbols(r, target)
+      .iter()
+      .any(|m| is_implementable(&m.kind))
   })
+}
+
+/// The kinds `implements` takes as a type.
+fn is_implementable(kind: &str) -> bool {
+  matches!(
+    kind,
+    "class" | "struct" | "interface" | "record" | "enum" | "delegate"
+  )
+}
+
+/// The types `target` could have meant when `implements` finds none (#297).
+pub fn implements_near_misses(
+  results: &[ParseResult],
+  target: &str,
+) -> crate::near_miss::Suggestions {
+  let trails: Vec<Vec<String>> = results
+    .iter()
+    .flat_map(|r| symbol_trails_where(r, |d| is_implementable(&d.kind.to_string())))
+    .collect();
+  crate::near_miss::suggest(target, &trails)
 }
 
 #[derive(Clone, Serialize)]

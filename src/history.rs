@@ -229,6 +229,9 @@ pub struct Rejected {
   pub kind: ErrorKind,
   pub detail: String,
   pub hint: Option<String>,
+  /// Names the rejected one could have been (#297), for the JSON envelope;
+  /// the hint already words them.
+  pub suggestions: Vec<String>,
 }
 
 fn reject(kind: ErrorKind, detail: impl Into<String>) -> Rejected {
@@ -236,6 +239,7 @@ fn reject(kind: ErrorKind, detail: impl Into<String>) -> Rejected {
     kind,
     detail: detail.into(),
     hint: None,
+    suggestions: Vec::new(),
   }
 }
 
@@ -266,9 +270,13 @@ fn locate(
       format!("path not found at {}: {}", tree.label(), target.display()),
     ));
   }
-  let mut results = crate::show::collect(&resolved.mirrored);
+  let symbols = [symbol.to_string()];
+  let crate::show::Collected {
+    mut results,
+    skipped,
+  } = crate::show::collect(&resolved.mirrored, &symbols);
   tree.remap(&mut results);
-  let outcome = crate::show::resolve(results, &[symbol.to_string()], crate::UNLIMITED, true);
+  let outcome = crate::show::resolve(results, skipped, &symbols, crate::UNLIMITED, true);
   let mut found: Vec<(String, String, String, usize)> = Vec::new();
   for f in &outcome.files {
     let rel = repo
@@ -284,14 +292,20 @@ fn locate(
     }
   }
   match found.len() {
-    0 => Err(reject(
-      ErrorKind::SymbolNotFound,
-      format!(
-        "no symbol matching '{symbol}' in {} file(s) searched at {}",
-        outcome.files_scanned,
-        tree.label()
-      ),
-    )),
+    0 => {
+      let near = crate::show::suggestions(&resolved.mirrored, &outcome.unmatched);
+      let mut r = reject(
+        ErrorKind::SymbolNotFound,
+        format!(
+          "no symbol matching '{symbol}' in {} file(s) searched at {}",
+          outcome.files_scanned,
+          tree.label()
+        ),
+      );
+      r.hint = crate::near_miss::lines(&near);
+      r.suggestions = crate::near_miss::all_names(&near);
+      Err(r)
+    }
     1 => {
       let (p, q, k, _) = found.remove(0);
       Ok((p, q, k))
@@ -309,6 +323,7 @@ fn locate(
           "Name it more closely (`Type.method`) or pass its file:\n{}",
           list.join("\n")
         )),
+        suggestions: Vec::new(),
       })
     }
   }
@@ -1300,6 +1315,9 @@ fn emit(command: &str, r: Rejected, json: bool) -> i32 {
   let mut e = crate::cli_error::CliError::new(command, r.kind, r.detail);
   if let Some(h) = r.hint {
     e = e.hint(h);
+  }
+  if !r.suggestions.is_empty() {
+    e = e.extra("suggestions", serde_json::json!(r.suggestions));
   }
   e.emit(json)
 }

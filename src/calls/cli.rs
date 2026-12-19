@@ -46,7 +46,14 @@ pub fn run_callers(
 
   let candidates = resolve_call_targets(calls, target);
   if candidates.is_empty() {
-    return crate::cli_error::no_call_target("callers", target, never_called(calls, target), json);
+    let near = crate::calls::cli_helpers::near_misses(calls, target, false, true);
+    return crate::cli_error::no_call_target(
+      "callers",
+      target,
+      never_called(calls, target),
+      &near,
+      json,
+    );
   }
   let answer = collect_callers(
     calls,
@@ -310,7 +317,8 @@ pub fn run_callees(
 
   let candidates = resolve_target_full(calls, target);
   if candidates.is_empty() {
-    return crate::cli_error::symbol_not_found("callees", target, json);
+    let near = crate::calls::cli_helpers::near_misses(calls, target, true, true);
+    return crate::cli_error::symbol_not_found("callees", target, &near, json);
   }
 
   let CalleesAnswer {
@@ -787,7 +795,8 @@ pub fn run_trace(
     // `<from>` or `<to>` matched no symbol → rejected call (#36:
     // nothing on stdout).
     TraceOutcome::Unresolved(missing) => {
-      crate::cli_error::symbol_not_found("trace", &missing, json)
+      let near = crate::calls::cli_helpers::near_misses(calls, &missing, true, false);
+      crate::cli_error::symbol_not_found("trace", &missing, &near, json)
     }
   }
 }

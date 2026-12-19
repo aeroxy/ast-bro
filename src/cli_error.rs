@@ -134,9 +134,15 @@ impl CliError {
 
 /// [`symbol_not_found`] for a target of `callers` or `impact`, which says
 /// `reason` when the name is known but nothing can call it.
-pub fn no_call_target(command: &str, target: &str, reason: Option<String>, json_mode: bool) -> i32 {
+pub fn no_call_target(
+  command: &str,
+  target: &str,
+  reason: Option<String>,
+  near: &crate::near_miss::Suggestions,
+  json_mode: bool,
+) -> i32 {
   let Some(reason) = reason else {
-    return symbol_not_found(command, target, json_mode);
+    return symbol_not_found(command, target, near, json_mode);
   };
   CliError::new(command, ErrorKind::SymbolNotFound, reason)
     .hint(format!(
@@ -146,13 +152,27 @@ pub fn no_call_target(command: &str, target: &str, reason: Option<String>, json_
 }
 
 /// The shared "no such symbol" rejection used by every symbol-query
-/// subcommand (`callers`, `callees`, `trace`, `impact`, `context`).
-pub fn symbol_not_found(command: &str, target: &str, json_mode: bool) -> i32 {
-  CliError::new(
+/// subcommand (`callers`, `callees`, `trace`, `impact`, `context`), naming
+/// the near misses first when there are any (#297).
+pub fn symbol_not_found(
+  command: &str,
+  target: &str,
+  near: &crate::near_miss::Suggestions,
+  json_mode: bool,
+) -> i32 {
+  let generic =
+    "Try a more specific suffix like 'Type.method', or `ast-bro search` to locate the name.";
+  let mut e = CliError::new(
     command,
     ErrorKind::SymbolNotFound,
     format!("no symbol matches '{}'", target),
   )
-  .hint("Try a more specific suffix like 'Type.method', or `ast-bro search` to locate the name.")
-  .emit(json_mode)
+  .hint(match near.line() {
+    Some(line) => format!("{line}\n{generic}"),
+    None => generic.to_string(),
+  });
+  if !near.is_empty() {
+    e = e.extra("suggestions", json!(near.names));
+  }
+  e.emit(json_mode)
 }
