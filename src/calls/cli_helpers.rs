@@ -237,23 +237,31 @@ pub fn near_misses(
     .iter()
     .filter(|t| file_matches(&t.qn, filter))
     .collect();
-  // A "file" part that names no file and does not read as a path is the
-  // front of a free-text name holding a `:` (ExUnit's `test returns :ok`),
-  // which the lookup retries whole too.
-  if scoped.is_empty() && !filter.contains(['.', '/']) {
+  // A "file" part that names no file and holds a space is the front of a
+  // free-text name holding a `:` (ExUnit's `test returns :ok`), which the
+  // lookup retries whole too. Any other miss stays in the scope it named.
+  if scoped.is_empty() && filter.contains(' ') {
     return near_in(pool.iter(), target);
   }
-  let mut near = near_in(scoped.iter().copied(), symbol);
-  if !near.is_empty() {
-    for name in &mut near.names {
-      *name = format!("{filter}:{name}");
-    }
-    return near;
+  // The lookup takes a qualified name only whole, file and all, so under a
+  // `file:` one is compared with what follows each qn's file and the whole
+  // qn is the suggestion, an exact match included: `player.rs:Player::hit`
+  // and `src/player.rs:Player::hit` both mean `src/player.rs::Player::hit`.
+  if symbol.contains("::") {
+    let last = symbol.rsplit("::").next().unwrap_or(symbol);
+    let pairs: Vec<(&str, &str)> = scoped
+      .iter()
+      .filter(|t| crate::near_miss::is_near(last, t.qn.name()))
+      .filter_map(|t| {
+        let (_, rest) = t.qn.0.split_once("::")?;
+        Some((rest, t.qn.0.as_str()))
+      })
+      .collect();
+    return crate::near_miss::rank_whole(symbol, pairs);
   }
-  // A qualified name with one `:` where `::` belongs, compared whole, but
-  // only against the file it names.
-  if target.contains("::") {
-    return near_in(scoped.iter().copied(), target);
+  let mut near = near_in(scoped.iter().copied(), symbol);
+  for name in &mut near.names {
+    *name = format!("{filter}:{name}");
   }
   near
 }

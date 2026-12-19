@@ -186,6 +186,29 @@ fn a_qualified_name_with_one_colon_slipped_finds_the_full_name() {
 }
 
 #[test]
+fn a_file_scoped_qualified_name_names_the_whole_qn() {
+  let r = project();
+  // The lookup takes a qualified name only whole; this one names it by a
+  // trailing path, which is the `file:` form, so the qn itself is suggested.
+  let err = rejected(&r, &["callers", "player.rs:Player::take_damge"]);
+  assert!(
+    err.contains("Did you mean `src/player.rs::Player::take_damage`?"),
+    "{err}"
+  );
+  assert!(!err.contains("player.rs:src/"), "{err}");
+}
+
+#[test]
+fn a_bare_file_part_stays_scoped() {
+  let r = project();
+  let err = rejected(&r, &["callers", "missing:Foo.run_impact"]);
+  assert!(
+    !err.contains("declared as") && !err.contains("Did you mean"),
+    "{err}"
+  );
+}
+
+#[test]
 fn a_qualified_name_keeps_the_short_name_rule() {
   let r = project();
   // `new` and `now` are one edit apart, which says nothing at three letters,

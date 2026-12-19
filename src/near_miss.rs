@@ -101,6 +101,34 @@ pub fn all_names(per_name: &[(String, Suggestions)]) -> Vec<String> {
   out
 }
 
+/// Suggestions among `pairs` of the text to compare `typed` with and the
+/// name to suggest for it, where the same text counts too: for a spelling
+/// the lookup cannot take as typed, whose equal is still worth naming.
+pub fn rank_whole<'a>(
+  typed: &str,
+  pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Suggestions {
+  let t = Typed::new(typed);
+  let mut near: HashMap<&str, usize> = HashMap::new();
+  for (compare, name) in pairs {
+    if let Some(d) = t.distance(compare) {
+      let slot = near.entry(name).or_insert(d);
+      *slot = (*slot).min(d);
+    }
+  }
+  let mut ranked: Vec<(&str, usize)> = near.into_iter().collect();
+  ranked.sort_by(|(a, x), (b, y)| x.cmp(y).then(a.len().cmp(&b.len())).then(a.cmp(b)));
+  Suggestions {
+    total: ranked.len(),
+    names: ranked
+      .into_iter()
+      .take(MAX_SHOWN)
+      .map(|(n, _)| n.to_string())
+      .collect(),
+    declared_as: None,
+  }
+}
+
 /// Whether `name` is near `typed`, or the same name.
 pub fn is_near(typed: &str, name: &str) -> bool {
   Typed::new(typed).distance(name).is_some()
