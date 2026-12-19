@@ -219,39 +219,43 @@ fn candidates(calls: &CallGraph, members: bool) -> impl Iterator<Item = Resolved
 
 /// The names `target` could have meant when it resolves to nothing (#297):
 /// near misses among the same qns the lookup searched, with its `file:`
-/// filter. `members` is the lookup's; `types` is false for `trace`, whose
-/// endpoints are callables only.
+/// filter. `members` is the lookup's; `keep` is what the command goes on to
+/// accept (callables only for `trace`, the requested kind for `context`), so
+/// a suggestion is never a name the command would turn down on retry.
 pub fn near_misses(
   calls: &CallGraph,
   target: &str,
   members: bool,
-  types: bool,
+  keep: impl Fn(&ResolvedTarget) -> bool,
 ) -> crate::near_miss::Suggestions {
-  let pool: Vec<ResolvedTarget> = candidates(calls, members)
-    .filter(|t| types || t.kind == SymbolKind::Callable)
-    .collect();
+  let pool: Vec<ResolvedTarget> = candidates(calls, members).filter(|t| keep(t)).collect();
   let (file_filter, symbol) = split_file_filter(target);
-  if let Some(filter) = file_filter {
-    let scoped: Vec<&ResolvedTarget> = pool
-      .iter()
-      .filter(|t| file_matches(&t.qn, filter))
-      .collect();
-    let mut near = near_in(scoped.iter().copied(), symbol);
-    if !near.is_empty() {
-      for name in &mut near.names {
-        *name = format!("{filter}:{name}");
-      }
-      return near;
-    }
-    // The whole target only when the split cannot be what was meant: its
-    // file part names no file (a free-text name holding a `:`, which the
-    // lookup retries whole too), or it is a qualified name with one `:`
-    // where `::` belongs. Otherwise a scoped miss stays scoped.
-    if !scoped.is_empty() && !target.contains("::") {
-      return near;
-    }
+  let Some(filter) = file_filter else {
+    return near_in(pool.iter(), target);
+  };
+  let scoped: Vec<&ResolvedTarget> = pool
+    .iter()
+    .filter(|t| file_matches(&t.qn, filter))
+    .collect();
+  // A "file" part that names no file and does not read as a path is the
+  // front of a free-text name holding a `:` (ExUnit's `test returns :ok`),
+  // which the lookup retries whole too.
+  if scoped.is_empty() && !filter.contains(['.', '/']) {
+    return near_in(pool.iter(), target);
   }
-  near_in(pool.iter(), target)
+  let mut near = near_in(scoped.iter().copied(), symbol);
+  if !near.is_empty() {
+    for name in &mut near.names {
+      *name = format!("{filter}:{name}");
+    }
+    return near;
+  }
+  // A qualified name with one `:` where `::` belongs, compared whole, but
+  // only against the file it names.
+  if target.contains("::") {
+    return near_in(scoped.iter().copied(), target);
+  }
+  near
 }
 
 fn near_in<'a>(
@@ -269,14 +273,19 @@ fn near_in<'a>(
       .collect();
     return crate::near_miss::suggest_parts(&[symbol], whole);
   }
+  // A segment kept whole although it holds a dot (ExUnit's `test reads
+  // map.field`, Elixir's `..`) is one no dotted query can reach, since the
+  // query is split at every dot: suggesting it would send the caller back
+  // to the same rejection.
   let trails: Vec<Vec<&str>> = pool
     .map(|t| {
       qn_segments(&t.qn)
         .into_iter()
         .skip(1)
         .map(|(s, _)| s)
-        .collect()
+        .collect::<Vec<_>>()
     })
+    .filter(|segments| !segments.iter().any(|s| s.contains('.')))
     .collect();
   crate::near_miss::suggest(symbol, trails)
 }

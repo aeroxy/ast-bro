@@ -109,7 +109,7 @@ pub fn run_impact(target: &str, path: &Path, opts: &ImpactOptions, rebuild: bool
     let reason = never_called(calls, target);
     let near = match reason {
       Some(_) => Default::default(),
-      None => crate::calls::cli_helpers::near_misses(calls, target, false, true),
+      None => crate::calls::cli_helpers::near_misses(calls, target, false, |_| true),
     };
     return crate::cli_error::no_call_target("impact", target, reason, &near, opts.json);
   }
