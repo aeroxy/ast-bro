@@ -28,10 +28,7 @@ pub fn can_parse_for_hook(path: &Path) -> bool {
     .and_then(|o| o.to_str())
     .unwrap_or("")
     .to_ascii_lowercase();
-  if matches!(
-    ext.as_str(),
-    "sql" | "ddl" | "dml" | "md" | "markdown" | "mdx" | "mdown"
-  ) {
+  if matches!(ext.as_str(), "sql" | "ddl" | "dml") || is_markdown_path(path) {
     return true;
   }
   if let Some(lang) = SupportLang::from_path(path) {
@@ -60,6 +57,17 @@ pub(crate) fn tree_language(path: &Path, source: &[u8]) -> Option<SupportLang> {
       }
     })
     .filter(|&l| is_supported_adapter(l))
+}
+
+/// Whether [`parse_source`] takes `path` with this text: SQL and Markdown
+/// by extension, any other language through [`tree_language`], a shebang in
+/// the decoded text included.
+pub(crate) fn takes_source(path: &Path, source: &str) -> bool {
+  let sql = path
+    .extension()
+    .and_then(|e| e.to_str())
+    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "sql" | "ddl" | "dml"));
+  sql || is_markdown_path(path) || tree_language(path, source.as_bytes()).is_some()
 }
 
 fn is_supported_adapter(lang: SupportLang) -> bool {

@@ -1101,6 +1101,21 @@ mod tests {
   }
 
   #[test]
+  fn an_extensionless_utf16_script_is_read_by_its_decoded_shebang() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in "#!/usr/bin/env python3\ndef greet():\n    pass\n".encode_utf16() {
+      bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let script = dir.path().join("tool");
+    std::fs::write(&script, bytes).unwrap();
+    let c = collect(std::slice::from_ref(&script), &["greet".to_string()]);
+    assert_eq!((c.results.len(), c.skipped), (1, 0));
+    let c = collect(&[script], &["absent".to_string()]);
+    assert_eq!((c.results.len(), c.skipped), (0, 1));
+  }
+
+  #[test]
   fn a_utf16_file_is_checked_as_text_not_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let mut bytes = vec![0xFF, 0xFE];

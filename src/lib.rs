@@ -1157,22 +1157,31 @@ pub(crate) fn parse_file_where(path: &Path, test: Option<TextTest<'_>>) -> Read 
   let Some(test) = test else {
     return parse_file(path).map_or(Read::Nothing, Read::Parsed);
   };
-  // What `parse_source` would turn down is not read at all.
-  if !crate::main_helpers::can_parse_for_hook(path) {
+  // A file of no supported language by its extension is not read at all.
+  // An extensionless file is read first: its language is in its shebang,
+  // which only the decoded text shows (a UTF-16 script starts with a mark).
+  if path.extension().is_some() && !crate::main_helpers::can_parse_for_hook(path) {
     return Read::Nothing;
   }
   let Ok(source) = file_filter::read_source(path) else {
     return Read::Nothing;
   };
   if !test(path, &source) {
-    return Read::Skipped;
+    return if crate::main_helpers::takes_source(path, &source) {
+      Read::Skipped
+    } else {
+      Read::Nothing
+    };
   }
   crate::main_helpers::parse_source(path, source).map_or(Read::Nothing, Read::Parsed)
 }
 
 /// [`walk_and_parse`], putting each file's text to `test` before parsing it.
 /// Returns the parsed files and the paths of the files `test` turned away,
-/// both in path order and deduplicated the way the walk dedups.
+/// each list in path order and deduplicated the way the walk dedups. The
+/// two lists are not deduplicated against each other: a file reached by a
+/// Markdown spelling and a code spelling can be in both, so a caller that
+/// counts files merges them (`show::collect_where`).
 pub(crate) fn walk_and_parse_where(
   paths: &[PathBuf],
   glob_str: Option<&str>,
