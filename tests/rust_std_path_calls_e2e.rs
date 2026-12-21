@@ -363,6 +363,32 @@ fn an_extern_crate_self_alias_starts_in_the_project() {
 }
 
 #[test]
+fn a_use_in_an_inline_module_is_followed_and_one_in_a_body_holds() {
+  // A `use` inside `mod client { … }` binds the path root as a file-level
+  // `use` does: `C::new()` after `use crate::Config as C;` starts in the
+  // project, and `F::read(..)` after `use std::fs as F;` still starts
+  // outside it. A root a `use` in a function body binds is ruled out, so
+  // `G::read(..)` is decided as on main.
+  let r = Repo::new();
+  project(
+    &r,
+    "mod client {\n    use crate::config::Config as C;\n    use std::fs as F;\n\
+     \x20   pub fn caller() {\n        C::new();\n    }\n\
+     \x20   pub fn reader() {\n        let _ = F::read(\"x\");\n    }\n}\n\
+     pub fn body() {\n    use crate::config::Config as D;\n    D::new();\n}\n\
+     pub fn local() {\n    use std::fs as G;\n    let _ = G::read(\"x\");\n}\n\
+     pub fn inner() {\n    {\n        use std::fs as H;\n        let _ = H::read(\"x\");\n    }\n}\n",
+  );
+  let out = callers(&r, "Config.new");
+  assert!(out.contains("client::caller"), "{out}");
+  assert!(out.contains("src/lib.rs::body"), "{out}");
+  let out = callers(&r, "read");
+  assert!(!out.contains("reader"), "{out}");
+  assert!(out.contains("src/lib.rs::local"), "{out}");
+  assert!(out.contains("src/lib.rs::inner"), "{out}");
+}
+
+#[test]
 fn a_std_type_is_not_a_use_of_a_project_type_of_its_name() {
   let r = Repo::new();
   r.write("Cargo.toml", CARGO);

@@ -14,8 +14,10 @@ impl LanguageAdapter for RustAdapter {
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let _macros = MacroScope::enter(&root, source);
+    SCOPE_USES.with(|c| c.borrow_mut().clear());
     let mut decls = Vec::new();
     _walk_mod(&root, source, &mut decls);
+    SCOPE_USES.with(|c| c.borrow_mut().clear());
     let mut imports = Vec::new();
     _walk_imports(&root, source, &mut imports);
     ParseResult {
@@ -514,12 +516,7 @@ fn _function_to_decl<'a, D: Doc>(
   let mut calls = Vec::new();
   if let Some(body) = node.field("body") {
     _walk_calls_in_body(&body, src, &mut calls);
-    let local = _local_type_names(node, &body);
-    for cs in &mut calls {
-      if cs.path_root.as_ref().is_some_and(|r| local.contains(r)) {
-        cs.path_root = None;
-      }
-    }
+    _settle_path_roots(node, &body, src, &mut calls);
   }
 
   Declaration {
@@ -896,6 +893,102 @@ fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
     return None;
   }
   Some(head.to_string())
+}
+
+/// The path roots of a body's calls as the code around the body binds
+/// them. A name the body declares rules its root out
+/// (`_local_type_names`). A `use` in an inline module around the body
+/// (not the file's, which the resolver follows) binds the root to the
+/// first segment of its path, followed on through the other such `use`s:
+/// `C` after `use crate::Config as C;` in `mod client { … }` starts in the
+/// project, so it has no root, and `F` after `use std::fs as F;` starts
+/// at `std`. A root a `use` in a function body binds (this one's, or one
+/// around it) is ruled out, so the call is decided as on main.
+fn _settle_path_roots<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  src: &[u8],
+  calls: &mut [CallSite],
+) {
+  if calls.iter().all(|cs| cs.path_root.is_none()) {
+    return;
+  }
+  let mut local = _local_type_names(func, body);
+  crate::adapters::base::walk_preorder(body, |n| match n.kind().as_ref() {
+    "use_declaration" => {
+      if let Some(arg) = n.field("argument") {
+        let mut bound = Vec::new();
+        _expand_use_tree(&arg, src, &Vec::new(), 0, &mut bound);
+        local.extend(bound.into_iter().map(|b| b.local));
+      }
+      false
+    }
+    "function_item" | "impl_item" | "trait_item" | "mod_item" => false,
+    _ => true,
+  });
+  let mut uses = Vec::new();
+  let mut node = func.parent();
+  while let Some(n) = node {
+    // An `impl` or `trait` body holds no `use`.
+    match n.kind().as_ref() {
+      "block" => local.extend(_scope_uses_once(&n, src).into_iter().map(|b| b.local)),
+      "declaration_list" if n.parent().is_some_and(|p| p.kind() == "mod_item") => {
+        uses.extend(_scope_uses_once(&n, src))
+      }
+      _ => {}
+    }
+    node = n.parent();
+  }
+  for cs in calls.iter_mut() {
+    if cs.path_root.as_ref().is_some_and(|r| local.contains(r)) {
+      cs.path_root = None;
+    } else if !uses.is_empty() {
+      cs.path_root = crate::calls::resolve::path_root_through(cs.path_root.take(), |n| {
+        uses.iter().find(|b| b.local == n)
+      });
+    }
+  }
+}
+
+/// The `use` bindings of a module body or a block, by its byte range.
+type ScopeUses = std::collections::HashMap<(usize, usize), Vec<ImportBinding>>;
+
+thread_local! {
+  /// [`_scope_uses`] of each module and block of the file being parsed.
+  /// Every function in a scope reads them, and a scan of the scope per
+  /// function was quadratic in its size. `parse` empties it before and
+  /// after each file.
+  static SCOPE_USES: std::cell::RefCell<ScopeUses> = std::cell::RefCell::default();
+  /// How many scopes [`_scope_uses`] scanned, which a test reads.
+  #[cfg(test)]
+  static SCOPE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`_scope_uses`], scanned once per scope of the file.
+fn _scope_uses_once<'a, D: Doc>(scope: &Node<'a, D>, src: &[u8]) -> Vec<ImportBinding> {
+  let range = scope.range();
+  let id = (range.start, range.end);
+  if let Some(found) = SCOPE_USES.with(|c| c.borrow().get(&id).cloned()) {
+    return found;
+  }
+  let found = _scope_uses(scope, src);
+  SCOPE_USES.with(|c| c.borrow_mut().insert(id, found.clone()));
+  found
+}
+
+/// The names the `use` declarations directly in `scope` bind.
+fn _scope_uses<'a, D: Doc>(scope: &Node<'a, D>, src: &[u8]) -> Vec<ImportBinding> {
+  #[cfg(test)]
+  SCOPE_SCANS.with(|w| w.set(w.get() + 1));
+  let mut out = Vec::new();
+  for c in scope.children() {
+    if c.kind() == "use_declaration" {
+      if let Some(arg) = c.field("argument") {
+        _expand_use_tree(&arg, src, &Vec::new(), 0, &mut out);
+      }
+    }
+  }
+  out
 }
 
 /// The type names a function (or a `const` / `static` value) declares
@@ -1346,12 +1439,7 @@ fn _const_or_static_to_field<'a, D: Doc>(
   let mut calls = Vec::new();
   if let Some(value) = node.field("value") {
     _walk_calls_in_body(&value, src, &mut calls);
-    let local = _local_type_names(node, &value);
-    for cs in &mut calls {
-      if cs.path_root.as_ref().is_some_and(|r| local.contains(r)) {
-        cs.path_root = None;
-      }
-    }
+    _settle_path_roots(node, &value, src, &mut calls);
   }
 
   Some(Declaration {
@@ -1565,4 +1653,24 @@ enum Vis {
 fn _is_pub_self(v: &str) -> bool {
   let collapsed: String = v.chars().filter(|c| !c.is_whitespace()).collect();
   collapsed == "pub(self)" || collapsed == "pub(inself)"
+}
+
+#[cfg(test)]
+mod tests {
+  #[test]
+  fn a_module_s_uses_are_read_once_for_all_its_functions() {
+    // Each function's path roots read the `use`s of the modules around it.
+    // A scan of the module per function was quadratic in its size.
+    let mut src = String::from("pub struct B;\nmod inner {\n    use crate::B as C;\n");
+    for i in 0..30 {
+      src.push_str(&format!(
+        "    pub fn f{i}() {{\n        C::new();\n    }}\n"
+      ));
+    }
+    src.push_str("}\n");
+    super::SCOPE_SCANS.with(|w| w.set(0));
+    let parsed = crate::main_helpers::parse_source(std::path::Path::new("big.rs"), src).unwrap();
+    assert_eq!(parsed.declarations[1].children.len(), 30);
+    assert_eq!(super::SCOPE_SCANS.with(|w| w.get()), 1);
+  }
 }
