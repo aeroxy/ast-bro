@@ -1009,6 +1009,23 @@ fn _walk_imports<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Impor
         _expand_use_tree(&arg, src, &Vec::new(), line, out);
       }
     }
+    // `extern crate self as facade;` binds `facade` to the crate as
+    // `use … as` binds a name, and `extern crate serde as s;` binds `s` to
+    // `serde`: the module is the crate's name, or `self`.
+    if kind == "extern_crate_declaration" {
+      let name = child
+        .field("name")
+        .or_else(|| child.children().find(|c| c.kind() == "self"));
+      if let (Some(name), Some(alias)) = (name, child.field("alias")) {
+        let name = String::from_utf8_lossy(&src[name.range()]).to_string();
+        out.push(ImportBinding {
+          local: String::from_utf8_lossy(&src[alias.range()]).to_string(),
+          module: name.clone(),
+          imported: Some(name),
+          line: child.start_pos().line() as u32 + 1,
+        });
+      }
+    }
   }
 }
 
