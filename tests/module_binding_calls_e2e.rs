@@ -464,6 +464,41 @@ fn more_python_bindings_named_like_a_module_shadow_it() {
 }
 
 #[test]
+fn a_python_from_import_or_unpacked_name_in_the_function_shadows_a_module() {
+  // A function-local `from other import a`, a starred or parenthesised
+  // unpacking, and a `case [a, b]` bind `a` in the function too.
+  let r = Repo::new();
+  r.write("a.py", "def helper():\n    pass\n");
+  r.write(
+    "other.py",
+    "class a:\n    @staticmethod\n    def helper():\n        pass\n",
+  );
+  r.write(
+    "main.py",
+    "import a\n\n\
+     def from_import():\n    from other import a\n    a.helper()\n\n\
+     def starred(xs):\n    *a, b = xs\n    a.helper()\n\n\
+     def with_tuple():\n    with open(\"x\") as (a, b):\n        a.helper()\n\n\
+     def case_list(x):\n    match x:\n        case [a, b]:\n            a.helper()\n\n\
+     def case_keyword(x):\n    match x:\n        case Foo(y=a):\n            a.helper()\n",
+  );
+  let wrong: Vec<&str> = [
+    ("from_import", 5),
+    ("starred", 9),
+    ("with_tuple", 13),
+    ("case_list", 18),
+    ("case_keyword", 23),
+  ]
+  .into_iter()
+  .filter(|(symbol, line)| {
+    rows_of(&r, symbol, "main.py", *line).contains(&"a.py::helper  (Exact)".to_string())
+  })
+  .map(|(symbol, _)| symbol)
+  .collect();
+  assert!(wrong.is_empty(), "bound to the module: {wrong:?}");
+}
+
+#[test]
 fn a_typescript_local_function_or_class_named_like_a_module_shadows_it() {
   let r = Repo::new();
   r.write("a.ts", "export function helper() {}\n");
