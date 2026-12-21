@@ -716,6 +716,27 @@ fn _class_attribute_types<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Optio
         types.bind(&attr, ty);
         names.push(attr);
       }
+      // `self.f, rest = …` and `[self.f] = …` write `f` with a value of no
+      // known type.
+      if left.kind() != "attribute" {
+        for a in _self_attributes_written(&left) {
+          types.bind(&a, None);
+          names.push(a);
+        }
+      }
+      true
+    }
+    // `for self.f in …`, `with … as self.f` and `self.f += …` write `f`
+    // with a value of no known type too.
+    "for_statement" | "for_in_clause" | "augmented_assignment" | "as_pattern_target" => {
+      let target = match n.kind().as_ref() {
+        "as_pattern_target" => Some(n.clone()),
+        _ => n.field("left"),
+      };
+      for a in target.iter().flat_map(_self_attributes_written) {
+        types.bind(&a, None);
+        names.push(a);
+      }
       true
     }
     _ => true,
@@ -734,6 +755,32 @@ fn _class_attribute_types<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Optio
       (n, t)
     })
     .collect()
+}
+
+/// The attributes of `self` the write target `target` names: `f` of
+/// `self.f`, also inside a tuple or list target, behind `*` or in
+/// parentheses.
+fn _self_attributes_written<'a, D: Doc>(target: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  crate::adapters::base::walk_preorder(target, |m| match m.kind().as_ref() {
+    "attribute" => {
+      if m.field("object").is_some_and(|o| o.text() == "self") {
+        out.extend(m.field("attribute").map(|a| a.text().to_string()));
+      }
+      false
+    }
+    "pattern_list"
+    | "tuple_pattern"
+    | "list_pattern"
+    | "tuple"
+    | "list"
+    | "list_splat_pattern"
+    | "list_splat"
+    | "parenthesized_expression"
+    | "as_pattern_target" => true,
+    _ => false,
+  });
+  out
 }
 
 /// The names a method binds, by the method's byte range.
