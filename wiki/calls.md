@@ -235,7 +235,7 @@ For each `RawEdge` whose target is a bare name:
 
 For each ambiguous edge with N candidates, load the dep half of the unified graph, compute the caller file's transitive forward-dep closure via `src/deps/traverse.rs::forward`, and filter the candidates to those whose file is in that closure. When the closure keeps none, a Go caller keeps the candidates its own package declares, the directory and package name (`calls::go::in_package_of`): Go sees a package's names in every one of its files without an import, as the closure holds the caller's own file, so `s.listen()` in `server.go` reaches `listen` in `server_ops.go` (#183). Only then, so a call the imports already answer (`lib.X.Read()` beside a `Read` of the caller's package) keeps its answer, and never for a receiver that names one of the file's imports, by its alias or by the package name its path ends in (`http.Get()` for `net/http`, `chi.NewRouter()` for `github.com/go-chi/chi/v5`, `yaml` for `gopkg.in/yaml.v3`; `calls::go::names_an_import`): that call is the imported package's, outside the project or not. The receiver's type is not known, as for every receiver call pass C answers: a call on a value of an outside type (`conn.Close()` on a `net.Conn`) binds to the package's `Close` when it declares just one, as it already did to one in the caller's own file.
 
-- Exactly 1 survives → promote to `Resolved` with `Inferred`, except for a builtin method name on a value of unknown type, which stays `Ambiguous` ([receiver types](#receiver-types)).
+- Exactly 1 survives → promote to `Resolved` with `Inferred`, except for a builtin method name on a value of unknown type, and a call on a value of a project type that has no method of the name and no Rust `Deref`, which stay `Ambiguous` (`Narrowed::Hold`, [receiver types](#receiver-types)).
 - More than 1 → keep all in `CallEdge::candidates` and tag `Ambiguous`. The renderer surfaces the count and one canonical choice; ambiguous edges are shown by default (`--hide-ambiguous` drops them).
 
 This mirrors `code-review-graph`'s `resolve_bare_call_targets` but uses the richer ast-bro dep graph instead of just IMPORTS_FROM edges.
@@ -296,7 +296,7 @@ A generic parameter (in Python also a PEP 695 one, `def f[T]`, `class C[T]`), a 
 
 `callers` does not list a call whose receiver's type ruled every method out among the unresolved call sites naming the target. The resolver records that decision on the edge (`CallEdge::ruled_out_by_type`), cold and in the update, so the listing reads it instead of deciding it again without the imports. It decides a call that an earlier drop left with no candidates too (`xs.weigh()` on a `Vec` beside a free function `weigh`).
 
-The decision reads the type, its bases and its methods, which other files declare. The update's step 8 therefore demotes every resolved edge with a receiver type, except pass A's match on `self` in the caller's own file, and step 9 decides it again by the cold rules.
+The decision reads the type, its bases and its methods, which other files declare. The update's validation of `Resolved` edges (step 6 of [per-file invalidation](#per-file-invalidation)) therefore demotes every resolved edge with a receiver type, except pass A's match on `self` in the caller's own file, and its bare-name re-resolution (step 7) decides it again by the cold rules.
 
 ### Confidence
 
