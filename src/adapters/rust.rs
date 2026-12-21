@@ -1210,7 +1210,7 @@ fn _struct_fields<'a, D: Doc>(
 
 /// Wrappers that pass a method call on to the value they hold: a call on
 /// one may reach either type, so it has no type here.
-const RUST_WRAPPERS: &[&str] = &[
+pub(crate) const RUST_WRAPPERS: &[&str] = &[
   "Arc",
   "Box",
   "Cow",

@@ -460,6 +460,17 @@ fn classify(
   }
   let name = origin.declared.as_deref().unwrap_or(ty);
   let key = type_key(lang, name);
+  // Rust: a type a `use … as` renames from outside the project, or to a
+  // wrapper (`use std::sync::Arc as Shared;`, then `x: Shared<Thing>`),
+  // may pass its calls on to the type it holds, which the receiver's type
+  // name no longer shows.
+  if lang == Some(Lang::Rust)
+    && origin.declared.is_some()
+    && (origin.origin != Origin::Project
+      || crate::adapters::rust::RUST_WRAPPERS.contains(&name.rsplit("::").next().unwrap_or(name)))
+  {
+    return Kind::Unknown;
+  }
   if origin.origin == Origin::Outside {
     // A Rust `impl` block apart from a type beside a project type of the
     // name may be for either (`impl PathExt for Path` beside a project

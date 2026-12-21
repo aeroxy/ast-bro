@@ -1782,3 +1782,33 @@ fn a_block_local_named_like_a_class_does_not_change_the_call_after_the_block() {
   assert!(after.contains("a.ts::Base::work"), "{out}");
   assert_eq!(edge(&after, "a.ts::Base::work"), Some("Exact"), "{out}");
 }
+
+#[test]
+fn a_rust_type_renamed_from_outside_the_project_gives_no_type() {
+  // `Shared` is `std::sync::Arc`, a wrapper that passes `x.work()` on to
+  // the `Thing` it holds. A type renamed from outside the project gives no
+  // type, so the call keeps main's answer: a possible call to each `work`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod wrap;\nuse std::sync::Arc as Shared;\nuse std::path::PathBuf as P;\n\
+     use crate::wrap::Wrapper as W;\n\
+     pub struct Thing;\nimpl Thing {\n    pub fn work(&self) {}\n}\n\
+     pub struct Other;\nimpl Other {\n    pub fn work(&self) {}\n}\n\
+     pub fn shared(x: Shared<Thing>) {\n    x.work();\n}\n\
+     pub fn renamed(x: P) {\n    x.work();\n}\n\
+     pub fn wrapped(x: W<Thing>) {\n    x.work();\n}\n",
+  );
+  r.write(
+    "src/wrap.rs",
+    "pub struct Wrapper<T>(pub T);\nimpl<T> std::ops::Deref for Wrapper<T> {\n    \
+     type Target = T;\n    fn deref(&self) -> &T {\n        &self.0\n    }\n}\n",
+  );
+  let out = callers(&r, "Thing.work");
+  for site in ["src/lib.rs:14", "src/lib.rs:17", "src/lib.rs:20"] {
+    assert!(out.contains(site), "{site}: {out}");
+  }
+  let out = callees(&r, "shared");
+  assert_eq!(edge(&out, "[unresolved] work"), Some("Ambiguous"), "{out}");
+}

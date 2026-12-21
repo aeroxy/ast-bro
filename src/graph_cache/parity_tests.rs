@@ -2664,3 +2664,60 @@ fn a_rust_impl_for_an_outside_type_and_a_project_type_of_its_name_that_come_and_
     ],
   );
 }
+
+#[test]
+fn a_rust_type_renamed_from_outside_the_project_that_comes_and_goes() {
+  // `x.work()` with `x: Shared<Thing>` after `use std::sync::Arc as
+  // Shared;` has no receiver type, nor through a project module that
+  // re-exports `Arc`, and the type of the project's own `Shared` once the
+  // `use` names it (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod t;\npub mod u;\n");
+    write(
+      root,
+      "src/t.rs",
+      "pub struct Thing;\nimpl Thing {\n    pub fn work(&self) {}\n}\n\
+       pub struct Other;\nimpl Other {\n    pub fn work(&self) {}\n}\n",
+    );
+    write(
+      root,
+      "src/u.rs",
+      "use std::sync::Arc as Shared;\nuse crate::t::Thing;\n\
+       pub fn go(x: Shared<Thing>) {\n    x.work();\n}\n",
+    );
+  };
+  let with_use = |u: &'static str| {
+    move |r: &Path| {
+      write(
+        r,
+        "src/u.rs",
+        &format!("{u}\nuse crate::t::Thing;\npub fn go(x: Shared<Thing>) {{\n    x.work();\n}}\n"),
+      )
+    }
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(r, "src/lib.rs", "pub mod s;\npub mod t;\npub mod u;\n");
+        write(r, "src/s.rs", "pub use std::sync::Arc;\n");
+      },
+      &with_use("use crate::s::Arc as Shared;"),
+      &|r| {
+        write(
+          r,
+          "src/s.rs",
+          "pub struct Shared<T>(pub T);\nimpl<T> Shared<T> {\n    pub fn work(&self) {}\n}\n",
+        )
+      },
+      &with_use("use crate::s::Shared;"),
+      &with_use("use std::sync::Arc as Shared;"),
+      &|r| remove(r, "src/t.rs"),
+    ],
+  );
+}
