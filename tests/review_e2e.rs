@@ -395,6 +395,54 @@ fn a_std_module_reached_by_a_use_is_no_removed_module() {
 }
 
 #[test]
+fn a_removed_module_reached_by_a_renaming_use_is_still_called_by_it() {
+  let r = Repo::new();
+  let user = "use a as renamed;\n\npub fn caller() {\n  renamed::b::read();\n}\n";
+  r.write("src/lib.rs", "mod a;\nmod user;\n");
+  r.write("src/a.rs", "pub mod b;\n");
+  r.write("src/a/b.rs", "pub fn read() {}\n");
+  r.write("src/user.rs", user);
+  r.commit("one");
+  // `renamed::b` is `a::b`, the removed `src/a/b.rs`, by its `use`.
+  std::fs::remove_file(r.path().join("src/a/b.rs")).unwrap();
+  std::fs::remove_file(r.path().join("src/a.rs")).unwrap();
+  r.write("src/lib.rs", "mod user;\n");
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("## still called by a name that is gone: 1\n"),
+    "{s}"
+  );
+  assert!(s.contains("src/user.rs:4  caller"), "{s}");
+}
+
+#[test]
+fn a_path_from_a_leading_double_colon_is_still_a_call_into_a_removed_module() {
+  let r = Repo::new();
+  let user = "pub fn caller() {\n  ::a::b::read();\n}\n";
+  r.write("src/lib.rs", "mod a;\nmod user;\n");
+  r.write("src/a.rs", "pub mod b;\n");
+  r.write("src/a/b.rs", "pub fn read() {}\n");
+  r.write("src/user.rs", user);
+  r.commit("one");
+  // `::a::b` is reported as main reports it, as the removed `src/a/b.rs`.
+  std::fs::remove_file(r.path().join("src/a/b.rs")).unwrap();
+  std::fs::remove_file(r.path().join("src/a.rs")).unwrap();
+  r.write("src/lib.rs", "mod user;\n");
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("## still called by a name that is gone: 1\n"),
+    "{s}"
+  );
+  assert!(s.contains("src/user.rs:2  caller"), "{s}");
+}
+
+#[test]
 fn a_removed_module_reached_by_a_use_is_still_called_by_it() {
   let r = Repo::new();
   let app = "use a::b;\n\npub fn run() {\n  b::read();\n}\n";
