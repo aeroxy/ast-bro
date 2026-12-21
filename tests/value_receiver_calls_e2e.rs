@@ -12,13 +12,15 @@ use common::{stderr, stdout, Repo};
 fn callees(r: &Repo, symbol: &str) -> String {
   let out = r.run(&["callees", symbol, "."]);
   assert!(out.status.success(), "stderr: {}", stderr(&out));
-  stdout(&out)
+  // Windows prints `src\lib.rs:5`; the rows are looked up as `src/lib.rs:5`.
+  stdout(&out).replace('\\', "/")
 }
 
 fn callers(r: &Repo, symbol: &str) -> String {
   let out = r.run(&["callers", symbol, "."]);
   assert!(out.status.success(), "stderr: {}", stderr(&out));
-  stdout(&out)
+  // Windows prints `src\lib.rs:5`; the rows are looked up as `src/lib.rs:5`.
+  stdout(&out).replace('\\', "/")
 }
 
 /// The confidence of the callee line of `out` that names `target`.
