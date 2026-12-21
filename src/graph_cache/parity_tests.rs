@@ -2721,3 +2721,44 @@ fn a_rust_type_renamed_from_outside_the_project_that_comes_and_goes() {
     ],
   );
 }
+
+#[test]
+fn an_outside_type_s_subtype_through_an_import_alias_that_arrives_and_leaves() {
+  // `x.work()` with `x: External` from outside the project may run
+  // `Child.work` while `Child` extends `External` under an alias, and
+  // after the alias is dropped (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "main.py",
+      "from vendor import External\n\ndef go(x: External):\n    x.work()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "kids.py",
+          "from vendor import External as Parent\n\nclass Child(Parent):\n    def work(self):\n        pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "kids.py",
+          "from vendor import Other as Parent\n\nclass Child(Parent):\n    def work(self):\n        pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "kids.py",
+          "from vendor import External as Parent\n\nclass Child(Parent):\n    def work(self):\n        pass\n",
+        )
+      },
+      &|r| remove(r, "kids.py"),
+    ],
+  );
+}

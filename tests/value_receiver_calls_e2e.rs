@@ -1812,3 +1812,21 @@ fn a_rust_type_renamed_from_outside_the_project_gives_no_type() {
   let out = callees(&r, "shared");
   assert_eq!(edge(&out, "[unresolved] work"), Some("Ambiguous"), "{out}");
 }
+
+#[test]
+fn an_outside_type_s_subtype_through_an_import_alias_keeps_its_methods() {
+  // `Child` extends `External` under the name `Parent` its import gives
+  // it: an `x: External` may be a `Child`, so `x.work()` may run
+  // `Child.work`, as it may without the alias.
+  let r = Repo::new();
+  r.write(
+    "kids.py",
+    "from vendor import External as Parent\n\nclass Child(Parent):\n    def work(self):\n        pass\n",
+  );
+  r.write(
+    "main.py",
+    "from vendor import External\n\ndef go(x: External):\n    x.work()\n",
+  );
+  let out = callers(&r, "Child.work");
+  assert_eq!(edge(&out, "main.py:4"), Some("Ambiguous"), "{out}");
+}
