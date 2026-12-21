@@ -888,12 +888,13 @@ fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
   Some(head.to_string())
 }
 
-/// The type names a function declares for its own body: its generic
-/// parameters and those of the `impl` or `trait` around it (`T` in
-/// `impl<T> Wrapper<T>`), and the items declared inside the body (an
-/// `enum Step` in it). A path through one (`T::default()`,
-/// `Step::Visit(n)`) may name a project type that no declaration of the
-/// project gives, so the call is not taken for a call outside the project.
+/// The type names a function (or a `const` / `static` value) declares
+/// for its own body: its generic parameters and those of the `impl` or
+/// `trait` around it (`T` in `impl<T> Wrapper<T>`), and the items
+/// declared inside the body (an `enum Step` in it). A path through one
+/// (`T::default()`, `Step::Visit(n)`) may name a project type that no
+/// declaration of the project gives, so the call is not taken for a call
+/// outside the project.
 fn _local_type_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<String> {
   let mut out = Vec::new();
   let mut node = Some(func.clone());
@@ -1313,9 +1314,17 @@ fn _const_or_static_to_field<'a, D: Doc>(
   // The value of a `const` or `static` is a constant expression the
   // compiler evaluates, a `const fn` call included: its calls are the
   // item's (#181).
+  // A block in the value declares its own items, as a function body does
+  // (`_local_type_names`).
   let mut calls = Vec::new();
   if let Some(value) = node.field("value") {
     _walk_calls_in_body(&value, src, &mut calls);
+    let local = _local_type_names(node, &value);
+    for cs in &mut calls {
+      if cs.path_root.as_ref().is_some_and(|r| local.contains(r)) {
+        cs.path_root = None;
+      }
+    }
   }
 
   Some(Declaration {

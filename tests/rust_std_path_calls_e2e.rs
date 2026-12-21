@@ -305,6 +305,25 @@ fn a_type_declared_in_the_function_is_not_outside_the_project() {
 }
 
 #[test]
+fn a_type_declared_in_a_const_or_static_value_is_not_outside_the_project() {
+  // The block of a `const` or `static` value declares its own items, as a
+  // function body does: `Local::new()` keeps the binding passes B and C
+  // give it.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub struct Config;\n\
+     impl Config {\n    pub const fn new() -> Self {\n        Config\n    }\n}\n\
+     pub const C: Config = {\n    type Local = Config;\n    Local::new()\n};\n\
+     pub static S: Config = {\n    type Local2 = Config;\n    Local2::new()\n};\n",
+  );
+  let out = callers(&r, "Config.new");
+  assert!(out.contains("src/lib.rs::C"), "{out}");
+  assert!(out.contains("src/lib.rs::S"), "{out}");
+}
+
+#[test]
 fn a_std_type_is_not_a_use_of_a_project_type_of_its_name() {
   let r = Repo::new();
   r.write("Cargo.toml", CARGO);
