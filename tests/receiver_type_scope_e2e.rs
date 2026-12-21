@@ -508,6 +508,54 @@ fn a_python_parameter_of_a_type_parameter_has_no_type() {
 }
 
 #[test]
+fn a_rust_use_in_a_function_body_gives_its_names_no_type() {
+  // A `use` in the body or a block of it binds a name the type of a `let`
+  // may mean: `Path` there is `std::path::Path`, not the project's. So may
+  // a glob `use`, for any name.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod mine;\npub mod go;\n");
+  r.write(
+    "src/mine.rs",
+    "pub struct Path;\nimpl Path {\n    pub fn is_file(&self) -> bool {\n        true\n    }\n}\n",
+  );
+  r.write(
+    "src/go.rs",
+    "use crate::mine::Path;\n\
+     pub fn body(p: &std::path::Path) {\n    use std::path::Path;\n    let q: &Path = p;\n    q.is_file();\n}\n\
+     pub fn block(p: &std::path::Path) {\n    {\n        use std::path::Path;\n        let q: &Path = p;\n        q.is_file();\n    }\n}\n\
+     pub fn group(p: &std::path::Path) {\n    use std::path::{Path as P, PathBuf};\n    let q: &P = p;\n    q.is_file();\n}\n\
+     pub fn module(p: &std::path::Path) {\n    use std::path as mine;\n    let q: &mine::Path = p;\n    q.is_file();\n}\n\
+     pub fn kept(q: &Path) {\n    q.is_file();\n}\n\
+     pub fn glob(p: &std::path::Path) {\n    use std::path::*;\n    let q: &Path = p;\n    q.is_file();\n}\n\
+     pub fn nested_glob(p: &std::path::Path) {\n    use std::{fs, path::*};\n    let q: &crate::mine::Path = &crate::mine::Path;\n    let r: &Path = p;\n    q.is_file();\n    r.is_file();\n}\n",
+  );
+  for (f, site) in [
+    ("body", "src/go.rs:5"),
+    ("block", "src/go.rs:11"),
+    ("group", "src/go.rs:17"),
+    ("module", "src/go.rs:22"),
+    ("glob", "src/go.rs:30"),
+    ("nested_glob", "src/go.rs:37"),
+  ] {
+    let out = callees(&r, f);
+    assert!(!row(&out, site).contains("(Exact)"), "{f}: {out}");
+  }
+  let out = callees(&r, "kept");
+  assert!(
+    row(&out, "src/go.rs:25").contains("src/mine.rs::Path::is_file  (Exact)"),
+    "{out}"
+  );
+  // A glob binds no name the adapter knows, but may bind any: a path that
+  // starts at `crate` keeps its type.
+  let out = callees(&r, "nested_glob");
+  assert!(
+    row(&out, "src/go.rs:36").contains("src/mine.rs::Path::is_file  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
 fn a_rust_field_type_comes_only_from_the_impl_s_own_struct() {
   let r = Repo::new();
   r.write("Cargo.toml", CARGO);

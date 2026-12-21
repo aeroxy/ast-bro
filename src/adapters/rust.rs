@@ -520,7 +520,11 @@ fn _function_to_decl<'a, D: Doc>(
     _walk_calls_in_body(&body, src, &mut calls);
     _settle_path_roots(node, &body, src, &mut calls);
     let local = _local_type_names(node, &body);
-    _receiver_types(node, &body, src, &local).fill(&mut calls);
+    // A `use` in the body binds a name a type there may mean, which the
+    // file's own `use`s do not say: such a type has none.
+    let mut typed_local = local;
+    typed_local.extend(_body_use_names(&body, src));
+    _receiver_types(node, &body, src, &typed_local).fill(&mut calls);
   }
 
   Declaration {
@@ -1243,6 +1247,7 @@ fn _receiver_type_name<'a, D: Doc>(
 ) -> Option<String> {
   // Peel the wrappers in a loop: a frame per `&` overflowed the stack
   // on deeply nested references (#161).
+  let any = local.iter().any(|l| l == ANY_NAME);
   let mut ty = ty.clone();
   let mut generic = false;
   let name = loop {
@@ -1262,7 +1267,7 @@ fn _receiver_type_name<'a, D: Doc>(
         generic = true;
         ty = ty.field("type")?;
       }
-      "type_identifier" if local.iter().any(|l| *l == ty.text()) => return None,
+      "type_identifier" if any || local.iter().any(|l| *l == ty.text()) => return None,
       "type_identifier" => break _type_name(&ty, src, true)?,
       // A path keeps its first name, which says whether the type is the
       // project's (`std::io::Error`, `crate::a::Foo`). One through a generic
@@ -1271,12 +1276,13 @@ fn _receiver_type_name<'a, D: Doc>(
       "scoped_type_identifier" | "scoped_identifier" => {
         let text = ty.text().to_string();
         let head = text.split("::").next().unwrap_or_default();
-        if local.iter().any(|l| l == head) {
+        let fixed = matches!(head, "crate" | "self" | "super" | "Self");
+        if (any && !fixed) || local.iter().any(|l| l == head) {
           return None;
         }
         break text;
       }
-      "identifier" if local.iter().any(|l| *l == ty.text()) => return None,
+      "identifier" if any || local.iter().any(|l| *l == ty.text()) => return None,
       "identifier" => break ty.text().to_string(),
       _ => return None,
     }
@@ -1434,6 +1440,42 @@ fn _local_type_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<
   });
   out
 }
+
+/// The names the `use` declarations in a function body bind, also in a
+/// block of it (`Path` of `use std::path::Path;`, `P` and `PathBuf` of
+/// `use std::path::{Path as P, PathBuf};`), and [`ANY_NAME`] for a glob
+/// (`use std::path::*;`), which may bind any name. The items inside the
+/// body that have scopes of their own (a function, an `impl`, a `mod`) are
+/// not read.
+fn _body_use_names<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<String> {
+  let mut bindings = Vec::new();
+  let mut glob = false;
+  crate::adapters::base::walk_preorder(body, |n| match n.kind().as_ref() {
+    "function_item" | "impl_item" | "trait_item" | "mod_item" => false,
+    "use_declaration" => {
+      if let Some(arg) = n.field("argument") {
+        let line = n.start_pos().line() as u32 + 1;
+        _expand_use_tree(&arg, src, &Vec::new(), line, &mut bindings);
+      }
+      crate::adapters::base::walk_preorder(n, |m| {
+        glob |= m.kind() == "use_wildcard";
+        !glob
+      });
+      false
+    }
+    _ => true,
+  });
+  let mut names: Vec<String> = bindings.into_iter().map(|b| b.local).collect();
+  if glob {
+    names.push(ANY_NAME.to_string());
+  }
+  names
+}
+
+/// In the names a function's types may not mean: a glob `use` in its body,
+/// which may bind any name. Only a primitive, an array or slice, and a path
+/// from `crate`, `self`, `super` or `Self` keep their type then.
+const ANY_NAME: &str = "*";
 
 fn _extract_callee_name<'a, D: Doc>(
   node: &Node<'a, D>,
