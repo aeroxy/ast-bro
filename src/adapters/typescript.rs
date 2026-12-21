@@ -1206,29 +1206,23 @@ fn _ts_class_fields<'a, D: Doc>(
       "class" | "class_declaration" | "function_declaration" | "function_expression" => {
         return n.range() == body.range();
       }
-      "assignment_expression" => {
+      "assignment_expression" | "augmented_assignment_expression" => {
         let Some(left) = n.field("left") else {
           return true;
         };
-        let t = n.field("right").and_then(|v| _ts_new_type(&v));
-        let on_this = left.field("object").is_some_and(|o| _ts_is_this(&o));
-        match left.kind().as_ref() {
-          "member_expression" if on_this => {
-            let field = left.field("property").map(|p| p.text().to_string());
-            if let Some(f) = field.filter(|f| typed.contains(f)) {
-              again.push((f, t));
-            }
-          }
-          // `this['f'] = …` writes `f`; a key the syntax does not name
-          // may write any field.
-          "subscript_expression" if on_this => {
-            match left.field("index").and_then(|i| _ts_string(&i)) {
-              Some(f) if typed.contains(&f) => again.push((f, t)),
-              Some(_) => {}
-              None => again.extend(typed.iter().map(|f| (f.clone(), None))),
-            }
-          }
-          _ => {}
+        // `this.f &&= …` may leave another value in `f`, and a
+        // destructuring (`[this.f] = …`) gives it a value of no known
+        // type: neither gives a type.
+        if matches!(left.kind().as_ref(), "array_pattern" | "object_pattern") {
+          crate::adapters::base::walk_preorder(&left, |m| {
+            _ts_this_field_written(m, &typed, None, &mut again);
+            true
+          });
+        } else {
+          let t = (n.kind() == "assignment_expression")
+            .then(|| n.field("right").and_then(|v| _ts_new_type(&v)))
+            .flatten();
+          _ts_this_field_written(&left, &typed, t, &mut again);
         }
       }
       _ => {}
@@ -1237,6 +1231,34 @@ fn _ts_class_fields<'a, D: Doc>(
   });
   out.extend(again);
   out
+}
+
+/// A field of `typed` that the assignment target `left` writes, with the
+/// type `t` it then has: `f` of `this.f`, and of `this['f']`. A key the
+/// syntax does not name may write any field.
+fn _ts_this_field_written<'a, D: Doc>(
+  left: &Node<'a, D>,
+  typed: &[String],
+  t: Option<String>,
+  again: &mut Vec<(String, Option<String>)>,
+) {
+  if !left.field("object").is_some_and(|o| _ts_is_this(&o)) {
+    return;
+  }
+  match left.kind().as_ref() {
+    "member_expression" => {
+      let field = left.field("property").map(|p| p.text().to_string());
+      if let Some(f) = field.filter(|f| typed.contains(f)) {
+        again.push((f, t));
+      }
+    }
+    "subscript_expression" => match left.field("index").and_then(|i| _ts_string(&i)) {
+      Some(f) if typed.contains(&f) => again.push((f, t)),
+      Some(_) => {}
+      None => again.extend(typed.iter().map(|f| (f.clone(), None))),
+    },
+    _ => {}
+  }
 }
 
 /// Whether `n` is `this`, past parentheses and a cast (`(this as any)`).
