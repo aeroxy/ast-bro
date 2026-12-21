@@ -869,20 +869,30 @@ fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
   if callee.kind() != "scoped_identifier" {
     return None;
   }
-  let path = callee.field("path")?;
-  let text = String::from_utf8_lossy(&src[path.range()]);
-  let text = text.trim_start_matches("::");
+  // The first segment is the innermost `path` (`std` in `std::fs`, also
+  // written `::std`), or the type of a generic one (`Vec` in
+  // `Vec::<u8>`). Its text is the whole identifier, combining marks
+  // included (`A` + U+0301).
+  let mut head = callee.field("path")?;
+  loop {
+    head = match head.kind().as_ref() {
+      "scoped_identifier" | "scoped_type_identifier" => match head.field("path") {
+        Some(p) => p,
+        None => head.field("name")?,
+      },
+      "generic_type" => head.field("type")?,
+      "identifier" | "type_identifier" => break,
+      _ => return None,
+    };
+  }
+  let head = String::from_utf8_lossy(&src[head.range()]);
   // A raw identifier (`r#type`) is spelled `r#type` by an inline module
   // and `type` by a file module: neither can be checked, so the path is
   // decided as on main.
-  if text.starts_with("r#") {
-    return None;
-  }
-  let end = text
-    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-    .unwrap_or(text.len());
-  let head = &text[..end];
-  if head.is_empty() || matches!(head, "crate" | "self" | "super" | "Self") {
+  if head.is_empty()
+    || head.starts_with("r#")
+    || matches!(head.as_ref(), "crate" | "self" | "super" | "Self")
+  {
     return None;
   }
   Some(head.to_string())

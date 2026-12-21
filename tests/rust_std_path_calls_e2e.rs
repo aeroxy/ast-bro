@@ -324,6 +324,23 @@ fn a_type_declared_in_a_const_or_static_value_is_not_outside_the_project() {
 }
 
 #[test]
+fn a_path_root_with_a_combining_mark_is_read_whole() {
+  // `A` and U+0301 COMBINING ACUTE ACCENT: one identifier, `Á` written
+  // decomposed. The path starts at the project type, not at `A`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub struct A\u{301};\n\
+     impl A\u{301} {\n    pub fn new() -> Self {\n        A\u{301}\n    }\n}\n\
+     pub fn caller() {\n    A\u{301}::new();\n}\n",
+  );
+  let out = callees(&r, "caller");
+  assert!(!out.contains("[external]"), "{out}");
+  assert!(out.contains("src/lib.rs::A\u{301}::new"), "{out}");
+}
+
+#[test]
 fn a_std_type_is_not_a_use_of_a_project_type_of_its_name() {
   let r = Repo::new();
   r.write("Cargo.toml", CARGO);
