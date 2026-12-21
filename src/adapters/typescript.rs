@@ -1342,12 +1342,16 @@ fn _ts_is_this<'a, D: Doc>(n: &Node<'a, D>) -> bool {
   }
 }
 
-/// The text of a string literal with no substitution.
+/// The text of a string literal with no substitution and no escape: a
+/// key with an escape (`'\x66'`) is one the syntax does not name.
 fn _ts_string<'a, D: Doc>(n: &Node<'a, D>) -> Option<String> {
   if n.kind() != "string" {
     return None;
   }
   let t = n.text();
+  if t.contains('\\') {
+    return None;
+  }
   Some(t.get(1..t.len().saturating_sub(1))?.to_string())
 }
 

@@ -156,6 +156,25 @@ fn a_field_written_through_a_subscript_on_this_has_no_type() {
 }
 
 #[test]
+fn a_field_written_through_an_escaped_string_key_has_no_type() {
+  // `'\x66'` is the key `f`: a string key with an escape is one the
+  // syntax does not name, so it may write any field.
+  let r = Repo::new();
+  r.write(
+    "a.ts",
+    "export class Wrong { work(): void {} }\n\
+     export class Right { work(): void {} }\n\
+     export class Host {\n\
+     \x20 f = new Wrong();\n\
+     \x20 reset(): void { this['\\x66'] = new Right(); }\n\
+     \x20 go(): void { this.f.work(); }\n\
+     }\n",
+  );
+  let out = callees(&r, "Host.go");
+  assert!(!row(&out, "a.ts:6").contains("(Exact)"), "{out}");
+}
+
+#[test]
 fn a_rust_name_bound_inside_a_macro_argument_has_no_outer_type() {
   // `{ let x = Bar {}; x.run() }` inside `println!` binds `x` again:
   // the parameter `x: Foo` gives that call no type.
