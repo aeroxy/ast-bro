@@ -1830,3 +1830,20 @@ fn an_outside_type_s_subtype_through_an_import_alias_keeps_its_methods() {
   let out = callers(&r, "Child.work");
   assert_eq!(edge(&out, "main.py:4"), Some("Ambiguous"), "{out}");
 }
+
+#[test]
+fn an_outside_type_s_subtype_below_the_walk_s_cap_keeps_its_methods() {
+  // `C17` overrides nothing: it adds `foo` eighteen levels below `list`.
+  // An `x: list` may be a `C17`, so `x.foo()` may run `C17.foo`, however
+  // deep the class tree.
+  let r = Repo::new();
+  let mut src = String::from("class C0(list):\n    pass\n");
+  for i in 1..17 {
+    src.push_str(&format!("class C{i}(C{}):\n    pass\n", i - 1));
+  }
+  src.push_str("class C17(C16):\n    def foo(self):\n        pass\n");
+  r.write("chain.py", &src);
+  r.write("main.py", "def go(x: list):\n    x.foo()\n");
+  let out = callers(&r, "C17.foo");
+  assert_eq!(edge(&out, "main.py:2"), Some("Ambiguous"), "{out}");
+}
