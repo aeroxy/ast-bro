@@ -2791,3 +2791,53 @@ fn an_outside_type_s_subtype_below_the_walk_s_cap_that_arrives_and_leaves() {
     ],
   );
 }
+
+#[test]
+fn a_typescript_base_under_an_import_alias_that_arrives_and_leaves() {
+  // `Child extends Parent` after `import { Base as Parent } from './base'`
+  // extends `Base`: `x.run()` with `x: Child` is no `Exact` call to the
+  // project's own `Parent.run` (#277).
+  let setup = |root: &Path| {
+    write(root, "base.ts", "export class Base {\n  run() {}\n}\n");
+    write(root, "parent.ts", "export class Parent {\n  run() {}\n}\n");
+    write(
+      root,
+      "main.ts",
+      "import { Child } from './child';\nexport function go(x: Child) {\n  x.run();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "child.ts",
+          "import { Base as Parent } from './base';\nexport class Child extends Parent {}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "child.ts",
+          "import { Parent } from './parent';\nexport class Child extends Parent {}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "child.ts",
+          "import Parent from './base';\nexport class Child extends Parent {}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "child.ts",
+          "import { Base as Parent } from './base';\nexport class Child extends Parent {}\n",
+        )
+      },
+      &|r| remove(r, "child.ts"),
+    ],
+  );
+}

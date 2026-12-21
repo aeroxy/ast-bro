@@ -348,9 +348,13 @@ pub struct TypeMeta {
   /// The Rust bases a `use … as` of the type's inline module or of the
   /// file renames, each with the path it renames: `("StdError",
   /// "std::error::Error")` for `impl StdError for MyErr` after
-  /// `use std::error::Error as StdError;`. Only
-  /// `resolve::scope_paths` reads it; "what implements this type" keeps
-  /// the bases as written.
+  /// `use std::error::Error as StdError;`, and the TypeScript bases an
+  /// import names under another name, each with the name it renames:
+  /// `("Parent", "Base")` after `import { Base as Parent } from './base'`,
+  /// `("Parent", "")` after the default import `import Parent from
+  /// './base'`. `resolve::scope_paths` reads the Rust ones and
+  /// `receiver::renamed_bases` the TypeScript ones; "what implements this
+  /// type" keeps the bases as written.
   pub base_renames: Vec<(String, String)>,
 }
 

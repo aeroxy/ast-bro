@@ -141,6 +141,24 @@ fn renamed_bases(
       }
     }
   }
+  // The dep graph keeps no imported names for TypeScript: its file pass
+  // records the bases an import renames (`TypeMeta::base_renames`), with
+  // no declared name for a default import.
+  for (qn, meta) in types {
+    let lang = qn_lang(qn);
+    if !matches!(lang, Some(Lang::TypeScript | Lang::Tsx)) {
+      continue;
+    }
+    for (written, declared) in &meta.base_renames {
+      aliased.insert((qn.clone(), type_key(lang, written)));
+      if !declared.is_empty() {
+        out
+          .entry(type_key(lang, declared))
+          .or_default()
+          .push(qn.clone());
+      }
+    }
+  }
   for v in out.values_mut() {
     v.sort_by(|a, b| a.0.cmp(&b.0));
     v.dedup();
