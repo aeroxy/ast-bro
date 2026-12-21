@@ -716,10 +716,25 @@ fn ancestry(
   types: &[Qn],
   tables: &TypeTables,
 ) -> (Vec<HashSet<String>>, usize) {
+  let (levels, decided, _) = ancestry_walk(lang, types, tables);
+  (levels, decided)
+}
+
+/// [`ancestry`], with how many types it expanded.
+fn ancestry_walk(
+  lang: Option<Lang>,
+  types: &[Qn],
+  tables: &TypeTables,
+) -> (Vec<HashSet<String>>, usize, usize) {
   let mut seen: HashSet<String> = HashSet::new();
   let mut levels = Vec::new();
   let mut frontier: Vec<Qn> = types.to_vec();
   let mut decided = WALK_CAP;
+  // A type reached again, through another path or level, adds no base and
+  // decides nothing its first, shallowest visit did not: four bases per
+  // class over the levels of the walk are 4^16 paths.
+  let mut done: HashSet<Qn> = HashSet::new();
+  let mut expanded = 0;
   for i in 0..WALK_CAP {
     let level: HashSet<String> = frontier
       .iter()
@@ -731,6 +746,10 @@ fn ancestry(
     }
     let mut next = Vec::new();
     for qn in &frontier {
+      if !done.insert(qn.clone()) {
+        continue;
+      }
+      expanded += 1;
       let mut shadowing_bases = 0;
       for base in own_bases(lang, qn, tables) {
         shadowing_bases += usize::from(!python_plain_base(base));
@@ -753,7 +772,7 @@ fn ancestry(
     levels.push(level);
     frontier = next;
   }
-  (levels, decided)
+  (levels, decided, expanded)
 }
 
 /// Python: whether the type `key` is a project type that a subtype of the
@@ -1120,5 +1139,169 @@ mod tests {
     );
     assert_eq!(owner_type(&Qn::new("src/a.rs::impl_Sq::more")), Some("Sq"));
     assert_eq!(owner_type(&Qn::new("src/a.rs::read")), None);
+  }
+
+  /// `types` and `type_by_name` for `(qn, bases)` pairs.
+  type Tables = (HashMap<Qn, TypeMeta>, HashMap<String, Vec<Qn>>);
+
+  fn type_tables(decls: &[(&str, &[&str])]) -> Tables {
+    let mut types = HashMap::new();
+    let mut by_name: HashMap<String, Vec<Qn>> = HashMap::new();
+    for (qn, bases) in decls {
+      let qn = Qn::new(*qn);
+      let meta = TypeMeta {
+        kind: "class".to_string(),
+        file: qn.file().into(),
+        line: 1,
+        bases: bases.iter().map(|b| b.to_string()).collect(),
+        base_renames: Vec::new(),
+      };
+      by_name
+        .entry(type_key(qn_lang(&qn), qn.name()))
+        .or_default()
+        .push(qn.clone());
+      types.insert(qn, meta);
+    }
+    (types, by_name)
+  }
+
+  fn with_tables<R>(t: &Tables, f: impl FnOnce(&TypeTables) -> R) -> R {
+    let implementors = HashMap::new();
+    let tables = TypeTables {
+      types: &t.0,
+      type_by_name: &t.1,
+      implementors: &implementors,
+      alias_keys: HashSet::new(),
+      renamed_bases: HashMap::new(),
+      mro_bases: HashMap::new(),
+      inherited: Mutex::default(),
+    };
+    f(&tables)
+  }
+
+  /// The walk of [`ancestry`] as it was before each type was expanded
+  /// once: every path to a type expands it again.
+  fn ancestry_per_path(
+    lang: Option<Lang>,
+    types: &[Qn],
+    tables: &TypeTables,
+  ) -> (Vec<HashSet<String>>, usize) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut levels = Vec::new();
+    let mut frontier: Vec<Qn> = types.to_vec();
+    let mut decided = WALK_CAP;
+    for i in 0..WALK_CAP {
+      let level: HashSet<String> = frontier
+        .iter()
+        .map(|qn| type_key(lang, qn.name()))
+        .filter(|k| seen.insert(k.clone()))
+        .collect();
+      if level.is_empty() {
+        break;
+      }
+      let mut next = Vec::new();
+      for qn in &frontier {
+        let mut shadowing_bases = 0;
+        for base in own_bases(lang, qn, tables) {
+          shadowing_bases += usize::from(!python_plain_base(base));
+          let found: Vec<&Qn> = tables
+            .type_by_name
+            .get(&type_key(lang, base))
+            .into_iter()
+            .flatten()
+            .filter(|b| can_reach(lang, b))
+            .collect();
+          if found.len() > 1 {
+            decided = decided.min(i + 1);
+          }
+          next.extend(found.into_iter().cloned());
+        }
+        if lang == Some(Lang::Python) && shadowing_bases > 1 {
+          decided = decided.min(i + 1);
+        }
+      }
+      levels.push(level);
+      frontier = next;
+    }
+    (levels, decided)
+  }
+
+  #[test]
+  fn the_ancestry_walk_expands_each_type_once() {
+    // Four bases per class over six levels: 25 types, and 4^6 paths to
+    // each type of the last level.
+    let names: Vec<(String, Vec<String>)> = (0..=6)
+      .flat_map(|i| (0..4).map(move |j| (i, j)))
+      .filter(|(i, j)| *i > 0 || *j == 0)
+      .map(|(i, j)| {
+        let bases = if i < 6 {
+          (0..4).map(|k| format!("L{}_{k}", i + 1)).collect()
+        } else {
+          Vec::new()
+        };
+        (format!("l.py::L{i}_{j}"), bases)
+      })
+      .collect();
+    let decls: Vec<(&str, Vec<&str>)> = names
+      .iter()
+      .map(|(qn, bases)| (qn.as_str(), bases.iter().map(String::as_str).collect()))
+      .collect();
+    let decls: Vec<(&str, &[&str])> = decls.iter().map(|(q, b)| (*q, b.as_slice())).collect();
+    let t = type_tables(&decls);
+    let lang = Some(Lang::Python);
+    let start = [Qn::new("l.py::L0_0")];
+    let (levels, decided, expanded) = with_tables(&t, |tables| ancestry_walk(lang, &start, tables));
+    assert!(expanded <= t.0.len(), "{expanded} expansions");
+    assert_eq!(levels.len(), 7);
+    assert!(levels[1..].iter().all(|l| l.len() == 4));
+    assert_eq!(decided, 1);
+  }
+
+  #[test]
+  fn the_ancestry_walk_gives_the_levels_of_every_path() {
+    // A diamond, a cycle, a base name two types share, a Python class
+    // with two bases and a plain one, and the same in Rust.
+    let shapes: &[&[(&str, &[&str])]] = &[
+      &[
+        ("a.py::D", &["B", "C"]),
+        ("a.py::B", &["A"]),
+        ("a.py::C", &["A"]),
+        ("a.py::A", &[]),
+      ],
+      &[("a.py::X", &["Y"]), ("a.py::Y", &["X"])],
+      &[
+        ("a.py::S", &["T"]),
+        ("a.py::T", &["U"]),
+        ("b.py::T", &["V"]),
+        ("a.py::U", &["W"]),
+        ("a.py::V", &["W"]),
+        ("a.py::W", &[]),
+      ],
+      &[
+        ("a.py::M", &["object", "N"]),
+        ("a.py::N", &["P", "Q"]),
+        ("a.py::P", &["R"]),
+        ("a.py::Q", &["R"]),
+        ("a.py::R", &[]),
+      ],
+      &[
+        ("a.rs::D", &["B", "C"]),
+        ("a.rs::B", &["A"]),
+        ("a.rs::C", &["A"]),
+        ("a.rs::A", &["D"]),
+      ],
+    ];
+    for shape in shapes {
+      let t = type_tables(shape);
+      let start = [Qn::new(shape[0].0)];
+      let lang = qn_lang(&start[0]);
+      let (now, before) = with_tables(&t, |tables| {
+        (
+          ancestry(lang, &start, tables),
+          ancestry_per_path(lang, &start, tables),
+        )
+      });
+      assert_eq!(now, before, "{shape:?}");
+    }
   }
 }
