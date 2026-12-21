@@ -615,10 +615,20 @@ fn _receiver_types_with<'a, D: Doc>(
     for (i, p) in params.children().filter(|c| c.is_named()).enumerate() {
       let (name, ty) = match p.kind().as_ref() {
         "identifier" => (Some(p.clone()), None),
-        "typed_parameter" => (
-          p.children().find(|c| c.kind() == "identifier"),
-          p.field("type").and_then(|t| _py_type_name(&t)),
-        ),
+        // `*a` and `**a`: a tuple and a dict, of no type the syntax names.
+        "list_splat_pattern" | "dictionary_splat_pattern" => {
+          (p.children().find(|c| c.kind() == "identifier"), None)
+        }
+        "typed_parameter" => match p.children().find(|c| c.kind() == "identifier") {
+          Some(name) => (Some(name), p.field("type").and_then(|t| _py_type_name(&t))),
+          // `*a: int` annotates each element, not `a`.
+          None => (
+            p.children()
+              .find(|c| c.kind().ends_with("splat_pattern"))
+              .and_then(|s| s.children().find(|c| c.kind() == "identifier")),
+            None,
+          ),
+        },
         "default_parameter" => (p.field("name"), None),
         "typed_default_parameter" => (
           p.field("name"),
@@ -710,7 +720,13 @@ fn _receiver_types_with<'a, D: Doc>(
         }
       }
       "as_pattern" | "named_expression" => {
-        if let Some(alias) = n.field("alias").or_else(|| n.field("name")) {
+        // A `case … as a` names `a` with no field: it is the last name.
+        let alias = n.field("alias").or_else(|| n.field("name")).or_else(|| {
+          (n.kind() == "as_pattern")
+            .then(|| n.children().filter(|c| c.kind() == "identifier").last())
+            .flatten()
+        });
+        if let Some(alias) = alias {
           _py_bind_target(&mut out, &alias, None);
         } else if let Some(alias) = n
           .children()
