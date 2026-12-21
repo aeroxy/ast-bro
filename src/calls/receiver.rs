@@ -309,7 +309,11 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
         // `dyn Write` may be a project `Sink`).
         let impls = foreign_impls(lang, &key, tables);
         let (levels, _) = ancestry(lang, &impls, tables);
-        let (subtypes, _) = descendants(lang, &key, tables);
+        let (mut subtypes, _) = descendants(lang, &key, tables);
+        // A subtype may name the type under its import's alias
+        // (`class Child(Parent)` after `from vendor import External as
+        // Parent`).
+        subtypes.extend(renamed_subtypes(lang, &key, &subtypes, tables).0);
         // In Python and TypeScript such a subtype also inherits from its
         // other bases (`class Child(Mixin, External)`): an `External` value
         // may run `Mixin.foo`. A Rust `dyn Write` has only `Write`'s
