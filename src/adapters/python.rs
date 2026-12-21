@@ -403,27 +403,26 @@ fn _receiver_types<'a, D: Doc>(
   }
   crate::adapters::base::walk_preorder(body, |n| {
     match n.kind().as_ref() {
+      // A local class or function binds its name in the body.
       "class_definition" => {
         if let Some(name) = n.field("name") {
           local_classes.push(name.text().to_string());
+          out.bind(&name.text(), None);
         }
         return false;
       }
       "function_definition" | "lambda" | "decorated_definition" => {
-        // A decorated class is a class of the body too, and a function
-        // the body defines binds its name again.
-        if let Some(name) = n
-          .field("definition")
-          .filter(|d| {
-            matches!(
-              d.kind().as_ref(),
-              "class_definition" | "function_definition"
-            )
-          })
-          .or_else(|| (n.kind() == "function_definition").then(|| n.clone()))
-          .and_then(|d| d.field("name"))
-        {
-          local_classes.push(name.text().to_string());
+        let def = n.field("definition").unwrap_or_else(|| n.clone());
+        if let Some(name) = def.field("name") {
+          // A decorated class is a class of the body too, and a function
+          // the body defines binds its name again.
+          if matches!(
+            def.kind().as_ref(),
+            "class_definition" | "function_definition"
+          ) {
+            local_classes.push(name.text().to_string());
+          }
+          out.bind(&name.text(), None);
         }
         return false;
       }
