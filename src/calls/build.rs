@@ -197,6 +197,9 @@ pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePas
         .map(|alias| qn_from(&rel, std::slice::from_ref(&alias))),
     );
   }
+  if parse.language == "typescript" {
+    rename_ts_bases(&parse.imports, &mut types);
+  }
 
   Some(FilePass {
     file: file.to_path_buf(),
@@ -360,6 +363,29 @@ fn rename_rust_bases(
         meta
           .base_renames
           .push((written.to_string(), renamed.to_string()));
+      }
+    }
+  }
+}
+
+/// Record each TypeScript base that an import of the file names under
+/// another name, with the name it renames (`TypeMeta::base_renames`):
+/// `("Parent", "Base")` for `class Child extends Parent` after `import {
+/// Base as Parent } from './base'`, and `("Parent", "")` after the default
+/// import `import Parent from './base'`, whose declared name the file does
+/// not say. The dep graph keeps no imported names for TypeScript, so the
+/// receiver rule reads them from here (`receiver::renamed_bases`).
+fn rename_ts_bases(imports: &[ImportBinding], types: &mut [(Qn, TypeMeta)]) {
+  for (_, meta) in types.iter_mut() {
+    for base in &meta.bases {
+      let written = base.split('<').next().unwrap_or(base).trim();
+      let renamed = imports
+        .iter()
+        .filter(|b| b.local == written)
+        .find(|b| b.imported.as_deref() != Some(written));
+      if let Some(b) = renamed {
+        let declared = b.imported.clone().unwrap_or_default();
+        meta.base_renames.push((written.to_string(), declared));
       }
     }
   }

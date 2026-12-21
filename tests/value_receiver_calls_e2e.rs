@@ -1847,3 +1847,47 @@ fn an_outside_type_s_subtype_below_the_walk_s_cap_keeps_its_methods() {
   let out = callers(&r, "C17.foo");
   assert_eq!(edge(&out, "main.py:2"), Some("Ambiguous"), "{out}");
 }
+
+#[test]
+fn a_typescript_base_under_an_import_alias_is_not_the_project_type_of_that_name() {
+  // `Child extends Parent` extends `Base`, which its file imports as
+  // `Parent`; the project's own `Parent` is another class. As in Python,
+  // the walk does not decide above such a base, and the call keeps the
+  // answer it has without the type.
+  let r = Repo::new();
+  r.write("base.ts", "export class Base {\n  run() {}\n}\n");
+  r.write("parent.ts", "export class Parent {\n  run() {}\n}\n");
+  r.write(
+    "child.ts",
+    "import { Base as Parent } from './base';\nexport class Child extends Parent {}\n",
+  );
+  r.write(
+    "main.ts",
+    "import { Child } from './child';\nexport function go(x: Child) {\n  x.run();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "parent.ts::Parent::run"), None, "{out}");
+  assert_eq!(edge(&out, "base.ts::Base::run"), Some("Inferred"), "{out}");
+  // A default import names a class whose declared name the file does not
+  // say: the same.
+  r.write("base.ts", "export default class Base {\n  run() {}\n}\n");
+  r.write(
+    "child.ts",
+    "import Parent from './base';\nexport class Child extends Parent {}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "parent.ts::Parent::run"), None, "{out}");
+  assert_eq!(edge(&out, "base.ts::Base::run"), Some("Inferred"), "{out}");
+  // An outside class under an alias: an `x: External` may be a `Kid`, so
+  // `x.work()` may run `Kid.work`, as in Python.
+  r.write(
+    "kids.ts",
+    "import { External as Parent } from 'vendor';\nexport class Kid extends Parent {\n  work() {}\n}\n",
+  );
+  r.write(
+    "outside.ts",
+    "import { External } from 'vendor';\nexport function ogo(x: External) {\n  x.work();\n}\n",
+  );
+  let out = callers(&r, "Kid.work");
+  assert_eq!(edge(&out, "outside.ts:3"), Some("Ambiguous"), "{out}");
+}
