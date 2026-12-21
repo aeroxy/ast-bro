@@ -976,6 +976,44 @@ fn a_rust_type_alias_that_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_extern_crate_self_alias_that_arrives_and_leaves() {
+  // `facade::Config::new()` in `b.rs` starts in the project while the
+  // crate root has `extern crate self as facade;`, with no edit to `b.rs`.
+  let lib = "pub mod a;\npub mod b;\n";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", lib);
+    write(
+      root,
+      "src/a.rs",
+      "pub struct Config;\nimpl Config {\n    pub fn new() -> Config { Config }\n}\n",
+    );
+    write(
+      root,
+      "src/b.rs",
+      "pub fn make() {\n    facade::a::Config::new();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/lib.rs",
+          &format!("extern crate self as facade;\n{lib}"),
+        )
+      },
+      &|r| write(r, "src/lib.rs", lib),
+    ],
+  );
+}
+
+#[test]
 fn a_rust_std_trait_impl_that_arrives_beside_a_std_type_of_its_name() {
   // `std::io::Error::new(..)` is std's while the project has no
   // `impl std::error::Error`, and stays std's when one arrives for `MyErr`,

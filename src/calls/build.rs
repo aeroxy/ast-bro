@@ -159,9 +159,20 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     .cloned()
     .collect();
   let external_modules = marks.external_modules;
-  let type_aliases = marks.type_aliases;
+  let mut type_aliases = marks.type_aliases;
   if parse.language == "rust" {
     rename_rust_bases(&parse.imports, &mut types);
+    // `extern crate self as facade;` names the crate in every file of it
+    // (the extern prelude), so a path from `facade` starts in the project
+    // wherever it is written. No `use` binds a module that is `self`
+    // alone.
+    type_aliases.extend(
+      parse
+        .imports
+        .iter()
+        .filter(|b| b.module == "self")
+        .map(|b| qn_from(&rel, std::slice::from_ref(&b.local))),
+    );
   }
 
   Some(FilePass {

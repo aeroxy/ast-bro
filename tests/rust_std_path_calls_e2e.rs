@@ -341,6 +341,28 @@ fn a_path_root_with_a_combining_mark_is_read_whole() {
 }
 
 #[test]
+fn an_extern_crate_self_alias_starts_in_the_project() {
+  // `extern crate self as facade;` names the crate in every file of it:
+  // `facade::Config::new()` keeps the binding passes B and C give it, in
+  // the crate root and in another file.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "extern crate self as facade;\nmod other;\npub struct Config;\n\
+     impl Config {\n    pub fn new() -> Self {\n        Config\n    }\n}\n\
+     pub fn caller() {\n    facade::Config::new();\n}\n",
+  );
+  r.write(
+    "src/other.rs",
+    "pub fn far() {\n    facade::Config::new();\n}\n",
+  );
+  let out = callers(&r, "Config.new");
+  assert!(out.contains("src/lib.rs::caller"), "{out}");
+  assert!(out.contains("in src/other.rs::far"), "{out}");
+}
+
+#[test]
 fn a_std_type_is_not_a_use_of_a_project_type_of_its_name() {
   let r = Repo::new();
   r.write("Cargo.toml", CARGO);
