@@ -1447,6 +1447,58 @@ fn a_subtype_through_two_renamed_imports_makes_no_exact_call() {
 }
 
 #[test]
+fn a_base_under_an_import_alias_is_not_the_project_type_of_that_name() {
+  // `Child(Parent)` extends `Base`, which its file imports as `Parent`;
+  // the project's own `Parent` is another class. The walk does not look
+  // the base up by the name as written, and the call keeps the answer it
+  // has without the type.
+  let r = Repo::new();
+  r.write("base.py", "class Base:\n    def run(self):\n        pass\n");
+  r.write(
+    "parent.py",
+    "class Parent:\n    def run(self):\n        pass\n",
+  );
+  r.write(
+    "child.py",
+    "from base import Base as Parent\n\nclass Child(Parent):\n    pass\n",
+  );
+  r.write(
+    "main.py",
+    "from child import Child\n\ndef go(x: Child):\n    x.run()\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "parent.py::Parent::run"), None, "{out}");
+  assert_eq!(edge(&out, "base.py::Base::run"), Some("Inferred"), "{out}");
+  // The Rust form: `impl Parent for Child` after `use crate::base::Base as
+  // Parent;`, beside a project trait `Parent`.
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod base;\npub mod parent;\npub mod child;\npub mod user;\n",
+  );
+  r.write("src/base.rs", "pub trait Base {\n    fn m(&self) {}\n}\n");
+  r.write(
+    "src/parent.rs",
+    "pub trait Parent {\n    fn m(&self) {}\n}\n",
+  );
+  r.write(
+    "src/child.rs",
+    "use crate::base::Base as Parent;\npub struct Child;\nimpl Parent for Child {}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::child::Child;\npub fn rgo(x: Child) {\n    x.m();\n}\n",
+  );
+  let out = callees(&r, "rgo");
+  assert_eq!(edge(&out, "src/parent.rs::Parent::m"), None, "{out}");
+  assert_eq!(
+    edge(&out, "src/base.rs::Base::m"),
+    Some("Inferred"),
+    "{out}"
+  );
+}
+
+#[test]
 fn a_class_of_a_base_no_project_type_has_keeps_another_type_s_call_exact() {
   // `Other` extends `Exception` and `Dict`, which no project type has, one
   // of them through a renamed import, and is no subtype of `Base`: its `m`

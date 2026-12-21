@@ -50,6 +50,10 @@ pub struct TypeTables<'a> {
   /// `implementors` keys them by the name as written, so the subtypes of
   /// `Base` miss them; see [`renamed_subtypes`].
   renamed_bases: HashMap<String, Vec<Qn>>,
+  /// The same bases as pairs of the type that names one and the key of the
+  /// base as written: such a base is not the project type of that name,
+  /// so [`ancestry`] does not decide above it.
+  aliased_bases: AliasedBases,
   /// Python: by a type's key, the keys of the project types in the
   /// ancestry of each of its bases, for the types with two or more bases
   /// that are not plain ([`python_plain_base`]). It depends only on the
@@ -64,6 +68,9 @@ pub struct TypeTables<'a> {
 
 /// A shared set of type keys.
 type Keys = Arc<HashSet<String>>;
+
+/// [`TypeTables::aliased_bases`].
+type AliasedBases = HashSet<(Qn, String)>;
 
 impl<'a> TypeTables<'a> {
   pub fn new(
@@ -80,12 +87,14 @@ impl<'a> TypeTables<'a> {
         (lang.map(lang_family), type_key(lang, qn.name()))
       })
       .collect();
+    let (renamed_bases, aliased_bases) = renamed_bases(types, deps);
     let mut tables = Self {
       types,
       type_by_name,
       implementors,
       alias_keys,
-      renamed_bases: renamed_bases(types, deps),
+      renamed_bases,
+      aliased_bases,
       mro_bases: HashMap::new(),
       inherited: Mutex::default(),
     };
@@ -99,9 +108,14 @@ impl<'a> TypeTables<'a> {
 /// is written as (`local_name` of a
 /// Python `from … import … as` or a Rust `use … as`, which the cache keeps
 /// per file, so the update reads the same imports as a cold build). The
-/// name it renames is the last segment of the import's path.
-fn renamed_bases(types: &HashMap<Qn, TypeMeta>, deps: &DepGraph) -> HashMap<String, Vec<Qn>> {
+/// name it renames is the last segment of the import's path. With them,
+/// [`TypeTables::aliased_bases`].
+fn renamed_bases(
+  types: &HashMap<Qn, TypeMeta>,
+  deps: &DepGraph,
+) -> (HashMap<String, Vec<Qn>>, AliasedBases) {
   let mut out: HashMap<String, Vec<Qn>> = HashMap::new();
+  let mut aliased = HashSet::new();
   for (qn, meta) in types {
     let lang = qn_lang(qn);
     let Some(imports) = deps.imports.get(&deps.root.join(&meta.file)) else {
@@ -118,6 +132,7 @@ fn renamed_bases(types: &HashMap<Qn, TypeMeta>, deps: &DepGraph) -> HashMap<Stri
         };
         let declared = path.rsplit(['.', ':']).next().unwrap_or(path);
         if !declared.is_empty() && declared != key {
+          aliased.insert((qn.clone(), key.clone()));
           out
             .entry(type_key(lang, declared))
             .or_default()
@@ -130,7 +145,7 @@ fn renamed_bases(types: &HashMap<Qn, TypeMeta>, deps: &DepGraph) -> HashMap<Stri
     v.sort_by(|a, b| a.0.cmp(&b.0));
     v.dedup();
   }
-  out
+  (out, aliased)
 }
 
 /// What a call's receiver decides about its candidates.
@@ -690,6 +705,15 @@ fn own_bases<'t>(
   qn: &'t Qn,
   tables: &'t TypeTables,
 ) -> impl Iterator<Item = &'t String> + 't {
+  own_bases_by(lang, qn, tables).map(|(_, base)| base)
+}
+
+/// [`own_bases`], each with the type or `impl` block that names it.
+fn own_bases_by<'t>(
+  lang: Option<Lang>,
+  qn: &'t Qn,
+  tables: &'t TypeTables,
+) -> impl Iterator<Item = (&'t Qn, &'t String)> + 't {
   let apart: &[Qn] = if qn_lang(qn) == Some(Lang::Rust) {
     tables
       .type_by_name
@@ -700,8 +724,8 @@ fn own_bases<'t>(
   };
   std::iter::once(qn)
     .chain(apart)
-    .filter_map(|t| tables.types.get(t))
-    .flat_map(|m| m.bases.iter())
+    .filter_map(|t| tables.types.get_key_value(t))
+    .flat_map(|(t, m)| m.bases.iter().map(move |b| (t, b)))
 }
 
 /// How many levels [`ancestry`] and [`descendants`] walk: a deep or cyclic
@@ -719,7 +743,11 @@ const WALK_CAP: usize = 16;
 /// `X.run` before `B.run`). That holds for any base, also one outside the
 /// project or imported under another name, which may define the method
 /// (`class MyView(LoginRequiredMixin, BaseView)`), except one that defines
-/// no method a project calls ([`python_plain_base`]).
+/// no method a project calls ([`python_plain_base`]). Nor does a level past
+/// a base written under the name an import gives it
+/// ([`TypeTables::aliased_bases`]): `class Child(Parent)` after
+/// `from base import Base as Parent` extends `Base`, whatever project type
+/// is called `Parent`.
 fn ancestry(
   lang: Option<Lang>,
   types: &[Qn],
@@ -760,16 +788,17 @@ fn ancestry_walk(
       }
       expanded += 1;
       let mut shadowing_bases = 0;
-      for base in own_bases(lang, qn, tables) {
+      for (owner, base) in own_bases_by(lang, qn, tables) {
         shadowing_bases += usize::from(!python_plain_base(base));
+        let key = type_key(lang, base);
         let found: Vec<&Qn> = tables
           .type_by_name
-          .get(&type_key(lang, base))
+          .get(&key)
           .into_iter()
           .flatten()
           .filter(|b| can_reach(lang, b))
           .collect();
-        if found.len() > 1 {
+        if found.len() > 1 || tables.aliased_bases.contains(&(owner.clone(), key)) {
           decided = decided.min(i + 1);
         }
         next.extend(found.into_iter().cloned());
@@ -1182,6 +1211,7 @@ mod tests {
       implementors: &implementors,
       alias_keys: HashSet::new(),
       renamed_bases: HashMap::new(),
+      aliased_bases: HashSet::new(),
       mro_bases: HashMap::new(),
       inherited: Mutex::default(),
     };
