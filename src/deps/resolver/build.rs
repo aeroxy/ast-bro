@@ -176,11 +176,9 @@ pub fn build_suffix_index(root: &Path) -> SuffixIndex {
     if path.file_name().is_some_and(|n| n == "Cargo.toml") && !should_skip_path(path, root) {
       let dir = path.parent().unwrap_or(root);
       for (target, is_lib) in parse_cargo_target_paths(path) {
-        let file: PathBuf = dir
-          .join(target)
-          .components()
-          .filter(|c| !matches!(c, std::path::Component::CurDir))
-          .collect();
+        // `.` and `..` folded, as the index keys the file
+        // (`src/../src/api.rs` is `src/api.rs`).
+        let file = super::resolve::lexical_join(dir, &target);
         if is_lib {
           idx.rust_libs.insert(dir.to_path_buf(), file.clone());
         }

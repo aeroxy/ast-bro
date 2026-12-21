@@ -339,7 +339,7 @@ pub fn resolve_mod(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Optio
 
 /// `dir` joined with the relative path `rel`, with `.` and `..` folded
 /// away as text, not through the disk.
-fn lexical_join(dir: &Path, rel: &str) -> PathBuf {
+pub(crate) fn lexical_join(dir: &Path, rel: &str) -> PathBuf {
   let mut out = dir.to_path_buf();
   for part in Path::new(rel).components() {
     match part {

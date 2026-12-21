@@ -2365,6 +2365,39 @@ fn rust_use_through_the_lib_name_reaches_a_lib_path() {
 }
 
 #[test]
+fn rust_a_lib_path_through_a_parent_folder_is_the_crate_root() {
+  // `[lib] path = "src/../src/api.rs"` names `src/api.rs`, as Cargo reads
+  // it: the library's `mod helper;` is `src/helper.rs`, beside the bin
+  // `src/main.rs`.
+  let (_tmp, edges, external) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"x\"\n\n[lib]\npath = \"src/../src/api.rs\"\n",
+    ),
+    (
+      "src/api.rs",
+      "mod helper;\npub fn run() { helper::go(); }\n",
+    ),
+    ("src/helper.rs", "pub fn go() {}\n"),
+    ("src/main.rs", "fn main() { x::run(); }\n"),
+  ]);
+  assert!(has_edge(&edges, "src/api.rs", "src/helper.rs"), "{edges}");
+  assert!(
+    externals_of(&external, "src/api.rs").is_empty(),
+    "{external}"
+  );
+  // An update that writes the path again gives the cold answer.
+  let edges = incremental_matches_cold(_tmp.path(), |root| {
+    write_in(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\n\n[lib]\npath = \"./src/../src/api.rs\"\n",
+    );
+  });
+  assert!(has_edge(&edges, "src/api.rs", "src/helper.rs"), "{edges}");
+}
+
+#[test]
 fn rust_a_lib_path_owns_its_folder_before_a_bin_path() {
   // `[lib] path` and `[[bin]] path` in one folder: the library owns it, as
   // `lib.rs` comes before `main.rs`, whatever the file names.
