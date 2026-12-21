@@ -16,7 +16,11 @@ impl LanguageAdapter for TypeScriptAdapter {
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
+    CLASS_FIELDS.with(|c| c.borrow_mut().clear());
+    OUTER_NAMES.with(|c| c.borrow_mut().clear());
     _walk_module(&root, source, &mut decls);
+    CLASS_FIELDS.with(|c| c.borrow_mut().clear());
+    OUTER_NAMES.with(|c| c.borrow_mut().clear());
     let mut imports = Vec::new();
     _walk_imports(&root, source, &mut imports);
     let mut object_properties = Vec::new();
@@ -928,7 +932,7 @@ fn _receiver_types<'a, D: Doc>(
   if let Some(class) = _ts_enclosing_class(func) {
     out.bind("this", class.field("name").map(|n| n.text().to_string()));
     let class_generics = _ts_generics(&class);
-    for (field, t) in _ts_class_fields(&class, &class_generics) {
+    for (field, t) in _ts_class_fields_once(&class, &class_generics) {
       out.bind(&format!("this.{field}"), t);
       for f in &plain {
         out.bind_in(f, &format!("this.{field}"), None);
@@ -1053,7 +1057,21 @@ fn _ts_outer_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<St
   scope(body, &mut out);
   let mut n = func.parent();
   while let Some(cur) = n {
-    scope(&cur, &mut out);
+    // An enclosing scope gives each function in it the same names, so it
+    // is read once per file: a read per function was quadratic in the
+    // functions of a class or a module.
+    let range = cur.range();
+    let id = (range.start, range.end, cur.kind().to_string());
+    let found = OUTER_NAMES.with(|c| c.borrow().get(&id).cloned());
+    let names = found.unwrap_or_else(|| {
+      #[cfg(test)]
+      SCOPE_READS.with(|r| r.set(r.get() + 1));
+      let mut names = Vec::new();
+      scope(&cur, &mut names);
+      OUTER_NAMES.with(|c| c.borrow_mut().insert(id, names.clone()));
+      names
+    });
+    out.extend(names);
     n = cur.parent();
   }
   out
@@ -1153,12 +1171,54 @@ fn _ts_generics<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
   out
 }
 
+/// A class's fields with their types, by the class's byte range.
+type ClassFields = std::collections::HashMap<(usize, usize), Vec<(String, Option<String>)>>;
+
+thread_local! {
+  /// [`_ts_class_fields`] of each class of the file being parsed. Every
+  /// method of a class reads them, and a walk of the class per method was
+  /// quadratic in its size. `parse` empties it before and after each file.
+  static CLASS_FIELDS: std::cell::RefCell<ClassFields> = std::cell::RefCell::default();
+  /// How many classes [`_ts_class_fields`] walked, which a test reads.
+  #[cfg(test)]
+  static CLASS_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  /// The names each enclosing scope of the file being parsed gives
+  /// [`_ts_outer_names`], by the scope's byte range and kind. `parse`
+  /// empties it before and after each file.
+  static OUTER_NAMES: std::cell::RefCell<ScopeNames> = std::cell::RefCell::default();
+  /// How many enclosing scopes [`_ts_outer_names`] read, which a test
+  /// reads.
+  #[cfg(test)]
+  static SCOPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The names a scope binds, by the scope's byte range and kind.
+type ScopeNames = std::collections::HashMap<(usize, usize, String), Vec<String>>;
+
+/// [`_ts_class_fields`], walked once per class of the file. The generics
+/// are the class's own, so the class decides them.
+fn _ts_class_fields_once<'a, D: Doc>(
+  class: &Node<'a, D>,
+  generics: &[String],
+) -> Vec<(String, Option<String>)> {
+  let range = class.range();
+  let id = (range.start, range.end);
+  if let Some(found) = CLASS_FIELDS.with(|c| c.borrow().get(&id).cloned()) {
+    return found;
+  }
+  let found = _ts_class_fields(class, generics);
+  CLASS_FIELDS.with(|c| c.borrow_mut().insert(id, found.clone()));
+  found
+}
+
 /// The fields of `class` with their types: a field with an annotation or
 /// a `new` initializer, and a constructor parameter property.
 fn _ts_class_fields<'a, D: Doc>(
   class: &Node<'a, D>,
   generics: &[String],
 ) -> Vec<(String, Option<String>)> {
+  #[cfg(test)]
+  CLASS_WALKS.with(|w| w.set(w.get() + 1));
   let mut out = Vec::new();
   let Some(body) = class.field("body") else {
     return out;
@@ -1729,4 +1789,46 @@ fn _unquote(s: &str) -> String {
     .or_else(|| s.strip_suffix('"'))
     .unwrap_or(s);
   s.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+  #[test]
+  fn a_class_s_fields_are_read_once_for_all_its_methods() {
+    // Each method's `this.f` reads the class's fields. A walk of the
+    // class per method was quadratic in the class's size.
+    let mut src =
+      String::from("export class A { work() {} }\nexport class Big {\n  f: A = new A();\n");
+    for i in 0..30 {
+      src.push_str(&format!(
+        "  m{i}() {{ this.g{i} = new A(); this.f.work(); }}\n"
+      ));
+    }
+    src.push_str("}\n");
+    super::CLASS_WALKS.with(|w| w.set(0));
+    let parsed = crate::main_helpers::parse_source(std::path::Path::new("big.ts"), src).unwrap();
+    assert_eq!(parsed.declarations.len(), 2);
+    // One walk for `A`, whose `work` is a method too, and one for `Big`.
+    assert_eq!(super::CLASS_WALKS.with(|w| w.get()), 2);
+  }
+
+  #[test]
+  fn an_enclosing_scope_is_read_once_for_all_its_functions() {
+    // Each function reads the names its enclosing scopes bind: the class,
+    // the module. A read per function was quadratic in their number.
+    let reads = |n: usize| {
+      let mut src = String::from("export class Big {\n");
+      for i in 0..n {
+        src.push_str(&format!("  m{i}(x: Big) {{ x.m0(x); }}\n"));
+      }
+      src.push_str("}\n");
+      for i in 0..n {
+        src.push_str(&format!("function f{i}(x: Big) {{ x.m0(x); }}\n"));
+      }
+      super::SCOPE_READS.with(|r| r.set(0));
+      crate::main_helpers::parse_source(std::path::Path::new("big.ts"), src).unwrap();
+      super::SCOPE_READS.with(|r| r.get())
+    };
+    assert_eq!(reads(30), reads(3));
+  }
 }
