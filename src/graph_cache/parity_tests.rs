@@ -2762,3 +2762,32 @@ fn an_outside_type_s_subtype_through_an_import_alias_that_arrives_and_leaves() {
     ],
   );
 }
+
+#[test]
+fn an_outside_type_s_subtype_below_the_walk_s_cap_that_arrives_and_leaves() {
+  // `x.foo()` with `x: list` may run `C17.foo`, eighteen levels below
+  // `list`, while the class tree reaches it (#277).
+  let chain = |top: usize| {
+    let mut src = String::from("class C0(list):\n    pass\n");
+    for i in 1..top {
+      src.push_str(&format!("class C{i}(C{}):\n    pass\n", i - 1));
+    }
+    src.push_str(&format!(
+      "class C{top}(C{}):\n    def foo(self):\n        pass\n",
+      top - 1
+    ));
+    src
+  };
+  let setup = |root: &Path| {
+    write(root, "main.py", "def go(x: list):\n    x.foo()\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "chain.py", &chain(17)),
+      &|r| write(r, "chain.py", &chain(3)),
+      &|r| write(r, "chain.py", &chain(17)),
+      &|r| remove(r, "chain.py"),
+    ],
+  );
+}

@@ -309,7 +309,7 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
         // `dyn Write` may be a project `Sink`).
         let impls = foreign_impls(lang, &key, tables);
         let (levels, _) = ancestry(lang, &impls, tables);
-        let (mut subtypes, _) = descendants(lang, &key, tables);
+        let mut subtypes = all_descendants(lang, &key, tables);
         // A subtype may name the type under its import's alias
         // (`class Child(Parent)` after `from vendor import External as
         // Parent`).
@@ -609,10 +609,27 @@ fn foreign_impls(lang: Option<Lang>, key: &str, tables: &TypeTables) -> Vec<Qn> 
 /// Python `class AppError(Exception)`. `false` when the walk stopped at its
 /// cap with subtypes left to visit: the set may then lack an override.
 fn descendants(lang: Option<Lang>, key: &str, tables: &TypeTables) -> (HashSet<String>, bool) {
+  descendants_within(lang, key, tables, WALK_CAP)
+}
+
+/// [`descendants`] to the end of the class tree: each type is visited
+/// once, so a cycle ends too. An outside type's call keeps the methods of
+/// all its project subtypes, however deep.
+fn all_descendants(lang: Option<Lang>, key: &str, tables: &TypeTables) -> HashSet<String> {
+  descendants_within(lang, key, tables, usize::MAX).0
+}
+
+/// [`descendants`], over at most `cap` levels.
+fn descendants_within(
+  lang: Option<Lang>,
+  key: &str,
+  tables: &TypeTables,
+  cap: usize,
+) -> (HashSet<String>, bool) {
   let mut out: HashSet<String> = HashSet::new();
   let mut frontier = vec![key.to_string()];
   // A deep or cyclic hierarchy stops somewhere.
-  for _ in 0..WALK_CAP {
+  for _ in 0..cap {
     let mut next = Vec::new();
     for k in &frontier {
       for qn in tables.implementors.get(k).into_iter().flatten() {
