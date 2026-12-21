@@ -31,6 +31,7 @@ use crate::deps::resolver::Lang;
 use crate::deps::DepGraph;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The project's types, for the receiver rule.
@@ -64,7 +65,19 @@ pub struct TypeTables<'a> {
   /// subtypes. It depends only on the type, so [`inherited`] builds it
   /// once per type, on the first call that needs it.
   inherited: Mutex<HashMap<(Option<Lang>, String), Keys>>,
+  /// By the caller's language and a set of types, their [`ancestry`]. It
+  /// depends only on the types, and many calls ask for the same ones, so
+  /// it is walked once per set.
+  ancestries: Mutex<HashMap<TypeSet, Ancestry>>,
+  /// How many walks [`ancestry`] ran, which the tests read.
+  walks: AtomicUsize,
 }
+
+/// The levels of [`ancestry`], and how many of them decide a method.
+type Ancestry = (Vec<HashSet<String>>, usize);
+
+/// A set of types, with the caller's language it is read in.
+type TypeSet = (Option<Lang>, Vec<Qn>);
 
 /// A shared set of type keys.
 type Keys = Arc<HashSet<String>>;
@@ -97,6 +110,8 @@ impl<'a> TypeTables<'a> {
       aliased_bases,
       mro_bases: HashMap::new(),
       inherited: Mutex::default(),
+      ancestries: Mutex::default(),
+      walks: AtomicUsize::new(0),
     };
     tables.mro_bases = mro_bases(&tables);
     tables
@@ -798,13 +813,16 @@ const WALK_CAP: usize = 16;
 /// ([`TypeTables::aliased_bases`]): `class Child(Parent)` after
 /// `from base import Base as Parent` extends `Base`, whatever project type
 /// is called `Parent`.
-fn ancestry(
-  lang: Option<Lang>,
-  types: &[Qn],
-  tables: &TypeTables,
-) -> (Vec<HashSet<String>>, usize) {
+fn ancestry(lang: Option<Lang>, types: &[Qn], tables: &TypeTables) -> Ancestry {
+  let id = (lang, types.to_vec());
+  if let Some(found) = tables.ancestries.lock().unwrap().get(&id) {
+    return found.clone();
+  }
+  tables.walks.fetch_add(1, Ordering::Relaxed);
   let (levels, decided, _) = ancestry_walk(lang, types, tables);
-  (levels, decided)
+  let found = (levels, decided);
+  tables.ancestries.lock().unwrap().insert(id, found.clone());
+  found
 }
 
 /// [`ancestry`], with how many types it expanded.
@@ -897,6 +915,7 @@ fn mro_beside(
 fn mro_bases(tables: &TypeTables) -> HashMap<String, HashSet<String>> {
   let lang = Some(Lang::Python);
   let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+  let mut by_base: HashMap<String, HashSet<String>> = HashMap::new();
   for (key, qns) in tables.type_by_name {
     for qn in qns {
       if !can_reach(lang, qn) {
@@ -909,19 +928,28 @@ fn mro_bases(tables: &TypeTables) -> HashMap<String, HashSet<String>> {
         continue;
       }
       for base in bases {
-        let found: Vec<Qn> = tables
-          .type_by_name
-          .get(&type_key(lang, base))
-          .into_iter()
-          .flatten()
-          .filter(|b| can_reach(lang, b))
-          .cloned()
-          .collect();
-        let (above, _) = ancestry(lang, &found, tables);
+        // The ancestry of a base depends only on its name, which many
+        // classes share (`Codec` in the stdlib's `encodings`).
+        let base_key = type_key(lang, base);
+        let above = by_base.entry(base_key.clone()).or_insert_with(|| {
+          let found: Vec<Qn> = tables
+            .type_by_name
+            .get(&base_key)
+            .into_iter()
+            .flatten()
+            .filter(|b| can_reach(lang, b))
+            .cloned()
+            .collect();
+          ancestry(lang, &found, tables)
+            .0
+            .into_iter()
+            .flatten()
+            .collect()
+        });
         out
           .entry(key.clone())
           .or_default()
-          .extend(above.into_iter().flatten());
+          .extend(above.iter().cloned());
       }
     }
   }
@@ -1264,6 +1292,8 @@ mod tests {
       aliased_bases: HashSet::new(),
       mro_bases: HashMap::new(),
       inherited: Mutex::default(),
+      ancestries: Mutex::default(),
+      walks: AtomicUsize::new(0),
     };
     f(&tables)
   }
@@ -1344,6 +1374,47 @@ mod tests {
     assert_eq!(levels.len(), 7);
     assert!(levels[1..].iter().all(|l| l.len() == 4));
     assert_eq!(decided, 1);
+  }
+
+  #[test]
+  fn the_ancestry_of_a_type_set_is_walked_once() {
+    // As in the stdlib's `encodings`: many classes of one name with two
+    // bases (`StreamWriter(Codec, codecs.StreamWriter)`), and many classes
+    // of the base's name (`Codec`).
+    let mut names: Vec<(String, Vec<String>)> = (0..20)
+      .map(|i| (format!("c{i}.py::Codec"), vec!["Root".to_string()]))
+      .collect();
+    names.push(("r.py::Root".to_string(), Vec::new()));
+    names.push(("s.py::Stream".to_string(), vec!["Root".to_string()]));
+    names.extend((0..40).map(|i| {
+      (
+        format!("w{i}.py::Writer"),
+        vec!["Codec".to_string(), "Stream".to_string()],
+      )
+    }));
+    let decls: Vec<(&str, Vec<&str>)> = names
+      .iter()
+      .map(|(qn, bases)| (qn.as_str(), bases.iter().map(String::as_str).collect()))
+      .collect();
+    let decls: Vec<(&str, &[&str])> = decls.iter().map(|(q, b)| (*q, b.as_slice())).collect();
+    let t = type_tables(&decls);
+    let lang = Some(Lang::Python);
+    with_tables(&t, |tables| {
+      let mro = mro_bases(tables);
+      let above = &mro[&type_key(lang, "Writer")];
+      assert!(
+        ["Codec", "Stream", "Root"]
+          .iter()
+          .all(|k| above.contains(*k)),
+        "{above:?}"
+      );
+      // One walk per base name, not one per class and base.
+      assert_eq!(tables.walks.load(Ordering::Relaxed), 2);
+      let start = [Qn::new("w0.py::Writer")];
+      let first = ancestry(lang, &start, tables);
+      assert_eq!(ancestry(lang, &start, tables), first);
+      assert_eq!(tables.walks.load(Ordering::Relaxed), 3);
+    });
   }
 
   #[test]

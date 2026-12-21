@@ -14,7 +14,9 @@ impl LanguageAdapter for PythonAdapter {
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
+    CLASS_ATTRS.with(|c| c.borrow_mut().clear());
     _walk_module(&root, source, &mut decls);
+    CLASS_ATTRS.with(|c| c.borrow_mut().clear());
     let mut imports = Vec::new();
     _walk_imports(&root, source, &mut imports);
     ParseResult {
@@ -533,7 +535,7 @@ fn _receiver_types<'a, D: Doc>(
       .map(str::to_string),
   );
   if let Some(class) = class.filter(|_| !is_static && !self_rebound) {
-    for (attr, ty) in _class_attribute_types(&class) {
+    for (attr, ty) in _class_attributes_once(&class) {
       out.bind(&format!("self.{attr}"), ty);
     }
   }
@@ -623,10 +625,38 @@ fn _enclosing_class<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
   None
 }
 
+/// A class's attributes with their types, by the class's byte range.
+type ClassAttrs = std::collections::HashMap<(usize, usize), Vec<(String, Option<String>)>>;
+
+thread_local! {
+  /// [`_class_attribute_types`] of each class of the file being parsed.
+  /// Every method of a class reads them, and a walk of the class per
+  /// method was quadratic in its size. `parse` empties it before and
+  /// after each file.
+  static CLASS_ATTRS: std::cell::RefCell<ClassAttrs> = std::cell::RefCell::default();
+  /// How many classes [`_class_attribute_types`] walked, which a test reads.
+  #[cfg(test)]
+  static CLASS_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`_class_attribute_types`], walked once per class of the file.
+fn _class_attributes_once<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Option<String>)> {
+  let range = class.range();
+  let id = (range.start, range.end);
+  if let Some(found) = CLASS_ATTRS.with(|c| c.borrow().get(&id).cloned()) {
+    return found;
+  }
+  let found = _class_attribute_types(class);
+  CLASS_ATTRS.with(|c| c.borrow_mut().insert(id, found.clone()));
+  found
+}
+
 /// The attributes of `class` with their types: an annotation in its body
 /// (`f: Foo`), and an assignment to `self.f` in any of its methods. An
 /// attribute assigned twice with another type, or with none, has none.
 fn _class_attribute_types<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Option<String>)> {
+  #[cfg(test)]
+  CLASS_WALKS.with(|w| w.set(w.get() + 1));
   let mut types = super::base::ReceiverTypes::default();
   let mut names = Vec::new();
   let mut annotated = Vec::new();
@@ -956,6 +986,22 @@ fn _handle_import_from<'a, D: Doc>(
 #[cfg(test)]
 mod tests {
   use super::_is_property_decorator;
+
+  #[test]
+  fn a_class_s_attributes_are_read_once_for_all_its_methods() {
+    // Each method's `self.f` reads the class's attributes. A walk of the
+    // class per method was quadratic in the class's size.
+    let mut src = String::from("class Big:\n    f: int = 0\n");
+    for i in 0..30 {
+      src.push_str(&format!(
+        "    def m{i}(self):\n        self.g{i} = Big()\n        self.f.bit_length()\n"
+      ));
+    }
+    super::CLASS_WALKS.with(|w| w.set(0));
+    let parsed = crate::main_helpers::parse_source(std::path::Path::new("big.py"), src).unwrap();
+    assert_eq!(parsed.declarations[0].children.len(), 31);
+    assert_eq!(super::CLASS_WALKS.with(|w| w.get()), 1);
+  }
 
   #[test]
   fn property_accessor_decorators_are_recognized_by_their_name() {
