@@ -175,6 +175,52 @@ fn a_python_class_attribute_assigned_without_its_annotation_has_no_type() {
 }
 
 #[test]
+fn a_python_field_written_through_a_destructuring_has_no_type() {
+  // `self.field, unused = (Right(), None)` writes the annotated field with
+  // a value of no known type.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class Wrong:\n    def work(self): pass\n\
+     class Right:\n    def work(self): pass\n\
+     class Holder:\n    field: Wrong\n\
+     \x20   def __init__(self):\n        self.field, unused = (Right(), None)\n\
+     \x20   def go(self):\n        self.field.work()\n\
+     class Listed:\n    field: Wrong\n\
+     \x20   def __init__(self):\n        [self.field] = [Right()]\n\
+     \x20   def go(self):\n        self.field.work()\n",
+  );
+  let out = callees(&r, "Holder.go");
+  assert!(!row(&out, "m.py:10").contains("(Exact)"), "{out}");
+  let out = callees(&r, "Listed.go");
+  assert!(!row(&out, "m.py:16").contains("(Exact)"), "{out}");
+}
+
+#[test]
+fn a_python_field_written_by_a_loop_a_with_or_an_augmented_assignment_has_no_type() {
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class Wrong:\n    def work(self): pass\n\
+     class Looped:\n    field: Wrong\n\
+     \x20   def __init__(self, xs):\n        for self.field, y in xs:\n            pass\n\
+     \x20   def go(self):\n        self.field.work()\n\
+     class Opened:\n    field: Wrong\n\
+     \x20   def __init__(self, f):\n        with f() as self.field:\n            pass\n\
+     \x20   def go(self):\n        self.field.work()\n\
+     class Added:\n    field: Wrong\n\
+     \x20   def __init__(self):\n        self.field += 1\n\
+     \x20   def go(self):\n        self.field.work()\n",
+  );
+  let out = callees(&r, "Looped.go");
+  assert!(!row(&out, "m.py:9").contains("(Exact)"), "{out}");
+  let out = callees(&r, "Opened.go");
+  assert!(!row(&out, "m.py:16").contains("(Exact)"), "{out}");
+  let out = callees(&r, "Added.go");
+  assert!(!row(&out, "m.py:22").contains("(Exact)"), "{out}");
+}
+
+#[test]
 fn a_python_class_name_bound_again_in_the_function_gives_no_type() {
   let r = Repo::new();
   r.write(
