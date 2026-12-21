@@ -1046,6 +1046,29 @@ fn _type_name<'a, D: Doc>(ty: &Node<'a, D>, src: &[u8], self_ok: bool) -> Option
   }
 }
 
+/// Bind each name in the arguments of the macro `mac` with no type over
+/// its lines, when the arguments may bind a name: they hold `let`, `for`,
+/// `match` or a closure's `|`.
+fn _bind_macro_names<'a, D: Doc>(out: &mut super::base::ReceiverTypes, mac: &Node<'a, D>) {
+  let mut names = Vec::new();
+  let mut binds = false;
+  for tree in mac.children().filter(|c| c.kind() == "token_tree") {
+    crate::adapters::base::walk_preorder(&tree, |t| {
+      match t.kind().as_ref() {
+        "identifier" => names.push(t.text().to_string()),
+        "let" | "for" | "match" | "|" => binds = true,
+        _ => {}
+      }
+      true
+    });
+  }
+  if binds {
+    for name in names {
+      out.bind_in(mac, &name, None);
+    }
+  }
+}
+
 /// The types the syntax gives the names a function binds, for
 /// `CallSite::receiver_type` (#277): its parameters, `self` (the type of
 /// the `impl` or `trait` around it), each `let` with a type or a struct
@@ -1111,6 +1134,14 @@ fn _receiver_types<'a, D: Doc>(
         if let Some(pat) = n.field("pattern") {
           _bind_pattern(&mut out, &pat, None);
         }
+      }
+      // A macro's arguments are read as code once more (`_macro_calls`),
+      // and a binding there (`println!("{}", { let x = Bar {}; x.run() })`)
+      // is not in this tree: when they hold one, each name in them has no
+      // type over the macro's lines.
+      "macro_invocation" => {
+        _bind_macro_names(&mut out, n);
+        return false;
       }
       _ => {}
     }

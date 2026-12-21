@@ -156,6 +156,29 @@ fn a_field_written_through_a_subscript_on_this_has_no_type() {
 }
 
 #[test]
+fn a_rust_name_bound_inside_a_macro_argument_has_no_outer_type() {
+  // `{ let x = Bar {}; x.run() }` inside `println!` binds `x` again:
+  // the parameter `x: Foo` gives that call no type.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub struct Foo;\npub struct Bar;\n\
+     impl Foo {\n    pub fn run(&self) -> u8 {\n        1\n    }\n}\n\
+     impl Bar {\n    pub fn run(&self) -> u8 {\n        2\n    }\n}\n\
+     pub fn go(x: Foo) {\n    println!(\"{}\", {\n        let x = Bar {};\n        x.run()\n    });\n}\n\
+     pub fn kept(x: Foo) {\n    println!(\"{}\", x.run());\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(!row(&out, "src/lib.rs:16").contains("(Exact)"), "{out}");
+  let out = callees(&r, "kept");
+  assert!(
+    row_with(&out, "src/lib.rs:20", "run").contains("src/lib.rs::Foo::run  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
 fn a_python_class_attribute_assigned_without_its_annotation_has_no_type() {
   let r = Repo::new();
   r.write(
