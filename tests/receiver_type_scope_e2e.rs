@@ -248,6 +248,36 @@ fn a_python_local_import_binds_its_name_again() {
 }
 
 #[test]
+fn a_python_self_bound_again_gives_its_fields_no_type() {
+  // After `self = …`, of any value, `self` may be another object, and
+  // `self.field` has no type.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class A:\n    def work(self): pass\n\
+     class B:\n    def work(self): pass\n\
+     class Holder:\n    field: A\n\
+     \x20   def other(self, o):\n        self = o\n        self.field.work()\n\
+     \x20   def same(self):\n        self = Holder()\n        self.field.work()\n\
+     \x20   def loop(self, xs):\n        for self in xs:\n            self.field.work()\n\
+     \x20   def kept(self):\n        self.field.work()\n",
+  );
+  for (f, site) in [
+    ("Holder.other", "m.py:9"),
+    ("Holder.same", "m.py:12"),
+    ("Holder.loop", "m.py:15"),
+  ] {
+    let out = callees(&r, f);
+    assert!(!row(&out, site).contains("(Exact)"), "{f}: {out}");
+  }
+  let out = callees(&r, "Holder.kept");
+  assert!(
+    row(&out, "m.py:17").contains("m.py::A::work  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
 fn a_python_name_bound_again_by_a_starred_or_nested_target_has_no_type() {
   // Each name of a target binds again, also behind a `*` or inside
   // parentheses or nested brackets.

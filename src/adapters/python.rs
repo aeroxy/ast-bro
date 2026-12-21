@@ -376,6 +376,9 @@ fn _receiver_types<'a, D: Doc>(
   let is_static = _py_is_static(func);
   // The first names of the classes the body calls (`Make` of `Make()`).
   let mut called = Vec::new();
+  // A parameter `self`'s type, bound after the body, which shows whether
+  // the body binds `self` again.
+  let mut self_param = None;
   if let Some(params) = func.field("parameters") {
     for (i, p) in params.children().filter(|c| c.is_named()).enumerate() {
       let (name, ty) = match p.kind().as_ref() {
@@ -398,6 +401,10 @@ fn _receiver_types<'a, D: Doc>(
         (Some(c), 0, "self") if !is_static => c.field("name").map(|n| n.text().to_string()),
         _ => ty,
       };
+      if name == "self" {
+        self_param = Some(ty);
+        continue;
+      }
       out.bind(&name, ty);
     }
   }
@@ -510,6 +517,12 @@ fn _receiver_types<'a, D: Doc>(
     }
     true
   });
+  // After `self = …`, of any value, `self` may be another object, so its
+  // attributes have no type.
+  let self_rebound = out.names().any(|n| n == "self");
+  if let Some(ty) = self_param {
+    out.bind("self", ty);
+  }
   // A class name the function calls and binds again (`Make = factory`, a
   // parameter `Make`) may hold anything, so the call constructs no known
   // type.
@@ -519,7 +532,7 @@ fn _receiver_types<'a, D: Doc>(
       .filter(|n| called.iter().any(|c| c == n))
       .map(str::to_string),
   );
-  if let Some(class) = class.filter(|_| !is_static) {
+  if let Some(class) = class.filter(|_| !is_static && !self_rebound) {
     for (attr, ty) in _class_attribute_types(&class) {
       out.bind(&format!("self.{attr}"), ty);
     }
