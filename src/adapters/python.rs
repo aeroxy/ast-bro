@@ -367,6 +367,17 @@ fn _receiver_types<'a, D: Doc>(
   func: &Node<'a, D>,
   body: &Node<'a, D>,
 ) -> super::base::ReceiverTypes {
+  _receiver_types_with(func, body, true)
+}
+
+/// [`_receiver_types`], with the class's attributes (`self.f`) when
+/// `attributes`; [`_class_attribute_types`] reads a method's own bindings
+/// without them.
+fn _receiver_types_with<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  attributes: bool,
+) -> super::base::ReceiverTypes {
   let mut out = super::base::ReceiverTypes::default();
   // A type parameter (`def f[T]`, `class C[T]`) names no type.
   let mut local_classes = _py_type_params(func);
@@ -534,7 +545,7 @@ fn _receiver_types<'a, D: Doc>(
       .filter(|n| called.iter().any(|c| c == n))
       .map(str::to_string),
   );
-  if let Some(class) = class.filter(|_| !is_static && !self_rebound) {
+  if let Some(class) = class.filter(|_| attributes && !is_static && !self_rebound) {
     for (attr, ty) in _class_attributes_once(&class) {
       out.bind(&format!("self.{attr}"), ty);
     }
@@ -661,6 +672,8 @@ fn _class_attribute_types<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Optio
   let mut names = Vec::new();
   let mut annotated = Vec::new();
   let mut unannotated = Vec::new();
+  // The names each method binds, by the method's byte range, read once.
+  let mut bound: MethodBinds = std::collections::HashMap::new();
   let Some(body) = class.field("body") else {
     return Vec::new();
   };
@@ -690,6 +703,15 @@ fn _class_attribute_types<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Optio
         }
         _ => None,
       };
+      // `self.f = Client()` in a method that binds `Client` again (a
+      // parameter, a local) may construct anything there.
+      let ty = match ty {
+        Some(t) if n.field("type").is_none() && attr.is_some() => {
+          let head = t.split('.').next().unwrap_or(&t).to_string();
+          (!_method_binds(n, &body, &head, &mut bound)).then_some(t)
+        }
+        ty => ty,
+      };
       if let Some(attr) = attr {
         types.bind(&attr, ty);
         names.push(attr);
@@ -712,6 +734,45 @@ fn _class_attribute_types<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Optio
       (n, t)
     })
     .collect()
+}
+
+/// The names a method binds, by the method's byte range.
+type MethodBinds = std::collections::HashMap<(usize, usize), Vec<String>>;
+
+/// Whether a function of the class body `class_body` around the statement
+/// `n` binds `name` (a parameter, a local, a local class or import): the
+/// method, or a function inside it. Each function's names are read once
+/// into `bound`. `false` for a statement in no method.
+fn _method_binds<'a, D: Doc>(
+  n: &Node<'a, D>,
+  class_body: &Node<'a, D>,
+  name: &str,
+  bound: &mut MethodBinds,
+) -> bool {
+  let mut cur = n.parent();
+  while let Some(p) = cur {
+    if p.range() == class_body.range() {
+      return false;
+    }
+    if p.kind() == "function_definition" {
+      let r = p.range();
+      let names = bound.entry((r.start, r.end)).or_insert_with(|| {
+        p.field("body")
+          .map(|b| {
+            _receiver_types_with(&p, &b, false)
+              .all_names()
+              .map(str::to_string)
+              .collect()
+          })
+          .unwrap_or_default()
+      });
+      if names.iter().any(|b| b == name) {
+        return true;
+      }
+    }
+    cur = p.parent();
+  }
+  false
 }
 
 /// Whether the statement `n` sits directly in the class body `body`.
