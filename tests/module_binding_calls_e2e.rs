@@ -320,3 +320,55 @@ fn a_typescript_local_named_like_a_module_is_no_module_call() {
     "{out}"
   );
 }
+
+#[test]
+fn more_python_bindings_named_like_a_module_shadow_it() {
+  // `*a`, `**a`, a `case … as a`, a function-local `import other as a`,
+  // and a local `def a` or `class a` bind `a` in the function too.
+  let r = Repo::new();
+  r.write("a.py", "def helper():\n    pass\n");
+  r.write("other.py", "def helper():\n    pass\n");
+  r.write(
+    "main.py",
+    "import a\n\n\
+     def star(*a):\n    a.helper()\n\n\
+     def stars(**a):\n    a.helper()\n\n\
+     def matched(x):\n    match x:\n        case Foo() as a:\n            a.helper()\n\n\
+     def imported():\n    import other as a\n    a.helper()\n\n\
+     def defined():\n    def a():\n        pass\n    a.helper()\n\n\
+     def classed():\n    class a:\n        pass\n    a.helper()\n",
+  );
+  for (symbol, line) in [
+    ("star", 4),
+    ("stars", 7),
+    ("matched", 12),
+    ("imported", 16),
+    ("defined", 21),
+    ("classed", 26),
+  ] {
+    let got = rows_of(&r, symbol, "main.py", line);
+    assert!(
+      !got.contains(&"a.py::helper  (Exact)".to_string()),
+      "{symbol}: {got:?}"
+    );
+  }
+}
+
+#[test]
+fn a_typescript_local_function_or_class_named_like_a_module_shadows_it() {
+  let r = Repo::new();
+  r.write("a.ts", "export function helper() {}\n");
+  r.write(
+    "main.ts",
+    "import * as a from \"./a\";\n\n\
+     export function defined() {\n  function a() {}\n  a.helper();\n}\n\
+     export function classed() {\n  class a {}\n  a.helper();\n}\n",
+  );
+  for (symbol, line) in [("defined", 5), ("classed", 9)] {
+    let got = rows_of(&r, symbol, "main.ts", line);
+    assert!(
+      !got.contains(&"a.ts::helper  (Exact)".to_string()),
+      "{symbol}: {got:?}"
+    );
+  }
+}
