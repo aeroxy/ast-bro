@@ -666,16 +666,31 @@ impl<'g> UnresolvedByName<'g> {
     // (`std::fs::read`) is not such a call. Nor is one whose `use` leads
     // to another root (`fs::read()` after `use std::fs;`): the path's
     // root (`CallEdge::path_root`) is the module or one of its folders.
+    // The path is read as written (`b::read()` after `use a::b;`) and with
+    // its first name replaced by the root its `use` leads to
+    // (`renamed::b::read()` after `use a as renamed;` is `a::b::read()`),
+    // as the resolver follows it. A path from `::` is read without it
+    // (`::a::b::read()` is `a::b::read()`), as main reads it.
     let module_path = |e: &CallEdge| {
-      let segs: Vec<&str> = e.receiver.as_deref().unwrap_or("").split("::").collect();
-      let root_here = e
-        .path_root
-        .as_deref()
-        .is_some_and(|r| r == module || dirs.contains(&r));
-      root_here
-        && segs
+      let receiver = e.receiver.as_deref().unwrap_or("");
+      let receiver = receiver.strip_prefix("::").unwrap_or(receiver);
+      let Some(root) = e.path_root.as_deref() else {
+        return false;
+      };
+      if !(root == module || dirs.contains(&root)) {
+        return false;
+      }
+      let ends_at_module = |segs: &[&str]| {
+        segs
           .split_last()
           .is_some_and(|(last, before)| *last == module && before.iter().all(|s| dirs.contains(s)))
+      };
+      let mut segs: Vec<&str> = receiver.split("::").collect();
+      if ends_at_module(&segs) {
+        return true;
+      }
+      segs[0] = root;
+      ends_at_module(&segs)
     };
     if owner.is_none() {
       out.extend(
