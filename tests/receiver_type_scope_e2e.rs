@@ -85,6 +85,35 @@ fn a_typescript_block_local_binding_does_not_leak_past_its_block() {
 }
 
 #[test]
+fn a_field_written_by_a_logical_assignment_or_a_destructuring_has_no_type() {
+  // `this.f &&= new B()` may leave a `B` in `f`, and `[this.f] = …` any
+  // value: `this.f.work()` then is no call to `A.work` alone.
+  let r = Repo::new();
+  r.write(
+    "a.ts",
+    "class A {\n  work() {}\n}\nclass B {\n  work() {}\n}\n\
+     export class Holder {\n  f: A = new A();\n\
+     \x20 m1() {\n    this.f &&= new B();\n    this.f.work();\n  }\n\
+     \x20 go() {\n    this.f.work();\n  }\n}\n\
+     export class Holder2 {\n  f: A = new A();\n\
+     \x20 m2() {\n    [this.f] = [new B()];\n  }\n\
+     \x20 go() {\n    this.f.work();\n  }\n}\n\
+     export class Holder3 {\n  f: A = new A();\n\
+     \x20 m3(o: { f: B }) {\n    ({ f: this.f } = o);\n  }\n\
+     \x20 go() {\n    this.f.work();\n  }\n}\n",
+  );
+  for (class, site) in [
+    ("Holder.m1", "a.ts:11"),
+    ("Holder.go", "a.ts:14"),
+    ("Holder2.go", "a.ts:23"),
+    ("Holder3.go", "a.ts:32"),
+  ] {
+    let out = callees(&r, class);
+    assert!(!row(&out, site).contains("(Exact)"), "{class}: {out}");
+  }
+}
+
+#[test]
 fn a_field_written_through_a_subscript_on_this_has_no_type() {
   let r = Repo::new();
   r.write(
