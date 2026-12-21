@@ -1413,8 +1413,6 @@ fn a_renamed_rust_trait_call_whose_impl_arrives_and_leaves() {
        pub fn conv() -> u8 {\n    let o: Opts = From::<u8>::from(1);\n    o.a\n}\n",
     );
   };
-  // One impl per file: two trait impls for one type in one added file
-  // leave the update with the bases of one of them only, a gap of its own.
   let with_impls = |r: &Path| {
     write(
       r,
@@ -1435,6 +1433,57 @@ fn a_renamed_rust_trait_call_whose_impl_arrives_and_leaves() {
       remove(r, "src/c.rs");
       remove(r, "src/d.rs");
     }],
+  );
+}
+
+#[test]
+fn two_rust_trait_impls_in_one_file_and_an_edit_elsewhere() {
+  // `impl Default for Opts` and `impl From<u8> for Opts` in one file share
+  // the synthetic `impl_Opts`. An update must read both bases, as the
+  // cold build reads them: one that does not touch that file, and one that
+  // reads it again.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+    write(root, "src/a.rs", "pub struct Opts {\n    pub a: u8,\n}\n");
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Opts;\npub fn make() -> u8 {\n    let o: Opts = Default::default();\n    o.a\n}\n",
+    );
+    write(
+      root,
+      "src/c.rs",
+      "use crate::a::Opts;\n\
+       impl Default for Opts {\n    fn default() -> Self {\n        Opts { a: 1 }\n    }\n}\n\
+       impl From<u8> for Opts {\n    fn from(a: u8) -> Self {\n        Opts { a }\n    }\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/a.rs",
+          "pub struct Opts {\n    pub a: u8,\n}\n// edited\n",
+        )
+      },
+      &|r| write(r, "src/d.rs", "pub fn other() {}\n"),
+      &|r| {
+        write(
+          r,
+          "src/c.rs",
+          "use crate::a::Opts;\n\
+           impl Default for Opts {\n    fn default() -> Self {\n        Opts { a: 1 }\n    }\n}\n\
+           impl From<u8> for Opts {\n    fn from(a: u8) -> Self {\n        Opts { a }\n    }\n}\n// edited\n",
+        )
+      },
+    ],
   );
 }
 

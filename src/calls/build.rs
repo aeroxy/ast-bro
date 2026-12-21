@@ -54,7 +54,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
     }
     add_members(&mut callable_meta, &fp.members);
     for (qn, meta) in &fp.types {
-      types.insert(qn.clone(), meta.clone());
+      add_type(&mut types, qn, meta);
       let lang = qn_lang(qn);
       type_by_name
         .entry(type_key_of(qn, &meta.kind))
@@ -178,6 +178,31 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     members,
     type_aliases,
   })
+}
+
+/// Record a type of a file's pass. Two Rust impls of one outside type in a
+/// file (`impl Default for Opts`, `impl From<u8> for Opts`) are two records
+/// of one synthetic `impl_Opts`: the type keeps the bases of both, as the
+/// resolver reads them from the passes.
+pub(crate) fn add_type(types: &mut HashMap<Qn, TypeMeta>, qn: &Qn, meta: &TypeMeta) {
+  let mut meta = meta.clone();
+  // The later record keeps its place, as before; the bases of both stay,
+  // the first record's first.
+  if let Some(mut had) = types.remove(qn) {
+    for base in meta.bases.drain(..) {
+      if !had.bases.contains(&base) {
+        had.bases.push(base);
+      }
+    }
+    for rename in meta.base_renames.drain(..) {
+      if !had.base_renames.contains(&rename) {
+        had.base_renames.push(rename);
+      }
+    }
+    meta.bases = had.bases;
+    meta.base_renames = had.base_renames;
+  }
+  types.insert(qn.clone(), meta);
 }
 
 /// Record a file's `members` (see `FilePass::members`) after its callables.

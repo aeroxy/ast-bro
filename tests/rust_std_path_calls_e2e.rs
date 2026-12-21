@@ -1018,3 +1018,42 @@ fn a_member_reached_only_by_its_package_name_is_a_crate_of_the_project() {
   let out = callees(&r, "reads");
   assert!(out.contains("[unresolved] read  (Ambiguous)"), "{out}");
 }
+
+#[test]
+fn two_trait_impls_in_one_file_keep_both_bases_after_an_edit() {
+  // `impl Default for Opts` and `impl From<u8> for Opts` in one file make
+  // one synthetic `impl_Opts` with both bases. An edit to another file
+  // keeps `Default::default()` the possible call a cold build gives, not
+  // `External` because the update kept the bases of the last impl only.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "mod impls;\nmod opts;\nuse opts::Opts;\n\
+     pub fn go() {\n    let _: Opts = Default::default();\n}\n",
+  );
+  r.write("src/opts.rs", "pub struct Opts {\n    pub n: u8,\n}\n");
+  r.write(
+    "src/impls.rs",
+    "use crate::opts::Opts;\n\
+     impl Default for Opts {\n    fn default() -> Self {\n        Opts { n: 0 }\n    }\n}\n\
+     impl From<u8> for Opts {\n    fn from(n: u8) -> Self {\n        Opts { n }\n    }\n}\n",
+  );
+  let cold = callees(&r, "go");
+  assert!(cold.contains("[unresolved] default  (Ambiguous)"), "{cold}");
+  r.write(
+    "src/opts.rs",
+    "pub struct Opts {\n    pub n: u8,\n}\n// edited\n",
+  );
+  let warm = callees(&r, "go");
+  assert_eq!(warm, cold);
+  // The impls' own file read again by the update.
+  r.write(
+    "src/impls.rs",
+    "use crate::opts::Opts;\n\
+     impl Default for Opts {\n    fn default() -> Self {\n        Opts { n: 0 }\n    }\n}\n\
+     impl From<u8> for Opts {\n    fn from(n: u8) -> Self {\n        Opts { n }\n    }\n}\n// edited\n",
+  );
+  let warm = callees(&r, "go");
+  assert_eq!(warm, cold);
+}
