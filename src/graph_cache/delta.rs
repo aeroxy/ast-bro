@@ -249,7 +249,7 @@ pub fn apply_delta_to_calls(
     }
     crate::calls::build::add_members(&mut calls.callable_meta, &fp.members);
     for (qn, meta) in &fp.types {
-      calls.types.insert(qn.clone(), meta.clone());
+      crate::calls::build::add_type(&mut calls.types, qn, meta);
       let lang = resolve::qn_lang(qn);
       calls
         .type_by_name
