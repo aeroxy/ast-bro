@@ -832,6 +832,7 @@ fn _receiver_types<'a, D: Doc>(
       | "enum_declaration" => {
         if let Some(name) = n.field("name") {
           local_classes.push(name.text().to_string());
+          out.bind(&name.text(), None);
         }
         return false;
       }
@@ -839,6 +840,7 @@ fn _receiver_types<'a, D: Doc>(
       "function_declaration" | "generator_function_declaration" => {
         if let Some(name) = n.field("name") {
           local_classes.push(name.text().to_string());
+          out.bind(&name.text(), None);
         }
         return false;
       }

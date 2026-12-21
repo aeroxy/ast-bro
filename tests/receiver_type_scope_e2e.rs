@@ -172,6 +172,49 @@ fn a_python_class_name_bound_again_in_the_function_gives_no_type() {
 }
 
 #[test]
+fn a_python_local_class_or_function_binds_its_name_again() {
+  // A parameter `x: A` and a local `class x(B)`, `def x()` or decorated
+  // definition of that name: `x` may be either, so it has no type.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class A:\n    @staticmethod\n    def work(): pass\n\
+     class B:\n    @staticmethod\n    def work(): pass\n\
+     def d(f): return f\n\
+     def cls(x: A):\n    class x(B):\n        pass\n    x.work()\n\
+     def fn(x: A):\n    def x():\n        pass\n    x.work()\n\
+     def deco(x: A):\n    @d\n    class x(B):\n        pass\n    x.work()\n\
+     def decofn(x: A):\n    @d\n    def x():\n        pass\n    x.work()\n\
+     def kept(x: A):\n    x.work()\n",
+  );
+  for (f, site) in [
+    ("cls", "m.py:11"),
+    ("fn", "m.py:15"),
+    ("deco", "m.py:20"),
+    ("decofn", "m.py:25"),
+  ] {
+    let out = callees(&r, f);
+    assert!(!row(&out, site).contains("(Exact)"), "{f}: {out}");
+  }
+  let out = callees(&r, "kept");
+  assert!(
+    row(&out, "m.py:27").contains("m.py::A::work  (Exact)"),
+    "{out}"
+  );
+  // TypeScript: a local `class x` or `function x`.
+  r.write(
+    "a.ts",
+    "export class A { work(): void {} }\nexport class B { work(): void {} }\n\
+     export function tcls(x: A) {\n  class x extends B {}\n  x.work();\n}\n\
+     export function tfn(x: A) {\n  function x() {}\n  x.work();\n}\n",
+  );
+  for (f, site) in [("tcls", "a.ts:5"), ("tfn", "a.ts:9")] {
+    let out = callees(&r, f);
+    assert!(!row(&out, site).contains("(Exact)"), "{f}: {out}");
+  }
+}
+
+#[test]
 fn a_python_name_bound_again_by_a_starred_or_nested_target_has_no_type() {
   // Each name of a target binds again, also behind a `*` or inside
   // parentheses or nested brackets.
