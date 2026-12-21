@@ -23,7 +23,8 @@ const CARGO: &str = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n";
 fn callees(r: &Repo, symbol: &str) -> String {
   let out = r.run(&["callees", symbol, "."]);
   assert!(out.status.success(), "stderr: {}", stderr(&out));
-  stdout(&out)
+  // Windows prints `src\lib.rs:5`; the rows are looked up as `src/lib.rs:5`.
+  stdout(&out).replace('\\', "/")
 }
 
 /// The callee row of `out` at `site` (`a.ts:9`).
