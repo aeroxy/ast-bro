@@ -2219,6 +2219,51 @@ fn a_subtype_through_two_renamed_imports_that_arrives_and_leaves() {
 }
 
 #[test]
+fn a_base_under_an_import_alias_that_arrives_and_leaves() {
+  // `x.run()` with `x: Child` is not `Exact` to the project's `Parent`
+  // while `Child(Parent)` names `Base` under that alias (#277).
+  let setup = |root: &Path| {
+    write(root, "base.py", "class Base:\n    def run(self): pass\n");
+    write(
+      root,
+      "parent.py",
+      "class Parent:\n    def run(self): pass\n",
+    );
+    write(
+      root,
+      "child.py",
+      "from parent import Parent\nclass Child(Parent):\n    pass\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from child import Child\n\n\ndef go(x: Child):\n    return x.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "child.py",
+          "from base import Base as Parent\nclass Child(Parent):\n    pass\n",
+        )
+      },
+      &|r| remove(r, "base.py"),
+      &|r| write(r, "base.py", "class Base:\n    def run(self): pass\n"),
+      &|r| {
+        write(
+          r,
+          "child.py",
+          "from parent import Parent\nclass Child(Parent):\n    pass\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
 fn a_receiver_bound_again_in_an_inner_scope_arrives_and_leaves() {
   // A block-local `const x` beside a module `x`, a subscript write on
   // `this`, and a Python class name bound again give no type, and the
