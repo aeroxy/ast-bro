@@ -2168,6 +2168,57 @@ fn a_subtype_through_a_renamed_import_that_arrives_and_leaves() {
 }
 
 #[test]
+fn a_subtype_through_two_renamed_imports_that_arrives_and_leaves() {
+  // `x.run()` with `x: Base` is not `Exact` while `Leaf(Q)`, below
+  // `Mid(P)` through a second renamed import, overrides `run` (#277).
+  let setup = |root: &Path| {
+    write(root, "base.py", "class Base:\n    def run(self): pass\n");
+    write(
+      root,
+      "mid.py",
+      "from base import Base as P\nclass Mid(P):\n    pass\n",
+    );
+    write(
+      root,
+      "leaf.py",
+      "from mid import Mid as Q\nclass Leaf(Q):\n    pass\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from base import Base\n\n\ndef go(x: Base):\n    return x.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "leaf.py",
+          "from mid import Mid as Q\nclass Leaf(Q):\n    def run(self): pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "mid.py",
+          "from base import Base\nclass Mid(Base):\n    pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "mid.py",
+          "from base import Base as P\nclass Mid(P):\n    pass\n",
+        )
+      },
+      &|r| remove(r, "leaf.py"),
+    ],
+  );
+}
+
+#[test]
 fn a_receiver_bound_again_in_an_inner_scope_arrives_and_leaves() {
   // A block-local `const x` beside a module `x`, a subscript write on
   // `this`, and a Python class name bound again give no type, and the

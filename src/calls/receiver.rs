@@ -637,9 +637,10 @@ fn inherited(
 
 /// The keys of the project types that extend the type `key` or one of its
 /// `subtypes` through a renamed import ([`TypeTables::renamed_bases`]),
-/// with their own subtypes: an override there is one the subtypes miss.
-/// Only a call's `Exact` reads them; the alias is not followed further.
-/// `false` when a walk stopped at its cap, as for [`descendants`].
+/// with their own subtypes, and so on through each further renamed import
+/// (`Mid(P)` after `Base as P`, then `Leaf(Q)` after `Mid as Q`): an
+/// override there is one the subtypes miss. Only a call's `Exact` reads
+/// them. `false` when a walk stopped at its cap, as for [`descendants`].
 fn renamed_subtypes(
   lang: Option<Lang>,
   key: &str,
@@ -648,8 +649,12 @@ fn renamed_subtypes(
 ) -> (HashSet<String>, bool) {
   let mut out = HashSet::new();
   let mut whole = true;
-  for k in std::iter::once(key).chain(subtypes.iter().map(String::as_str)) {
-    for qn in tables.renamed_bases.get(k).into_iter().flatten() {
+  let mut todo: Vec<String> = std::iter::once(key.to_string())
+    .chain(subtypes.iter().cloned())
+    .collect();
+  let mut visited: HashSet<String> = todo.iter().cloned().collect();
+  while let Some(k) = todo.pop() {
+    for qn in tables.renamed_bases.get(&k).into_iter().flatten() {
       if !can_reach(lang, qn) {
         continue;
       }
@@ -657,8 +662,12 @@ fn renamed_subtypes(
       let sub = type_key(lang, name.strip_prefix("impl_").unwrap_or(name));
       let (below, below_whole) = descendants(lang, &sub, tables);
       whole &= below_whole;
-      out.insert(sub);
-      out.extend(below);
+      for found in std::iter::once(sub).chain(below) {
+        if visited.insert(found.clone()) {
+          todo.push(found.clone());
+        }
+        out.insert(found);
+      }
     }
   }
   (out, whole)
