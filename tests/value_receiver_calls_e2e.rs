@@ -1417,6 +1417,36 @@ fn a_subtype_through_a_renamed_import_makes_no_exact_call() {
 }
 
 #[test]
+fn a_subtype_through_two_renamed_imports_makes_no_exact_call() {
+  // `Mid(P)` extends `Base` under the name its import gives it, and
+  // `Leaf(Q)` extends `Mid` the same way and overrides `run`: an `x: Base`
+  // may be a `Leaf`. The answer is the one without the type.
+  let r = Repo::new();
+  r.write("base.py", "class Base:\n    def run(self):\n        pass\n");
+  r.write(
+    "mid.py",
+    "from base import Base as P\n\nclass Mid(P):\n    pass\n",
+  );
+  r.write(
+    "leaf.py",
+    "from mid import Mid as Q\n\nclass Leaf(Q):\n    def run(self):\n        pass\n",
+  );
+  r.write(
+    "main.py",
+    "from base import Base\n\ndef go(x: Base):\n    x.run()\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "base.py::Base::run"), Some("Inferred"), "{out}");
+  // With `Leaf`'s `run` gone, no subtype overrides it.
+  r.write(
+    "leaf.py",
+    "from mid import Mid as Q\n\nclass Leaf(Q):\n    pass\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "base.py::Base::run"), Some("Exact"), "{out}");
+}
+
+#[test]
 fn a_class_of_a_base_no_project_type_has_keeps_another_type_s_call_exact() {
   // `Other` extends `Exception` and `Dict`, which no project type has, one
   // of them through a renamed import, and is no subtype of `Base`: its `m`
