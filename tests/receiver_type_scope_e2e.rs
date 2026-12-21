@@ -201,6 +201,39 @@ fn a_python_class_name_bound_again_in_the_function_gives_no_type() {
 }
 
 #[test]
+fn a_python_class_name_the_assigning_method_binds_again_types_no_field() {
+  // `self.field = Client()` in a method with a parameter `Client`: the
+  // call may construct anything, so the field has no type there.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class Client:\n    def work(self): pass\n\
+     class Other:\n    def work(self): pass\n\
+     class Holder:\n    def __init__(self, Client):\n        self.field = Client()\n\
+     \x20   def go(self):\n        self.field.work()\n\
+     class Local:\n    def __init__(self):\n        Client = Other\n        self.field = Client()\n\
+     \x20   def go(self):\n        self.field.work()\n\
+     class Kept:\n    def __init__(self):\n        self.field = Client()\n\
+     \x20   def go(self):\n        self.field.work()\n\
+     class Inner:\n    def __init__(self, Client):\n        def setup():\n            self.field = Client()\n\
+     \x20       setup()\n\
+     \x20   def go(self):\n        self.field.work()\n",
+  );
+  let out = callees(&r, "Holder.go");
+  assert!(!row(&out, "m.py:9").contains("(Exact)"), "{out}");
+  let out = callees(&r, "Local.go");
+  assert!(!row(&out, "m.py:15").contains("(Exact)"), "{out}");
+  let out = callees(&r, "Kept.go");
+  assert!(
+    row(&out, "m.py:20").contains("m.py::Client::work  (Exact)"),
+    "{out}"
+  );
+  // A function inside the method: the method's parameter is still bound.
+  let out = callees(&r, "Inner.go");
+  assert!(!row(&out, "m.py:27").contains("(Exact)"), "{out}");
+}
+
+#[test]
 fn a_python_local_class_or_function_binds_its_name_again() {
   // A parameter `x: A` and a local `class x(B)`, `def x()` or decorated
   // definition of that name: `x` may be either, so it has no type.
