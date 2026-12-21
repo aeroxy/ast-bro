@@ -215,6 +215,39 @@ fn a_python_local_class_or_function_binds_its_name_again() {
 }
 
 #[test]
+fn a_python_local_import_binds_its_name_again() {
+  // A parameter `x: Foo` and an import in the body that binds `x`: `x`
+  // may be the module or the imported name, so it has no type.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class Foo:\n    def work(self): pass\n\
+     class Bar:\n    def work(self): pass\n\
+     def alias(x: Foo):\n    from other import thing as x\n    x.work()\n\
+     def named(x: Foo):\n    from other import x\n    x.work()\n\
+     def module(x: Foo):\n    import x\n    x.work()\n\
+     def dotted(x: Foo):\n    import x.y\n    x.work()\n\
+     def renamed(x: Foo):\n    import a.b as x\n    x.work()\n\
+     def kept(x: Foo):\n    import other\n    x.work()\n",
+  );
+  for (f, site) in [
+    ("alias", "m.py:7"),
+    ("named", "m.py:10"),
+    ("module", "m.py:13"),
+    ("dotted", "m.py:16"),
+    ("renamed", "m.py:19"),
+  ] {
+    let out = callees(&r, f);
+    assert!(!row(&out, site).contains("(Exact)"), "{f}: {out}");
+  }
+  let out = callees(&r, "kept");
+  assert!(
+    row(&out, "m.py:22").contains("m.py::Foo::work  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
 fn a_python_name_bound_again_by_a_starred_or_nested_target_has_no_type() {
   // Each name of a target binds again, also behind a `*` or inside
   // parentheses or nested brackets.
