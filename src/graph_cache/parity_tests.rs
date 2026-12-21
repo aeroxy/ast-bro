@@ -1302,6 +1302,51 @@ fn a_rust_manifest_that_cannot_be_read_and_is_mended() {
 }
 
 #[test]
+fn a_rust_inline_dependencies_table_that_arrives_and_leaves() {
+  // `kernel::read()` starts in the project while the manifest names the
+  // path dependency `kernel`, in table form or as an inline table, and
+  // outside it in between.
+  let package = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+  let dep = "kernel = { path = \"../core\", package = \"zreal\" }";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "core/Cargo.toml",
+      "[package]\nname = \"zreal\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "core/src/lib.rs",
+      "pub fn read(p: &str) -> usize { p.len() }\n",
+    );
+    write(
+      root,
+      "app/Cargo.toml",
+      &format!("{package}\n[dependencies]\n{dep}\n"),
+    );
+    write(
+      root,
+      "app/src/lib.rs",
+      "pub fn run() -> usize {\n    kernel::read(\"p\")\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "app/Cargo.toml", package),
+      &|r| {
+        write(
+          r,
+          "app/Cargo.toml",
+          &format!("dependencies = {{ {dep} }}\n\n{package}"),
+        )
+      },
+      &|r| write(r, "app/Cargo.toml", package),
+    ],
+  );
+}
+
+#[test]
 fn a_rust_lib_name_that_arrives_and_leaves() {
   // `public_api::read()` in a test crate starts in the project while the
   // manifest names the library `public_api`, and outside it before and

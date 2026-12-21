@@ -389,6 +389,35 @@ fn a_use_in_an_inline_module_is_followed_and_one_in_a_body_holds() {
 }
 
 #[test]
+fn an_inline_dependencies_table_makes_a_path_dependency() {
+  // `dependencies = { … }` at the top of the manifest is the
+  // `[dependencies]` table: `kernel` renames the path dependency
+  // `foo-core`, a crate of the project.
+  let r = Repo::new();
+  r.write(
+    "Cargo.toml",
+    "dependencies = { kernel = { package = \"foo-core\", path = \"core\" } }\n\n\
+     [package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+  );
+  r.write(
+    "core/Cargo.toml",
+    "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\n",
+  );
+  r.write(
+    "core/src/lib.rs",
+    "pub struct Config;\nimpl Config {\n    pub fn new() -> Self {\n        Config\n    }\n}\n",
+  );
+  r.write(
+    "src/lib.rs",
+    "pub fn go() {\n    kernel::Config::new();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(!out.contains("[external]"), "{out}");
+  let out = callers(&r, "Config.new");
+  assert!(out.contains("src/lib.rs::go"), "{out}");
+}
+
+#[test]
 fn a_std_type_is_not_a_use_of_a_project_type_of_its_name() {
   let r = Repo::new();
   r.write("Cargo.toml", CARGO);

@@ -193,10 +193,11 @@ pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<(String, bool)> {
 /// The dependencies of every dependency table below `table`, each with
 /// the offset of its key in the file. A dependency is a `path` dependency
 /// when its value is a table with a `path` key: `{ path = "…" }`,
-/// `foo.path = "…"` or `[dependencies.foo]` with `path = "…"`.
-fn dependency_keys(table: &toml_edit::Table, found: &mut Vec<(usize, String, bool)>) {
+/// `foo.path = "…"` or `[dependencies.foo]` with `path = "…"`. A section
+/// can be an inline table (`dependencies = { … }`), as Cargo reads it.
+fn dependency_keys(table: &dyn toml_edit::TableLike, found: &mut Vec<(usize, String, bool)>) {
   for (key, item) in table.iter() {
-    let Some(sub) = item.as_table() else {
+    let Some(sub) = item.as_table_like() else {
       continue;
     };
     if !matches!(
@@ -608,6 +609,31 @@ mod tests {
       ("libc", false),
       ("local", true),
       ("remote", false),
+    ]
+    .into_iter()
+    .map(|(n, p)| (n.to_string(), p))
+    .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn an_inline_dependency_table_names_its_dependencies() {
+    // Each dependency section in inline-table form, as Cargo reads it.
+    let got = deps(
+      "dependencies = { kernel = { package = \"foo-core\", path = \"core\" }, serde = \"1\" }\n\
+       dev-dependencies = { tempfile = \"3\" }\n\
+       build-dependencies = { cc = { version = \"1\" } }\n\
+       target = { 'cfg(unix)' = { dependencies = { libc = \"0.2\" } } }\n\
+       workspace = { dependencies = { local = { path = \"../local\" } } }\n\n\
+       [package]\nname = \"app\"\n",
+    );
+    let want: Vec<(String, bool)> = [
+      ("kernel", true),
+      ("serde", false),
+      ("tempfile", false),
+      ("cc", false),
+      ("libc", false),
+      ("local", true),
     ]
     .into_iter()
     .map(|(n, p)| (n.to_string(), p))
