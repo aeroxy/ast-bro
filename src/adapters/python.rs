@@ -426,6 +426,28 @@ fn _receiver_types<'a, D: Doc>(
         }
         return false;
       }
+      // `import other as a` in the body binds `a` to another module.
+      "aliased_import" => {
+        if let Some(alias) = n.field("alias") {
+          out.bind(&alias.text(), None);
+        }
+      }
+      // `from other import a` and `import a.b` bind `a` in the body too.
+      "import_from_statement" => {
+        let module = n.field("module_name");
+        for c in n.children().filter(|c| c.kind() == "dotted_name") {
+          if module.as_ref().is_none_or(|m| m.range() != c.range()) {
+            out.bind(&c.text(), None);
+          }
+        }
+      }
+      "import_statement" => {
+        for c in n.children().filter(|c| c.kind() == "dotted_name") {
+          if let Some(first) = c.children().find(|x| x.kind() == "identifier") {
+            out.bind(&first.text(), None);
+          }
+        }
+      }
       "assignment" => {
         let ty = match n.field("type") {
           Some(t) => _py_type_name(&t),
