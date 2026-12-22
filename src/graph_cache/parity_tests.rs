@@ -3095,6 +3095,38 @@ fn a_python_base_an_import_renames_from_a_re_export_arrives_and_leaves() {
 }
 
 #[test]
+fn a_python_value_assignment_to_a_renamed_base_arrives_and_leaves() {
+  // `Child(Parent)` after `from m import Other as Parent`, and `go` calls
+  // `work` on a `Base`. `Parent = Base` arrives and leaves (#277).
+  let plain = "from m import Base\nfrom m import Other as Parent\n\
+               class Child(Parent):\n    def work(self): pass\n\n\
+               def go(x: Base):\n    x.work()\n";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "m.py",
+      "class Base:\n    def work(self): pass\nclass Other:\n    def work(self): pass\n",
+    );
+    write(root, "f.py", plain);
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "f.py",
+          "from m import Base\nfrom m import Other as Parent\nParent = Base\n\
+           class Child(Parent):\n    def work(self): pass\n\n\
+           def go(x: Base):\n    x.work()\n",
+        )
+      },
+      &|r| write(r, "f.py", plain),
+    ],
+  );
+}
+
+#[test]
 fn a_namesake_above_a_base_the_tables_cannot_follow_arrives_and_leaves() {
   // `C1 extends Parent3` imports `Parent3` from `reexp.ts`, which
   // re-exports `Base` under that name, and `v.ts` calls `r0` on a `C1`. A

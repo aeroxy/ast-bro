@@ -2281,3 +2281,32 @@ fn a_python_base_an_import_renames_is_a_project_type_only_where_its_file_declare
   let out = callees(&r, "u7");
   assert_eq!(edge(&out, "Base::r7"), Some("Exact"), "{out}");
 }
+
+#[test]
+fn a_python_base_name_a_file_binds_twice_is_one_the_tables_cannot_follow() {
+  // `Parent` is `m.Other` by its import, then `Base` by `Parent = Base`:
+  // `Child(Parent)` may be a subtype of either, so its `work` may
+  // override `Base.work`. Without the assignment, `Child` extends
+  // `Other` and the call on `Base` stays `Exact`.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class Base:\n    def work(self): pass\nclass Other:\n    def work(self): pass\n",
+  );
+  r.write(
+    "f.py",
+    "from m import Base\nfrom m import Other as Parent\nParent = Base\n\
+     class Child(Parent):\n    def work(self): pass\n\n\
+     def go(x: Base):\n    x.work()\n",
+  );
+  let out = callees(&r, "go");
+  assert!(!out.contains("(Exact)"), "{out}");
+  r.write(
+    "f.py",
+    "from m import Base\nfrom m import Other as Parent\n\
+     class Child(Parent):\n    def work(self): pass\n\n\
+     def go(x: Base):\n    x.work()\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "Base::work"), Some("Exact"), "{out}");
+}
