@@ -1014,6 +1014,48 @@ fn a_rust_extern_crate_self_alias_that_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_renaming_use_a_glob_brings_in_arrives_and_leaves() {
+  // `Settings::new()` in `b.rs` may start in the project while `re.rs`
+  // renames `Config` to `Settings`, which `use crate::re::*;` brings in,
+  // with no edit to `b.rs`; an inline module's `use` counts too.
+  let lib = "pub mod a;\npub mod b;\npub mod re;\n";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", lib);
+    write(
+      root,
+      "src/a.rs",
+      "pub struct Config;\nimpl Config {\n    pub fn new() -> Config { Config }\n}\n",
+    );
+    write(
+      root,
+      "src/b.rs",
+      "use crate::re::*;\npub fn make() {\n    Settings::new();\n}\n",
+    );
+    write(root, "src/re.rs", "pub use crate::a::Config;\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "src/re.rs", "pub use crate::a::Config as Settings;\n"),
+      &|r| write(r, "src/re.rs", "pub use crate::a::Config;\n"),
+      &|r| {
+        write(
+          r,
+          "src/lib.rs",
+          &format!("{lib}pub mod inner {{\n    pub use crate::a::Config as Settings;\n}}\n"),
+        )
+      },
+      &|r| write(r, "src/lib.rs", lib),
+    ],
+  );
+}
+
+#[test]
 fn a_rust_std_trait_impl_that_arrives_beside_a_std_type_of_its_name() {
   // `std::io::Error::new(..)` is std's while the project has no
   // `impl std::error::Error`, and stays std's when one arrives for `MyErr`,

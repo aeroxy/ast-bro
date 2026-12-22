@@ -30,7 +30,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
 
   let passes: Vec<FilePass> = files
     .par_iter()
-    .filter_map(|file| extract_file(root, file))
+    .filter_map(|file| extract_file(root, file, deps))
     .collect();
 
   // Pull the type half + per-callable locations out before passing the
@@ -118,7 +118,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
 /// Phase 1 per-file: parse, walk Declarations, emit qns + raw edges + types.
 /// Public so the incremental updater in `crate::graph_cache::delta` can
 /// re-extract individual files without re-walking the project.
-pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
+pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePass> {
   let parse = parse_file_for_hook(file)?;
   let rel = file_rel(root, file);
 
@@ -173,6 +173,10 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
         .filter(|b| b.module == "self")
         .map(|b| qn_from(&rel, std::slice::from_ref(&b.local))),
     );
+    type_aliases.extend(
+      renaming_uses(deps.imports.get(file).map_or(&[][..], Vec::as_slice))
+        .map(|alias| qn_from(&rel, std::slice::from_ref(&alias))),
+    );
   }
 
   Some(FilePass {
@@ -189,6 +193,31 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     members,
     type_aliases,
   })
+}
+
+/// The names a module-level Rust `use` renames something to, at the top
+/// of a file or in an inline module (`Settings` for `pub use
+/// crate::cfg::Config as Settings;`), less those of a path from `std`,
+/// `core` or `alloc`, which lead outside the project. A glob `use`
+/// (`use crate::re::*;`) may bring such a name into any module, so a path
+/// from it may start in the project: the resolver decides it as on main
+/// (`CallGraph::type_aliases`). A file that binds the name itself is
+/// followed through its own `use` first, and one that neither binds it
+/// nor has a glob cannot name it. A name a `use` does not rename is the
+/// name of what it brings in: a type or a module the project's names hold
+/// already, or something outside the project.
+fn renaming_uses(imports: &[crate::deps::extract::RawImport]) -> impl Iterator<Item = String> + '_ {
+  imports
+    .iter()
+    .filter(|i| i.kind == crate::deps::graph::ImportKind::Use)
+    .filter_map(|i| {
+      let alias = i.local_name.as_deref()?;
+      let path = i.raw_path.as_deref()?.trim_start_matches("::");
+      let first = path.split("::").next().unwrap_or(path);
+      let last = path.rsplit("::").next().unwrap_or(path);
+      (alias != "_" && alias != last && !matches!(first, "std" | "core" | "alloc"))
+        .then(|| alias.to_string())
+    })
 }
 
 /// Record a type of a file's pass. Two Rust impls of one outside type in a

@@ -363,10 +363,12 @@ pub struct CallGraph {
   #[serde(default)]
   pub external_modules: HashSet<Qn>,
   /// Rust `type X = …;` declarations, and `macro_rules!` names, which the
-  /// adapter also emits as `Delegate`, and the alias of each
-  /// `extern crate self as …;`. A Rust path that starts at one starts in
-  /// the project (`resolve::path_outside`), as one that starts at a type or
-  /// a module does.
+  /// adapter also emits as `Delegate`, the alias of each
+  /// `extern crate self as …;`, and the alias of each module-level `use …
+  /// as X;` that a glob `use` may bring in (`build::renaming_uses`). A Rust
+  /// path that starts at one starts in the project
+  /// (`resolve::path_outside`), as one that starts at a type or a module
+  /// does.
   #[serde(default)]
   pub type_aliases: HashSet<Qn>,
   /// Bare type-name → list of type qns. Lets `resolve_target_qns` find
