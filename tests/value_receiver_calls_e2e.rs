@@ -2310,3 +2310,57 @@ fn a_python_base_name_a_file_binds_twice_is_one_the_tables_cannot_follow() {
   let out = callees(&r, "go");
   assert_eq!(edge(&out, "Base::work"), Some("Exact"), "{out}");
 }
+
+/// A Python class chain `{prefix}0` … `{prefix}{n}` below `top`, each
+/// class extending the next.
+fn python_chain(prefix: &str, n: usize, top: &str) -> String {
+  let mut out = format!("class {prefix}{n}({top}): pass\n");
+  for i in (0..n).rev() {
+    out.push_str(&format!("class {prefix}{i}({prefix}{}): pass\n", i + 1));
+  }
+  out
+}
+
+#[test]
+fn an_ancestry_walk_its_cap_cuts_short_keeps_the_candidates() {
+  // 20 levels between a type and the method: past the walk's cap of 16
+  // an ancestor the walk does not see may have it.
+  // A type outside the project: `Child(M0, External)` inherits `Root.foo`.
+  let r = Repo::new();
+  r.write(
+    "a.py",
+    &format!(
+      "from vendor import External\n\nclass Root:\n    def foo(self): pass\n{}\
+       class Child(M0, External): pass\n\ndef go(x: External):\n    x.foo()\n",
+      python_chain("M", 20, "Root")
+    ),
+  );
+  let out = callers(&r, "Root.foo");
+  assert!(out.contains("a.py::go"), "{out}");
+  // A project type with the method 20 levels up.
+  let r = Repo::new();
+  r.write(
+    "a.py",
+    &format!(
+      "class Root:\n    def foo(self): pass\n{}\ndef go(x: L0):\n    x.foo()\n",
+      python_chain("L", 20, "Root")
+    ),
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "Root::foo"), Some("Inferred"), "{out}");
+  // A subtype `C(Mixin, A)` whose `Mixin` reaches `X.run` 20 levels up:
+  // Python's MRO runs `X.run` for a `C`, so `x.run()` on an `A` is not
+  // `A.run` for sure.
+  let r = Repo::new();
+  r.write(
+    "a.py",
+    &format!(
+      "class X:\n    def run(self): pass\n{}class Mixin(N0): pass\n\
+       class A:\n    def run(self): pass\nclass C(Mixin, A): pass\n\n\
+       def go(x: A):\n    x.run()\n",
+      python_chain("N", 20, "X")
+    ),
+  );
+  let out = callees(&r, "go");
+  assert!(!out.contains("(Exact)"), "{out}");
+}

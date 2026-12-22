@@ -3127,6 +3127,48 @@ fn a_python_value_assignment_to_a_renamed_base_arrives_and_leaves() {
 }
 
 #[test]
+fn a_python_class_chain_that_grows_past_the_walk_cap_and_back() {
+  // `go` calls `foo` on an outside type whose subtype `Child(M0,
+  // External)` reaches `Root.foo` through a chain of classes, and on a
+  // project type `L0` below `Root`. Both chains grow from 3 to 20 levels
+  // in their own files, past the ancestry walk's cap, and shrink back
+  // (#277).
+  let chain = |prefix: &str, n: usize| {
+    let mut out = format!("from root import Root\n\nclass {prefix}{n}(Root): pass\n");
+    for i in (0..n).rev() {
+      out.push_str(&format!("class {prefix}{i}({prefix}{}): pass\n", i + 1));
+    }
+    out
+  };
+  let short = (chain("M", 3), chain("L", 3));
+  let long = (chain("M", 20), chain("L", 20));
+  let setup = {
+    let short = short.clone();
+    move |root: &Path| {
+      write(root, "root.py", "class Root:\n    def foo(self): pass\n");
+      write(root, "m.py", &short.0);
+      write(root, "l.py", &short.1);
+      write(
+        root,
+        "a.py",
+        "from vendor import External\nfrom m import M0\nfrom l import L0\n\n\
+         class Child(M0, External): pass\n\n\
+         def go(x: External, y: L0):\n    x.foo()\n    y.foo()\n",
+      );
+    }
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "m.py", &long.0),
+      &|r| write(r, "l.py", &long.1),
+      &|r| write(r, "m.py", &short.0),
+      &|r| write(r, "l.py", &short.1),
+    ],
+  );
+}
+
+#[test]
 fn a_namesake_above_a_base_the_tables_cannot_follow_arrives_and_leaves() {
   // `C1 extends Parent3` imports `Parent3` from `reexp.ts`, which
   // re-exports `Base` under that name, and `v.ts` calls `r0` on a `C1`. A
