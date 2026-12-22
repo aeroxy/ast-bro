@@ -276,6 +276,12 @@ pub(crate) struct TypeOrigin {
   /// name is a global unless the caller's file declares it (`Notification`
   /// is the DOM's), so it is a project type only when that file does.
   pub unbound: bool,
+  /// Python: the project files, relative to the root, the import that
+  /// binds the type's first name is from. A project type of the name is
+  /// the type only where one of them, or the caller's file, declares it:
+  /// the file may re-export another class under the name. Empty when no
+  /// such import is known.
+  pub seen_in: Vec<PathBuf>,
 }
 
 /// Narrow the candidates of `call` by its receiver; see the module docs.
@@ -522,6 +528,7 @@ pub(crate) fn type_origin(
       origin,
       declared,
       unbound: false,
+      seen_in: Vec::new(),
     };
   }
   // Python and TypeScript: the adapter records the import binding.
@@ -532,10 +539,28 @@ pub(crate) fn type_origin(
   } else {
     Origin::Project
   };
+  let seen_in = match binding {
+    Some(_) if lang == Some(Lang::Python) && !external => {
+      let head = type_head(ty);
+      deps
+        .forward
+        .get(file)
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+          e.kind != ImportKind::StarFrom && python_binds(e.kind, &e.local_name, &e.raw_path, head)
+        })
+        .filter_map(|e| e.target.strip_prefix(&deps.root).ok())
+        .map(Path::to_path_buf)
+        .collect()
+    }
+    _ => Vec::new(),
+  };
   TypeOrigin {
     origin,
     declared,
     unbound: binding.is_none(),
+    seen_in,
   }
 }
 
@@ -613,7 +638,7 @@ fn classify(
   {
     return Kind::Unknown;
   }
-  let types: Vec<Qn> = tables
+  let mut types: Vec<Qn> = tables
     .type_by_name
     .get(&key)
     .into_iter()
@@ -623,6 +648,15 @@ fn classify(
     .collect();
   if origin.unbound && !types.is_empty() && !types.iter().any(|t| t.file() == file) {
     return Kind::Unknown;
+  }
+  // Python: `from reexp import Parent`, where `reexp.py` binds `Parent`
+  // to `Base`, is no project class `Parent` that another file declares.
+  if !origin.seen_in.is_empty() && !types.is_empty() {
+    let seen = |t: &Qn| t.file() == file || origin.seen_in.iter().any(|f| Path::new(t.file()) == f);
+    if !types.iter().any(seen) {
+      return Kind::Unknown;
+    }
+    types.retain(seen);
   }
   if !types.is_empty() {
     return match origin.origin {
@@ -1163,6 +1197,24 @@ fn python_renaming(
     .collect()
 }
 
+/// Whether a Python import (`kind`, its `local` name and its `path`)
+/// binds the name `head`: `from m import head`, `import m as head`, and
+/// `import head` or `import pkg.head`.
+fn python_binds(
+  kind: ImportKind,
+  local: &Option<String>,
+  path: &Option<String>,
+  head: &str,
+) -> bool {
+  match (local, path) {
+    (Some(local), _) => local == head,
+    (None, Some(path)) => {
+      kind != ImportKind::StarFrom && (path == head || path.rsplit('.').next() == Some(head))
+    }
+    _ => false,
+  }
+}
+
 /// What the tables know of a Python or TypeScript base; see
 /// [`undecided_types`].
 #[derive(PartialEq, Eq)]
@@ -1234,13 +1286,8 @@ fn base_kind(
   let edges = deps.forward.get(&file).map_or(&[][..], Vec::as_slice);
   let imports = deps.imports.get(&file).map_or(&[][..], Vec::as_slice);
   let head = written.split('.').next().unwrap_or(written);
-  let binds = |kind: ImportKind, local: &Option<String>, path: &Option<String>| match (local, path)
-  {
-    (Some(local), _) => local == head,
-    (None, Some(path)) => {
-      kind != ImportKind::StarFrom && (path == head || path.rsplit('.').next() == Some(head))
-    }
-    _ => false,
+  let binds = |kind: ImportKind, local: &Option<String>, path: &Option<String>| {
+    python_binds(kind, local, path, head)
   };
   // TypeScript: the project files the import that binds the base's first
   // name is from. A file may re-export a name under another

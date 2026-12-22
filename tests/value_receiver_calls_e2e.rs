@@ -2364,3 +2364,26 @@ fn an_ancestry_walk_its_cap_cuts_short_keeps_the_candidates() {
   let out = callees(&r, "go");
   assert!(!out.contains("(Exact)"), "{out}");
 }
+
+#[test]
+fn a_python_receiver_type_is_a_project_type_only_where_its_import_s_file_declares_it() {
+  // `reexp.py` binds `Parent` to `Base`, and an unrelated `other.py`
+  // declares a class `Parent`: `x: Parent` after `from reexp import
+  // Parent` is no `other.Parent`, also under `as P` and as a
+  // construction. Without the rename it is `Base`, as before.
+  for user in [
+    "from reexp import Parent\n\ndef go(x: Parent):\n    x.run()\n",
+    "from reexp import Parent as P\n\ndef go(x: P):\n    x.run()\n",
+    "from reexp import Parent\n\ndef go():\n    x = Parent()\n    x.run()\n",
+  ] {
+    let r = Repo::new();
+    r.write("base.py", "class Base:\n    def run(self): pass\n");
+    r.write("reexp.py", "from base import Base as Parent\n");
+    r.write("other.py", "class Parent:\n    def run(self): pass\n");
+    r.write("use.py", user);
+    let out = callees(&r, "go");
+    assert!(!out.contains("other.py::Parent::run"), "{user}: {out}");
+    let out = callers(&r, "Base.run");
+    assert!(out.contains("use.py::go"), "{user}: {out}");
+  }
+}
