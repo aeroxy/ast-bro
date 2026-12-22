@@ -307,8 +307,7 @@ fn a_cpp_homonym_that_loses_and_regains_internal_linkage() {
   );
 }
 
-const CLOCK_H: &str =
-  "#ifdef __cplusplus\nclass Clock {\n public:\n  void tick();\n};\n#endif\n";
+const CLOCK_H: &str = "#ifdef __cplusplus\nclass Clock {\n public:\n  void tick();\n};\n#endif\n";
 const FREE_TICK: &str = "#include \"clock.h\"\nextern \"C\" void tick(void) {}\n";
 const MEMBER_TICK: &str = "#include \"clock.h\"\nvoid Clock::tick() {}\n";
 
@@ -326,10 +325,9 @@ fn a_cpp_function_a_c_file_calls_becomes_a_member_and_back() {
   };
   incremental_matches_cold(
     &setup,
-    &[
-      &|r| write(r, "clock.cpp", MEMBER_TICK),
-      &|r| write(r, "clock.cpp", FREE_TICK),
-    ],
+    &[&|r| write(r, "clock.cpp", MEMBER_TICK), &|r| {
+      write(r, "clock.cpp", FREE_TICK)
+    }],
   );
 }
 
@@ -349,10 +347,9 @@ fn a_cpp_member_that_becomes_a_homonym_of_a_c_function() {
   };
   incremental_matches_cold(
     &setup,
-    &[
-      &|r| write(r, "clock.cpp", FREE_TICK),
-      &|r| write(r, "clock.cpp", MEMBER_TICK),
-    ],
+    &[&|r| write(r, "clock.cpp", FREE_TICK), &|r| {
+      write(r, "clock.cpp", MEMBER_TICK)
+    }],
   );
 }
 
@@ -362,8 +359,16 @@ fn a_static_function_that_gains_an_out_of_line_member_of_its_name() {
   // caller's reach at every step, as a cold build leaves it.
   let class = "class Clock { public: void tick(); };\n";
   let setup = move |root: &Path| {
-    write(root, "clock.cpp", &format!("{class}static void tick(void) {{}}\n"));
-    write(root, "main.c", "void tick(void);\nvoid run_c(void) { tick(); }\n");
+    write(
+      root,
+      "clock.cpp",
+      &format!("{class}static void tick(void) {{}}\n"),
+    );
+    write(
+      root,
+      "main.c",
+      "void tick(void);\nvoid run_c(void) { tick(); }\n",
+    );
   };
   incremental_matches_cold(
     &setup,
@@ -375,7 +380,13 @@ fn a_static_function_that_gains_an_out_of_line_member_of_its_name() {
           &format!("{class}static void tick(void) {{}}\nvoid Clock::tick() {{}}\n"),
         )
       },
-      &move |r| write(r, "clock.cpp", &format!("{class}static void tick(void) {{}}\n")),
+      &move |r| {
+        write(
+          r,
+          "clock.cpp",
+          &format!("{class}static void tick(void) {{}}\n"),
+        )
+      },
     ],
   );
 }

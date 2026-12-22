@@ -189,7 +189,9 @@ pub fn run_with_table(
       // `api.get()` reaches no project function.
       raw.receiver_import = match raw.receiver.as_deref() {
         _ if held.is_some() => held.clone(),
-        Some(recv) if !raw.object_receiver && receiver_is_object_for(lang, Some(recv), |_| false) => {
+        Some(recv)
+          if !raw.object_receiver && receiver_is_object_for(lang, Some(recv), |_| false) =>
+        {
           import_lookup.get(receiver_head(recv)).cloned()
         }
         _ => None,
@@ -908,14 +910,7 @@ fn receiver_head(recv: &str) -> &str {
 pub(crate) fn bare_call_reaches_methods(lang: Option<Lang>) -> bool {
   !matches!(
     lang,
-    Some(
-      Lang::Python
-        | Lang::TypeScript
-        | Lang::Tsx
-        | Lang::JavaScript
-        | Lang::Rust
-        | Lang::C
-    )
+    Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust | Lang::C)
   )
 }
 

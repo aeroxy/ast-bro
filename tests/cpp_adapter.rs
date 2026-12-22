@@ -182,7 +182,10 @@ int run_clamp(int v) {
   let main_str = root.join("main.c").to_str().expect("utf8 main").to_string();
 
   let deps = run(&["deps", &main_str]);
-  assert!(deps.contains("util.h"), "main.c should depend on util.h:\n{deps}");
+  assert!(
+    deps.contains("util.h"),
+    "main.c should depend on util.h:\n{deps}"
+  );
 
   let callers = run(&["callers", "clamp", root_str]);
   assert!(
@@ -240,8 +243,11 @@ int caller_in_b(int x) {
 fn go_import_prefers_go_file_over_cgo_c_file_in_same_dir() {
   let dir = tempfile::tempdir().expect("tempdir");
   let root = dir.path();
-  std::fs::write(root.join("go.mod"), "module example.com/cgoapp\n\ngo 1.22\n")
-    .expect("write go.mod");
+  std::fs::write(
+    root.join("go.mod"),
+    "module example.com/cgoapp\n\ngo 1.22\n",
+  )
+  .expect("write go.mod");
   std::fs::create_dir_all(root.join("pkg")).expect("mkdir pkg");
   std::fs::write(
     root.join("pkg").join("a.c"),
@@ -476,19 +482,33 @@ fn rust_import_prefers_rs_file_over_c_file_with_same_stem() {
   let dir = tempfile::tempdir().expect("tempdir");
   let root = dir.path();
   std::fs::create_dir_all(root.join("src")).expect("mkdir src");
-  std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n")
-    .expect("write Cargo.toml");
-  std::fs::write(root.join("src").join("util.c"), "int helper(void) { return 1; }\n")
-    .expect("write util.c");
-  std::fs::write(root.join("src").join("util.rs"), "pub fn helper() -> i32 { 1 }\n")
-    .expect("write util.rs");
+  std::fs::write(
+    root.join("Cargo.toml"),
+    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+  )
+  .expect("write Cargo.toml");
+  std::fs::write(
+    root.join("src").join("util.c"),
+    "int helper(void) { return 1; }\n",
+  )
+  .expect("write util.c");
+  std::fs::write(
+    root.join("src").join("util.rs"),
+    "pub fn helper() -> i32 { 1 }\n",
+  )
+  .expect("write util.rs");
   std::fs::write(
     root.join("src").join("main.rs"),
     "mod util;\nuse crate::util::helper;\nfn main() { let _ = helper(); }\n",
   )
   .expect("write main.rs");
 
-  let main_rs = root.join("src").join("main.rs").to_str().expect("utf8").to_string();
+  let main_rs = root
+    .join("src")
+    .join("main.rs")
+    .to_str()
+    .expect("utf8")
+    .to_string();
   let deps = run(&["deps", &main_rs]);
   assert!(
     deps.contains("util.rs"),
@@ -623,7 +643,10 @@ fn java_import_prefers_java_file_over_c_file_with_same_stem() {
     "Main.java",
     &[
       ("com/foo/Bar.c", C_HELPER),
-      ("com/foo/Bar.java", "package com.foo;\npublic class Bar {}\n"),
+      (
+        "com/foo/Bar.java",
+        "package com.foo;\npublic class Bar {}\n",
+      ),
       ("Main.java", "import com.foo.Bar;\nclass Main { Bar b; }\n"),
     ],
   );
@@ -693,10 +716,7 @@ fn static_prototype_in_an_excluded_branch_leaves_the_definition_external() {
 
 #[test]
 fn static_prototype_that_can_be_built_with_the_definition_keeps_it_internal() {
-  let b = (
-    "b.c",
-    "int f(void);\nint remote(void) { return f(); }\n",
-  );
+  let b = ("b.c", "int f(void);\nint remote(void) { return f(); }\n");
   for a in [
     // The same branch.
     "#ifdef X\nint g;\n#else\nstatic int f(void);\nint f(void) { return 1; }\n#endif\n",
@@ -829,10 +849,7 @@ fn c_receiver_holding_a_path_separator_in_a_string_is_an_object() {
 
 #[test]
 fn static_prototype_under_the_opposite_condition_leaves_the_definition_external() {
-  let b = (
-    "b.c",
-    "int f(void);\nint remote(void) { return f(); }\n",
-  );
+  let b = ("b.c", "int f(void);\nint remote(void) { return f(); }\n");
   for a in [
     "#ifdef X\nstatic int f(void);\n#endif\n#ifndef X\nint f(void) { return 1; }\n#endif\n",
     "#ifndef X\nstatic int f(void);\n#endif\n#ifdef X\nint f(void) { return 1; }\n#endif\n",
@@ -857,10 +874,7 @@ fn static_prototype_under_the_opposite_condition_leaves_the_definition_external(
 
 #[test]
 fn static_prototype_under_a_condition_that_can_also_hold_keeps_the_definition_internal() {
-  let b = (
-    "b.c",
-    "int f(void);\nint remote(void) { return f(); }\n",
-  );
+  let b = ("b.c", "int f(void);\nint remote(void) { return f(); }\n");
   for a in [
     // The same condition twice.
     "#ifdef X\nstatic int f(void);\n#endif\n#ifdef X\nint f(void) { return 1; }\n#endif\n",
@@ -892,7 +906,10 @@ fn elifdef_branch_includes_are_dependencies() {
     &[
       ("a.h", "int a;\n"),
       ("b.h", "int b;\n"),
-      ("m.c", "#ifdef A\n#include \"a.h\"\n#elifdef B\n#include \"b.h\"\n#endif\n"),
+      (
+        "m.c",
+        "#ifdef A\n#include \"a.h\"\n#elifdef B\n#include \"b.h\"\n#endif\n",
+      ),
     ],
   );
   assert!(
@@ -911,7 +928,10 @@ fn c_bare_call_reaches_a_free_function_taking_a_nested_type() {
         "h.hpp",
         "struct Clock { struct tick {}; };\nint tick(Clock::tick t) { return 0; }\n",
       ),
-      ("main.c", "int tick(void *t);\nint run_c(void) { return tick(0); }\n"),
+      (
+        "main.c",
+        "int tick(void *t);\nint run_c(void) { return tick(0); }\n",
+      ),
     ],
   );
   assert!(

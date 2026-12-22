@@ -295,10 +295,7 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
   // Elixir: the file defining the module, by exact name — `Foo.Missing`
   // must not fall back to `Foo`. Stdlib and dependency modules stay external.
   if ctx.lang == Lang::Elixir {
-    return pick_closest(
-      idx.elixir_modules.get(spec).map(|v| v.as_slice()),
-      ctx,
-    );
+    return pick_closest(idx.elixir_modules.get(spec).map(|v| v.as_slice()), ctx);
   }
 
   // Python `from a.b import c` arrives normalised to `a/b/c` already; see

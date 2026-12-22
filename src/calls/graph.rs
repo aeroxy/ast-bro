@@ -303,7 +303,8 @@ pub(crate) fn add_callable(
     // merged entry is one no bare C call reaches, as neither is for it.
     let mixed_linkage = meta.file_local != old.file_local;
     meta.file_local &= old.file_local;
-    meta.cpp_member = (meta.cpp_member && old.cpp_member) || mixed_linkage;  }
+    meta.cpp_member = (meta.cpp_member && old.cpp_member) || mixed_linkage;
+  }
   callable_meta.insert(qn.clone(), meta);
 }
 

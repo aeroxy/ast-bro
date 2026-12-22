@@ -532,8 +532,7 @@ fn names_class_member(signature: &str, name: &str) -> bool {
   let params = signature.find('(').unwrap_or(signature.len());
   signature.match_indices(&scoped).any(|(at, _)| {
     let rest = signature[at + scoped.len()..].trim_start();
-    (at < params || name.contains('('))
-      && (rest.is_empty() || rest.starts_with(['(', '<']))
+    (at < params || name.contains('(')) && (rest.is_empty() || rest.starts_with(['(', '<']))
   })
 }
 

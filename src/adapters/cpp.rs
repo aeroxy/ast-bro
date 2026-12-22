@@ -286,8 +286,7 @@ impl Prototypes {
   fn is_internal(&self, key: &(Vec<String>, Vec<String>), at: usize) -> bool {
     self.statics.get(key).is_some_and(|protos| {
       protos.iter().any(|&proto| {
-        !self.conditionals.iter().any(|c| c.separates(proto, at))
-          && !self.guards_exclude(proto, at)
+        !self.conditionals.iter().any(|c| c.separates(proto, at)) && !self.guards_exclude(proto, at)
       })
     })
   }
@@ -300,13 +299,13 @@ impl Prototypes {
     let around = |at: usize| self.guards.iter().filter(move |g| g.bytes.contains(&at));
     let changes = |g: &Guard, h: &Guard| {
       let between = g.tested.min(h.tested)..g.tested.max(h.tested);
-      self.macro_changes.iter().any(|(at, name)| {
-        between.contains(at) && name.as_ref().is_none_or(|name| *name == g.name)
-      })
+      self
+        .macro_changes
+        .iter()
+        .any(|(at, name)| between.contains(at) && name.as_ref().is_none_or(|name| *name == g.name))
     };
-    around(a).any(|g| {
-      around(b).any(|h| g.name == h.name && g.defined != h.defined && !changes(g, h))
-    })
+    around(a)
+      .any(|g| around(b).any(|h| g.name == h.name && g.defined != h.defined && !changes(g, h)))
   }
 }
 
