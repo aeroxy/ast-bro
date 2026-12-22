@@ -169,7 +169,7 @@ pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
 /// The names a `Cargo.toml` gives its dependencies at the start of a path,
 /// with hyphens as underscores, in file order, once each: each key of a
 /// `[dependencies]` table, a `[dev-dependencies]` or `[build-dependencies]`
-/// one, and their `[target.…]` and `[workspace.…]` forms. A key is the name
+/// one, their `[target.…]` forms and `[workspace.dependencies]`. A key is the name
 /// the code writes, also when `package = "…"` renames the crate. `true`
 /// beside a name marks a `path` dependency, a crate in the project's own
 /// tree.
@@ -190,23 +190,40 @@ pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<(String, bool)> {
   out
 }
 
-/// The dependencies of every dependency table below `table`, each with
-/// the offset of its key in the file. A dependency is a `path` dependency
-/// when its value is a table with a `path` key: `{ path = "…" }`,
-/// `foo.path = "…"` or `[dependencies.foo]` with `path = "…"`. A section
-/// can be an inline table (`dependencies = { … }`), as Cargo reads it.
-fn dependency_keys(table: &dyn toml_edit::TableLike, found: &mut Vec<(usize, String, bool)>) {
-  for (key, item) in table.iter() {
-    let Some(sub) = item.as_table_like() else {
-      continue;
-    };
-    if !matches!(
-      key,
-      "dependencies" | "dev-dependencies" | "build-dependencies"
-    ) {
-      dependency_keys(sub, found);
-      continue;
+/// The dependencies of the dependency tables Cargo reads, each with the
+/// offset of its key in the file: `dependencies`, `dev-dependencies` and
+/// `build-dependencies` at the top of the manifest and under each
+/// `target.<cfg>`, and `workspace.dependencies`. A table of that name
+/// anywhere else (`[package.metadata.tool.dependencies]`) is a tool's,
+/// not Cargo's. A dependency is a `path` dependency when its value is a
+/// table with a `path` key: `{ path = "…" }`, `foo.path = "…"` or
+/// `[dependencies.foo]` with `path = "…"`. A section can be an inline
+/// table (`dependencies = { … }`), as Cargo reads it.
+fn dependency_keys(doc: &dyn toml_edit::TableLike, found: &mut Vec<(usize, String, bool)>) {
+  fn sections(t: &dyn toml_edit::TableLike) -> Vec<&dyn toml_edit::TableLike> {
+    ["dependencies", "dev-dependencies", "build-dependencies"]
+      .iter()
+      .filter_map(|k| t.get(k).and_then(|i| i.as_table_like()))
+      .collect()
+  }
+  let mut tables: Vec<&dyn toml_edit::TableLike> = Vec::new();
+  tables.extend(sections(doc));
+  if let Some(targets) = doc.get("target").and_then(|i| i.as_table_like()) {
+    for (_, target) in targets.iter() {
+      if let Some(target) = target.as_table_like() {
+        tables.extend(sections(target));
+      }
     }
+  }
+  if let Some(deps) = doc
+    .get("workspace")
+    .and_then(|i| i.as_table_like())
+    .and_then(|w| w.get("dependencies"))
+    .and_then(|i| i.as_table_like())
+  {
+    tables.push(deps);
+  }
+  for sub in tables {
     for (name, dep) in sub.iter() {
       if name.is_empty() {
         continue;
@@ -638,6 +655,29 @@ mod tests {
     .into_iter()
     .map(|(n, p)| (n.to_string(), p))
     .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn a_dependencies_table_elsewhere_names_no_dependency() {
+    // Cargo reads dependencies at the top of the manifest, under
+    // `[target.…]` and under `[workspace]` only: a tool's table in
+    // `[package.metadata]` or `[workspace.metadata]` with that name is
+    // its own, in table and in inline-table form.
+    let got = deps(
+      "[package]\nname = \"app\"\n\n\
+       [dependencies]\nvendor = \"1\"\n\n\
+       [package.metadata.example]\ndependencies = { vendor = { path = \"unused\" } }\n\n\
+       [package.metadata.tool.dependencies]\nother = { path = \"unused\" }\n\n\
+       [workspace.metadata.dependencies]\nthird = { path = \"unused\" }\n\n\
+       [target.'cfg(unix)'.metadata.dependencies]\nfourth = { path = \"unused\" }\n\n\
+       [workspace.dependencies]\nlocal = { path = \"../local\" }\n\n\
+       [target.'cfg(unix)'.dev-dependencies]\nlibc = \"0.2\"\n",
+    );
+    let want: Vec<(String, bool)> = [("vendor", false), ("local", true), ("libc", false)]
+      .into_iter()
+      .map(|(n, p)| (n.to_string(), p))
+      .collect();
     assert_eq!(got, want);
   }
 

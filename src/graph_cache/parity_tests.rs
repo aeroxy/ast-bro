@@ -1389,6 +1389,43 @@ fn a_rust_inline_dependencies_table_that_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_tool_dependencies_table_that_arrives_and_leaves() {
+  // `vendor::Config::new()` starts outside the project while `vendor` is
+  // a registry dependency, also while a tool's table in
+  // `[package.metadata]` gives it a `path`, and in the project once
+  // `[dependencies]` does.
+  let package = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+  let registry = format!("{package}\n[dependencies]\nvendor = \"1\"\n");
+  let setup = {
+    let registry = registry.clone();
+    move |root: &Path| {
+      write(root, "Cargo.toml", &registry);
+      write(
+        root,
+        "src/lib.rs",
+        "pub struct Config;\nimpl Config {\n    pub fn new() -> Self { Config }\n}\n\
+         pub fn caller() {\n    let _ = vendor::Config::new();\n}\n",
+      );
+    }
+  };
+  let metadata = format!(
+    "{registry}\n[package.metadata.example]\ndependencies = {{ vendor = {{ path = \"unused\" }} }}\n"
+  );
+  let tool =
+    format!("{registry}\n[package.metadata.tool.dependencies]\nvendor = {{ path = \"unused\" }}\n");
+  let path = format!("{package}\n[dependencies]\nvendor = {{ path = \"unused\" }}\n");
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "Cargo.toml", &metadata),
+      &|r| write(r, "Cargo.toml", &tool),
+      &|r| write(r, "Cargo.toml", &path),
+      &|r| write(r, "Cargo.toml", &registry),
+    ],
+  );
+}
+
+#[test]
 fn a_rust_lib_name_that_arrives_and_leaves() {
   // `public_api::read()` in a test crate starts in the project while the
   // manifest names the library `public_api`, and outside it before and
