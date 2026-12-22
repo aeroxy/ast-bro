@@ -1269,3 +1269,31 @@ fn a_glob_use_of_super_binds_the_parent_module_s_uses() {
   let out = callees(&r, "in_plain");
   assert!(!out.contains("[external]"), "{out}");
 }
+
+#[test]
+fn a_dependencies_table_of_a_tool_makes_no_path_dependency() {
+  // `vendor` is a registry dependency. `dependencies = { … }` in
+  // `[package.metadata.example]` (and `[package.metadata.tool.dependencies]`)
+  // is a tool's table, not Cargo's, so its `path` makes no crate of the
+  // project: `vendor::Config::new()` starts outside the project.
+  for metadata in [
+    "[package.metadata.example]\ndependencies = { vendor = { path = \"unused\" } }\n",
+    "[package.metadata.tool.dependencies]\nvendor = { path = \"unused\" }\n",
+  ] {
+    let r = Repo::new();
+    r.write(
+      "Cargo.toml",
+      &format!("{CARGO}\n[dependencies]\nvendor = \"1\"\n\n{metadata}"),
+    );
+    r.write(
+      "src/lib.rs",
+      "pub struct Config;\nimpl Config {\n    pub fn new() -> Self {\n        Config\n    }\n}\n\
+       pub fn caller() {\n    let _ = vendor::Config::new();\n}\n",
+    );
+    let out = callees(&r, "caller");
+    assert!(
+      out.contains("[external] vendor::Config::new"),
+      "{metadata}: {out}"
+    );
+  }
+}
