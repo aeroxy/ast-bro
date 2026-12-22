@@ -989,9 +989,10 @@ fn _receiver_types<'a, D: Doc>(
         if let Some(name) = n.field("name") {
           // A `let` or `const` in an inner block hides a name of an outer
           // scope in the block only: after the block the name is the
-          // outer one, so it has no type.
-          let hides =
-            _ts_block_local(n, body) && _ts_pattern_names(&name).iter().any(|x| outer.contains(x));
+          // outer one, so it has no type. So does any declaration in a
+          // nested function (`var x` in a callback), in that function.
+          let hides = (_ts_block_local(n, body) || _ts_in_nested_function(n, body))
+            && _ts_pattern_names(&name).iter().any(|x| outer.contains(x));
           _ts_bind_pattern(&mut out, &name, if hides { None } else { t });
         }
       }
@@ -1113,6 +1114,25 @@ fn _ts_block_local<'a, D: Doc>(n: &Node<'a, D>, body: &Node<'a, D>) -> bool {
   n.parent().is_some_and(|d| {
     d.kind() == "lexical_declaration" && d.parent().is_none_or(|b| b.range() != body.range())
   })
+}
+
+/// Whether the declarator `n` sits in a function nested in `body` (a
+/// callback), whose scope its `var`, `let` or `const` binds.
+fn _ts_in_nested_function<'a, D: Doc>(n: &Node<'a, D>, body: &Node<'a, D>) -> bool {
+  let mut cur = n.parent();
+  while let Some(p) = cur {
+    if p.range() == body.range() {
+      return false;
+    }
+    if matches!(
+      p.kind().as_ref(),
+      "arrow_function" | "function_expression" | "function" | "generator_function"
+    ) {
+      return true;
+    }
+    cur = p.parent();
+  }
+  false
 }
 
 /// The names a binding pattern binds.
