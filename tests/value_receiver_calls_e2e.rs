@@ -1997,3 +1997,56 @@ fn a_typescript_subtype_through_a_value_a_call_or_a_function_makes_no_exact_call
     );
   }
 }
+
+#[test]
+fn a_project_class_named_like_an_unfollowable_python_base_makes_no_exact_call() {
+  // `Parent3` in `c1.py` (through the module), `c2.py` (a star import)
+  // and `c5.py` (an import from `reexp.py`) is `Base` by `reexp.py`'s
+  // `from base import Base as Parent3`. `other.py` declares a class
+  // `Parent3` too, which none of them imports: it does not make their base
+  // a type the tables follow. `c6.py` imports `other`'s `Parent3` and stays
+  // its subtype.
+  let r = Repo::new();
+  r.write(
+    "base.py",
+    "class Base:\n    def r0(self): pass\n    def r1(self): pass\n    def r2(self): pass\n\
+     \x20   def r5(self): pass\n",
+  );
+  r.write("reexp.py", "from base import Base as Parent3\n");
+  r.write("other.py", "class Parent3:\n    def r6(self): pass\n");
+  r.write(
+    "c1.py",
+    "import reexp\n\nclass C1(reexp.Parent3):\n    def r1(self): pass\n",
+  );
+  r.write(
+    "c2.py",
+    "from reexp import *\n\nclass C2(Parent3):\n    def r2(self): pass\n",
+  );
+  r.write(
+    "c5.py",
+    "from reexp import Parent3\n\nclass C5(Parent3):\n    def r5(self): pass\n",
+  );
+  r.write(
+    "c6.py",
+    "from other import Parent3\n\nclass C6(Parent3):\n    def r6(self): pass\n",
+  );
+  r.write(
+    "use.py",
+    "from base import Base\nfrom other import Parent3\n\n\
+     def u0(b: Base): b.r0()\ndef u1(b: Base): b.r1()\ndef u2(b: Base): b.r2()\n\
+     def u5(b: Base): b.r5()\ndef u6(p: Parent3): p.r6()\n",
+  );
+  let out = callees(&r, "u0");
+  assert_eq!(edge(&out, "Base::r0"), Some("Exact"), "{out}");
+  for i in [1, 2, 5] {
+    let out = callees(&r, &format!("u{i}"));
+    assert_ne!(
+      edge(&out, &format!("Base::r{i}")),
+      Some("Exact"),
+      "u{i}: {out}"
+    );
+  }
+  // `C6` overrides `r6` of `other`'s `Parent3`, which the tables follow.
+  let out = callees(&r, "u6");
+  assert_ne!(edge(&out, "Parent3::r6"), Some("Exact"), "{out}");
+}

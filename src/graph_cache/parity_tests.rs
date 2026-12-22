@@ -2919,6 +2919,48 @@ fn a_python_base_the_tables_cannot_follow_that_arrives_and_leaves() {
 }
 
 #[test]
+fn a_python_class_named_like_an_unfollowable_base_arrives_and_leaves() {
+  // `C(Parent)` imports `Parent` from `reexp.py`, which binds it to
+  // `Base`. A class `Parent` in `other.py`, which `c.py` does not import,
+  // arrives and leaves; then `c.py` imports it and stops (#277).
+  let setup = |root: &Path| {
+    write(root, "base.py", "class Base:\n    def run(self): pass\n");
+    write(root, "reexp.py", "from base import Base as Parent\n");
+    write(
+      root,
+      "main.py",
+      "from base import Base\n\ndef go(x: Base):\n    x.run()\n",
+    );
+    write(
+      root,
+      "c.py",
+      "from reexp import Parent\n\nclass C(Parent):\n    def run(self): pass\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "other.py", "class Parent:\n    def run(self): pass\n"),
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from other import Parent\n\nclass C(Parent):\n    def run(self): pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from reexp import *\n\nclass C(Parent):\n    def run(self): pass\n",
+        )
+      },
+      &|r| std::fs::remove_file(r.join("other.py")).unwrap(),
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_base_the_tables_cannot_follow_that_arrives_and_leaves() {
   let setup = |root: &Path| {
     write(root, "base.ts", "export class Base {\n  run() {}\n}\n");
