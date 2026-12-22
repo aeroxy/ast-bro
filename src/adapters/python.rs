@@ -192,6 +192,7 @@ fn _local_classes<'a, D: Doc>(root: &Node<'a, D>, src: &[u8]) -> Vec<LocalClass>
     .map(|i| LocalClass {
       bases: resolve(i),
       methods: found[i].methods.clone(),
+      base_imports: Vec::new(),
     })
     .collect()
 }

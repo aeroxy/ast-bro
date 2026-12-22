@@ -356,6 +356,13 @@ pub struct TypeMeta {
   /// `receiver::renamed_bases` the TypeScript ones; "what implements this
   /// type" keeps the bases as written.
   pub base_renames: Vec<(String, String)>,
+  /// The TypeScript bases whose first name an import of the file binds,
+  /// each with the module the import names as written: `("Parent3",
+  /// "./reexp")` after `import { Parent3 } from './reexp'`.
+  /// The dep graph keeps no imported names for TypeScript, so
+  /// `receiver::base_kind` reads here which file the base comes from.
+  #[serde(default)]
+  pub base_imports: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

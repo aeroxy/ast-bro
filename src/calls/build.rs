@@ -203,8 +203,15 @@ pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePas
         .map(|alias| qn_from(&rel, std::slice::from_ref(&alias))),
     );
   }
+  let mut local_classes = parse.local_classes;
   if parse.language == "typescript" {
     rename_ts_bases(&parse.imports, &mut types);
+    for (_, meta) in types.iter_mut() {
+      meta.base_imports = ts_base_imports(&parse.imports, &meta.bases);
+    }
+    for class in &mut local_classes {
+      class.base_imports = ts_base_imports(&parse.imports, &class.bases);
+    }
   }
   if matches!(parse.language, "python" | "typescript") {
     mark_value_bases(&parse.declarations, &mut types);
@@ -223,7 +230,7 @@ pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePas
     external_modules,
     members,
     type_aliases,
-    local_classes: parse.local_classes,
+    local_classes,
   })
 }
 
@@ -271,8 +278,14 @@ pub(crate) fn add_type(types: &mut HashMap<Qn, TypeMeta>, qn: &Qn, meta: &TypeMe
         had.base_renames.push(rename);
       }
     }
+    for import in meta.base_imports.drain(..) {
+      if !had.base_imports.contains(&import) {
+        had.base_imports.push(import);
+      }
+    }
     meta.bases = had.bases;
     meta.base_renames = had.base_renames;
+    meta.base_imports = had.base_imports;
   }
   types.insert(qn.clone(), meta);
 }
@@ -399,6 +412,25 @@ fn rename_ts_bases(imports: &[ImportBinding], types: &mut [(Qn, TypeMeta)]) {
       }
     }
   }
+}
+
+/// The TypeScript bases whose first name an import of the file binds, each
+/// with the module the import names (`TypeMeta::base_imports`). Which file
+/// that module is, and what it declares, is the dep graph's to say when
+/// the tables are built, so an update reads it as a cold build does.
+fn ts_base_imports(imports: &[ImportBinding], bases: &[String]) -> Vec<(String, String)> {
+  let mut out = Vec::new();
+  for base in bases {
+    let written = base.split(['<', '[']).next().unwrap_or(base).trim();
+    let head = written.split('.').next().unwrap_or(written);
+    if let Some(b) = imports.iter().find(|b| b.local == head) {
+      let pair = (written.to_string(), b.module.clone());
+      if !out.contains(&pair) {
+        out.push(pair);
+      }
+    }
+  }
+  out
 }
 
 /// Record each Python or TypeScript base that names a value the file
@@ -543,6 +575,7 @@ fn walk(
           line: d.start_line as u32,
           bases: d.bases.clone(),
           base_renames: Vec::new(),
+          base_imports: Vec::new(),
         },
       ));
     } else if d.kind == DeclarationKind::Namespace && !d.name.is_empty() {

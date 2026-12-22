@@ -126,7 +126,11 @@ fn _local_classes<'a, D: Doc>(root: &Node<'a, D>) -> Vec<LocalClass> {
           .collect()
       })
       .unwrap_or_default();
-    out.push(LocalClass { bases, methods });
+    out.push(LocalClass {
+      bases,
+      methods,
+      base_imports: Vec::new(),
+    });
     true
   });
   out

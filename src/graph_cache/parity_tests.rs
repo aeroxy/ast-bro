@@ -2992,6 +2992,59 @@ fn a_python_local_class_base_a_function_star_import_binds_arrives_and_leaves() {
 }
 
 #[test]
+fn a_typescript_base_a_re_export_renames_arrives_and_leaves() {
+  // `C extends Parent` imports `Parent` from `reexp.ts`, which re-exports
+  // `Base` under that name. `reexp.ts` alone turns into a file that
+  // declares `Parent` and back, a class `Parent` in `other.ts` arrives and
+  // leaves, the class moves into a function, and `c.ts` renames the
+  // import (#277).
+  let setup = |root: &Path| {
+    write(root, "base.ts", "export class Base {\n  run() {}\n}\n");
+    write(
+      root,
+      "reexp.ts",
+      "export { Base as Parent } from './base';\n",
+    );
+    write(
+      root,
+      "main.ts",
+      "import { Base } from './base';\nexport function go(x: Base) {\n  x.run();\n}\n",
+    );
+    write(
+      root,
+      "c.ts",
+      "import { Parent } from './reexp';\nexport class C extends Parent {\n  run() {}\n}\n",
+    );
+  };
+  let re_export = |r: &Path| write(r, "reexp.ts", "export { Base as Parent } from './base';\n");
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "reexp.ts", "export class Parent {\n  run() {}\n}\n"),
+      &re_export,
+      &|r| write(r, "other.ts", "export class Parent {\n  run() {}\n}\n"),
+      &|r| {
+        write(
+          r,
+          "c.ts",
+          "import { Parent } from './reexp';\nexport function make() {\n  class C extends Parent {\n    run() {}\n  }\n  return C;\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "c.ts",
+          "import { Parent as P } from './reexp';\nexport class C extends P {\n  run() {}\n}\n",
+        )
+      },
+      &|r| std::fs::remove_file(r.join("other.ts")).unwrap(),
+      &|r| write(r, "reexp.ts", "export * from './base';\n"),
+      &re_export,
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_base_the_tables_cannot_follow_that_arrives_and_leaves() {
   let setup = |root: &Path| {
     write(root, "base.ts", "export class Base {\n  run() {}\n}\n");
