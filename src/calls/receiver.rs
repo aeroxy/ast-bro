@@ -75,6 +75,10 @@ pub struct TypeTables<'a> {
   /// Python and TypeScript: the project types with a base the tables
   /// cannot follow to a type, and their subtypes; see [`undecided_types`].
   undecided: HashSet<Qn>,
+  /// Those bases, each with the type that names it as written: [`ancestry`]
+  /// decides no level above one, as the type it looks up by the base's name
+  /// may not be the base.
+  undecided_bases: HashSet<(Qn, String)>,
   /// The classes declared inside a function (`CallGraph::local_classes`):
   /// by language family and base key, the names of the methods of those
   /// whose base is a project type; see [`local_classes`].
@@ -84,8 +88,9 @@ pub struct TypeTables<'a> {
   local_any: HashSet<(Option<Lang>, String)>,
 }
 
-/// The levels of [`ancestry`], and how many of them decide a method.
-type Ancestry = (Vec<HashSet<String>>, usize);
+/// The levels of [`ancestry`], how many of them decide a method, and
+/// whether the walk passed a base the tables cannot follow.
+type Ancestry = (Vec<HashSet<String>>, usize, bool);
 
 /// A set of types, with the caller's language it is read in.
 type TypeSet = (Option<Lang>, Vec<Qn>);
@@ -125,11 +130,14 @@ impl<'a> TypeTables<'a> {
       ancestries: Mutex::default(),
       walks: AtomicUsize::new(0),
       undecided: HashSet::new(),
+      undecided_bases: HashSet::new(),
       local_below: HashMap::new(),
       local_any: HashSet::new(),
     };
+    // Before `mro_bases`, which keeps the ancestries it walks: a walk
+    // reads `undecided_bases`.
+    (tables.undecided, tables.undecided_bases) = undecided_types(&tables, deps);
     tables.mro_bases = mro_bases(&tables);
-    tables.undecided = undecided_types(&tables, deps);
     (tables.local_below, tables.local_any) = self::local_classes(&tables, local_classes, deps);
     tables
   }
@@ -303,7 +311,7 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
       // (`__getattr__`, `Deref`).
       Kind::Project(type_qns) => {
         if type_qns.len() == 1 && !structural(&type_qns[0], tables) {
-          let (levels, decided) = ancestry(lang, &type_qns, tables);
+          let (levels, decided, open) = ancestry(lang, &type_qns, tables);
           let (subtypes, subtypes_whole) =
             descendants(lang, &type_key(lang, type_qns[0].name()), tables);
           let owned_by = |qn: &Qn, keys: &HashSet<String>| {
@@ -365,6 +373,12 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
               exact: true,
             };
           }
+          // Past a base the tables cannot follow, an ancestor the walk does
+          // not know may have the method: the candidates stay as they were,
+          // also for a builtin method name, as the type is known.
+          if open {
+            return Narrowed::Unchanged(cands);
+          }
           // Neither the type nor an ancestor has the name. A mixin's base,
           // a derive or a proxy may still give it one (a `Deref` target's
           // method is a real call, so pass C may bind it), so the candidates
@@ -381,7 +395,7 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
         // methods of the project types that extend or implement it (a
         // `dyn Write` may be a project `Sink`).
         let impls = foreign_impls(lang, &key, tables);
-        let (levels, _) = ancestry(lang, &impls, tables);
+        let (levels, _, _) = ancestry(lang, &impls, tables);
         let mut subtypes = all_descendants(lang, &key, tables);
         // A subtype may name the type under its import's alias
         // (`class Child(Parent)` after `from vendor import External as
@@ -852,15 +866,21 @@ const WALK_CAP: usize = 16;
 /// a base written under the name an import gives it
 /// ([`TypeTables::aliased_bases`]): `class Child(Parent)` after
 /// `from base import Base as Parent` extends `Base`, whatever project type
-/// is called `Parent`.
+/// is called `Parent`. Nor does a level past a base the tables cannot
+/// follow ([`TypeTables::undecided_bases`]): `C1 extends Parent3` after
+/// `import { Parent3 } from './reexp'`, which re-exports `Base` under that
+/// name, extends `Base`, not an unrelated project class `Parent3`. The
+/// walk still looks such a base up by its name, for what the levels keep
+/// apart from the decision, and says it passed one: an ancestor it does
+/// not know may have the method.
 fn ancestry(lang: Option<Lang>, types: &[Qn], tables: &TypeTables) -> Ancestry {
   let id = (lang, types.to_vec());
   if let Some(found) = tables.ancestries.lock().unwrap().get(&id) {
     return found.clone();
   }
   tables.walks.fetch_add(1, Ordering::Relaxed);
-  let (levels, decided, _) = ancestry_walk(lang, types, tables);
-  let found = (levels, decided);
+  let (levels, decided, open, _) = ancestry_walk(lang, types, tables);
+  let found = (levels, decided, open);
   tables.ancestries.lock().unwrap().insert(id, found.clone());
   found
 }
@@ -870,11 +890,12 @@ fn ancestry_walk(
   lang: Option<Lang>,
   types: &[Qn],
   tables: &TypeTables,
-) -> (Vec<HashSet<String>>, usize, usize) {
+) -> (Vec<HashSet<String>>, usize, bool, usize) {
   let mut seen: HashSet<String> = HashSet::new();
   let mut levels = Vec::new();
   let mut frontier: Vec<Qn> = types.to_vec();
   let mut decided = WALK_CAP;
+  let mut open = false;
   // A type reached again, through another path or level, adds no base and
   // decides nothing its first, shallowest visit did not: four bases per
   // class over the levels of the walk are 4^16 paths.
@@ -909,6 +930,13 @@ fn ancestry_walk(
         if found.len() > 1 || tables.aliased_bases.contains(&(owner.clone(), key)) {
           decided = decided.min(i + 1);
         }
+        if tables
+          .undecided_bases
+          .contains(&(owner.clone(), base.clone()))
+        {
+          decided = decided.min(i + 1);
+          open = true;
+        }
         next.extend(found.into_iter().cloned());
       }
       if lang == Some(Lang::Python) && shadowing_bases > 1 {
@@ -918,7 +946,7 @@ fn ancestry_walk(
     levels.push(level);
     frontier = next;
   }
-  (levels, decided, expanded)
+  (levels, decided, open, expanded)
 }
 
 /// Python: whether the type `key` is a project type that a subtype of the
@@ -950,7 +978,7 @@ fn mro_beside(
 
 /// [`TypeTables::undecided`]: the Python and TypeScript types with a base
 /// the tables cannot follow to the type it names, and the subtypes of
-/// each. Such a type may be a subtype of any project type, so a method it
+/// each; with [`TypeTables::undecided_bases`], those bases. Such a type may be a subtype of any project type, so a method it
 /// has may override the one a call on that type reaches. A base is one
 /// when its name names no project type and no import renames it to one
 /// (`renamed_bases`), and it is not known to come from outside the
@@ -975,8 +1003,9 @@ fn mro_beside(
 /// of such a type is one too, when its file is the type's or imports it.
 /// It reads only `types`, `implementors` and the dep graph, so the cold
 /// build and the update build the same set.
-fn undecided_types(tables: &TypeTables, deps: &DepGraph) -> HashSet<Qn> {
+fn undecided_types(tables: &TypeTables, deps: &DepGraph) -> (HashSet<Qn>, HashSet<(Qn, String)>) {
   let mut seeds: Vec<Qn> = Vec::new();
+  let mut bases: HashSet<(Qn, String)> = HashSet::new();
   for (qn, meta) in tables.types {
     let lang = qn_lang(qn);
     if !matches!(
@@ -985,7 +1014,7 @@ fn undecided_types(tables: &TypeTables, deps: &DepGraph) -> HashSet<Qn> {
     ) {
       continue;
     }
-    let undecided = meta.bases.iter().any(|base| {
+    let undecided = meta.bases.iter().filter(|base| {
       let written = base.split(['<', '[']).next().unwrap_or(base).trim();
       let unnamed = meta
         .base_renames
@@ -1017,7 +1046,9 @@ fn undecided_types(tables: &TypeTables, deps: &DepGraph) -> HashSet<Qn> {
           lang, &meta.file, written, import, unnamed, renamed, tables, deps,
         ) == BaseKind::Undecided
     });
-    if undecided {
+    let before = bases.len();
+    bases.extend(undecided.map(|base| (qn.clone(), base.clone())));
+    if bases.len() > before {
       seeds.push(qn.clone());
     }
   }
@@ -1049,7 +1080,7 @@ fn undecided_types(tables: &TypeTables, deps: &DepGraph) -> HashSet<Qn> {
       }
     }
   }
-  out
+  (out, bases)
 }
 
 /// What the tables know of a Python or TypeScript base; see
@@ -1632,6 +1663,7 @@ mod tests {
       ancestries: Mutex::default(),
       walks: AtomicUsize::new(0),
       undecided: HashSet::new(),
+      undecided_bases: HashSet::new(),
       local_below: HashMap::new(),
       local_any: HashSet::new(),
     };
@@ -1640,11 +1672,7 @@ mod tests {
 
   /// The walk of [`ancestry`] as it was before each type was expanded
   /// once: every path to a type expands it again.
-  fn ancestry_per_path(
-    lang: Option<Lang>,
-    types: &[Qn],
-    tables: &TypeTables,
-  ) -> (Vec<HashSet<String>>, usize) {
+  fn ancestry_per_path(lang: Option<Lang>, types: &[Qn], tables: &TypeTables) -> Ancestry {
     let mut seen: HashSet<String> = HashSet::new();
     let mut levels = Vec::new();
     let mut frontier: Vec<Qn> = types.to_vec();
@@ -1682,7 +1710,7 @@ mod tests {
       levels.push(level);
       frontier = next;
     }
-    (levels, decided)
+    (levels, decided, false)
   }
 
   #[test]
@@ -1709,7 +1737,8 @@ mod tests {
     let t = type_tables(&decls);
     let lang = Some(Lang::Python);
     let start = [Qn::new("l.py::L0_0")];
-    let (levels, decided, expanded) = with_tables(&t, |tables| ancestry_walk(lang, &start, tables));
+    let (levels, decided, _, expanded) =
+      with_tables(&t, |tables| ancestry_walk(lang, &start, tables));
     assert!(expanded <= t.0.len(), "{expanded} expansions");
     assert_eq!(levels.len(), 7);
     assert!(levels[1..].iter().all(|l| l.len() == 4));

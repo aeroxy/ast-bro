@@ -3045,6 +3045,42 @@ fn a_typescript_base_a_re_export_renames_arrives_and_leaves() {
 }
 
 #[test]
+fn a_namesake_above_a_base_the_tables_cannot_follow_arrives_and_leaves() {
+  // `C1 extends Parent3` imports `Parent3` from `reexp.ts`, which
+  // re-exports `Base` under that name, and `v.ts` calls `r0` on a `C1`. A
+  // class `Parent3` with an `r0` in `other.ts` arrives and leaves, and
+  // `reexp.ts` turns into a file that declares `Parent3` and back (#277).
+  let setup = |root: &Path| {
+    write(root, "base.ts", "export class Base {\n  r0() {}\n}\n");
+    write(
+      root,
+      "reexp.ts",
+      "export { Base as Parent3 } from './base';\n",
+    );
+    write(
+      root,
+      "c1.ts",
+      "import { Parent3 } from './reexp';\nexport class C1 extends Parent3 {\n  r1() {}\n}\n",
+    );
+    write(
+      root,
+      "v.ts",
+      "import { C1 } from './c1';\nexport function v0(c: C1) {\n  c.r0();\n}\n",
+    );
+  };
+  let re_export = |r: &Path| write(r, "reexp.ts", "export { Base as Parent3 } from './base';\n");
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "other.ts", "export class Parent3 {\n  r0() {}\n}\n"),
+      &|r| write(r, "reexp.ts", "export class Parent3 {\n  r0() {}\n}\n"),
+      &re_export,
+      &|r| std::fs::remove_file(r.join("other.ts")).unwrap(),
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_base_the_tables_cannot_follow_that_arrives_and_leaves() {
   let setup = |root: &Path| {
     write(root, "base.ts", "export class Base {\n  run() {}\n}\n");
