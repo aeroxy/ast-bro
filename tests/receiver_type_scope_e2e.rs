@@ -39,6 +39,46 @@ fn row<'a>(out: &'a str, site: &str) -> &'a str {
 // ---------- A name bound twice in one scope has no type ----------
 
 #[test]
+fn a_var_in_a_callback_does_not_leak_past_the_callback() {
+  // `var x` in a callback binds `x` in that callback: after it, `x` is
+  // the module's, in an arrow, a function expression and in TypeScript.
+  let r = Repo::new();
+  r.write(
+    "a.js",
+    "class A { work() {} }\n\
+     class B { work() {} }\n\
+     const x = new B();\n\
+     const items = [1];\n\
+     function go() {\n\
+     \x20 items.forEach(() => { var x = new A(); });\n\
+     \x20 x.work();\n\
+     }\n\
+     function go2() {\n\
+     \x20 items.forEach(function () { var x = new A(); });\n\
+     \x20 x.work();\n\
+     }\n",
+  );
+  for (f, site) in [("go", "a.js:7"), ("go2", "a.js:11")] {
+    let out = callees(&r, f);
+    assert!(!row(&out, site).contains("A::work"), "{f}: {out}");
+  }
+  let r = Repo::new();
+  r.write(
+    "b.ts",
+    "class A { work(): void {} }\n\
+     class B { work(): void {} }\n\
+     const x: B = new B();\n\
+     const items: number[] = [1];\n\
+     function go3(): void {\n\
+     \x20 items.forEach(() => { var x: A = new A(); });\n\
+     \x20 x.work();\n\
+     }\n",
+  );
+  let out = callees(&r, "go3");
+  assert!(!row(&out, "b.ts:7").contains("A::work"), "{out}");
+}
+
+#[test]
 fn a_typescript_block_local_binding_does_not_leak_past_its_block() {
   let r = Repo::new();
   r.write(
