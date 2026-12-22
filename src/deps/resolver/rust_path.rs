@@ -258,13 +258,15 @@ fn owning_beside(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
 }
 
 /// The crate root of `file`: its chain of parent modules ends there. A
-/// chain that ends at a `mod.rs` no module declares has no known root.
+/// chain that ends at a `mod.rs` no module declares has no known root,
+/// unless `Cargo.toml` names that `mod.rs` by `path`.
 fn crate_root(file: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
   let mut module = module_of(file.to_path_buf(), idx);
   while let Some(parent) = parent_module(&module, idx) {
     module = parent;
   }
-  (file_name(&module.file) != "mod.rs").then_some(module.file)
+  (file_name(&module.file) != "mod.rs" || idx.rust_targets.contains(&module.file))
+    .then_some(module.file)
 }
 
 fn file_name(file: &Path) -> &str {

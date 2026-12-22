@@ -2857,6 +2857,48 @@ fn rust_a_cargo_target_beside_a_folder_owns_no_file_in_it() {
 }
 
 #[test]
+fn rust_a_cargo_target_named_mod_rs_is_a_crate_root() {
+  // `[lib] path = "custom/mod.rs"` in package `engine`: inside the library
+  // `engine` is the child module `mod engine;` declares, not the library.
+  let (_tmp, edges, _) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"engine\"\n\n[lib]\npath = \"custom/mod.rs\"\n",
+    ),
+    (
+      "custom/mod.rs",
+      "mod engine;\nuse engine::deep::run2;\nuse engine::run;\npub fn f() { run(); run2(); }\n",
+    ),
+    ("custom/engine.rs", "pub mod deep;\npub fn run() {}\n"),
+    ("custom/engine/deep.rs", "pub fn run2() {}\n"),
+  ]);
+  assert!(
+    has_use_edge(&edges, "custom/mod.rs", "custom/engine/deep.rs"),
+    "{edges}"
+  );
+  assert!(
+    has_use_edge(&edges, "custom/mod.rs", "custom/engine.rs"),
+    "{edges}"
+  );
+  // An update that drops the `[lib] path` and names it again gives the
+  // cold answer.
+  incremental_matches_cold(_tmp.path(), |root| {
+    write_in(root, "Cargo.toml", "[package]\nname = \"engine\"\n");
+  });
+  let edges = incremental_matches_cold(_tmp.path(), |root| {
+    write_in(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"engine\"\n\n[lib]\npath = \"custom/mod.rs\"\n",
+    );
+  });
+  assert!(
+    has_use_edge(&edges, "custom/mod.rs", "custom/engine/deep.rs"),
+    "{edges}"
+  );
+}
+
+#[test]
 fn rust_a_cfg_attr_path_keeps_the_default_module_file() {
   // `#[cfg_attr(pred, path = "…")]` names the file only when `pred` holds,
   // which the code does not say: the module keeps its default file.
