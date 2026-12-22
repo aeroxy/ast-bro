@@ -2767,6 +2767,25 @@ fn rust_a_mod_with_a_path_attribute_reaches_that_file() {
 }
 
 #[test]
+fn rust_a_cfg_attr_path_keeps_the_default_module_file() {
+  // `#[cfg_attr(pred, path = "…")]` names the file only when `pred` holds,
+  // which the code does not say: the module keeps its default file.
+  let (_tmp, edges, external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+    (
+      "src/lib.rs",
+      "#[cfg_attr(any(), path = \"gone.rs\")]\nmod util;\npub fn f() { util::g(); }\n",
+    ),
+    ("src/util.rs", "pub fn g() {}\n"),
+  ]);
+  assert!(has_edge(&edges, "src/lib.rs", "src/util.rs"), "{edges}");
+  assert!(
+    externals_of(&external, "src/lib.rs").is_empty(),
+    "{external}"
+  );
+}
+
+#[test]
 fn rust_an_example_bench_or_test_path_is_a_crate_root() {
   // `[[example]]` and `[[bench]]` paths in one folder: each is a crate root
   // with its children beside it (#281 review 3, winnow's layout).
