@@ -692,5 +692,6 @@ fn call_to_raw(source: Qn, cs: &CallSite, nesting: &Nesting) -> RawEdge {
     through_path: cs.through_path,
     receiver_type_import: None,
     receiver_local: cs.receiver_local,
+    path_in_project: cs.path_in_project,
   }
 }

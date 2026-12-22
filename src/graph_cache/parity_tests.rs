@@ -3710,3 +3710,68 @@ fn a_typescript_base_the_tables_cannot_follow_that_arrives_and_leaves() {
     ],
   );
 }
+
+#[test]
+fn a_rust_extern_crate_self_alias_outside_the_root_that_arrives_and_leaves() {
+  // `facade::cfg::Config::new()` in `src/other/mod.rs` while that file
+  // gains and loses `extern crate self as facade;`, beside a child
+  // `src/other/cfg.rs` of the same name as the crate's `src/cfg.rs`.
+  let config = "pub struct Config;\nimpl Config {\n    pub fn new() -> Config { Config }\n}\n";
+  let other = "pub mod cfg;\npub fn go() {\n    facade::cfg::Config::new();\n}\n";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod cfg;\npub mod other;\n");
+    write(root, "src/cfg.rs", config);
+    write(root, "src/other/cfg.rs", config);
+    write(root, "src/other/mod.rs", other);
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/other/mod.rs",
+          &format!("extern crate self as facade;\n{other}"),
+        )
+      },
+      &|r| write(r, "src/other/mod.rs", other),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_use_in_an_inline_module_that_arrives_and_leaves() {
+  // `b::run()` in `mod tests` while a `use crate::a::b;` arrives in that
+  // module and leaves it, beside the file's own `use crate::a::b;`.
+  let bare = "use crate::a::b;\nmod tests {\n    pub fn t() { b::run(); }\n}\n";
+  let with_use =
+    "use crate::a::b;\nmod tests {\n    use crate::a::b;\n    pub fn t() { b::run(); }\n}\n";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod a;\npub mod other;\npub mod same;\n",
+    );
+    write(root, "src/a/mod.rs", "pub mod b;\n");
+    write(root, "src/a/b.rs", "pub fn run() {}\n");
+    write(root, "src/other/mod.rs", "pub mod b;\n");
+    write(root, "src/other/b.rs", "pub fn run() {}\n");
+    write(root, "src/same.rs", bare);
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| write(r, "src/same.rs", with_use), &|r| {
+      write(r, "src/same.rs", bare)
+    }],
+  );
+}

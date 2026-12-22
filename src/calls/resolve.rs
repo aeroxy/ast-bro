@@ -283,7 +283,7 @@ pub fn run_with_table(
         module_ref_of(
           lang,
           raw.receiver.as_deref(),
-          raw.path_root.is_some(),
+          raw.path_root.is_some() || raw.path_in_project,
           raw.receiver_local,
           head_lookup,
           &split_heads,
@@ -2218,8 +2218,10 @@ pub(crate) fn inline_modules(caller: &Qn, namespaces: &HashSet<&str>) -> Vec<Str
 /// A Rust method call (`config.load()`, `self.load()`) is on a value,
 /// which Rust looks up apart from modules, so only a path call counts:
 /// `path_call` says the callee is a path that starts at a name
-/// (`CallSite::path_root`), and a path that starts at a keyword shows its
-/// `::` in the receiver.
+/// (`CallSite::path_root`, or `CallSite::path_in_project` when a `use` in
+/// an inline module led the name into the project), and a path that
+/// starts at a keyword shows its `::` in the receiver. A name the body
+/// declares or binds itself is neither, so it names no module.
 pub(crate) fn module_ref_of(
   lang: Option<Lang>,
   receiver: Option<&str>,

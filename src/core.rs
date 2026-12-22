@@ -328,6 +328,13 @@ pub struct CallSite {
   /// `a.helper()` is no call through the module. Resolver input only.
   #[serde(skip)]
   pub receiver_local: bool,
+  /// The callee is a Rust path whose first segment a `use` in an inline
+  /// module around the call binds into the project (`b` after `use
+  /// crate::a::b;` in `mod tests`). `path_root` is `None` for it, as for a
+  /// path that starts at `crate`, but it is still a path call, which may
+  /// name a module (`resolve::module_ref_of`). Resolver input only.
+  #[serde(skip)]
+  pub path_in_project: bool,
 }
 
 /// A module named by an `import` in scope at a call site (Elixir).
