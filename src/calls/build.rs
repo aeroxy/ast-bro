@@ -534,10 +534,13 @@ fn skip_template_args(s: &str) -> &str {
     return s;
   }
   let mut depth = 0usize;
+  let mut parens = 0usize;
   for (i, c) in trimmed.char_indices() {
     match c {
-      '<' => depth += 1,
-      '>' => {
+      '(' => parens += 1,
+      ')' => parens = parens.saturating_sub(1),
+      '<' if parens == 0 => depth += 1,
+      '>' if parens == 0 => {
         depth -= 1;
         if depth == 0 {
           return &trimmed[i + 1..];

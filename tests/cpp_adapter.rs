@@ -992,3 +992,21 @@ fn c_bare_call_reaches_free_function_with_template_return_type_of_same_name() {
     );
   }
 }
+
+#[test]
+fn c_bare_call_does_not_reach_cpp_member_with_parenthesized_template_arg() {
+  let callers = callers_of(
+    "tick",
+    &[
+      (
+        "clock.cpp",
+        "class Clock {\n public:\n  template<bool B> void tick();\n};\nvoid Clock::tick<(1>0)>() {}\n",
+      ),
+      ("main.c", "void tick(void);\nvoid run_c(void) { tick(); }\n"),
+    ],
+  );
+  assert!(
+    !callers.contains("::run_c"),
+    "C must not reach Clock::tick<(1>0)>():\n{callers}"
+  );
+}
