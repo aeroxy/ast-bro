@@ -1411,6 +1411,16 @@ fn _ts_class_fields<'a, D: Doc>(
       "class" | "class_declaration" | "function_declaration" | "function_expression" => {
         return n.range() == body.range();
       }
+      // `for (this.f of xs)` writes each element to the field, also
+      // through a destructuring (`for ([this.f] of xs)`): no known type.
+      "for_in_statement" => {
+        if let Some(left) = n.field("left") {
+          crate::adapters::base::walk_preorder(&left, |m| {
+            _ts_this_field_written(m, &typed, None, &mut again);
+            true
+          });
+        }
+      }
       "assignment_expression" | "augmented_assignment_expression" => {
         let Some(left) = n.field("left") else {
           return true;

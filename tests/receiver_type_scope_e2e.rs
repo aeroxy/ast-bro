@@ -215,6 +215,47 @@ fn a_field_write_where_the_method_binds_the_class_name_has_no_type() {
 }
 
 #[test]
+fn a_field_a_for_of_or_for_in_head_writes_has_no_type() {
+  // `for (this.f of xs)` writes each element to the field, also through a
+  // destructuring (`for ([this.f] of xs)`) and from another method.
+  let r = Repo::new();
+  r.write(
+    "a.js",
+    "class A { work() {} }\n\
+     class B { work() {} }\n\
+     class Of {\n\
+     \x20 f = new A();\n\
+     \x20 go() {\n\
+     \x20   for (this.f of [new B()]) {}\n\
+     \x20   this.f.work();\n\
+     \x20 }\n\
+     }\n\
+     class Destr {\n\
+     \x20 f = new A();\n\
+     \x20 go() {\n\
+     \x20   for ([this.f] of [[new B()]]) {}\n\
+     \x20   this.f.work();\n\
+     \x20 }\n\
+     }\n\
+     class In {\n\
+     \x20 f = new A();\n\
+     \x20 set() {\n\
+     \x20   for (this.f in { k: 1 }) {}\n\
+     \x20 }\n\
+     \x20 go() { this.f.work(); }\n\
+     }\n",
+  );
+  for (f, site) in [
+    ("Of.go", "a.js:7"),
+    ("Destr.go", "a.js:14"),
+    ("In.go", "a.js:22"),
+  ] {
+    let out = callees(&r, f);
+    assert!(!row(&out, site).contains("(Exact)"), "{f}: {out}");
+  }
+}
+
+#[test]
 fn a_rust_name_bound_inside_a_macro_argument_has_no_outer_type() {
   // `{ let x = Bar {}; x.run() }` inside `println!` binds `x` again:
   // the parameter `x: Foo` gives that call no type.
