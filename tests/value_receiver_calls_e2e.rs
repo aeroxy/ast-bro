@@ -1891,3 +1891,109 @@ fn a_typescript_base_under_an_import_alias_is_not_the_project_type_of_that_name(
   let out = callers(&r, "Kid.work");
   assert_eq!(edge(&out, "outside.ts:3"), Some("Ambiguous"), "{out}");
 }
+
+// ---------- A subtype whose base the tables cannot follow ----------
+
+#[test]
+fn a_python_subtype_the_tables_cannot_follow_makes_no_exact_call() {
+  // Each `cN` overrides `rN` of `Base` through a base the tables do not
+  // map to `Base`: a module-qualified re-export, a star import, a chain
+  // of re-exports, a value alias, a direct re-export, a class declared in
+  // a function. `r0` has no override.
+  let r = Repo::new();
+  r.write(
+    "base.py",
+    "class Base:\n    def r0(self): pass\n    def r1(self): pass\n    def r2(self): pass\n\
+     \x20   def r3(self): pass\n    def r4(self): pass\n    def r5(self): pass\n\
+     \x20   def r7(self): pass\n",
+  );
+  r.write("reexp.py", "from base import Base as Parent3\n");
+  r.write("reexp2.py", "from reexp import Parent3 as Parent4\n");
+  r.write(
+    "c1.py",
+    "import reexp\n\nclass C1(reexp.Parent3):\n    def r1(self): pass\n",
+  );
+  r.write(
+    "c2.py",
+    "from reexp import *\n\nclass C2(Parent3):\n    def r2(self): pass\n",
+  );
+  r.write(
+    "c3.py",
+    "from reexp2 import Parent4\n\nclass C3(Parent4):\n    def r3(self): pass\n",
+  );
+  r.write(
+    "c4.py",
+    "from base import Base\n\nAlias = Base\n\nclass C4(Alias):\n    def r4(self): pass\n",
+  );
+  r.write(
+    "c5.py",
+    "from reexp import Parent3\n\nclass C5(Parent3):\n    def r5(self): pass\n",
+  );
+  // A class declared inside a function.
+  r.write(
+    "c7.py",
+    "def build():\n    from base import Base as Parent\n\n\
+     \x20   class C7(Parent):\n        def r7(self): pass\n\n    return C7\n",
+  );
+  r.write(
+    "use.py",
+    "from base import Base\n\n\
+     def u0(b: Base): b.r0()\ndef u1(b: Base): b.r1()\ndef u2(b: Base): b.r2()\n\
+     def u3(b: Base): b.r3()\ndef u4(b: Base): b.r4()\ndef u5(b: Base): b.r5()\n\
+     def u7(b: Base): b.r7()\n",
+  );
+  let out = callees(&r, "u0");
+  assert_eq!(edge(&out, "Base::r0"), Some("Exact"), "{out}");
+  for i in [1, 2, 3, 4, 5, 7] {
+    let out = callees(&r, &format!("u{i}"));
+    assert_ne!(
+      edge(&out, &format!("Base::r{i}")),
+      Some("Exact"),
+      "u{i}: {out}"
+    );
+  }
+}
+
+#[test]
+fn a_typescript_subtype_through_a_value_a_call_or_a_function_makes_no_exact_call() {
+  let r = Repo::new();
+  r.write(
+    "base.ts",
+    "export class Base {\n  r0(): void {}\n  r3(): void {}\n  r6(): void {}\n  r7(): void {}\n}\n",
+  );
+  // A class declared inside a function.
+  r.write(
+    "c7.ts",
+    "import { Base } from './base';\n\
+     export function build() {\n  class C7 extends Base {\n    r7(): void {}\n  }\n  return C7;\n}\n",
+  );
+  r.write(
+    "c3.ts",
+    "import { Base } from './base';\nconst Parent = Base;\n\
+     export class C3 extends Parent {\n  r3(): void {}\n}\n",
+  );
+  r.write(
+    "c6.ts",
+    "import { Base } from './base';\n\
+     function Mix<T extends new (...a: any[]) => object>(B: T) { return class extends B {}; }\n\
+     export class C6 extends Mix(Base) {\n  r6(): void {}\n}\n",
+  );
+  r.write(
+    "use.ts",
+    "import { Base } from './base';\n\
+     export function u0(b: Base): void { b.r0(); }\n\
+     export function u3(b: Base): void { b.r3(); }\n\
+     export function u6(b: Base): void { b.r6(); }\n\
+     export function u7(b: Base): void { b.r7(); }\n",
+  );
+  let out = callees(&r, "u0");
+  assert_eq!(edge(&out, "Base::r0"), Some("Exact"), "{out}");
+  for i in [3, 6, 7] {
+    let out = callees(&r, &format!("u{i}"));
+    assert_ne!(
+      edge(&out, &format!("Base::r{i}")),
+      Some("Exact"),
+      "u{i}: {out}"
+    );
+  }
+}

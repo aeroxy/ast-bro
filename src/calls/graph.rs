@@ -409,6 +409,12 @@ pub struct CallGraph {
   /// methods are known (`calls::receiver`).
   #[serde(default)]
   pub type_aliases: HashSet<Qn>,
+  /// Python and TypeScript: by file, the classes with a base declared
+  /// inside a function, which `types` does not hold (`LocalClass`). A
+  /// method of one may override the one a call on its base reaches
+  /// (`calls::receiver`).
+  #[serde(default)]
+  pub local_classes: HashMap<Qn, Vec<crate::core::LocalClass>>,
   /// Bare type-name → list of type qns. Lets `resolve_target_qns` find
   /// `LanguageAdapter` even though traits aren't in `symbol_table`.
   #[serde(default)]
@@ -435,6 +441,7 @@ impl CallGraph {
       tests: HashSet::new(),
       external_modules: HashSet::new(),
       type_aliases: HashSet::new(),
+      local_classes: HashMap::new(),
       type_by_name: HashMap::new(),
       implementors: HashMap::new(),
       root,

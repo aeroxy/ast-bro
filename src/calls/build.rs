@@ -44,7 +44,11 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   let mut tests: HashSet<Qn> = HashSet::new();
   let mut external_modules: HashSet<Qn> = HashSet::new();
   let mut type_aliases: HashSet<Qn> = HashSet::new();
+  let mut local_classes: HashMap<Qn, Vec<crate::core::LocalClass>> = HashMap::new();
   for fp in &passes {
+    if !fp.local_classes.is_empty() {
+      local_classes.insert(Qn::new(file_rel(root, &fp.file)), fp.local_classes.clone());
+    }
     namespaces.extend(fp.namespaces.iter().cloned());
     tests.extend(fp.tests.iter().cloned());
     external_modules.extend(fp.external_modules.iter().cloned());
@@ -84,6 +88,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
     &types,
     &type_by_name,
     &type_aliases,
+    &local_classes,
     &implementors,
     deps,
   );
@@ -105,6 +110,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   graph.tests = tests;
   graph.external_modules = external_modules;
   graph.type_aliases = type_aliases;
+  graph.local_classes = local_classes;
   graph.type_by_name = type_by_name;
   graph.implementors = implementors;
   graph.rebuild_reverse();
@@ -200,6 +206,9 @@ pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePas
   if parse.language == "typescript" {
     rename_ts_bases(&parse.imports, &mut types);
   }
+  if matches!(parse.language, "python" | "typescript") {
+    mark_value_bases(&parse.declarations, &mut types);
+  }
 
   Some(FilePass {
     file: file.to_path_buf(),
@@ -214,6 +223,7 @@ pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePas
     external_modules,
     members,
     type_aliases,
+    local_classes: parse.local_classes,
   })
 }
 
@@ -386,6 +396,30 @@ fn rename_ts_bases(imports: &[ImportBinding], types: &mut [(Qn, TypeMeta)]) {
       if let Some(b) = renamed {
         let declared = b.imported.clone().unwrap_or_default();
         meta.base_renames.push((written.to_string(), declared));
+      }
+    }
+  }
+}
+
+/// Record each Python or TypeScript base that names a value the file
+/// declares at its top level (`Alias = Base`, `const Parent = Base`), with
+/// no declared name (`TypeMeta::base_renames`): the tables cannot follow
+/// it to the type it holds (`receiver::undecided_types`).
+fn mark_value_bases(decls: &[Declaration], types: &mut [(Qn, TypeMeta)]) {
+  let values: HashSet<&str> = decls
+    .iter()
+    .filter(|d| !is_type(d) && !d.name.is_empty())
+    .map(|d| d.name.as_str())
+    .collect();
+  if values.is_empty() {
+    return;
+  }
+  for (_, meta) in types.iter_mut() {
+    for base in &meta.bases {
+      let written = base.split(['<', '[']).next().unwrap_or(base).trim();
+      let head = written.split('.').next().unwrap_or(written);
+      if values.contains(head) && !meta.base_renames.iter().any(|(w, _)| w == written) {
+        meta.base_renames.push((written.to_string(), String::new()));
       }
     }
   }

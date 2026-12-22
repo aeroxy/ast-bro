@@ -180,6 +180,9 @@ pub fn apply_delta_to_calls(
   calls.types.retain(|qn, _| !changed.contains(qn.file()));
   calls.namespaces.retain(|qn| !changed.contains(qn.file()));
   calls.type_aliases.retain(|qn| !changed.contains(qn.file()));
+  calls
+    .local_classes
+    .retain(|qn, _| !changed.contains(qn.file()));
   calls.tests.retain(|qn| !changed.contains(qn.file()));
   calls
     .external_modules
@@ -236,6 +239,12 @@ pub fn apply_delta_to_calls(
   for fp in &new_passes {
     calls.namespaces.extend(fp.namespaces.iter().cloned());
     calls.type_aliases.extend(fp.type_aliases.iter().cloned());
+    if !fp.local_classes.is_empty() {
+      calls.local_classes.insert(
+        crate::calls::graph::Qn::new(file_rel(root, &fp.file)),
+        fp.local_classes.clone(),
+      );
+    }
     calls.tests.extend(fp.tests.iter().cloned());
     calls
       .external_modules
@@ -504,6 +513,7 @@ pub fn apply_delta_to_calls(
     &calls.types,
     &calls.type_by_name,
     &calls.type_aliases,
+    &calls.local_classes,
     &calls.implementors,
     deps,
   );
@@ -815,6 +825,7 @@ fn resolve_tables<'a>(
     &calls.types,
     &calls.type_by_name,
     &calls.type_aliases,
+    &calls.local_classes,
     &calls.implementors,
     deps,
   )

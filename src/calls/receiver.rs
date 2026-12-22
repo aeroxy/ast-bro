@@ -27,6 +27,7 @@ use crate::calls::resolve::{
   qn_lang, receiver_head, Scopes,
 };
 use crate::core::ImportBinding;
+use crate::deps::graph::ImportKind;
 use crate::deps::resolver::Lang;
 use crate::deps::DepGraph;
 use std::collections::{HashMap, HashSet};
@@ -71,6 +72,16 @@ pub struct TypeTables<'a> {
   ancestries: Mutex<HashMap<TypeSet, Ancestry>>,
   /// How many walks [`ancestry`] ran, which the tests read.
   walks: AtomicUsize,
+  /// Python and TypeScript: the project types with a base the tables
+  /// cannot follow to a type, and their subtypes; see [`undecided_types`].
+  undecided: HashSet<Qn>,
+  /// The classes declared inside a function (`CallGraph::local_classes`):
+  /// by language family and base key, the names of the methods of those
+  /// whose base is a project type; see [`local_classes`].
+  local_below: HashMap<(Option<Lang>, String), HashSet<String>>,
+  /// By language family, the names of the methods of those whose base the
+  /// tables cannot follow.
+  local_any: HashSet<(Option<Lang>, String)>,
 }
 
 /// The levels of [`ancestry`], and how many of them decide a method.
@@ -90,6 +101,7 @@ impl<'a> TypeTables<'a> {
     types: &'a HashMap<Qn, TypeMeta>,
     type_by_name: &'a HashMap<String, Vec<Qn>>,
     aliases: &HashSet<Qn>,
+    local_classes: &HashMap<Qn, Vec<crate::core::LocalClass>>,
     implementors: &'a HashMap<String, Vec<Qn>>,
     deps: &DepGraph,
   ) -> Self {
@@ -112,8 +124,13 @@ impl<'a> TypeTables<'a> {
       inherited: Mutex::default(),
       ancestries: Mutex::default(),
       walks: AtomicUsize::new(0),
+      undecided: HashSet::new(),
+      local_below: HashMap::new(),
+      local_any: HashSet::new(),
     };
     tables.mro_bases = mro_bases(&tables);
+    tables.undecided = undecided_types(&tables, deps);
+    (tables.local_below, tables.local_any) = self::local_classes(&tables, local_classes, deps);
     tables
   }
 }
@@ -310,9 +327,32 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
               mro_beside(lang, &type_key(lang, o), &own, &levels, &subtypes, tables)
             })
           };
-          let overridden = cands
-            .iter()
-            .any(|qn| owned_by(qn, &subtypes) || owned_by(qn, &renamed) || beside(qn));
+          // A method of a type whose base the tables cannot follow may
+          // override this one: that type may be a subtype.
+          let undecided = |qn: &Qn| {
+            qn.0
+              .rsplit_once("::")
+              .is_some_and(|(owner, _)| tables.undecided.contains(&Qn::new(owner.to_string())))
+              && !levels.iter().any(|level| owned_by(qn, level))
+          };
+          // So may a method of a class declared inside a function, when
+          // its base is this type or a subtype, or one the tables cannot
+          // follow.
+          let family = lang.map(lang_family);
+          let local = tables.local_any.contains(&(family, call.name.to_string()))
+            || std::iter::once(&own)
+              .chain(&subtypes)
+              .chain(&renamed)
+              .any(|k| {
+                tables
+                  .local_below
+                  .get(&(family, k.clone()))
+                  .is_some_and(|names| names.contains(call.name))
+              });
+          let overridden = local
+            || cands.iter().any(|qn| {
+              owned_by(qn, &subtypes) || owned_by(qn, &renamed) || beside(qn) || undecided(qn)
+            });
           if kept.len() == 1
             && !overridden
             && at < decided
@@ -908,6 +948,203 @@ fn mro_beside(
     })
 }
 
+/// [`TypeTables::undecided`]: the Python and TypeScript types with a base
+/// the tables cannot follow to the type it names, and the subtypes of
+/// each. Such a type may be a subtype of any project type, so a method it
+/// has may override the one a call on that type reaches. A base is one
+/// when its name names no project type and no import renames it to one
+/// (`renamed_bases`), and it is not known to come from outside the
+/// project:
+/// - a call or other expression (`Mix(Base)`);
+/// - a name the file declares as a value (`Alias = Base`), or a TypeScript
+///   default import, both recorded with no declared name
+///   (`TypeMeta::base_renames`);
+/// - Python: a name, or a module-qualified name's module, that an import
+///   of the file brings in from a project file (`from reexp import
+///   Parent3`, `import reexp` then `reexp.Parent3`), or a name no import
+///   binds in a file with a star import from a project file.
+///
+/// A name an import brings in from outside the project (the dep graph
+/// lists it as external, which a package of the project's own workspace
+/// can be too) and a name nothing binds (a builtin) are outside. A subtype
+/// of such a type is one too, when its file is the type's or imports it.
+/// It reads only `types`, `implementors` and the dep graph, so the cold
+/// build and the update build the same set.
+fn undecided_types(tables: &TypeTables, deps: &DepGraph) -> HashSet<Qn> {
+  let mut seeds: Vec<Qn> = Vec::new();
+  for (qn, meta) in tables.types {
+    let lang = qn_lang(qn);
+    if !matches!(
+      lang,
+      Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
+    ) {
+      continue;
+    }
+    let undecided = meta.bases.iter().any(|base| {
+      let written = base.split(['<', '[']).next().unwrap_or(base).trim();
+      let unnamed = meta
+        .base_renames
+        .iter()
+        .any(|(w, declared)| w == written && declared.is_empty());
+      let key = type_key(lang, written);
+      let renamed = tables.aliased_bases.contains(&(qn.clone(), key.clone()));
+      let to_project = renamed
+        && tables
+          .renamed_bases
+          .iter()
+          .any(|(k, qns)| qns.contains(qn) && tables.type_by_name.contains_key(k));
+      !to_project
+        && base_kind(lang, &meta.file, written, unnamed, renamed, tables, deps)
+          == BaseKind::Undecided
+    });
+    if undecided {
+      seeds.push(qn.clone());
+    }
+  }
+  // A subtype names its base as its own file binds it: the base is the
+  // undecided type only in that type's file or in a file that imports it.
+  let sees = |sub: &Qn, base: &Qn| {
+    sub.file() == base.file()
+      || deps
+        .forward
+        .get(&deps.root.join(sub.file()))
+        .is_some_and(|edges| {
+          edges
+            .iter()
+            .any(|e| e.target == deps.root.join(base.file()))
+        })
+  };
+  let mut out: HashSet<Qn> = seeds.iter().cloned().collect();
+  let mut todo = seeds;
+  while let Some(base) = todo.pop() {
+    let lang = qn_lang(&base);
+    for sub in tables
+      .implementors
+      .get(&type_key(lang, base.name()))
+      .into_iter()
+      .flatten()
+    {
+      if can_reach(lang, sub) && sees(sub, &base) && out.insert(sub.clone()) {
+        todo.push(sub.clone());
+      }
+    }
+  }
+  out
+}
+
+/// What the tables know of a Python or TypeScript base; see
+/// [`undecided_types`].
+#[derive(PartialEq, Eq)]
+enum BaseKind {
+  /// It names a project type by its key.
+  Project,
+  /// The tables cannot follow it to a type.
+  Undecided,
+  /// It comes from outside the project, or nothing binds it (a builtin).
+  Outside,
+}
+
+/// The kind of the base `written` of a type in `file`: `unnamed` when the
+/// file records no declared name for it (`TypeMeta::base_renames`),
+/// `renamed` when an import of the file renames it.
+fn base_kind(
+  lang: Option<Lang>,
+  file: &Path,
+  written: &str,
+  unnamed: bool,
+  renamed: bool,
+  tables: &TypeTables,
+  deps: &DepGraph,
+) -> BaseKind {
+  if written.is_empty() || written.contains('(') || unnamed {
+    return BaseKind::Undecided;
+  }
+  if !renamed && tables.type_by_name.contains_key(&type_key(lang, written)) {
+    return BaseKind::Project;
+  }
+  if lang != Some(Lang::Python)
+    || python_plain_base(written)
+    || builtin_type(lang, written, &type_key(lang, written))
+  {
+    return BaseKind::Outside;
+  }
+  let file = deps.root.join(file);
+  let edges = deps.forward.get(&file).map_or(&[][..], Vec::as_slice);
+  let imports = deps.imports.get(&file).map_or(&[][..], Vec::as_slice);
+  let head = written.split('.').next().unwrap_or(written);
+  let binds = |kind: ImportKind, local: &Option<String>, path: &Option<String>| match (local, path)
+  {
+    (Some(local), _) => local == head,
+    (None, Some(path)) => {
+      kind != ImportKind::StarFrom && (path == head || path.rsplit('.').next() == Some(head))
+    }
+    _ => false,
+  };
+  // An import from a project file binds the name.
+  if edges
+    .iter()
+    .any(|e| binds(e.kind, &e.local_name, &e.raw_path))
+  {
+    return BaseKind::Undecided;
+  }
+  // A name no import of the file binds: a star import's from a project
+  // file, or a builtin.
+  let star = !imports
+    .iter()
+    .any(|i| binds(i.kind, &i.local_name, &i.raw_path))
+    && edges.iter().any(|e| e.kind == ImportKind::StarFrom);
+  if star {
+    BaseKind::Undecided
+  } else {
+    BaseKind::Outside
+  }
+}
+
+/// [`TypeTables::local_below`] and [`TypeTables::local_any`]: the methods
+/// of each class declared inside a function, under the key of each base
+/// that names a project type (the class is a subtype of it), and under
+/// any type for a base the tables cannot follow ([`base_kind`]). A base
+/// from outside the project names no project type, so its methods
+/// override none.
+#[allow(clippy::type_complexity)]
+fn local_classes(
+  tables: &TypeTables,
+  classes: &HashMap<Qn, Vec<crate::core::LocalClass>>,
+  deps: &DepGraph,
+) -> (
+  HashMap<(Option<Lang>, String), HashSet<String>>,
+  HashSet<(Option<Lang>, String)>,
+) {
+  let mut below: HashMap<(Option<Lang>, String), HashSet<String>> = HashMap::new();
+  let mut any = HashSet::new();
+  for (file, classes) in classes {
+    let lang = qn_lang(file);
+    let family = lang.map(lang_family);
+    for class in classes {
+      for base in &class.bases {
+        let written = base.split(['<', '[']).next().unwrap_or(base).trim();
+        match base_kind(
+          lang,
+          Path::new(file.file()),
+          written,
+          false,
+          false,
+          tables,
+          deps,
+        ) {
+          BaseKind::Project => below
+            .entry((family, type_key(lang, written)))
+            .or_default()
+            .extend(class.methods.iter().cloned()),
+          BaseKind::Undecided => any.extend(class.methods.iter().map(|m| (family, m.clone()))),
+          BaseKind::Outside => {}
+        }
+      }
+    }
+  }
+  (below, any)
+}
+
 /// [`TypeTables::mro_bases`]: for each type key, the ancestry of each base
 /// of the Python types of that key with two or more bases that are not
 /// plain. It reads only `types` and `type_by_name`, so the cold build and
@@ -1294,6 +1531,9 @@ mod tests {
       inherited: Mutex::default(),
       ancestries: Mutex::default(),
       walks: AtomicUsize::new(0),
+      undecided: HashSet::new(),
+      local_below: HashMap::new(),
+      local_any: HashSet::new(),
     };
     f(&tables)
   }

@@ -1,10 +1,10 @@
 use super::base::{collapse_ws, count_parse_errors, field_text, walk_back, LanguageAdapter};
 use crate::core::{
-  CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, ObjectProperty, ParseResult,
-  ReceiverScope,
+  CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, LocalClass, ObjectProperty,
+  ParseResult, ReceiverScope,
 };
 use ast_grep_core::{Doc, Node};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub struct TypeScriptAdapter;
@@ -25,6 +25,7 @@ impl LanguageAdapter for TypeScriptAdapter {
     _walk_imports(&root, source, &mut imports);
     let mut object_properties = Vec::new();
     _walk_object_properties(&root, source, &mut object_properties);
+    let local_classes = _local_classes(&root);
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -34,8 +35,127 @@ impl LanguageAdapter for TypeScriptAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties,
+      local_classes,
     }
   }
+}
+
+/// The classes with a base declared inside a function; see
+/// `ParseResult::local_classes`. A base whose first name a function around
+/// the class binds (a parameter, a variable, a class or function) is
+/// written `""`.
+fn _local_classes<'a, D: Doc>(root: &Node<'a, D>) -> Vec<LocalClass> {
+  const FUNCTIONS: &[&str] = &[
+    "function_declaration",
+    "function_expression",
+    "function",
+    "arrow_function",
+    "generator_function_declaration",
+    "generator_function",
+    "method_definition",
+  ];
+  let mut bound: HashMap<(usize, usize), HashSet<String>> = HashMap::new();
+  let mut out = Vec::new();
+  crate::adapters::base::walk_preorder(root, |c| {
+    if !matches!(
+      c.kind().as_ref(),
+      "class_declaration" | "class" | "abstract_class_declaration"
+    ) {
+      return true;
+    }
+    let mut functions = Vec::new();
+    let mut up = c.parent();
+    while let Some(p) = up {
+      if FUNCTIONS.contains(&p.kind().as_ref()) {
+        functions.push(p.clone());
+      }
+      up = p.parent();
+    }
+    if functions.is_empty() {
+      return true;
+    }
+    // TypeScript writes `extends_clause` in the heritage, JavaScript the
+    // base alone; `implements` names no base.
+    let mut bases = Vec::new();
+    for h in c.children().filter(|h| h.kind() == "class_heritage") {
+      for e in h.children().filter(|e| e.is_named()) {
+        match e.kind().as_ref() {
+          "implements_clause" => {}
+          "extends_clause" => bases.extend(
+            e.children()
+              .filter(|v| v.is_named() && v.kind() != "type_arguments")
+              .map(|v| v.text().to_string()),
+          ),
+          _ => bases.push(e.text().to_string()),
+        }
+      }
+    }
+    if bases.is_empty() {
+      return true;
+    }
+    let bases = bases
+      .into_iter()
+      .map(|b| {
+        let head = b
+          .split(['.', '<', '('])
+          .next()
+          .unwrap_or(&b)
+          .trim()
+          .to_string();
+        let local = functions.iter().any(|f| {
+          let r = f.range();
+          bound
+            .entry((r.start, r.end))
+            .or_insert_with(|| _function_bindings(f))
+            .contains(&head)
+        });
+        if local {
+          String::new()
+        } else {
+          b
+        }
+      })
+      .collect();
+    let methods = c
+      .field("body")
+      .map(|body| {
+        body
+          .children()
+          .filter(|m| m.kind() == "method_definition")
+          .filter_map(|m| m.field("name").map(|n| n.text().to_string()))
+          .collect()
+      })
+      .unwrap_or_default();
+    out.push(LocalClass { bases, methods });
+    true
+  });
+  out
+}
+
+/// The names a function binds: its parameters, and the variables,
+/// classes and functions declared anywhere in it.
+fn _function_bindings<'a, D: Doc>(f: &Node<'a, D>) -> HashSet<String> {
+  let mut out = HashSet::new();
+  crate::adapters::base::walk_preorder(f, |n| {
+    let name = match n.kind().as_ref() {
+      "variable_declarator" | "class_declaration" | "function_declaration" => n.field("name"),
+      "required_parameter" | "optional_parameter" => n.field("pattern"),
+      "formal_parameters" => {
+        out.extend(
+          n.children()
+            .filter(|p| p.kind() == "identifier")
+            .map(|p| p.text().to_string()),
+        );
+        None
+      }
+      _ => None,
+    };
+    if let Some(name) = name.filter(|x| x.kind() == "identifier" || x.kind() == "type_identifier") {
+      out.insert(name.text().to_string());
+    }
+    true
+  });
+  out
 }
 
 fn _walk_module<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {

@@ -2841,3 +2841,124 @@ fn a_typescript_base_under_an_import_alias_that_arrives_and_leaves() {
     ],
   );
 }
+
+#[test]
+fn a_python_base_the_tables_cannot_follow_that_arrives_and_leaves() {
+  // `C(Base)` overrides `run`, which a call on `Base` sees. Through a
+  // module-qualified re-export, a star import, a value alias or a class
+  // declared in a function the tables cannot follow the base, and the call
+  // on `Base` is no `Exact` call (#277).
+  let setup = |root: &Path| {
+    write(root, "base.py", "class Base:\n    def run(self): pass\n");
+    write(root, "reexp.py", "from base import Base as Parent\n");
+    write(
+      root,
+      "main.py",
+      "from base import Base\n\ndef go(x: Base):\n    x.run()\n",
+    );
+    write(
+      root,
+      "c.py",
+      "from base import Base\n\nclass C(Base):\n    def run(self): pass\n",
+    );
+  };
+  let plain = |r: &Path| {
+    write(
+      r,
+      "c.py",
+      "from base import Base\n\nclass C(Base):\n    def run(self): pass\n",
+    )
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "import reexp\n\nclass C(reexp.Parent):\n    def run(self): pass\n",
+        )
+      },
+      &plain,
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from reexp import *\n\nclass C(Parent):\n    def run(self): pass\n",
+        )
+      },
+      &plain,
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from base import Base\n\nAlias = Base\n\nclass C(Alias):\n    def run(self): pass\n",
+        )
+      },
+      &plain,
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from base import Base\n\ndef make():\n    class C(Base):\n        def run(self): pass\n    return C\n",
+        )
+      },
+      &plain,
+      // The star import's file leaves and comes back while `c.py` stays.
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from reexp import *\n\nclass C(Parent):\n    def run(self): pass\n",
+        )
+      },
+      &|r| std::fs::remove_file(r.join("reexp.py")).unwrap(),
+      &|r| write(r, "reexp.py", "from base import Base as Parent\n"),
+    ],
+  );
+}
+
+#[test]
+fn a_typescript_base_the_tables_cannot_follow_that_arrives_and_leaves() {
+  let setup = |root: &Path| {
+    write(root, "base.ts", "export class Base {\n  run() {}\n}\n");
+    write(
+      root,
+      "main.ts",
+      "import { Base } from './base';\nexport function go(x: Base) {\n  x.run();\n}\n",
+    );
+    write(
+      root,
+      "c.ts",
+      "import { Base } from './base';\nexport class C extends Base {\n  run() {}\n}\n",
+    );
+  };
+  let plain = |r: &Path| {
+    write(
+      r,
+      "c.ts",
+      "import { Base } from './base';\nexport class C extends Base {\n  run() {}\n}\n",
+    )
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "c.ts",
+          "import { Base } from './base';\nconst Parent = Base;\nexport class C extends Parent {\n  run() {}\n}\n",
+        )
+      },
+      &plain,
+      &|r| {
+        write(
+          r,
+          "c.ts",
+          "import { Base } from './base';\nexport function make() {\n  class C extends Base {\n    run() {}\n  }\n  return C;\n}\n",
+        )
+      },
+      &plain,
+    ],
+  );
+}

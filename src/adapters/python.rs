@@ -1,8 +1,10 @@
 use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
 use crate::core::{
-  CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, ParseResult, ReceiverScope,
+  CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, LocalClass, ParseResult,
+  ReceiverScope,
 };
 use ast_grep_core::{Doc, Node};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub struct PythonAdapter;
@@ -19,6 +21,7 @@ impl LanguageAdapter for PythonAdapter {
     CLASS_ATTRS.with(|c| c.borrow_mut().clear());
     let mut imports = Vec::new();
     _walk_imports(&root, source, &mut imports);
+    let local_classes = _local_classes(&root, source);
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -28,8 +31,209 @@ impl LanguageAdapter for PythonAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties: Vec::new(),
+      local_classes,
     }
   }
+}
+
+/// The classes with a base declared inside a function; see
+/// `ParseResult::local_classes`. A base whose first name a function around
+/// the class binds is followed where the function says what it is: a
+/// class declared there stands for its own bases, and `from m import Base
+/// as Parent` for `Base`. Any other such base (a parameter, a local, a
+/// module import) is written `""`.
+fn _local_classes<'a, D: Doc>(root: &Node<'a, D>, src: &[u8]) -> Vec<LocalClass> {
+  struct Found {
+    name: String,
+    /// The byte range of the outermost function around the class.
+    scope: (usize, usize),
+    bases: Vec<Base>,
+    methods: Vec<String>,
+  }
+  enum Base {
+    Written(String),
+    Class(String),
+    Unknown,
+  }
+  let mut bound: HashMap<(usize, usize), FunctionNames> = HashMap::new();
+  let mut found: Vec<Found> = Vec::new();
+  crate::adapters::base::walk_preorder(root, |c| {
+    if c.kind() != "class_definition" {
+      return true;
+    }
+    let mut functions = Vec::new();
+    let mut up = c.parent();
+    while let Some(p) = up {
+      if p.kind() == "function_definition" {
+        functions.push(p.clone());
+      }
+      up = p.parent();
+    }
+    let Some(outer) = functions.last() else {
+      return true;
+    };
+    let scope = (outer.range().start, outer.range().end);
+    let written: Vec<String> = c
+      .field("superclasses")
+      .map(|list| {
+        list
+          .children()
+          .filter(|a| a.is_named() && !matches!(a.kind().as_ref(), "comment" | "keyword_argument"))
+          .map(|a| a.text().to_string())
+          .filter(|b| b != "object")
+          .collect()
+      })
+      .unwrap_or_default();
+    let bases = written
+      .into_iter()
+      .map(|b| {
+        let head = b
+          .split(['.', '[', '('])
+          .next()
+          .unwrap_or(&b)
+          .trim()
+          .to_string();
+        let mut base = Base::Written(b.clone());
+        for f in &functions {
+          let r = f.range();
+          let names = bound
+            .entry((r.start, r.end))
+            .or_insert_with(|| _function_names(f, src));
+          if names.other.contains(&head) {
+            return Base::Unknown;
+          }
+          if names.classes.contains(&head) && head == b {
+            base = Base::Class(head.clone());
+          } else if let Some(imported) = names.from_imports.get(&head) {
+            if head == b {
+              base = Base::Written(imported.clone());
+            } else {
+              return Base::Unknown;
+            }
+          } else if names.classes.contains(&head) {
+            return Base::Unknown;
+          }
+        }
+        base
+      })
+      .collect();
+    let methods = c
+      .field("body")
+      .map(|body| {
+        body
+          .children()
+          .filter_map(|m| {
+            let m = if m.kind() == "decorated_definition" {
+              m.field("definition").unwrap_or(m)
+            } else {
+              m
+            };
+            (m.kind() == "function_definition")
+              .then(|| m.field("name").map(|n| n.text().to_string()))
+              .flatten()
+          })
+          .collect()
+      })
+      .unwrap_or_default();
+    let name = c
+      .field("name")
+      .map(|n| n.text().to_string())
+      .unwrap_or_default();
+    found.push(Found {
+      name,
+      scope,
+      bases,
+      methods,
+    });
+    true
+  });
+  // A base that is a class declared in the same function stands for that
+  // class's bases, followed to the end.
+  let resolve = |i: usize| -> Vec<String> {
+    let mut out = Vec::new();
+    let mut todo = vec![i];
+    let mut seen = HashSet::new();
+    while let Some(j) = todo.pop() {
+      if !seen.insert(j) {
+        continue;
+      }
+      for base in &found[j].bases {
+        match base {
+          Base::Written(w) => out.push(w.clone()),
+          Base::Unknown => out.push(String::new()),
+          Base::Class(name) => {
+            let local: Vec<usize> = (0..found.len())
+              .filter(|&k| found[k].name == *name && found[k].scope == found[j].scope)
+              .collect();
+            if local.is_empty() {
+              out.push(String::new());
+            }
+            todo.extend(local);
+          }
+        }
+      }
+    }
+    out.sort();
+    out.dedup();
+    out
+  };
+  (0..found.len())
+    .filter(|&i| !found[i].bases.is_empty())
+    .map(|i| LocalClass {
+      bases: resolve(i),
+      methods: found[i].methods.clone(),
+    })
+    .collect()
+}
+
+/// The names a Python function binds, by what binds them; see
+/// [`_function_names`].
+#[derive(Default)]
+struct FunctionNames {
+  /// The classes declared in it.
+  classes: HashSet<String>,
+  /// `Parent` → `Base` for `from m import Base as Parent` in it.
+  from_imports: HashMap<String, String>,
+  /// Every other name it binds: parameters, locals, module imports.
+  other: HashSet<String>,
+}
+
+/// The names the function `f` binds, its nested functions included.
+fn _function_names<'a, D: Doc>(f: &Node<'a, D>, src: &[u8]) -> FunctionNames {
+  let mut out = FunctionNames::default();
+  let Some(body) = f.field("body") else {
+    return out;
+  };
+  out.other.extend(
+    _receiver_types_with(f, &body, false)
+      .all_names()
+      .map(str::to_string),
+  );
+  crate::adapters::base::walk_preorder(&body, |n| {
+    match n.kind().as_ref() {
+      "class_definition" => {
+        out
+          .classes
+          .extend(n.field("name").map(|x| x.text().to_string()));
+      }
+      "import_from_statement" => {
+        let mut bindings = Vec::new();
+        _handle_import_from(n, src, 0, &mut bindings);
+        for b in bindings {
+          if let Some(imported) = b.imported {
+            out.from_imports.insert(b.local, imported);
+          }
+        }
+      }
+      _ => {}
+    }
+    true
+  });
+  // A name bound only as a class or a from-import is that, not "other".
+  for name in out.classes.iter().chain(out.from_imports.keys()) {
+    out.other.remove(name);
+  }
+  out
 }
 
 fn _walk_module<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {

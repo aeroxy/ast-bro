@@ -61,7 +61,8 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// `CallEdge::ruled_out_by_type` and `CallEdge::through_path`, with
 /// `CallGraph::type_aliases` holding TypeScript's aliases too, so an update
 /// decides a call on a value by its receiver's type as a cold build does
-/// (#277). No release
+/// (#277), and `CallGraph::local_classes`, so an update sees the
+/// classes declared inside a function as a cold build does (#277). No release
 /// wrote v16 before these fields, so they share its number.
 ///
 /// Since v9 the cache also stores the crate version, and another version's
@@ -529,6 +530,23 @@ pub struct ParseResult {
   /// see `ObjectProperty`. Resolver input only.
   #[serde(skip)]
   pub object_properties: Vec<ObjectProperty>,
+  /// Python and TypeScript: the classes with a base declared inside a
+  /// function, which the declarations do not hold; see `LocalClass`.
+  /// Resolver input only.
+  #[serde(skip)]
+  pub local_classes: Vec<LocalClass>,
+}
+
+/// A class with a base declared inside a function (Python and
+/// TypeScript), with its bases as written and its methods' names. The
+/// declarations hold no such class, so a call on a project type would not
+/// see that one of its methods may override the method the call reaches.
+/// A base written `""` is a name the function itself binds (a parameter,
+/// a local, an import inside it), which no table follows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct LocalClass {
+  pub bases: Vec<String>,
+  pub methods: Vec<String>,
 }
 
 /// A property of a module-level `const` object literal whose value is a
