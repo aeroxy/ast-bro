@@ -177,7 +177,9 @@ pub fn apply_delta_to_calls(
   let members_before: HashSet<crate::calls::graph::Qn> = calls
     .callable_meta
     .iter()
-    .filter(|(qn, meta)| meta.cpp_member && changed.contains(qn.file()))
+    .filter(|(qn, meta)| {
+      (meta.cpp_member || meta.c_unreachable_external) && changed.contains(qn.file())
+    })
     .map(|(qn, _)| qn.clone())
     .collect();
 
@@ -239,7 +241,11 @@ pub fn apply_delta_to_calls(
   );
   for fp in &new_passes {
     for (qn, meta) in fp.defined.iter().zip(&fp.callable_locations) {
-      if !meta.cpp_member && !meta.file_local && members_before.contains(qn) {
+      if !meta.cpp_member
+        && !meta.c_unreachable_external
+        && !meta.file_local
+        && members_before.contains(qn)
+      {
         gained.insert(qn.name().to_string());
       }
     }

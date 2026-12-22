@@ -434,6 +434,15 @@ fn walk(
     if is_callable(d) && !d.name.is_empty() {
       let qn = qn_from(rel_file, &next_parents);
       defined.push(qn.clone());
+      let file_local = matches!(language, "c" | "cpp")
+        && d.kind == DeclarationKind::Function
+        && d.visibility == "private";
+      let cpp_member = language == "cpp"
+        && match d.kind {
+          DeclarationKind::Constructor | DeclarationKind::Destructor => true,
+          DeclarationKind::Function => names_class_member(&d.signature, &d.name),
+          _ => false,
+        };
       callable_locations.push(CallableMeta {
         file: PathBuf::from(rel_file),
         line: d.start_line as u32,
@@ -442,15 +451,9 @@ fn walk(
         // A C/C++ free function has no access level, so `private` on one is
         // the adapter's mark for internal linkage. A private method is
         // still callable from the class's other files.
-        file_local: matches!(language, "c" | "cpp")
-          && d.kind == DeclarationKind::Function
-          && d.visibility == "private",
-        cpp_member: language == "cpp"
-          && match d.kind {
-            DeclarationKind::Constructor | DeclarationKind::Destructor => true,
-            DeclarationKind::Function => names_class_member(&d.signature, &d.name),
-            _ => false,
-          },
+        file_local,
+        cpp_member,
+        c_unreachable_external: file_local || cpp_member,
       });
       for cs in &d.calls {
         raw_edges.push(call_to_raw(qn.clone(), cs, nesting));
@@ -483,6 +486,7 @@ fn walk(
           arities: Vec::new(),
           file_local: false,
           cpp_member: false,
+          c_unreachable_external: false,
         },
       ));
       for cs in &d.calls {
@@ -524,6 +528,27 @@ fn walk(
 /// Whether `signature` declares `name` scoped under a class or namespace
 /// (`void Clock::tick() {}`), rather than merely containing `::` in a return
 /// or parameter type (`extern "C" std::size_t answer(void)`).
+fn skip_template_args(s: &str) -> &str {
+  let trimmed = s.trim_start();
+  if !trimmed.starts_with('<') {
+    return s;
+  }
+  let mut depth = 0usize;
+  for (i, c) in trimmed.char_indices() {
+    match c {
+      '<' => depth += 1,
+      '>' => {
+        depth -= 1;
+        if depth == 0 {
+          return &trimmed[i + 1..];
+        }
+      }
+      _ => {}
+    }
+  }
+  s
+}
+
 fn names_class_member(signature: &str, name: &str) -> bool {
   let scoped = format!("::{name}");
   // The declarator comes before the parameter list, where a parameter type
@@ -531,8 +556,8 @@ fn names_class_member(signature: &str, name: &str) -> bool {
   // (`operator()`) opens before the parameters, so it is let through.
   let params = signature.find('(').unwrap_or(signature.len());
   signature.match_indices(&scoped).any(|(at, _)| {
-    let rest = signature[at + scoped.len()..].trim_start();
-    (at < params || name.contains('(')) && (rest.is_empty() || rest.starts_with(['(', '<']))
+    let rest = skip_template_args(&signature[at + scoped.len()..]).trim_start();
+    (at < params || name.contains('(')) && (rest.is_empty() || rest.starts_with('('))
   })
 }
 

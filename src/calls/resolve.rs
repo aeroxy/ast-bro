@@ -954,9 +954,10 @@ pub(crate) fn admits_by_linkage(
   qn: &Qn,
   callable_meta: &HashMap<Qn, CallableMeta>,
 ) -> bool {
-  callable_meta
-    .get(qn)
-    .is_none_or(|m| !m.file_local || m.file == caller_file)
+  let c_caller = Lang::from_path(caller_file) == Some(Lang::C);
+  callable_meta.get(qn).is_none_or(|m| {
+    m.file == caller_file || (!m.file_local && !(c_caller && m.c_unreachable_external))
+  })
 }
 
 /// `cands` without the file-local callables of other files than

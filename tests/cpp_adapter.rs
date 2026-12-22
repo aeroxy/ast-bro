@@ -956,3 +956,39 @@ fn c_caller_does_not_reach_a_static_function_merged_with_an_out_of_line_member()
     );
   }
 }
+
+#[test]
+fn c_caller_reaches_external_definition_merged_with_static_definition() {
+  let b = ("b.c", "int f(void);\nint remote(void) { return f(); }\n");
+  for (file, source) in [
+    (
+      "a.c",
+      "#ifdef LOCAL\nstatic int f(void) { return 1; }\n#else\nint f(void) { return 2; }\n#endif\n",
+    ),
+    (
+      "a.cpp",
+      "static int f(int x) { return x; }\nextern \"C\" int f(void) { return 0; }\n",
+    ),
+  ] {
+    let callers = callers_of("f", &[(file, source), b]);
+    assert!(
+      callers.contains("::remote"),
+      "C should reach external f() in {file}:\n{source}\n{callers}"
+    );
+  }
+}
+
+#[test]
+fn c_bare_call_reaches_free_function_with_template_return_type_of_same_name() {
+  let main = ("main.c", "void tick(void);\nvoid run_c(void) { tick(); }\n");
+  for source in [
+    "namespace ns { template<typename T> struct tick {}; }\nextern \"C\" ns::tick<int> tick(void) { return {}; }\n",
+    "namespace ns { template<typename T> struct tick {}; }\nns::tick<int> tick() { return {}; }\n",
+  ] {
+    let callers = callers_of("tick", &[("h.cpp", source), main]);
+    assert!(
+      callers.contains("::run_c"),
+      "C should reach free tick() with template return type:\n{source}\n{callers}"
+    );
+  }
+}
