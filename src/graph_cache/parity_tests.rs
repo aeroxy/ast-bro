@@ -307,6 +307,79 @@ fn a_cpp_homonym_that_loses_and_regains_internal_linkage() {
   );
 }
 
+const CLOCK_H: &str =
+  "#ifdef __cplusplus\nclass Clock {\n public:\n  void tick();\n};\n#endif\n";
+const FREE_TICK: &str = "#include \"clock.h\"\nextern \"C\" void tick(void) {}\n";
+const MEMBER_TICK: &str = "#include \"clock.h\"\nvoid Clock::tick() {}\n";
+
+#[test]
+fn a_cpp_function_a_c_file_calls_becomes_a_member_and_back() {
+  // Both definitions are `clock.cpp::tick`, and C can call only the free one.
+  let setup = |root: &Path| {
+    write(root, "clock.h", CLOCK_H);
+    write(root, "clock.cpp", FREE_TICK);
+    write(
+      root,
+      "main.c",
+      "void tick(void);\nvoid run_c(void) { tick(); }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "clock.cpp", MEMBER_TICK),
+      &|r| write(r, "clock.cpp", FREE_TICK),
+    ],
+  );
+}
+
+#[test]
+fn a_cpp_member_that_becomes_a_homonym_of_a_c_function() {
+  // `main.c` calls `tick`: `tick.c`'s is the one candidate while
+  // `clock.cpp`'s is a member, and the two are ambiguous once it is not.
+  let setup = |root: &Path| {
+    write(root, "clock.h", CLOCK_H);
+    write(root, "clock.cpp", MEMBER_TICK);
+    write(root, "tick.c", "void tick(void) {}\n");
+    write(
+      root,
+      "main.c",
+      "void tick(void);\nvoid run_c(void) { tick(); }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "clock.cpp", FREE_TICK),
+      &|r| write(r, "clock.cpp", MEMBER_TICK),
+    ],
+  );
+}
+
+#[test]
+fn a_static_function_that_gains_an_out_of_line_member_of_its_name() {
+  // Both are `clock.cpp::tick`. The merged entry must stay out of a C
+  // caller's reach at every step, as a cold build leaves it.
+  let class = "class Clock { public: void tick(); };\n";
+  let setup = move |root: &Path| {
+    write(root, "clock.cpp", &format!("{class}static void tick(void) {{}}\n"));
+    write(root, "main.c", "void tick(void);\nvoid run_c(void) { tick(); }\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &move |r| {
+        write(
+          r,
+          "clock.cpp",
+          &format!("{class}static void tick(void) {{}}\nvoid Clock::tick() {{}}\n"),
+        )
+      },
+      &move |r| write(r, "clock.cpp", &format!("{class}static void tick(void) {{}}\n")),
+    ],
+  );
+}
+
 #[test]
 fn a_field_initializer_s_calls_change_and_leave() {
   // A field is the source of its initializer's calls (#181): an update that

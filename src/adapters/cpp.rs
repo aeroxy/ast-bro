@@ -1,9 +1,10 @@
 use super::base::{
-  children_through_conditionals, collapse_ws, count_parse_errors, field_text, LanguageAdapter,
+  children_through_conditionals, collapse_ws, count_parse_errors, field_text, walk_preorder,
+  LanguageAdapter,
 };
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// The source with each export or visibility macro between `class`,
@@ -121,6 +122,27 @@ fn starts_with_digit(before: &[u8]) -> bool {
     .is_some_and(u8::is_ascii_digit)
 }
 
+/// Where the `//` comment starting at `start` ends: at its newline, unless a
+/// backslash before the newline splices the next line into the comment.
+fn line_comment_end(src: &[u8], start: usize) -> usize {
+  let mut from = start;
+  loop {
+    let Some(n) = src[from..].iter().position(|&b| b == b'\n') else {
+      return src.len();
+    };
+    let newline = from + n;
+    let before = if newline > 0 && src[newline - 1] == b'\r' {
+      newline - 1
+    } else {
+      newline
+    };
+    if before == 0 || src[before - 1] != b'\\' {
+      return newline;
+    }
+    from = newline + 1;
+  }
+}
+
 /// Per byte of C++ source, whether it is code: not inside a comment, a
 /// string or character literal, or a raw string.
 fn code_mask(src: &[u8]) -> Vec<bool> {
@@ -129,10 +151,7 @@ fn code_mask(src: &[u8]) -> Vec<bool> {
   while i < src.len() {
     let start = i;
     let end = match src[i] {
-      b'/' if src.get(i + 1) == Some(&b'/') => src[i..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(src.len(), |n| i + n),
+      b'/' if src.get(i + 1) == Some(&b'/') => line_comment_end(src, i),
       b'/' if src.get(i + 1) == Some(&b'*') => src[i + 2..]
         .windows(2)
         .position(|w| w == b"*/")
@@ -190,24 +209,52 @@ impl LanguageAdapter for CppAdapter {
   }
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
-    let mut decls = Vec::new();
-    _walk_namespace(&root, source, &mut Prototypes::default(), &mut decls);
-    // What has internal linkage in a header is copied into every file that
-    // includes it and is callable from each, so the walk's `private` on it
-    // stands only in a translation unit (#172).
-    if !_is_translation_unit(path) {
-      _clear_internal(&mut decls);
-    }
-    ParseResult {
-      path: path.to_path_buf(),
-      language: self.language_name(),
-      source: source.to_vec(),
-      line_count: source.iter().filter(|&&b| b == b'\n').count() + 1,
-      declarations: decls,
-      error_count: count_parse_errors(root.clone()),
-      imports: Vec::new(),
-      object_properties: Vec::new(),
-    }
+    parse_c_family(self.language_name(), path, source, root)
+  }
+}
+
+pub struct CAdapter;
+
+impl LanguageAdapter for CAdapter {
+  fn language_name(&self) -> &'static str {
+    "c"
+  }
+
+  fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
+    parse_c_family(self.language_name(), path, source, root)
+  }
+}
+
+fn parse_c_family<'a, D: Doc>(
+  language: &'static str,
+  path: &Path,
+  source: &[u8],
+  root: Node<'a, D>,
+) -> ParseResult {
+  let mut decls = Vec::new();
+  let mut protos = Prototypes {
+    is_c: language == "c",
+    conditionals: _conditionals(&root),
+    guards: _guards(&root),
+    macro_changes: _macro_changes(source),
+    ..Prototypes::default()
+  };
+  _walk_namespace(&root, source, &mut protos, &mut decls);
+  // What has internal linkage in a header is copied into every file that
+  // includes it and is callable from each, so the walk's `private` on it
+  // stands only in a translation unit (#172).
+  if !_is_translation_unit(path) {
+    _clear_internal(&mut decls);
+  }
+  ParseResult {
+    path: path.to_path_buf(),
+    language,
+    source: source.to_vec(),
+    line_count: source.iter().filter(|&&b| b == b'\n').count() + 1,
+    declarations: decls,
+    error_count: count_parse_errors(root.clone()),
+    imports: Vec::new(),
+    object_properties: Vec::new(),
   }
 }
 
@@ -220,8 +267,222 @@ impl LanguageAdapter for CppAdapter {
 struct Prototypes {
   /// The namespaces the walk is in, outermost first; an unnamed one is `?`.
   path: Vec<String>,
-  /// Each `static` prototype's key; see [`_function_key`].
-  statics: HashSet<(Vec<String>, Vec<String>)>,
+  /// Where each `static` prototype stands, by its key; see [`_function_key`].
+  statics: HashMap<(Vec<String>, Vec<String>), Vec<usize>>,
+  /// The file's conditionals that have an `#else` or `#elif`.
+  conditionals: Vec<Conditional>,
+  /// The branches built only with a macro defined, or only without it.
+  guards: Vec<Guard>,
+  /// Where a macro may change; see [`_macro_changes`].
+  macro_changes: Vec<(usize, Option<String>)>,
+  /// C has no function overloading, so an earlier `static int f();` gives
+  /// `int f(int x) { ... }` internal linkage regardless of parameter list.
+  is_c: bool,
+}
+
+impl Prototypes {
+  /// Whether a `static` prototype of `key` applies to a definition at byte
+  /// `at`: one in a branch that is never built together with it does not.
+  fn is_internal(&self, key: &(Vec<String>, Vec<String>), at: usize) -> bool {
+    self.statics.get(key).is_some_and(|protos| {
+      protos.iter().any(|&proto| {
+        !self.conditionals.iter().any(|c| c.separates(proto, at))
+          && !self.guards_exclude(proto, at)
+      })
+    })
+  }
+
+  /// Whether byte `a` needs a macro defined that byte `b` needs undefined,
+  /// or the reverse (`#ifdef X` … `#endif` and a later `#ifndef X`). Both
+  /// can hold in one build when the macro may change between the two tests
+  /// (`#ifndef X`, `#define X`, `#endif`, `#ifdef X`).
+  fn guards_exclude(&self, a: usize, b: usize) -> bool {
+    let around = |at: usize| self.guards.iter().filter(move |g| g.bytes.contains(&at));
+    let changes = |g: &Guard, h: &Guard| {
+      let between = g.tested.min(h.tested)..g.tested.max(h.tested);
+      self.macro_changes.iter().any(|(at, name)| {
+        between.contains(at) && name.as_ref().is_none_or(|name| *name == g.name)
+      })
+    };
+    around(a).any(|g| {
+      around(b).any(|h| g.name == h.name && g.defined != h.defined && !changes(g, h))
+    })
+  }
+}
+
+/// A branch that is built only when the macro `name` is `defined`, or only
+/// when it is not.
+struct Guard {
+  /// Where the condition is tested, which for an `#else` is its `#if`.
+  tested: usize,
+  bytes: std::ops::Range<usize>,
+  name: String,
+  defined: bool,
+}
+
+/// The guards around a file's declarations: `#ifdef X`, `#ifndef X`,
+/// `#if defined(X)`, `#if !defined(X)`, and what follows their `#else` or
+/// `#elif`.
+fn _guards<'a, D: Doc>(root: &Node<'a, D>) -> Vec<Guard> {
+  let mut out: Vec<Guard> = Vec::new();
+  _walk_conditionals(root, |node| {
+    let Some((name, defined)) = _tested_macro(node) else {
+      return;
+    };
+    let all = node.range();
+    let mut own = all.clone();
+    if let Some(alternative) = node.field("alternative") {
+      own.end = alternative.range().start;
+      out.push(Guard {
+        tested: all.start,
+        bytes: own.end..all.end,
+        name: name.clone(),
+        defined: !defined,
+      });
+    }
+    out.push(Guard {
+      tested: all.start,
+      bytes: own,
+      name,
+      defined,
+    });
+  });
+  out
+}
+
+/// Where a file may change what a macro is: each `#define` and `#undef`,
+/// with the macro's name, and each `#include`, whose header may hold either
+/// for any macro, with `None`.
+fn _macro_changes(src: &[u8]) -> Vec<(usize, Option<String>)> {
+  let mut out = Vec::new();
+  let mut start = 0;
+  for line in _blank_comments(src).split(|&b| b == b'\n') {
+    let at = start;
+    start += line.len() + 1;
+    let line = String::from_utf8_lossy(line).replace(CONTINUATION, "");
+    let Some(directive) = line.trim_start().strip_prefix('#') else {
+      continue;
+    };
+    let directive = directive.trim_start();
+    if directive.starts_with("include") || directive.starts_with("import") {
+      out.push((at, None));
+    } else if let Some(rest) = directive
+      .strip_prefix("define")
+      .or_else(|| directive.strip_prefix("undef"))
+    {
+      let name = rest
+        .trim_start()
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+      out.push((at, Some(name.to_string())));
+    }
+  }
+  out
+}
+
+/// Stands for each byte of a line continuation in [`_blank_comments`].
+const CONTINUATION: char = '\u{1}';
+
+/// `src` with its comments and literals as spaces and its line continuations
+/// as [`CONTINUATION`], so that a directive stands on one line and every
+/// offset stays. A continuation joins what is around it (`FL\` and `AG` on
+/// the next line are `FLAG`), so a reader of the text removes it.
+fn _blank_comments(src: &[u8]) -> Vec<u8> {
+  let mut out: Vec<u8> = src
+    .iter()
+    .zip(code_mask(src))
+    .map(|(&b, code)| if code { b } else { b' ' })
+    .collect();
+  for i in 0..out.len() {
+    let len = match &out[i..] {
+      [b'\\', b'\n', ..] => 2,
+      [b'\\', b'\r', b'\n', ..] => 3,
+      _ => continue,
+    };
+    out[i..i + len].fill(CONTINUATION as u8);
+  }
+  out
+}
+/// The one macro a conditional tests for being defined, and whether its
+/// branch is built when it is; `None` for any other condition.
+fn _tested_macro<'a, D: Doc>(node: &Node<'a, D>) -> Option<(String, bool)> {
+  if let Some(name) = node.field("name") {
+    let directive = node.children().next()?.text().to_string();
+    let defined = match directive.trim_start_matches('#').trim() {
+      "ifdef" | "elifdef" => true,
+      "ifndef" | "elifndef" => false,
+      _ => return None,
+    };
+    return Some((name.text().to_string(), defined));
+  }
+  let condition = _blank_comments(node.field("condition")?.text().as_bytes());
+  let condition: String = String::from_utf8_lossy(&condition)
+    .replace(CONTINUATION, "")
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ");
+  let (test, defined) = match condition.strip_prefix('!') {
+    Some(rest) => (rest.trim_start(), false),
+    None => (condition.as_str(), true),
+  };
+  let name = test.strip_prefix("defined")?;
+  let name = name
+    .trim_start()
+    .strip_prefix('(')
+    .and_then(|n| n.strip_suffix(')'))
+    .or_else(|| name.strip_prefix(' '))?
+    .trim();
+  let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+  is_name.then(|| (name.to_string(), defined))
+}
+
+/// The bytes a conditional spans, and where its `#else` or `#elif` starts.
+struct Conditional {
+  start: usize,
+  alternative: usize,
+  end: usize,
+}
+
+impl Conditional {
+  /// Whether bytes `a` and `b` stand in branches that exclude each other.
+  fn separates(&self, a: usize, b: usize) -> bool {
+    let own = self.start..self.alternative;
+    let other = self.alternative..self.end;
+    (own.contains(&a) && other.contains(&b)) || (own.contains(&b) && other.contains(&a))
+  }
+}
+
+/// The conditionals around a file's declarations that have an alternative.
+/// An `#elif` nests in the branch before it and is a conditional of its own.
+fn _conditionals<'a, D: Doc>(root: &Node<'a, D>) -> Vec<Conditional> {
+  let mut out = Vec::new();
+  _walk_conditionals(root, |node| {
+    if let Some(alternative) = node.field("alternative") {
+      out.push(Conditional {
+        start: node.range().start,
+        alternative: alternative.range().start,
+        end: node.range().end,
+      });
+    }
+  });
+  out
+}
+
+/// Calls `visit` on each preprocessor directive around or among a file's
+/// declarations; those inside a function or a type are left out.
+fn _walk_conditionals<'a, D: Doc>(root: &Node<'a, D>, mut visit: impl FnMut(&Node<'a, D>)) {
+  walk_preorder(root, |node| {
+    let kind = node.kind();
+    if kind.starts_with("preproc_") {
+      visit(node);
+      return true;
+    }
+    matches!(
+      kind.as_ref(),
+      "translation_unit" | "namespace_definition" | "linkage_specification" | "declaration_list"
+    )
+  });
 }
 
 /// The declarations among the items of a translation unit or a namespace
@@ -238,9 +499,10 @@ fn _walk_namespace<'a, D: Doc>(
     if item.kind() == "declaration" && _is_static(&item) {
       // `static int f(int), g(int);` declares both.
       for declarator in item.field_children("declarator") {
-        protos
-          .statics
-          .extend(_function_key(&declarator, &protos.path));
+        if let Some(key) = _function_key(&declarator, &protos.path, protos.is_c) {
+          let at = item.range().start;
+          protos.statics.entry(key).or_default().push(at);
+        }
       }
     }
   }
@@ -251,8 +513,8 @@ fn _walk_namespace<'a, D: Doc>(
     if item.kind() == "function_definition"
       && item
         .field("declarator")
-        .and_then(|d| _function_key(&d, &protos.path))
-        .is_some_and(|key| protos.statics.contains(&key))
+        .and_then(|d| _function_key(&d, &protos.path, protos.is_c))
+        .is_some_and(|key| protos.is_internal(&key, item.range().start))
     {
       for d in &mut out[start..] {
         d.visibility = "private".to_string();
@@ -279,6 +541,7 @@ fn _templated<'a, D: Doc>(item: &Node<'a, D>) -> Node<'a, D> {
 fn _function_key<'a, D: Doc>(
   declarator: &Node<'a, D>,
   path: &[String],
+  is_c: bool,
 ) -> Option<(Vec<String>, Vec<String>)> {
   let (func, _) = _function_declarator(declarator)?;
   // `int (f)(int)` keeps a macro `f` from expanding and names `f`.
@@ -290,6 +553,9 @@ fn _function_key<'a, D: Doc>(
     .collect();
   let mut segments = path.to_vec();
   segments.extend(name.split("::").filter(|s| !s.is_empty()).map(String::from));
+  if is_c {
+    return Some((segments, Vec::new()));
+  }
   let types = func
     .field("parameters")?
     .children()
@@ -393,6 +659,22 @@ fn _namespace_item<'a, D: Doc>(
     "enum_specifier" => out.extend(_enum_to_decl(child, src)),
     // `typedef struct { … } Point;` defines the type it names.
     "type_definition" => out.extend(_typedef_to_decl(child, src)),
+    // `struct Point { int x; } point;` wraps the type definition inside a
+    // `declaration`. Only surface named definitions that carry a body so
+    // variable declarations like `struct Point p;` are ignored.
+    "declaration" => {
+      if let Some(ty) = child.field("type") {
+        if ty.field("name").is_some() && ty.field("body").is_some() {
+          match ty.kind().as_ref() {
+            "class_specifier" | "struct_specifier" | "union_specifier" => {
+              out.extend(_class_to_decl(&ty, src))
+            }
+            "enum_specifier" => out.extend(_enum_to_decl(&ty, src)),
+            _ => {}
+          }
+        }
+      }
+    }
     // `extern "C"` changes linkage, not scope: what it holds is declared
     // where it stands, a braced list or a single declaration.
     "linkage_specification" => {
@@ -481,7 +763,7 @@ fn _mark_internal(decls: &mut [Declaration]) {
 /// file, which the build joins with the sketch's others.
 fn _is_translation_unit(path: &Path) -> bool {
   path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-    ["cpp", "cc", "cxx", "c++", "cu"]
+    ["c", "cpp", "cc", "cxx", "c++", "cu"]
       .iter()
       .any(|unit| e.eq_ignore_ascii_case(unit))
   })
@@ -954,6 +1236,7 @@ fn _function_to_decl<'a, D: Doc>(
     .and_then(|(f, _)| _function_name_and_params(f))
     .map(|(_, params, trailing)| (params, trailing))
     .unwrap_or_default();
+  let params = _knr_param_types(node, params);
 
   let kind = if inside_class {
     if name.contains("operator") {
@@ -1185,6 +1468,7 @@ fn _function_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> 
             | "optional_parameter_declaration"
             | "variadic_parameter_declaration"
             | "variadic_parameter"
+            | "identifier"
         )
       {
         let text = collapse_ws(&child.text());
@@ -1195,6 +1479,54 @@ fn _function_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> 
     }
   }
   params
+}
+
+/// Old-style (K&R) C definitions name their parameters in an identifier list
+/// and declare each one's type after the declarator, before the body
+/// (`int f(a, b) char *a; long b; { … }`). Give each bare name the type its
+/// declaration gives it, so the signature reads `f(char *a, long b)`.
+fn _knr_param_types<'a, D: Doc>(node: &Node<'a, D>, params: Vec<String>) -> Vec<String> {
+  let declarations: Vec<Node<'a, D>> = node
+    .children()
+    .filter(|c| c.kind().as_ref() == "declaration")
+    .collect();
+  if declarations.is_empty() {
+    return params;
+  }
+  params
+    .into_iter()
+    .map(|param| {
+      if param.is_empty() || !param.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return param;
+      }
+      for decl in &declarations {
+        let Some(ty) = decl.field("type") else {
+          continue;
+        };
+        let mut declarators = decl.field_children("declarator").peekable();
+        let Some(first_end) = declarators.peek().map(|d| d.range().start) else {
+          continue;
+        };
+        let prefix: Vec<String> = decl
+          .children()
+          .take_while(|c| c.range().end <= first_end)
+          .map(|c| collapse_ws(&c.text()))
+          .filter(|s| !s.is_empty())
+          .collect();
+        let type_str = if prefix.is_empty() {
+          collapse_ws(&ty.text())
+        } else {
+          prefix.join(" ")
+        };
+        for declarator in declarators {
+          if _declarator_name(&declarator).as_deref() == Some(param.as_str()) {
+            return format!("{} {}", type_str, collapse_ws(&declarator.text()));
+          }
+        }
+      }
+      param
+    })
+    .collect()
 }
 
 /// Extract just the bare callable name from a `function_definition` node by

@@ -76,6 +76,7 @@ pub enum Lang {
   Kotlin,
   CSharp,
   Go,
+  C,
   Cpp,
   Php,
   Ruby,
@@ -87,6 +88,10 @@ impl Lang {
   pub fn from_path(p: &Path) -> Option<Self> {
     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+    // `.C` is C++ by the convention GCC and Clang follow, not C.
+    if ext == "C" {
+      return Some(Self::Cpp);
+    }
     let lang = match ext.to_ascii_lowercase().as_str() {
       "rs" => Self::Rust,
       "py" | "pyi" => Self::Python,
@@ -98,6 +103,7 @@ impl Lang {
       "kt" | "kts" => Self::Kotlin,
       "cs" => Self::CSharp,
       "go" => Self::Go,
+      "c" => Self::C,
       "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hxx" | "hh" | "h++" | "h" => Self::Cpp,
       "php" => Self::Php,
       "rb" => Self::Ruby,
@@ -468,4 +474,16 @@ fn pick_after(line: &str, keywords: &[&str]) -> Option<String> {
     }
   }
   None
+}
+
+#[cfg(test)]
+mod tests {
+  use super::Lang;
+  use std::path::Path;
+
+  #[test]
+  fn uppercase_c_extension_is_c_plus_plus() {
+    assert!(matches!(Lang::from_path(Path::new("w.C")), Some(Lang::Cpp)));
+    assert!(matches!(Lang::from_path(Path::new("w.c")), Some(Lang::C)));
+  }
 }

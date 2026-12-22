@@ -421,11 +421,11 @@ fn receiver_admits(
   target_scopes: &HashSet<&str>,
   target_modules: &HashSet<String>,
 ) -> bool {
-  use crate::calls::resolve::{qn_lang, receiver_is_self_like};
+  use crate::calls::resolve::{qn_lang, receiver_is_self_like_for};
   let Some(recv) = e.receiver.as_deref() else {
     return true;
   };
-  if receiver_is_self_like(Some(recv)) {
+  if receiver_is_self_like_for(qn_lang(&e.source), Some(recv)) {
     return true;
   }
   if e.receiver_scope == crate::core::ReceiverScope::Absolute

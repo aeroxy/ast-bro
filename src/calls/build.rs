@@ -439,12 +439,18 @@ fn walk(
         line: d.start_line as u32,
         kind: d.kind.to_string(),
         arities: crate::calls::elixir::arities(rel_file, d),
-        // A C++ free function has no access level, so `private` on one is
+        // A C/C++ free function has no access level, so `private` on one is
         // the adapter's mark for internal linkage. A private method is
         // still callable from the class's other files.
-        file_local: language == "cpp"
+        file_local: matches!(language, "c" | "cpp")
           && d.kind == DeclarationKind::Function
           && d.visibility == "private",
+        cpp_member: language == "cpp"
+          && match d.kind {
+            DeclarationKind::Constructor | DeclarationKind::Destructor => true,
+            DeclarationKind::Function => names_class_member(&d.signature, &d.name),
+            _ => false,
+          },
       });
       for cs in &d.calls {
         raw_edges.push(call_to_raw(qn.clone(), cs, nesting));
@@ -476,6 +482,7 @@ fn walk(
           kind: d.kind.to_string(),
           arities: Vec::new(),
           file_local: false,
+          cpp_member: false,
         },
       ));
       for cs in &d.calls {
@@ -514,6 +521,22 @@ fn walk(
 /// and its `@x.setter` are `def`s, and `--no-fields` needs them to be
 /// properties, but `callees` and `callers` still look them up as functions.
 /// A C# or Kotlin property is not one, and its accessors carry no call sites.
+/// Whether `signature` declares `name` scoped under a class or namespace
+/// (`void Clock::tick() {}`), rather than merely containing `::` in a return
+/// or parameter type (`extern "C" std::size_t answer(void)`).
+fn names_class_member(signature: &str, name: &str) -> bool {
+  let scoped = format!("::{name}");
+  // The declarator comes before the parameter list, where a parameter type
+  // such as `Clock::tick t` names no member. A name with a `(` in it
+  // (`operator()`) opens before the parameters, so it is let through.
+  let params = signature.find('(').unwrap_or(signature.len());
+  signature.match_indices(&scoped).any(|(at, _)| {
+    let rest = signature[at + scoped.len()..].trim_start();
+    (at < params || name.contains('('))
+      && (rest.is_empty() || rest.starts_with(['(', '<']))
+  })
+}
+
 fn is_callable(d: &Declaration) -> bool {
   use DeclarationKind::*;
   match d.kind {

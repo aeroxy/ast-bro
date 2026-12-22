@@ -172,6 +172,15 @@ pub fn apply_delta_to_calls(
       .map(|(qn, _)| qn),
   );
 
+  // The C++ members among them, which no C file can call: one that becomes a
+  // free function of the same qn is a new candidate for a C call.
+  let members_before: HashSet<crate::calls::graph::Qn> = calls
+    .callable_meta
+    .iter()
+    .filter(|(qn, meta)| meta.cpp_member && changed.contains(qn.file()))
+    .map(|(qn, _)| qn.clone())
+    .collect();
+
   // 3. Drop changed-file qns from per-callable + per-type metadata.
   calls
     .callable_meta
@@ -218,7 +227,7 @@ pub fn apply_delta_to_calls(
   // call elsewhere that pass B bound to the one function of such a name may
   // have just gained a homonym. An edit that leaves a file's definitions as
   // they were gains none.
-  let gained = gained_names(
+  let mut gained = gained_names(
     &names_before,
     names_of(new_passes.iter().flat_map(|fp| {
       fp.defined
@@ -228,6 +237,13 @@ pub fn apply_delta_to_calls(
         .map(|(qn, _)| qn)
     })),
   );
+  for fp in &new_passes {
+    for (qn, meta) in fp.defined.iter().zip(&fp.callable_locations) {
+      if !meta.cpp_member && !meta.file_local && members_before.contains(qn) {
+        gained.insert(qn.name().to_string());
+      }
+    }
+  }
 
   // 6. Splice new qns into the live indices before resolving — so when
   //    pass A/B looks up the global symbol_table for a new edge, the
@@ -429,6 +445,16 @@ pub fn apply_delta_to_calls(
             // unnamed namespace, with no edit to the caller. Step 9
             // resolves it by the cold rules.
             || !resolve::admits_by_linkage(&e.file, qn, &calls.callable_meta)
+            // A call to what the method rule now drops: a C++ free function
+            // a C file calls, made a class member of the same qn with no
+            // edit to the caller. Step 9 resolves it by the cold rules.
+            || (e.receiver_scope == crate::core::ReceiverScope::None
+              && !resolve::admits_by_method_rule(
+                crate::deps::resolver::Lang::from_path(&e.file),
+                e.receiver.as_deref(),
+                qn,
+                &calls.callable_meta,
+              ))
             // A production call matched by name to what is now test code
             // (#177): its module may have become test-only with no edit to
             // either file. Step 9 resolves it by the cold rules. An import
@@ -706,7 +732,7 @@ pub fn apply_delta_to_calls(
       // receivers (`crate`/`super`) withhold single-match promotion —
       // the one match may sit in a scope the keyword rules out.
       let recv = e.receiver.as_deref();
-      let has_receiver = !crate::calls::resolve::receiver_is_self_like(recv)
+      let has_receiver = !crate::calls::resolve::receiver_is_self_like_for(lang, recv)
         || crate::calls::resolve::receiver_is_scope_shifting(recv)
         || held_import;
       if cands.len() == 1 && !has_receiver {
