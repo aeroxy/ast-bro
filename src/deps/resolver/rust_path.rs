@@ -54,10 +54,13 @@ pub(super) fn resolve_rust(
     }
     name => {
       // A first segment names a child module of the current module when
-      // one has the name (rustc's 2018 paths: `mod common; use
-      // common::x;`).
+      // one has the name and a `mod` declares it (rustc's 2018 paths:
+      // `mod common; use common::x;`).
       let here = module_of(from.to_path_buf(), idx);
-      let child = child_module(&here.dir, name, idx).is_some();
+      let child = child_module(&here.dir, name, idx).is_some()
+        && ctx
+          .rust_mods
+          .is_none_or(|mods| mods.iter().any(|m| m == name));
       if Some(name) == ctx.rust_crate_name {
         // The library's crate root: the root manifest's `[lib] path`, else
         // `src/lib.rs`.
