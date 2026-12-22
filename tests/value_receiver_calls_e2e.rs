@@ -2052,6 +2052,85 @@ fn a_project_class_named_like_an_unfollowable_python_base_makes_no_exact_call() 
 }
 
 #[test]
+fn a_typescript_base_a_re_export_renames_makes_no_exact_call() {
+  // `Parent3` in `c1.ts` (imported from `reexp.ts`), `c2.ts` (from
+  // `reexp2.ts`, which re-exports `reexp.ts` with `export *`), `c5.ts`
+  // (`ns.Parent3` after `import * as ns from './reexp'`), `c8.ts` (`P`
+  // after `import { Parent3 as P } from './reexp'`) and the class `make`
+  // declares in `c6.ts` is `Base` by `reexp.ts`'s `export { Base as
+  // Parent3 } from './base'`: a base the tables cannot follow, whether or
+  // not a project class `Parent3` elsewhere shares its name. `c3.ts`
+  // extends `Base` itself, `c4.ts` a class from a package and `c7.ts` the
+  // builtin `Error`, beside imports from the project: those bases are
+  // followed as before.
+  let r = Repo::new();
+  r.write(
+    "base.ts",
+    "export class Base {\n  r0(): void {}\n  r1(): void {}\n  r2(): void {}\n  r3(): void {}\n\
+     \x20 r4(): void {}\n  r5(): void {}\n  r6(): void {}\n  r7(): void {}\n}\n",
+  );
+  r.write("reexp.ts", "export { Base as Parent3 } from './base';\n");
+  r.write("reexp2.ts", "export * from './reexp';\n");
+  r.write(
+    "c1.ts",
+    "import { Parent3 } from './reexp';\nexport class C1 extends Parent3 {\n  r1(): void {}\n}\n",
+  );
+  r.write(
+    "c2.ts",
+    "import { Parent3 } from './reexp2';\nexport class C2 extends Parent3 {\n  r2(): void {}\n}\n",
+  );
+  r.write(
+    "c3.ts",
+    "import { Base } from './base';\nexport class C3 extends Base {}\n",
+  );
+  r.write(
+    "c4.ts",
+    "import { Widget } from 'vendor';\nimport { Base } from './base';\n\
+     export class C4 extends Widget {\n  r3(): void {}\n}\nexport const b = Base;\n",
+  );
+  r.write(
+    "c5.ts",
+    "import * as ns from './reexp';\nexport class C5 extends ns.Parent3 {\n  r5(): void {}\n}\n",
+  );
+  r.write(
+    "c6.ts",
+    "import { Parent3 } from './reexp';\n\
+     export function make() {\n  class C6 extends Parent3 {\n    r6(): void {}\n  }\n  return C6;\n}\n",
+  );
+  r.write(
+    "c7.ts",
+    "import { Base } from './base';\n\
+     export class C7 extends Error {\n  r4(): void {}\n}\nexport const b = Base;\n",
+  );
+  r.write(
+    "c8.ts",
+    "import { Parent3 as P } from './reexp';\nexport class C8 extends P {\n  r7(): void {}\n}\n",
+  );
+  let mut user = String::from("import { Base } from './base';\n");
+  for i in 0..=7 {
+    user.push_str(&format!(
+      "export function u{i}(b: Base): void {{ b.r{i}(); }}\n"
+    ));
+  }
+  r.write("use.ts", &user);
+  let check = |r: &Repo| {
+    for i in 0..=7 {
+      let out = callees(r, &format!("u{i}"));
+      let got = edge(&out, &format!("Base::r{i}"));
+      if [0, 3, 4].contains(&i) {
+        assert_eq!(got, Some("Exact"), "u{i}: {out}");
+      } else {
+        assert_ne!(got, Some("Exact"), "u{i}: {out}");
+      }
+    }
+  };
+  check(&r);
+  // A project class `Parent3` that none of them imports.
+  r.write("other.ts", "export class Parent3 {}\n");
+  check(&r);
+}
+
+#[test]
 fn a_local_class_whose_base_a_function_star_import_may_bind_makes_no_exact_call() {
   // `P` in `make` is `Base` by `from reexp import *` in the function
   // (Python 2 allows a star import there), which binds no name the

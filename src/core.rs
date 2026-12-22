@@ -65,7 +65,9 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// TypeScript's aliases too, so an update decides a call on a value by its
 /// receiver's type as a cold build does (#277), and `CallGraph::local_classes`,
 /// so an update sees the classes declared inside a function as a cold build
-/// does (#277).
+/// does (#277), and `TypeMeta::base_imports` and
+/// `LocalClass::base_imports`, so an update reads which file a TypeScript
+/// base comes from as a cold build does (#277).
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
@@ -549,6 +551,10 @@ pub struct ParseResult {
 pub struct LocalClass {
   pub bases: Vec<String>,
   pub methods: Vec<String>,
+  /// TypeScript: the bases whose first name an import of the file binds,
+  /// with its module (`TypeMeta::base_imports`).
+  #[serde(default)]
+  pub base_imports: Vec<(String, String)>,
 }
 
 /// A property of a module-level `const` object literal whose value is a

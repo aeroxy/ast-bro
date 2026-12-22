@@ -962,7 +962,12 @@ fn mro_beside(
 /// - Python: a name, or a module-qualified name's module, that an import
 ///   of the file brings in from a project file (`from reexp import
 ///   Parent3`, `import reexp` then `reexp.Parent3`), or a name no import
-///   binds in a file with a star import from a project file.
+///   binds in a file with a star import from a project file;
+/// - TypeScript: a base whose first name an import of the file brings in
+///   from a project file that does not declare a project type of the
+///   base's name, whether or not one elsewhere has it
+///   (`TypeMeta::base_imports`): the file may re-export another class
+///   under the name.
 ///
 /// A name an import brings in from outside the project (the dep graph
 /// lists it as external, which a package of the project's own workspace
@@ -988,14 +993,29 @@ fn undecided_types(tables: &TypeTables, deps: &DepGraph) -> HashSet<Qn> {
         .any(|(w, declared)| w == written && declared.is_empty());
       let key = type_key(lang, written);
       let renamed = tables.aliased_bases.contains(&(qn.clone(), key.clone()));
+      let import = base_import(&meta.base_imports, written);
+      let from = import_targets(lang, &meta.file, import, deps);
       let to_project = renamed
-        && tables
-          .renamed_bases
-          .iter()
-          .any(|(k, qns)| qns.contains(qn) && tables.type_by_name.contains_key(k));
+        && if from.is_empty() {
+          tables
+            .renamed_bases
+            .iter()
+            .any(|(k, qns)| qns.contains(qn) && tables.type_by_name.contains_key(k))
+        } else {
+          // `import { Parent3 as P } from './reexp'`: the name it renames
+          // is a project type only when `reexp.ts` declares it.
+          meta
+            .base_renames
+            .iter()
+            .filter(|(w, declared)| w == written && !declared.is_empty())
+            .filter_map(|(_, declared)| tables.type_by_name.get(&type_key(lang, declared)))
+            .flatten()
+            .any(|t| from.iter().any(|f| *f == deps.root.join(t.file())))
+        };
       !to_project
-        && base_kind(lang, &meta.file, written, unnamed, renamed, tables, deps)
-          == BaseKind::Undecided
+        && base_kind(
+          lang, &meta.file, written, import, unnamed, renamed, tables, deps,
+        ) == BaseKind::Undecided
     });
     if undecided {
       seeds.push(qn.clone());
@@ -1044,13 +1064,50 @@ enum BaseKind {
   Outside,
 }
 
-/// The kind of the base `written` of a type in `file`: `unnamed` when the
-/// file records no declared name for it (`TypeMeta::base_renames`),
-/// `renamed` when an import of the file renames it.
+/// TypeScript: the project files the import of `module` in `file` leads
+/// to (none for a package, or for another language).
+fn import_targets<'a>(
+  lang: Option<Lang>,
+  file: &Path,
+  module: Option<&str>,
+  deps: &'a DepGraph,
+) -> Vec<&'a Path> {
+  let Some(module) = module else {
+    return Vec::new();
+  };
+  if !matches!(lang, Some(Lang::TypeScript | Lang::Tsx | Lang::JavaScript)) {
+    return Vec::new();
+  }
+  deps
+    .forward
+    .get(&deps.root.join(file))
+    .map_or(&[][..], Vec::as_slice)
+    .iter()
+    .filter(|e| e.raw_path.as_deref() == Some(module))
+    .map(|e| e.target.as_path())
+    .collect()
+}
+
+/// The module of the import that binds the first name of the base
+/// `written` (`TypeMeta::base_imports`).
+fn base_import<'a>(imports: &'a [(String, String)], written: &str) -> Option<&'a str> {
+  imports
+    .iter()
+    .find(|(w, _)| w == written)
+    .map(|(_, module)| module.as_str())
+}
+
+/// The kind of the base `written` of a type in `file`: `import` the module
+/// of the TypeScript import that binds its first name
+/// (`TypeMeta::base_imports`), `unnamed` when the file records no declared
+/// name for it (`TypeMeta::base_renames`), `renamed` when an import of the
+/// file renames it.
+#[allow(clippy::too_many_arguments)]
 fn base_kind(
   lang: Option<Lang>,
   file: &Path,
   written: &str,
+  import: Option<&str>,
   unnamed: bool,
   renamed: bool,
   tables: &TypeTables,
@@ -1074,8 +1131,26 @@ fn base_kind(
     }
     _ => false,
   };
+  // TypeScript: the project files the import that binds the base's first
+  // name is from. A file may re-export a name under another
+  // (`export { Base as Parent3 } from './base'`), directly or through
+  // `export *`, and the tables do not follow a re-export: a base from such
+  // a file is the project type of its name only when that file declares
+  // it, and otherwise one the tables cannot follow. A base from a package,
+  // or one no import binds, keeps the answer by its name.
+  let from = import_targets(lang, rel, import, deps);
   if !renamed {
     if let Some(types) = tables.type_by_name.get(&key) {
+      if !from.is_empty() {
+        let declares = |qn: &Qn| {
+          Path::new(qn.file()) == rel || from.iter().any(|t| *t == deps.root.join(qn.file()))
+        };
+        return if types.iter().any(declares) {
+          BaseKind::Project
+        } else {
+          BaseKind::Undecided
+        };
+      }
       // In Python a project type of the name is the base only where the
       // file sees it: it declares it, or an import that binds the name (or
       // a star import) is from its file. `from reexp import Parent3`, which
@@ -1096,6 +1171,9 @@ fn base_kind(
       }
       return BaseKind::Undecided;
     }
+  }
+  if !from.is_empty() {
+    return BaseKind::Undecided;
   }
   if !python || python_plain_base(written) || builtin_type(lang, written, &key) {
     return BaseKind::Outside;
@@ -1147,6 +1225,7 @@ fn local_classes(
           lang,
           Path::new(file.file()),
           written,
+          base_import(&class.base_imports, written),
           false,
           false,
           tables,
@@ -1528,6 +1607,7 @@ mod tests {
         line: 1,
         bases: bases.iter().map(|b| b.to_string()).collect(),
         base_renames: Vec::new(),
+        base_imports: Vec::new(),
       };
       by_name
         .entry(type_key(qn_lang(&qn), qn.name()))
