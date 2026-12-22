@@ -15,9 +15,11 @@ impl LanguageAdapter for RustAdapter {
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let _macros = MacroScope::enter(&root, source);
     SCOPE_USES.with(|c| c.borrow_mut().clear());
+    SUPER_GLOBS.with(|c| c.borrow_mut().clear());
     let mut decls = Vec::new();
     _walk_mod(&root, source, &mut decls);
     SCOPE_USES.with(|c| c.borrow_mut().clear());
+    SUPER_GLOBS.with(|c| c.borrow_mut().clear());
     let mut imports = Vec::new();
     _walk_imports(&root, source, &mut imports);
     ParseResult {
@@ -897,13 +899,15 @@ fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
 
 /// The path roots of a body's calls as the code around the body binds
 /// them. A name the body declares rules its root out
-/// (`_local_type_names`). A `use` in an inline module around the body
+/// (`_local_type_names`). A `use` in the inline module the body is in
 /// (not the file's, which the resolver follows) binds the root to the
 /// first segment of its path, followed on through the other such `use`s:
 /// `C` after `use crate::Config as C;` in `mod client { … }` starts in the
 /// project, so it has no root, and `F` after `use std::fs as F;` starts
 /// at `std`. A root a `use` in a function body binds (this one's, or one
-/// around it) is ruled out, so the call is decided as on main.
+/// around it) is ruled out, so the call is decided as on main, and so is
+/// one a `use` of a module around that inline module (the file's
+/// included) binds: a `use` binds a name in its own module only.
 fn _settle_path_roots<'a, D: Doc>(
   func: &Node<'a, D>,
   body: &Node<'a, D>,
@@ -926,26 +930,66 @@ fn _settle_path_roots<'a, D: Doc>(
     "function_item" | "impl_item" | "trait_item" | "mod_item" => false,
     _ => true,
   });
-  let mut uses = Vec::new();
+  // The `use`s of the inline module the function is in, and the names the
+  // modules around that one (the file included) bind: a `use` binds a
+  // name in its own module only, so such a name may be an item of the
+  // function's module, and the root is decided as on main. A `use
+  // super::*;` brings the parent's names in, so the parent's `use`s bind
+  // too, after the module's own and less the names its items shadow.
+  let mut uses: Option<Vec<ImportBinding>> = None;
+  let mut outer: Vec<String> = Vec::new();
+  // The items of the modules the globs passed through, while each module
+  // so far has `use super::*;`.
+  let mut through: Option<Vec<String>> = None;
   let mut node = func.parent();
   while let Some(n) = node {
     // An `impl` or `trait` body holds no `use`.
-    match n.kind().as_ref() {
-      "block" => local.extend(_scope_uses_once(&n, src).into_iter().map(|b| b.local)),
-      "declaration_list" if n.parent().is_some_and(|p| p.kind() == "mod_item") => {
-        uses.extend(_scope_uses_once(&n, src))
+    let module = match n.kind().as_ref() {
+      "block" => {
+        local.extend(_scope_uses_once(&n, src).into_iter().map(|b| b.local));
+        false
       }
-      _ => {}
+      "declaration_list" => n.parent().is_some_and(|p| p.kind() == "mod_item"),
+      "source_file" => uses.is_some(),
+      _ => false,
+    };
+    if module {
+      let found = _scope_uses_once(&n, src);
+      let first = uses.is_none();
+      match (&mut uses, &through) {
+        (None, _) => uses = Some(found),
+        (Some(seen), Some(items)) => {
+          let (shadowed, kept): (Vec<_>, Vec<_>) =
+            found.into_iter().partition(|b| items.contains(&b.local));
+          seen.extend(kept);
+          outer.extend(shadowed.into_iter().map(|b| b.local));
+        }
+        (Some(_), None) => outer.extend(found.into_iter().map(|b| b.local)),
+      }
+      // The file has no parent module to glob.
+      let glob = (n.kind() != "source_file")
+        .then(|| _super_glob_items_once(&n, src))
+        .flatten();
+      through = match (first, through.take(), glob) {
+        (true, _, glob) => glob,
+        (false, Some(mut items), Some(more)) => {
+          items.extend(more);
+          Some(items)
+        }
+        _ => None,
+      };
     }
     node = n.parent();
   }
+  let uses = uses.unwrap_or_default();
   for cs in calls.iter_mut() {
     if cs.path_root.as_ref().is_some_and(|r| local.contains(r)) {
       cs.path_root = None;
-    } else if !uses.is_empty() {
+    } else if !uses.is_empty() || !outer.is_empty() {
       cs.path_root = crate::calls::resolve::path_root_through(cs.path_root.take(), |n| {
         uses.iter().find(|b| b.local == n)
-      });
+      })
+      .filter(|r| !outer.contains(r));
     }
   }
 }
@@ -962,6 +1006,67 @@ thread_local! {
   /// How many scopes [`_scope_uses`] scanned, which a test reads.
   #[cfg(test)]
   static SCOPE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The items of a module body that has `use super::*;`, which shadow the
+/// names the glob brings in; `None` without such a glob.
+type SuperGlobs = std::collections::HashMap<(usize, usize), Option<Vec<String>>>;
+
+thread_local! {
+  /// [`_super_glob_items`] of each module of the file being parsed, read
+  /// once per module as [`SCOPE_USES`] is.
+  static SUPER_GLOBS: std::cell::RefCell<SuperGlobs> = std::cell::RefCell::default();
+}
+
+/// [`_super_glob_items`], scanned once per module of the file.
+fn _super_glob_items_once<'a, D: Doc>(scope: &Node<'a, D>, src: &[u8]) -> Option<Vec<String>> {
+  let range = scope.range();
+  let id = (range.start, range.end);
+  if let Some(found) = SUPER_GLOBS.with(|c| c.borrow().get(&id).cloned()) {
+    return found;
+  }
+  let found = _super_glob_items(scope, src);
+  SUPER_GLOBS.with(|c| c.borrow_mut().insert(id, found.clone()));
+  found
+}
+
+/// The names the items directly in the module body `scope` declare, when
+/// it has `use super::*;`, which brings in every name of the parent
+/// module that no item of its own shadows. `None` without that glob.
+fn _super_glob_items<'a, D: Doc>(scope: &Node<'a, D>, src: &[u8]) -> Option<Vec<String>> {
+  let glob = scope.children().any(|c| {
+    c.kind() == "use_declaration"
+      && c.field("argument").is_some_and(|a| {
+        a.kind() == "use_wildcard"
+          && a
+            .children()
+            .next()
+            .is_some_and(|p| p.kind() == "super" && &src[p.range()] == b"super")
+      })
+  });
+  if !glob {
+    return None;
+  }
+  Some(
+    scope
+      .children()
+      .filter(|c| {
+        matches!(
+          c.kind().as_ref(),
+          "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "trait_item"
+            | "type_item"
+            | "mod_item"
+            | "function_item"
+            | "const_item"
+            | "static_item"
+        )
+      })
+      .filter_map(|c| c.field("name").map(|n| n.text().to_string()))
+      .collect(),
+  )
 }
 
 /// [`_scope_uses`], scanned once per scope of the file.
@@ -1659,7 +1764,8 @@ fn _is_pub_self(v: &str) -> bool {
 mod tests {
   #[test]
   fn a_module_s_uses_are_read_once_for_all_its_functions() {
-    // Each function's path roots read the `use`s of the modules around it.
+    // Each function's path roots read the `use`s of its module and of the
+    // modules around it.
     // A scan of the module per function was quadratic in its size.
     let mut src = String::from("pub struct B;\nmod inner {\n    use crate::B as C;\n");
     for i in 0..30 {
@@ -1671,6 +1777,7 @@ mod tests {
     super::SCOPE_SCANS.with(|w| w.set(0));
     let parsed = crate::main_helpers::parse_source(std::path::Path::new("big.rs"), src).unwrap();
     assert_eq!(parsed.declarations[1].children.len(), 30);
-    assert_eq!(super::SCOPE_SCANS.with(|w| w.get()), 1);
+    // One scan each for `inner` and for the file around it.
+    assert_eq!(super::SCOPE_SCANS.with(|w| w.get()), 2);
   }
 }
