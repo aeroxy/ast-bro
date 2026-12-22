@@ -14,8 +14,12 @@ impl LanguageAdapter for RustAdapter {
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let _macros = MacroScope::enter(&root, source);
+    SCOPE_USES.with(|c| c.borrow_mut().clear());
+    SUPER_GLOBS.with(|c| c.borrow_mut().clear());
     let mut decls = Vec::new();
     _walk_mod(&root, source, &mut decls);
+    SCOPE_USES.with(|c| c.borrow_mut().clear());
+    SUPER_GLOBS.with(|c| c.borrow_mut().clear());
     let mut imports = Vec::new();
     _walk_imports(&root, source, &mut imports);
     ParseResult {
@@ -27,6 +31,7 @@ impl LanguageAdapter for RustAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties: Vec::new(),
+      local_classes: Vec::new(),
     }
   }
 }
@@ -184,7 +189,7 @@ fn _node_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarati
     return Some(_trait_to_decl(node, src));
   }
   if kind == "function_item" {
-    return Some(_function_to_decl(node, src, false, Vis::Owned));
+    return Some(_function_to_decl(node, src, false, Vis::Owned, None));
   }
   if kind == "mod_item" {
     return Some(_mod_to_decl(node, src));
@@ -379,10 +384,20 @@ fn _trait_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
 
   let mut children = Vec::new();
   if let Some(body) = node.field("body") {
+    let owner = SelfScope {
+      self_type: Some(name.clone()),
+      fields: Vec::new(),
+    };
     for item in body.children() {
       match item.kind().as_ref() {
         "function_signature_item" | "function_item" => {
-          children.push(_function_to_decl(&item, src, true, Vis::Inherited));
+          children.push(_function_to_decl(
+            &item,
+            src,
+            true,
+            Vis::Inherited,
+            Some(&owner),
+          ));
         }
         "associated_type" => {
           if let Some(d) = _associated_type_to_decl(&item, src) {
@@ -448,9 +463,10 @@ fn _impl_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
     } else {
       Vis::Owned
     };
+    let owner = SelfScope::of_impl(node, src);
     for item in body.children() {
       match item.kind().as_ref() {
-        "function_item" => children.push(_function_to_decl(&item, src, true, vis)),
+        "function_item" => children.push(_function_to_decl(&item, src, true, vis, Some(&owner))),
         "const_item" => {
           if let Some(d) = _const_or_static_to_field(&item, src, vis) {
             children.push(d);
@@ -496,6 +512,7 @@ fn _function_to_decl<'a, D: Doc>(
   src: &[u8],
   is_method: bool,
   vis: Vis,
+  owner: Option<&SelfScope<'a, D>>,
 ) -> Declaration {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
 
@@ -514,6 +531,15 @@ fn _function_to_decl<'a, D: Doc>(
   let mut calls = Vec::new();
   if let Some(body) = node.field("body") {
     _walk_calls_in_body(&body, src, &mut calls);
+    _settle_path_roots(node, &body, src, &mut calls);
+    let local = _local_type_names(node, &body);
+    // A `use` in the body binds a name a type there may mean, which the
+    // file's own `use`s do not say: such a type has none. So does a `use`
+    // of an inline module around the function.
+    let mut typed_local = local;
+    typed_local.extend(_body_use_names(&body, src));
+    typed_local.extend(_inline_module_use_names(node, src));
+    _receiver_types(node, &body, src, &typed_local, owner).fill(&mut calls);
   }
 
   Declaration {
@@ -815,6 +841,9 @@ fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Ca
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: _path_root(&func, src),
+    receiver_type: None,
+    through_path: _through_path(&func),
   })
 }
 
@@ -829,6 +858,9 @@ fn _call_site_from_struct<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    receiver_type: None,
+    through_path: false,
   })
 }
 
@@ -843,8 +875,715 @@ fn _call_site_from_macro<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<C
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: _path_root(&macro_name, src),
+    receiver_type: None,
+    through_path: _through_path(&macro_name),
   })
 }
+
+/// Whether a callee is written through a path (`T::parse`, `json::parse`,
+/// `Vec::<u8>::new`), for `CallSite::through_path`.
+fn _through_path<'a, D: Doc>(callee: &Node<'a, D>) -> bool {
+  let callee = match callee.kind().as_ref() {
+    "generic_function" => callee.field("function"),
+    _ => Some(callee.clone()),
+  };
+  callee.is_some_and(|c| c.kind() == "scoped_identifier")
+}
+
+/// The first segment of the path a callee is written through, for
+/// `CallSite::path_root`: `std` in `std::fs::read`, also written
+/// `::std::fs::read`, and `Vec` in `Vec::<u8>::new`. `None` for a callee
+/// that is no path, and for a path that starts at a keyword, at a raw
+/// identifier (`r#type::f`) or at a qualified type (`<T as Trait>::f`). A generic parameter and an item the
+/// function declares are ruled out by the function (`_local_type_names`).
+fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
+  let callee = match callee.kind().as_ref() {
+    "generic_function" => callee.field("function")?,
+    _ => callee.clone(),
+  };
+  if callee.kind() != "scoped_identifier" {
+    return None;
+  }
+  // The first segment is the innermost `path` (`std` in `std::fs`, also
+  // written `::std`), or the type of a generic one (`Vec` in
+  // `Vec::<u8>`). Its text is the whole identifier, combining marks
+  // included (`A` + U+0301).
+  let mut head = callee.field("path")?;
+  loop {
+    head = match head.kind().as_ref() {
+      "scoped_identifier" | "scoped_type_identifier" => match head.field("path") {
+        Some(p) => p,
+        None => head.field("name")?,
+      },
+      "generic_type" => head.field("type")?,
+      "identifier" | "type_identifier" => break,
+      _ => return None,
+    };
+  }
+  let head = String::from_utf8_lossy(&src[head.range()]);
+  // A raw identifier (`r#type`) is spelled `r#type` by an inline module
+  // and `type` by a file module: neither can be checked, so the path is
+  // decided as on main.
+  if head.is_empty()
+    || head.starts_with("r#")
+    || matches!(head.as_ref(), "crate" | "self" | "super" | "Self")
+  {
+    return None;
+  }
+  Some(head.to_string())
+}
+
+/// The path roots of a body's calls as the code around the body binds
+/// them. A name the body declares rules its root out
+/// (`_local_type_names`). A `use` in the inline module the body is in
+/// (not the file's, which the resolver follows) binds the root to the
+/// first segment of its path, followed on through the other such `use`s:
+/// `C` after `use crate::Config as C;` in `mod client { … }` starts in the
+/// project, so it has no root, and `F` after `use std::fs as F;` starts
+/// at `std`. A root a `use` in a function body binds (this one's, or one
+/// around it) is ruled out, so the call is decided as on main, and so is
+/// one a `use` of a module around that inline module (the file's
+/// included) binds: a `use` binds a name in its own module only.
+fn _settle_path_roots<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  src: &[u8],
+  calls: &mut [CallSite],
+) {
+  if calls.iter().all(|cs| cs.path_root.is_none()) {
+    return;
+  }
+  let mut local = _local_type_names(func, body);
+  crate::adapters::base::walk_preorder(body, |n| match n.kind().as_ref() {
+    "use_declaration" => {
+      if let Some(arg) = n.field("argument") {
+        let mut bound = Vec::new();
+        _expand_use_tree(&arg, src, &Vec::new(), 0, &mut bound);
+        local.extend(bound.into_iter().map(|b| b.local));
+      }
+      false
+    }
+    "function_item" | "impl_item" | "trait_item" | "mod_item" => false,
+    _ => true,
+  });
+  // The `use`s of the inline module the function is in, and the names the
+  // modules around that one (the file included) bind: a `use` binds a
+  // name in its own module only, so such a name may be an item of the
+  // function's module, and the root is decided as on main. A `use
+  // super::*;` brings the parent's names in, so the parent's `use`s bind
+  // too, after the module's own and less the names its items shadow.
+  let mut uses: Option<Vec<ImportBinding>> = None;
+  let mut outer: Vec<String> = Vec::new();
+  // The items of the modules the globs passed through, while each module
+  // so far has `use super::*;`.
+  let mut through: Option<Vec<String>> = None;
+  let mut node = func.parent();
+  while let Some(n) = node {
+    // An `impl` or `trait` body holds no `use`.
+    let module = match n.kind().as_ref() {
+      "block" => {
+        local.extend(_scope_uses_once(&n, src).into_iter().map(|b| b.local));
+        false
+      }
+      "declaration_list" => n.parent().is_some_and(|p| p.kind() == "mod_item"),
+      "source_file" => uses.is_some(),
+      _ => false,
+    };
+    if module {
+      let found = _scope_uses_once(&n, src);
+      let first = uses.is_none();
+      match (&mut uses, &through) {
+        (None, _) => uses = Some(found),
+        (Some(seen), Some(items)) => {
+          let (shadowed, kept): (Vec<_>, Vec<_>) =
+            found.into_iter().partition(|b| items.contains(&b.local));
+          seen.extend(kept);
+          outer.extend(shadowed.into_iter().map(|b| b.local));
+        }
+        (Some(_), None) => outer.extend(found.into_iter().map(|b| b.local)),
+      }
+      // The file has no parent module to glob.
+      let glob = (n.kind() != "source_file")
+        .then(|| _super_glob_items_once(&n, src))
+        .flatten();
+      through = match (first, through.take(), glob) {
+        (true, _, glob) => glob,
+        (false, Some(mut items), Some(more)) => {
+          items.extend(more);
+          Some(items)
+        }
+        _ => None,
+      };
+    }
+    node = n.parent();
+  }
+  let uses = uses.unwrap_or_default();
+  for cs in calls.iter_mut() {
+    if cs.path_root.as_ref().is_some_and(|r| local.contains(r)) {
+      cs.path_root = None;
+    } else if !uses.is_empty() || !outer.is_empty() {
+      cs.path_root = crate::calls::resolve::path_root_through(cs.path_root.take(), |n| {
+        uses.iter().find(|b| b.local == n)
+      })
+      .filter(|r| !outer.contains(r));
+    }
+  }
+}
+
+/// A type as written without its generics: `Opts` for `Opts` and
+/// `Opts<u8>`, `crate::a::Opts` for `crate::a::Opts`, and for `Self` the
+/// type of the `impl` around it (`self_ok`). The path stays, so the
+/// resolver can tell `vendor::Opts` from the project's `Opts`. `None` for
+/// any other form (`&Opts`, a tuple).
+fn _type_name<'a, D: Doc>(ty: &Node<'a, D>, src: &[u8], self_ok: bool) -> Option<String> {
+  match ty.kind().as_ref() {
+    "type_identifier" | "self" if ty.text() == "Self" => {
+      if !self_ok {
+        return None;
+      }
+      let mut n = ty.parent();
+      loop {
+        let cur = n?;
+        if cur.kind() == "impl_item" {
+          return _type_name(&cur.field("type")?, src, false);
+        }
+        n = cur.parent();
+      }
+    }
+    "type_identifier" => Some(String::from_utf8_lossy(&src[ty.range()]).to_string()),
+    "scoped_type_identifier" => {
+      let text = String::from_utf8_lossy(&src[ty.range()]);
+      Some(text.chars().filter(|c| !c.is_whitespace()).collect())
+    }
+    "generic_type" => _type_name(&ty.field("type")?, src, false),
+    _ => None,
+  }
+}
+
+/// Bind each name in the arguments of the macro `mac` with no type over
+/// its lines, when the arguments may bind a name: they hold `let`, `for`,
+/// `match` or a closure's `|`.
+fn _bind_macro_names<'a, D: Doc>(out: &mut super::base::ReceiverTypes, mac: &Node<'a, D>) {
+  let mut names = Vec::new();
+  let mut binds = false;
+  for tree in mac.children().filter(|c| c.kind() == "token_tree") {
+    crate::adapters::base::walk_preorder(&tree, |t| {
+      match t.kind().as_ref() {
+        "identifier" => names.push(t.text().to_string()),
+        "let" | "for" | "match" | "|" => binds = true,
+        _ => {}
+      }
+      true
+    });
+  }
+  if binds {
+    for name in names {
+      out.bind_in(mac, &name, None);
+    }
+  }
+}
+
+/// The types the syntax gives the names a function binds, for
+/// `CallSite::receiver_type` (#277): its parameters, `self` (the type of
+/// the `impl` or `trait` around it), each `let` with a type or a struct
+/// literal (`T { .. }`), and `self.f`
+/// for a field the struct beside the `impl` declares. Any other binding (a
+/// closure parameter, a `for` or `match` pattern, a `let` of another
+/// value) binds the name with no type.
+fn _receiver_types<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  src: &[u8],
+  local: &[String],
+  owner: Option<&SelfScope<'a, D>>,
+) -> super::base::ReceiverTypes {
+  let mut out = super::base::ReceiverTypes::default();
+  let ty = |t: &Node<'a, D>| _receiver_type_name(t, src, local);
+  if let Some(params) = func.field("parameters") {
+    for p in params.children() {
+      match p.kind().as_ref() {
+        "parameter" => {
+          let t = p.field("type").and_then(|t| ty(&t));
+          if let Some(pat) = p.field("pattern") {
+            _bind_pattern(&mut out, &pat, t);
+          }
+        }
+        "self_parameter" => {
+          let t = match owner {
+            Some(o) => o.self_type.clone(),
+            None => _self_type(func, src),
+          };
+          out.bind("self", t);
+        }
+        _ => {}
+      }
+    }
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    match n.kind().as_ref() {
+      // Named scopes of their own; see `_walk_calls`.
+      "function_item" | "impl_item" | "trait_item" | "mod_item" => return false,
+      "let_declaration" => {
+        let t = match n.field("type") {
+          Some(t) => ty(&t),
+          // A struct literal (`T { .. }`). A call (`T::new(..)`) gives
+          // none: its function may return any type.
+          None => n
+            .field("value")
+            .filter(|v| v.kind() == "struct_expression")
+            .and_then(|v| _receiver_type_name(&_struct_literal_type(v.field("name")?), src, local)),
+        };
+        if let Some(pat) = n.field("pattern") {
+          _bind_pattern(&mut out, &pat, t);
+        }
+      }
+      "closure_parameters" => {
+        let closure = n.parent().unwrap_or_else(|| n.clone());
+        crate::adapters::base::walk_preorder(n, |c| {
+          if c.kind() == "identifier" {
+            out.bind_in(&closure, &c.text(), None);
+          }
+          !matches!(
+            c.kind().as_ref(),
+            "scoped_identifier" | "scoped_type_identifier" | "type_identifier"
+          )
+        });
+      }
+      "for_expression" | "match_arm" | "let_condition" => {
+        if let Some(pat) = n.field("pattern") {
+          _bind_pattern(&mut out, &pat, None);
+        }
+      }
+      // A macro's arguments are read as code once more (`_macro_calls`),
+      // and a binding there (`println!("{}", { let x = Bar {}; x.run() })`)
+      // is not in this tree: when they hold one, each name in them has no
+      // type over the macro's lines.
+      "macro_invocation" => {
+        _bind_macro_names(&mut out, n);
+        return false;
+      }
+      _ => {}
+    }
+    true
+  });
+  // `self.f`: the struct of the `impl` around the function, in its module.
+  match owner {
+    Some(o) => {
+      for (field, t) in &o.fields {
+        let t = t.as_ref().and_then(|t| _receiver_type_name(t, src, local));
+        out.bind(&format!("self.{field}"), t);
+      }
+    }
+    None => {
+      if let Some(ty) = _self_type(func, src) {
+        if let Some(imp) = _impl_around(func) {
+          for (field, t) in _struct_fields(&imp, &ty) {
+            let t = t.and_then(|t| _receiver_type_name(&t, src, local));
+            out.bind(&format!("self.{field}"), t);
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+/// The `impl` or trait a method sits in, read once for all its methods
+/// rather than by walking up from each: a walk up from a method passes
+/// its `impl`'s body, which costs a step per method before it.
+struct SelfScope<'a, D: Doc> {
+  /// The type `self` has (`_self_type`).
+  self_type: Option<String>,
+  /// The fields of the struct beside an `impl`, with their types as
+  /// written (`_struct_fields`).
+  fields: Vec<(String, Option<Node<'a, D>>)>,
+}
+
+impl<'a, D: Doc> SelfScope<'a, D> {
+  fn of_impl(imp: &Node<'a, D>, src: &[u8]) -> Self {
+    let self_type = imp.field("type").and_then(|t| _type_name(&t, src, false));
+    let fields = self_type
+      .as_deref()
+      .map(|owner| _struct_fields(imp, owner))
+      .unwrap_or_default();
+    Self { self_type, fields }
+  }
+}
+
+/// The `impl` around `func`, when no function or trait comes first.
+fn _impl_around<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let mut imp = func.parent();
+  while let Some(cur) = imp {
+    match cur.kind().as_ref() {
+      "impl_item" => return Some(cur),
+      "function_item" | "trait_item" => return None,
+      _ => imp = cur.parent(),
+    }
+  }
+  None
+}
+
+/// Bind every name a pattern binds: `t` for a plain name, none for the
+/// names of a destructuring pattern.
+fn _bind_pattern<'a, D: Doc>(
+  out: &mut super::base::ReceiverTypes,
+  pat: &Node<'a, D>,
+  t: Option<String>,
+) {
+  let plain = match pat.kind().as_ref() {
+    "identifier" => Some(pat.clone()),
+    "mut_pattern" | "ref_pattern" => pat.children().find(|c| c.kind() == "identifier"),
+    _ => None,
+  };
+  if let Some(name) = plain {
+    out.bind(&name.text(), t);
+    return;
+  }
+  crate::adapters::base::walk_preorder(pat, |n| {
+    if n.kind() == "identifier" {
+      out.bind(&n.text(), None);
+    }
+    // A path in a pattern (`Some(x)`, `Foo { a }`) names no binding.
+    !matches!(
+      n.kind().as_ref(),
+      "scoped_identifier" | "scoped_type_identifier" | "type_identifier"
+    )
+  });
+}
+
+/// The type `self` has in `func`: that of the `impl` around it, or the
+/// trait around it.
+fn _self_type<'a, D: Doc>(func: &Node<'a, D>, src: &[u8]) -> Option<String> {
+  let mut n = func.parent();
+  while let Some(cur) = n {
+    match cur.kind().as_ref() {
+      "impl_item" => return _type_name(&cur.field("type")?, src, false),
+      "trait_item" => return Some(cur.field("name")?.text().to_string()),
+      "function_item" => return None,
+      _ => n = cur.parent(),
+    }
+  }
+  None
+}
+
+/// The fields of the struct `owner` declares beside the `impl` `imp`, in
+/// the same module, with their types as written. A struct of that name
+/// in another module gives none: the `impl` is then for another type (one
+/// a `use` brings in, or a path such as `other::Holder`).
+fn _struct_fields<'a, D: Doc>(
+  imp: &Node<'a, D>,
+  owner: &str,
+) -> Vec<(String, Option<Node<'a, D>>)> {
+  #[cfg(test)]
+  FIELD_SCANS.with(|w| w.set(w.get() + 1));
+  let mut out = Vec::new();
+  let Some(scope) = imp.parent() else {
+    return out;
+  };
+  for n in scope.children() {
+    if n.kind() != "struct_item" || n.field("name").is_none_or(|name| name.text() != owner) {
+      continue;
+    }
+    if let Some(body) = n.field("body") {
+      for f in body.children().filter(|c| c.kind() == "field_declaration") {
+        if let Some(name) = f.field("name") {
+          out.push((name.text().to_string(), f.field("type")));
+        }
+      }
+    }
+  }
+  out
+}
+
+/// Wrappers that pass a method call on to the value they hold: a call on
+/// one may reach either type, so it has no type here.
+pub(crate) const RUST_WRAPPERS: &[&str] = &[
+  "Arc",
+  "Box",
+  "Cow",
+  "ManuallyDrop",
+  "MutexGuard",
+  "Pin",
+  "Rc",
+  "Ref",
+  "RefMut",
+  "RwLockReadGuard",
+  "RwLockWriteGuard",
+];
+
+/// A receiver's type as a name, for `CallSite::receiver_type`: `Foo` for
+/// `Foo`, `&Foo`, `&mut Foo`, `Foo<u8>`, `dyn Foo` and `impl Foo`, and the
+/// path as written for `crate::a::Foo` and `std::io::Error`; `str` and `u8` for a primitive; `[]` for an array or a
+/// slice. `None` for a generic parameter of the function (`local`), a
+/// wrapper (`Box<Foo>`), and any other form.
+/// The type a struct literal's name gives its value: the name itself, or
+/// for an enum variant (`Expr::Call { .. }`, a capitalised segment before
+/// the last) the enum.
+fn _struct_literal_type<'a, D: Doc>(name: Node<'a, D>) -> Node<'a, D> {
+  let variant_of = name.field("path").filter(|p| {
+    let last = p.text().rsplit("::").next().unwrap_or("").to_string();
+    last.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && last != "Self"
+  });
+  variant_of.unwrap_or(name)
+}
+
+fn _receiver_type_name<'a, D: Doc>(
+  ty: &Node<'a, D>,
+  src: &[u8],
+  local: &[String],
+) -> Option<String> {
+  // Peel the wrappers in a loop: a frame per `&` overflowed the stack
+  // on deeply nested references (#161).
+  let any = local.iter().any(|l| l == ANY_NAME);
+  let mut ty = ty.clone();
+  let mut generic = false;
+  let name = loop {
+    match ty.kind().as_ref() {
+      "reference_type" => ty = ty.field("type")?,
+      "dynamic_type" | "abstract_type" => {
+        let t = ty.field("trait")?;
+        ty = if t.kind() == "generic_type" {
+          t.field("type")?
+        } else {
+          t
+        };
+      }
+      "primitive_type" => return Some(ty.text().to_string()),
+      "array_type" | "slice_type" => return Some("[]".to_string()),
+      "generic_type" => {
+        generic = true;
+        ty = ty.field("type")?;
+      }
+      "type_identifier" if any || local.iter().any(|l| *l == ty.text()) => return None,
+      "type_identifier" => break _type_name(&ty, src, true)?,
+      // A path keeps its first name, which says whether the type is the
+      // project's (`std::io::Error`, `crate::a::Foo`). One through a generic
+      // parameter (`I::Item`) names
+      // an associated type, which no declaration gives.
+      "scoped_type_identifier" | "scoped_identifier" => {
+        let text = ty.text().to_string();
+        let head = text.split("::").next().unwrap_or_default();
+        let fixed = matches!(head, "crate" | "self" | "super" | "Self");
+        if (any && !fixed) || local.iter().any(|l| l == head) {
+          return None;
+        }
+        break text;
+      }
+      "identifier" if any || local.iter().any(|l| *l == ty.text()) => return None,
+      "identifier" => break ty.text().to_string(),
+      _ => return None,
+    }
+  };
+  // `Box<Foo>`: a wrapper passes calls on, so it has no type.
+  let last = name.rsplit("::").next().unwrap_or(&name);
+  (!(generic && RUST_WRAPPERS.contains(&last))).then_some(name)
+}
+
+/// The `use` bindings of a module body or a block, by its byte range.
+type ScopeUses = std::collections::HashMap<(usize, usize), Vec<ImportBinding>>;
+
+thread_local! {
+  /// [`_scope_uses`] of each module and block of the file being parsed.
+  /// Every function in a scope reads them, and a scan of the scope per
+  /// function was quadratic in its size. `parse` empties it before and
+  /// after each file.
+  static SCOPE_USES: std::cell::RefCell<ScopeUses> = std::cell::RefCell::default();
+  /// How many scopes [`_scope_uses`] scanned, which a test reads.
+  #[cfg(test)]
+  static SCOPE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  /// How many times the fields of the struct beside an `impl` were read,
+  /// which a test reads.
+  #[cfg(test)]
+  static FIELD_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The items of a module body that has `use super::*;`, which shadow the
+/// names the glob brings in; `None` without such a glob.
+type SuperGlobs = std::collections::HashMap<(usize, usize), Option<Vec<String>>>;
+
+thread_local! {
+  /// [`_super_glob_items`] of each module of the file being parsed, read
+  /// once per module as [`SCOPE_USES`] is.
+  static SUPER_GLOBS: std::cell::RefCell<SuperGlobs> = std::cell::RefCell::default();
+}
+
+/// [`_super_glob_items`], scanned once per module of the file.
+fn _super_glob_items_once<'a, D: Doc>(scope: &Node<'a, D>, src: &[u8]) -> Option<Vec<String>> {
+  let range = scope.range();
+  let id = (range.start, range.end);
+  if let Some(found) = SUPER_GLOBS.with(|c| c.borrow().get(&id).cloned()) {
+    return found;
+  }
+  let found = _super_glob_items(scope, src);
+  SUPER_GLOBS.with(|c| c.borrow_mut().insert(id, found.clone()));
+  found
+}
+
+/// The names the items directly in the module body `scope` declare, when
+/// it has `use super::*;`, which brings in every name of the parent
+/// module that no item of its own shadows. `None` without that glob.
+fn _super_glob_items<'a, D: Doc>(scope: &Node<'a, D>, src: &[u8]) -> Option<Vec<String>> {
+  let glob = scope.children().any(|c| {
+    c.kind() == "use_declaration"
+      && c.field("argument").is_some_and(|a| {
+        a.kind() == "use_wildcard"
+          && a
+            .children()
+            .next()
+            .is_some_and(|p| p.kind() == "super" && &src[p.range()] == b"super")
+      })
+  });
+  if !glob {
+    return None;
+  }
+  Some(
+    scope
+      .children()
+      .filter(|c| {
+        matches!(
+          c.kind().as_ref(),
+          "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "trait_item"
+            | "type_item"
+            | "mod_item"
+            | "function_item"
+            | "const_item"
+            | "static_item"
+        )
+      })
+      .filter_map(|c| c.field("name").map(|n| n.text().to_string()))
+      .collect(),
+  )
+}
+
+/// [`_scope_uses`], scanned once per scope of the file.
+fn _scope_uses_once<'a, D: Doc>(scope: &Node<'a, D>, src: &[u8]) -> Vec<ImportBinding> {
+  let range = scope.range();
+  let id = (range.start, range.end);
+  if let Some(found) = SCOPE_USES.with(|c| c.borrow().get(&id).cloned()) {
+    return found;
+  }
+  let found = _scope_uses(scope, src);
+  SCOPE_USES.with(|c| c.borrow_mut().insert(id, found.clone()));
+  found
+}
+
+/// The names the `use` declarations directly in `scope` bind.
+fn _scope_uses<'a, D: Doc>(scope: &Node<'a, D>, src: &[u8]) -> Vec<ImportBinding> {
+  #[cfg(test)]
+  SCOPE_SCANS.with(|w| w.set(w.get() + 1));
+  let mut out = Vec::new();
+  for c in scope.children() {
+    if c.kind() == "use_declaration" {
+      if let Some(arg) = c.field("argument") {
+        _expand_use_tree(&arg, src, &Vec::new(), 0, &mut out);
+      }
+    }
+  }
+  out
+}
+
+/// The type names a function (or a `const` / `static` value) declares
+/// for its own body: its generic parameters and those of the `impl` or
+/// `trait` around it (`T` in `impl<T> Wrapper<T>`), and the items
+/// declared inside the body (an `enum Step` in it). A path through one
+/// (`T::default()`, `Step::Visit(n)`) may name a project type that no
+/// declaration of the project gives, so the call is not taken for a call
+/// outside the project.
+fn _local_type_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut node = Some(func.clone());
+  while let Some(n) = node {
+    if matches!(
+      n.kind().as_ref(),
+      "function_item" | "impl_item" | "trait_item"
+    ) {
+      if let Some(params) = n.field("type_parameters") {
+        for p in params.children() {
+          let name = match p.kind().as_ref() {
+            "type_identifier" => Some(p.clone()),
+            "type_parameter" | "constrained_type_parameter" | "optional_type_parameter" => p
+              .field("name")
+              .or_else(|| p.field("left"))
+              .or_else(|| p.children().find(|c| c.kind() == "type_identifier")),
+            _ => None,
+          };
+          if let Some(name) = name {
+            out.push(name.text().to_string());
+          }
+        }
+      }
+    }
+    node = n.parent();
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    if matches!(
+      n.kind().as_ref(),
+      "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item" | "mod_item"
+    ) {
+      if let Some(name) = n.field("name") {
+        out.push(name.text().to_string());
+      }
+    }
+    true
+  });
+  out
+}
+
+/// The names the `use` declarations in a function body bind, also in a
+/// block of it (`Path` of `use std::path::Path;`, `P` and `PathBuf` of
+/// `use std::path::{Path as P, PathBuf};`), and [`ANY_NAME`] for a glob
+/// (`use std::path::*;`), which may bind any name. The items inside the
+/// body that have scopes of their own (a function, an `impl`, a `mod`) are
+/// not read.
+fn _body_use_names<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<String> {
+  let mut bindings = Vec::new();
+  let mut glob = false;
+  crate::adapters::base::walk_preorder(body, |n| match n.kind().as_ref() {
+    "function_item" | "impl_item" | "trait_item" | "mod_item" => false,
+    "use_declaration" => {
+      if let Some(arg) = n.field("argument") {
+        let line = n.start_pos().line() as u32 + 1;
+        _expand_use_tree(&arg, src, &Vec::new(), line, &mut bindings);
+      }
+      crate::adapters::base::walk_preorder(n, |m| {
+        glob |= m.kind() == "use_wildcard";
+        !glob
+      });
+      false
+    }
+    _ => true,
+  });
+  let mut names: Vec<String> = bindings.into_iter().map(|b| b.local).collect();
+  if glob {
+    names.push(ANY_NAME.to_string());
+  }
+  names
+}
+
+/// The names the `use`s of the inline modules around a function bind
+/// (`Alias` of `use crate::Right as Alias;` in `mod inner { … }`). The
+/// resolver reads the file's `use`s only, and a `use` binds a name in its
+/// own module, so a type of such a name has none.
+fn _inline_module_use_names<'a, D: Doc>(func: &Node<'a, D>, src: &[u8]) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut node = func.parent();
+  while let Some(n) = node {
+    if n.kind() == "declaration_list" && n.parent().is_some_and(|p| p.kind() == "mod_item") {
+      out.extend(_scope_uses_once(&n, src).into_iter().map(|b| b.local));
+    }
+    node = n.parent();
+  }
+  out
+}
+
+/// In the names a function's types may not mean: a glob `use` in its body,
+/// which may bind any name. Only a primitive, an array or slice, and a path
+/// from `crate`, `self`, `super` or `Self` keep their type then.
+const ANY_NAME: &str = "*";
 
 fn _extract_callee_name<'a, D: Doc>(
   node: &Node<'a, D>,
@@ -908,6 +1647,23 @@ fn _walk_imports<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Impor
       if let Some(arg) = child.field("argument") {
         let line = child.start_pos().line() as u32 + 1;
         _expand_use_tree(&arg, src, &Vec::new(), line, out);
+      }
+    }
+    // `extern crate self as facade;` binds `facade` to the crate as
+    // `use … as` binds a name, and `extern crate serde as s;` binds `s` to
+    // `serde`: the module is the crate's name, or `self`.
+    if kind == "extern_crate_declaration" {
+      let name = child
+        .field("name")
+        .or_else(|| child.children().find(|c| c.kind() == "self"));
+      if let (Some(name), Some(alias)) = (name, child.field("alias")) {
+        let name = String::from_utf8_lossy(&src[name.range()]).to_string();
+        out.push(ImportBinding {
+          local: String::from_utf8_lossy(&src[alias.range()]).to_string(),
+          module: name.clone(),
+          imported: Some(name),
+          line: child.start_pos().line() as u32 + 1,
+        });
       }
     }
   }
@@ -1132,7 +1888,7 @@ fn _foreign_mod_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declarati
     for item in body.children() {
       match item.kind().as_ref() {
         "function_signature_item" => {
-          children.push(_function_to_decl(&item, src, false, Vis::Owned));
+          children.push(_function_to_decl(&item, src, false, Vis::Owned, None));
         }
         "static_item" => {
           if let Some(d) = _const_or_static_to_field(&item, src, Vis::Owned) {
@@ -1225,9 +1981,12 @@ fn _const_or_static_to_field<'a, D: Doc>(
   // The value of a `const` or `static` is a constant expression the
   // compiler evaluates, a `const fn` call included: its calls are the
   // item's (#181).
+  // A block in the value declares its own items, as a function body does
+  // (`_local_type_names`).
   let mut calls = Vec::new();
   if let Some(value) = node.field("value") {
     _walk_calls_in_body(&value, src, &mut calls);
+    _settle_path_roots(node, &value, src, &mut calls);
   }
 
   Some(Declaration {
@@ -1441,4 +2200,54 @@ enum Vis {
 fn _is_pub_self(v: &str) -> bool {
   let collapsed: String = v.chars().filter(|c| !c.is_whitespace()).collect();
   collapsed == "pub(self)" || collapsed == "pub(inself)"
+}
+
+#[cfg(test)]
+mod tests {
+  #[test]
+  fn a_module_s_uses_are_read_once_for_all_its_functions() {
+    // Each function's path roots read the `use`s of its module and of the
+    // modules around it.
+    // A scan of the module per function was quadratic in its size.
+    let mut src = String::from("pub struct B;\nmod inner {\n    use crate::B as C;\n");
+    for i in 0..30 {
+      src.push_str(&format!(
+        "    pub fn f{i}() {{\n        C::new();\n    }}\n"
+      ));
+    }
+    src.push_str("}\n");
+    super::SCOPE_SCANS.with(|w| w.set(0));
+    let parsed = crate::main_helpers::parse_source(std::path::Path::new("big.rs"), src).unwrap();
+    assert_eq!(parsed.declarations[1].children.len(), 30);
+    // One scan each for `inner` and for the file around it.
+    assert_eq!(super::SCOPE_SCANS.with(|w| w.get()), 2);
+  }
+
+  #[test]
+  fn an_impl_s_struct_fields_are_read_once_for_all_its_methods() {
+    // Each method's `self.f` reads the fields of the struct beside its
+    // `impl`. A scan per method walked up from it each time, which was
+    // quadratic in the size of the `impl`.
+    let mut src = String::from(
+      "pub struct B;\nimpl B { pub fn work(&self) {} }\npub struct A { pub f: B }\nimpl A {\n",
+    );
+    for i in 0..30 {
+      src.push_str(&format!("    pub fn m{i}(&self) {{ self.f.work(); }}\n"));
+    }
+    src.push_str("}\n");
+    super::FIELD_SCANS.with(|w| w.set(0));
+    let parsed = crate::main_helpers::parse_source(std::path::Path::new("big.rs"), src).unwrap();
+    let methods: Vec<_> = parsed
+      .declarations
+      .iter()
+      .flat_map(|d| &d.children)
+      .filter(|m| m.name.starts_with('m'))
+      .collect();
+    assert_eq!(methods.len(), 30);
+    assert!(methods
+      .iter()
+      .all(|m| m.calls[0].receiver_type.as_deref() == Some("B")));
+    // Once for each of the two `impl`s.
+    assert_eq!(super::FIELD_SCANS.with(|w| w.get()), 2);
+  }
 }

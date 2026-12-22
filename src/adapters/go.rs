@@ -99,6 +99,7 @@ impl LanguageAdapter for GoAdapter {
       error_count: count_parse_errors(root.clone()),
       imports: Vec::new(),
       object_properties: Vec::new(),
+      local_classes: Vec::new(),
     }
   }
 }
@@ -1108,6 +1109,9 @@ fn _construct_go<'a, D: Doc>(name: String, receiver: Option<String>, at: &Node<'
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    receiver_type: None,
+    through_path: false,
   }
 }
 
@@ -1123,6 +1127,9 @@ fn _call_site_from_call_go<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    receiver_type: None,
+    through_path: false,
   })
 }
 

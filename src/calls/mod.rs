@@ -29,6 +29,7 @@ pub mod go;
 pub mod graph;
 pub mod mcp;
 pub mod pass;
+pub mod receiver;
 pub mod render;
 pub mod resolve;
 pub mod trace;

@@ -12,10 +12,10 @@
 
 use ignore::WalkBuilder;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::deps::manifest::parse_go_module;
+use crate::deps::manifest::{parse_cargo_target_paths, parse_go_module};
 use crate::file_filter::{add_filters, should_skip_path, LinkedWorktrees, HARDCODED_IGNORE_DIRS};
 
 /// The walk every deps input comes from: hidden files included, ignore
@@ -133,6 +133,19 @@ pub struct SuffixIndex {
   /// alone: the graph root is the repository, and a repository may hold
   /// its module in a subdirectory (or hold several modules).
   pub go_modules: Vec<(String, String)>,
+  /// The Rust crate roots a `Cargo.toml` names by `path` (`[lib]`,
+  /// `[[bin]]`, `[[example]]`, `[[test]]`, `[[bench]]`), as absolute paths. The module walk takes each for a crate
+  /// root, beside Cargo's default files.
+  pub rust_targets: HashSet<PathBuf>,
+  /// The `[lib] path` of each `Cargo.toml` that sets one: the manifest's
+  /// folder → the library's crate root, both absolute. Each is also in
+  /// `rust_targets`.
+  pub rust_libs: HashMap<PathBuf, PathBuf>,
+  /// The `rust_libs` crate roots by the folder they sit in, sorted by
+  /// name, so `folder_owner` reads one folder's without a scan.
+  pub rust_libs_in: HashMap<PathBuf, Vec<PathBuf>>,
+  /// The `rust_targets` by the folder they sit in, sorted by name.
+  pub rust_targets_in: HashMap<PathBuf, Vec<PathBuf>>,
   /// Elixir module name (`Foo.Bar`) → the files that define it.
   pub elixir_modules: HashMap<String, Vec<PathBuf>>,
   pub root: PathBuf,
@@ -157,7 +170,23 @@ pub fn build_suffix_index(root: &Path) -> SuffixIndex {
 
   for entry in deps_walk(root).flatten() {
     let path = entry.path();
-    if !entry.file_type().is_some_and(|ft| ft.is_file()) || !is_deps_input(path, root) {
+    if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+      continue;
+    }
+    if path.file_name().is_some_and(|n| n == "Cargo.toml") && !should_skip_path(path, root) {
+      let dir = path.parent().unwrap_or(root);
+      for (target, is_lib) in parse_cargo_target_paths(path) {
+        // `.` and `..` folded, as the index keys the file
+        // (`src/../src/api.rs` is `src/api.rs`).
+        let file = super::resolve::lexical_join(dir, &target);
+        if is_lib {
+          idx.rust_libs.insert(dir.to_path_buf(), file.clone());
+        }
+        idx.rust_targets.insert(file);
+      }
+      continue;
+    }
+    if !is_deps_input(path, root) {
       continue;
     }
     if is_go_mod(path) {
@@ -275,6 +304,31 @@ pub fn build_suffix_index(root: &Path) -> SuffixIndex {
     v.dedup();
   }
 
+  // The Rust target files by folder, for `folder_owner`.
+  for lib in idx.rust_libs.values() {
+    if let Some(folder) = lib.parent() {
+      let libs = idx.rust_libs_in.entry(folder.to_path_buf()).or_default();
+      if !libs.contains(lib) {
+        libs.push(lib.clone());
+      }
+    }
+  }
+  for target in &idx.rust_targets {
+    if let Some(folder) = target.parent() {
+      idx
+        .rust_targets_in
+        .entry(folder.to_path_buf())
+        .or_default()
+        .push(target.clone());
+    }
+  }
+  for files in idx
+    .rust_libs_in
+    .values_mut()
+    .chain(idx.rust_targets_in.values_mut())
+  {
+    files.sort();
+  }
   // Longest module path first: `example.com/app/tools` must be tried
   // before `example.com/app`, which is a prefix of it.
   idx.go_modules.sort_by(|a, b| {

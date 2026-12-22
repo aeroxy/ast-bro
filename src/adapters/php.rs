@@ -22,6 +22,7 @@ impl LanguageAdapter for PhpAdapter {
       error_count: count_parse_errors(root.clone()),
       imports: Vec::new(),
       object_properties: Vec::new(),
+      local_classes: Vec::new(),
     }
   }
 }
@@ -487,6 +488,9 @@ fn _call_site_from_function_call_php<'a, D: Doc>(
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    receiver_type: None,
+    through_path: false,
   })
 }
 
@@ -507,6 +511,9 @@ fn _call_site_from_member_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    receiver_type: None,
+    through_path: false,
   })
 }
 
@@ -547,6 +554,9 @@ fn _call_site_from_scoped_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    receiver_type: None,
+    through_path: false,
   })
 }
 
@@ -597,6 +607,9 @@ fn _call_site_from_object_creation_php<'a, D: Doc>(
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    receiver_type: None,
+    through_path: false,
   })
 }
 

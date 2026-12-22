@@ -80,6 +80,7 @@ fn normalize(v: Value) -> Value {
   sort_list(&mut obj["namespaces"]);
   sort_list(&mut obj["tests"]);
   sort_list(&mut obj["external_modules"]);
+  sort_list(&mut obj["type_aliases"]);
   v
 }
 
@@ -859,5 +860,2418 @@ fn an_import_edit_in_a_third_file() {
         "import { Cart } from './models';\nimport { Store } from './store';\nexport function make() { return new Cart(); }\nexport const s = Store;\n",
       )
     }],
+  );
+}
+
+#[test]
+fn a_rust_path_whose_first_name_the_project_gains_and_loses() {
+  // `Vec::new()` and `std::fs::read()` start outside the project and are
+  // `External`, until the project declares a `Vec` and a `std` module, with
+  // no edit to the caller (#145). Then they go back.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(
+      root,
+      "src/a.rs",
+      "pub struct Config;\nimpl Config {\n    pub fn new() -> Config { Config }\n}\npub fn read(p: &str) -> usize { p.len() }\n",
+    );
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Config;\n\
+       pub fn run() -> usize {\n    let v: Vec<u8> = Vec::new();\n    std::fs::read(\"p\").map(|b| b.len()).unwrap_or(0) + v.len()\n}\n\
+       pub fn make() -> Config { Config::new() }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/c.rs",
+          "pub struct Vec;\nimpl Vec {\n    pub fn new() -> Vec { Vec }\n}\n",
+        );
+        write(
+          r,
+          "src/std/fs.rs",
+          "pub fn read(p: &str) -> usize { p.len() }\n",
+        );
+      },
+      &|r| {
+        remove(r, "src/c.rs");
+        remove(r, "src/std/fs.rs");
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_rust_use_whose_crate_becomes_a_project_module_and_goes() {
+  // `WalkBuilder::new()` after `use ignore::WalkBuilder;` starts at
+  // `ignore`, outside the project, until the project has an `ignore`
+  // module (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(
+      root,
+      "src/a.rs",
+      "pub struct Config;\nimpl Config {\n    pub fn new() -> Config { Config }\n}\n",
+    );
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Config;\nuse ignore::WalkBuilder;\n\
+       pub fn walk() -> Config {\n    WalkBuilder::new();\n    Config::new()\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "src/ignore.rs", "pub fn helper() {}\n"),
+      &|r| remove(r, "src/ignore.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_type_alias_that_arrives_and_leaves() {
+  // `Settings::new()` starts outside the project until a file declares
+  // `type Settings`, with no edit to the caller (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(
+      root,
+      "src/a.rs",
+      "pub struct Config;\nimpl Config {\n    pub fn new() -> Config { Config }\n}\n",
+    );
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Config;\npub fn make() -> Config {\n    Settings::new()\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "src/c.rs", "pub type Settings = crate::a::Config;\n"),
+      &|r| remove(r, "src/c.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_extern_crate_self_alias_that_arrives_and_leaves() {
+  // `facade::Config::new()` in `b.rs` starts in the project while the
+  // crate root has `extern crate self as facade;`, with no edit to `b.rs`.
+  let lib = "pub mod a;\npub mod b;\n";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", lib);
+    write(
+      root,
+      "src/a.rs",
+      "pub struct Config;\nimpl Config {\n    pub fn new() -> Config { Config }\n}\n",
+    );
+    write(
+      root,
+      "src/b.rs",
+      "pub fn make() {\n    facade::a::Config::new();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/lib.rs",
+          &format!("extern crate self as facade;\n{lib}"),
+        )
+      },
+      &|r| write(r, "src/lib.rs", lib),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_renaming_use_a_glob_brings_in_arrives_and_leaves() {
+  // `Settings::new()` in `b.rs` may start in the project while `re.rs`
+  // renames `Config` to `Settings`, which `use crate::re::*;` brings in,
+  // with no edit to `b.rs`; an inline module's `use` counts too.
+  let lib = "pub mod a;\npub mod b;\npub mod re;\n";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", lib);
+    write(
+      root,
+      "src/a.rs",
+      "pub struct Config;\nimpl Config {\n    pub fn new() -> Config { Config }\n}\n",
+    );
+    write(
+      root,
+      "src/b.rs",
+      "use crate::re::*;\npub fn make() {\n    Settings::new();\n}\n",
+    );
+    write(root, "src/re.rs", "pub use crate::a::Config;\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "src/re.rs", "pub use crate::a::Config as Settings;\n"),
+      &|r| write(r, "src/re.rs", "pub use crate::a::Config;\n"),
+      &|r| {
+        write(
+          r,
+          "src/lib.rs",
+          &format!("{lib}pub mod inner {{\n    pub use crate::a::Config as Settings;\n}}\n"),
+        )
+      },
+      &|r| write(r, "src/lib.rs", lib),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_std_trait_impl_that_arrives_beside_a_std_type_of_its_name() {
+  // `std::io::Error::new(..)` is std's while the project has no
+  // `impl std::error::Error`, and stays std's when one arrives for `MyErr`,
+  // which has its own `new`: the two std paths name two items.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(
+      root,
+      "src/a.rs",
+      "#[derive(Debug)]\npub struct MyErr;\nimpl MyErr {\n    pub fn new() -> Self { MyErr }\n}\n\
+       impl std::fmt::Display for MyErr {\n    fn fmt(&self, _f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) }\n}\n",
+    );
+    write(
+      root,
+      "src/b.rs",
+      "pub fn go() {\n    let _e = std::io::Error::new(std::io::ErrorKind::Other, \"x\");\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(r, "src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+        write(
+          r,
+          "src/c.rs",
+          "use crate::a::MyErr;\nimpl std::error::Error for MyErr {}\n",
+        );
+      },
+      &|r| {
+        remove(r, "src/c.rs");
+        write(r, "src/lib.rs", "pub mod a;\npub mod b;\n");
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_rust_use_that_renames_an_impl_s_trait_arrives_and_leaves() {
+  // `impl StdError for MyErr` implements `Error` only while the file has
+  // `use std::error::Error as StdError;`: then `std::error::Error::source`
+  // in another file is a possible call to `MyErr::source`, else std's.
+  let with_use = "use std::error::Error as StdError;\n";
+  let impl_ = "#[derive(Debug)]\npub struct MyErr;\n\
+               impl std::fmt::Display for MyErr {\n    fn fmt(&self, _f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) }\n}\n\
+               impl StdError for MyErr {\n    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { None }\n}\n";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(root, "src/a.rs", &format!("{with_use}{impl_}"));
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::MyErr;\npub fn go(e: &MyErr) {\n    let _ = std::error::Error::source(e);\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| write(r, "src/a.rs", impl_), &|r| {
+      write(r, "src/a.rs", &format!("{with_use}{impl_}"))
+    }],
+  );
+}
+
+#[test]
+fn a_rust_use_in_an_inline_module_that_renames_an_impl_s_trait_arrives_and_leaves() {
+  // The same with the `use` and the impl in an inline module of `a.rs`.
+  let impl_ = "#[derive(Debug)]\n    pub struct MyErr;\n    \
+               impl std::fmt::Display for MyErr {\n        fn fmt(&self, _f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) }\n    }\n    \
+               impl StdError for MyErr {\n        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { None }\n    }\n";
+  let with_use = format!("pub mod m {{\n    use std::error::Error as StdError;\n    {impl_}}}\n");
+  let without = format!("pub mod m {{\n    {impl_}}}\n");
+  let setup = {
+    let with_use = with_use.clone();
+    move |root: &Path| {
+      write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+      );
+      write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+      write(root, "src/a.rs", &with_use);
+      write(
+        root,
+        "src/b.rs",
+        "use crate::a::m::MyErr;\npub fn go(e: &MyErr) {\n    let _ = std::error::Error::source(e);\n}\n",
+      );
+    }
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| write(r, "src/a.rs", &without), &|r| {
+      write(r, "src/a.rs", &with_use)
+    }],
+  );
+}
+
+#[test]
+fn a_rust_std_type_with_a_project_impl_that_becomes_a_project_alias() {
+  // `String::make()` starts outside the project, and the project's
+  // `impl Factory for String` is its one possible callee, until a file
+  // declares `type String`: then passes B and C decide it, which also see
+  // `Other::make`. The impl sits in another file (`a.rs`) and in the
+  // caller's own file (`b.rs`).
+  for (impl_file, user) in [
+    ("src/a.rs", "use crate::a::Factory;\npub fn go() {\n    let _s = String::make();\n}\n"),
+    (
+      "src/b.rs",
+      "use crate::a::Factory;\nimpl Factory for String {\n    fn make() -> String { String::new() }\n}\n\
+       pub fn go() {\n    let _s = String::make();\n}\n",
+    ),
+  ] {
+    let setup = move |root: &Path| {
+      write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+      );
+      write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+      let factory = "pub trait Factory {\n    fn make() -> Self;\n}\n\
+                     pub struct Other;\nimpl Other {\n    pub fn make() {}\n}\n";
+      let a = if impl_file == "src/a.rs" {
+        format!("{factory}impl Factory for String {{\n    fn make() -> String {{ String::new() }}\n}}\n")
+      } else {
+        factory.to_string()
+      };
+      write(root, "src/a.rs", &a);
+      write(root, "src/b.rs", user);
+    };
+    incremental_matches_cold(
+      &setup,
+      &[
+        &|r| {
+          write(r, "src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+          write(r, "src/c.rs", "pub type String = std::string::String;\n");
+        },
+        &|r| {
+          remove(r, "src/c.rs");
+          write(r, "src/lib.rs", "pub mod a;\npub mod b;\n");
+        },
+      ],
+    );
+  }
+}
+
+#[test]
+fn a_rust_workspace_member_that_arrives_and_leaves() {
+  // `foo_core::read()` starts outside the project until a member named
+  // `foo-core` has a library root, with no edit to the caller (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[workspace]\nmembers = [\"crates/core\", \"crates/app\"]\n",
+    );
+    write(
+      root,
+      "crates/core/Cargo.toml",
+      "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "crates/app/Cargo.toml",
+      "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "crates/app/src/lib.rs",
+      "pub fn read(p: &str) -> usize { p.len() }\npub fn run() -> usize {\n    foo_core::read(\"p\")\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "crates/core/src/lib.rs",
+          "pub fn read(p: &str) -> usize { p.len() }\n",
+        )
+      },
+      &|r| remove(r, "crates/core/src/lib.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_workspace_member_that_is_renamed() {
+  // `foo_core::read()` starts in the project while the member in
+  // `crates/core` is named `foo-core`, and outside it once the member is
+  // renamed: an edit to a member manifest alone, with no source edit, has
+  // to reach the cache (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[workspace]\nmembers = [\"crates/core\", \"crates/app\"]\n",
+    );
+    write(
+      root,
+      "crates/core/Cargo.toml",
+      "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "crates/core/src/lib.rs",
+      "pub fn read(p: &str) -> usize { p.len() }\n",
+    );
+    write(
+      root,
+      "crates/app/Cargo.toml",
+      "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "crates/app/src/main.rs",
+      "fn main() {\n    foo_core::read(\"p\");\n}\n",
+    );
+  };
+  let named = |name: &'static str| {
+    move |r: &Path| {
+      write(
+        r,
+        "crates/core/Cargo.toml",
+        &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+      )
+    }
+  };
+  incremental_matches_cold(&setup, &[&named("bar-core"), &named("foo-core")]);
+}
+
+#[test]
+fn a_rust_workspace_dependency_below_the_root_that_arrives_and_leaves() {
+  // `kernel::read()` in `app` starts in the project while the workspace
+  // in `ws/`, below the root, makes `kernel` a path dependency, and
+  // outside it before and after: an edit to that manifest alone has to
+  // reach the cache.
+  let workspace = |deps: &'static str| {
+    move |r: &Path| {
+      write(
+        r,
+        "ws/Cargo.toml",
+        &format!("[workspace]\nmembers = [\"app\", \"core\"]\n{deps}"),
+      )
+    }
+  };
+  let setup = |root: &Path| {
+    workspace("")(root);
+    write(
+      root,
+      "ws/core/Cargo.toml",
+      "[package]\nname = \"zreal\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "ws/core/src/lib.rs", "pub fn read() {}\n");
+    write(
+      root,
+      "ws/app/Cargo.toml",
+      "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nkernel.workspace = true\n",
+    );
+    write(
+      root,
+      "ws/app/src/lib.rs",
+      "pub fn run() {\n    kernel::read();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &workspace("\n[workspace.dependencies]\nkernel = { path = \"core\", package = \"zreal\" }\n"),
+      &workspace(""),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_manifest_that_cannot_be_read_and_is_mended() {
+  // While `app/Cargo.toml` cannot be read (it is not UTF-8), it names no
+  // crate, as the other manifest readers do, so `kernel::read` is outside
+  // the project as `std::fs::read` is; once it is mended, `kernel` names
+  // a project crate again.
+  let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+                  [dependencies]\nkernel = { path = \"../core\", package = \"zreal\" }\n";
+  let setup = |root: &Path| {
+    write(
+      root,
+      "core/Cargo.toml",
+      "[package]\nname = \"zreal\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "core/src/lib.rs",
+      "pub fn read(p: &str) -> usize { p.len() }\n",
+    );
+    write(root, "app/Cargo.toml", manifest);
+    write(
+      root,
+      "app/src/lib.rs",
+      "pub fn run() -> usize {\n    kernel::read(\"p\");\n    std::fs::read(\"p\").map(|b| b.len()).unwrap_or(0)\n}\n",
+    );
+  };
+  let broken = |r: &Path| {
+    let mut bytes = manifest.as_bytes().to_vec();
+    bytes.extend_from_slice(b"# \xff\n");
+    std::fs::write(r.join("app/Cargo.toml"), bytes).unwrap();
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&broken, &|r| write(r, "app/Cargo.toml", manifest)],
+  );
+}
+
+#[test]
+fn a_rust_inline_dependencies_table_that_arrives_and_leaves() {
+  // `kernel::read()` starts in the project while the manifest names the
+  // path dependency `kernel`, in table form or as an inline table, and
+  // outside it in between.
+  let package = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+  let dep = "kernel = { path = \"../core\", package = \"zreal\" }";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "core/Cargo.toml",
+      "[package]\nname = \"zreal\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "core/src/lib.rs",
+      "pub fn read(p: &str) -> usize { p.len() }\n",
+    );
+    write(
+      root,
+      "app/Cargo.toml",
+      &format!("{package}\n[dependencies]\n{dep}\n"),
+    );
+    write(
+      root,
+      "app/src/lib.rs",
+      "pub fn run() -> usize {\n    kernel::read(\"p\")\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "app/Cargo.toml", package),
+      &|r| {
+        write(
+          r,
+          "app/Cargo.toml",
+          &format!("dependencies = {{ {dep} }}\n\n{package}"),
+        )
+      },
+      &|r| write(r, "app/Cargo.toml", package),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_tool_dependencies_table_that_arrives_and_leaves() {
+  // `vendor::Config::new()` starts outside the project while `vendor` is
+  // a registry dependency, also while a tool's table in
+  // `[package.metadata]` gives it a `path`, and in the project once
+  // `[dependencies]` does.
+  let package = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+  let registry = format!("{package}\n[dependencies]\nvendor = \"1\"\n");
+  let setup = {
+    let registry = registry.clone();
+    move |root: &Path| {
+      write(root, "Cargo.toml", &registry);
+      write(
+        root,
+        "src/lib.rs",
+        "pub struct Config;\nimpl Config {\n    pub fn new() -> Self { Config }\n}\n\
+         pub fn caller() {\n    let _ = vendor::Config::new();\n}\n",
+      );
+    }
+  };
+  let metadata = format!(
+    "{registry}\n[package.metadata.example]\ndependencies = {{ vendor = {{ path = \"unused\" }} }}\n"
+  );
+  let tool =
+    format!("{registry}\n[package.metadata.tool.dependencies]\nvendor = {{ path = \"unused\" }}\n");
+  let path = format!("{package}\n[dependencies]\nvendor = {{ path = \"unused\" }}\n");
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "Cargo.toml", &metadata),
+      &|r| write(r, "Cargo.toml", &tool),
+      &|r| write(r, "Cargo.toml", &path),
+      &|r| write(r, "Cargo.toml", &registry),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_lib_name_that_arrives_and_leaves() {
+  // `public_api::read()` in a test crate starts in the project while the
+  // manifest names the library `public_api`, and outside it before and
+  // after: an edit to `[lib] name` alone has to reach the cache.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub fn read(p: &str) -> usize { p.len() }\n",
+    );
+    write(
+      root,
+      "tests/it.rs",
+      "fn t() {\n    public_api::read(\"p\");\n}\n",
+    );
+  };
+  let lib = |r: &Path| {
+    write(
+      r,
+      "Cargo.toml",
+      "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"public_api\"\n",
+    )
+  };
+  let plain = |r: &Path| {
+    write(
+      r,
+      "Cargo.toml",
+      "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+    )
+  };
+  incremental_matches_cold(&setup, &[&lib, &plain]);
+}
+
+#[test]
+fn a_rust_lib_name_in_an_ignored_manifest_that_changes() {
+  // `.ast-bro-ignore` leaves `crates/core/Cargo.toml` out of the walk,
+  // and the call graph still reads it, as the nearest manifest above
+  // `crates/core/src/lib.rs`: an edit to its `[lib] name` has to reach
+  // the cache too.
+  let core = |name: &'static str| {
+    move |r: &Path| {
+      write(
+        r,
+        "crates/core/Cargo.toml",
+        &format!(
+          "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"{name}\"\n"
+        ),
+      )
+    }
+  };
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[workspace]\nmembers = [\"crates/app\", \"crates/core\"]\n",
+    );
+    write(root, ".ast-bro-ignore", "crates/core/Cargo.toml\n");
+    core("kern")(root);
+    write(root, "crates/core/src/lib.rs", "pub fn read() {}\n");
+    write(
+      root,
+      "crates/app/Cargo.toml",
+      "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "crates/app/src/main.rs",
+      "fn main() {\n    newname::read();\n}\n",
+    );
+  };
+  incremental_matches_cold(&setup, &[&core("newname"), &core("kern")]);
+}
+
+#[test]
+fn a_rust_trait_call_whose_impl_arrives_and_leaves() {
+  // `let o: Opts = Default::default();` names the project's `default`
+  // methods while a file implements `Default`, is `External` without it,
+  // and goes back to passes B and C when the project declares a `Default`
+  // of its own (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(root, "src/a.rs", "pub struct Opts {\n    pub a: u8,\n}\n");
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Opts;\npub fn make() -> u8 {\n    let o: Opts = Default::default();\n    o.a\n}\n\
+       pub fn literal() -> Opts {\n    Opts { ..Default::default() }\n}\n",
+    );
+  };
+  let with_impl = |r: &Path| {
+    write(
+      r,
+      "src/c.rs",
+      "use crate::a::Opts;\nimpl Default for Opts {\n    fn default() -> Self {\n        Opts { a: 1 }\n    }\n}\n",
+    )
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &with_impl,
+      &|r| write(r, "src/e.rs", "pub struct Default;\n"),
+      &|r| remove(r, "src/e.rs"),
+      &|r| {
+        write(
+          r,
+          "src/d.rs",
+          "use crate::a::Opts;\nimpl Opts {\n    pub fn default() -> Opts {\n        Opts { a: 2 }\n    }\n}\n",
+        )
+      },
+      &|r| {
+        remove(r, "src/c.rs");
+        remove(r, "src/d.rs");
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_renamed_rust_trait_call_whose_impl_arrives_and_leaves() {
+  // `D::default()` after `use std::default::Default as D;` and
+  // `From::<u8>::from(1)` are decided as `Default::default()` and
+  // `From::from(1u8)` are: possible calls to the project's impls while a
+  // file has them, `External` without them.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+    write(root, "src/a.rs", "pub struct Opts {\n    pub a: u8,\n}\n");
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Opts;\nuse std::default::Default as D;\n\
+       pub fn make() -> u8 {\n    let o: Opts = D::default();\n    o.a\n}\n\
+       pub fn conv() -> u8 {\n    let o: Opts = From::<u8>::from(1);\n    o.a\n}\n",
+    );
+  };
+  let with_impls = |r: &Path| {
+    write(
+      r,
+      "src/c.rs",
+      "use crate::a::Opts;\n\
+       impl Default for Opts {\n    fn default() -> Self {\n        Opts { a: 1 }\n    }\n}\n",
+    );
+    write(
+      r,
+      "src/d.rs",
+      "use crate::a::Opts;\n\
+       impl From<u8> for Opts {\n    fn from(a: u8) -> Self {\n        Opts { a }\n    }\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&with_impls, &|r| {
+      remove(r, "src/c.rs");
+      remove(r, "src/d.rs");
+    }],
+  );
+}
+
+#[test]
+fn two_rust_trait_impls_in_one_file_and_an_edit_elsewhere() {
+  // `impl Default for Opts` and `impl From<u8> for Opts` in one file share
+  // the synthetic `impl_Opts`. An update must read both bases, as the
+  // cold build reads them: one that does not touch that file, and one that
+  // reads it again.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+    write(root, "src/a.rs", "pub struct Opts {\n    pub a: u8,\n}\n");
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::Opts;\npub fn make() -> u8 {\n    let o: Opts = Default::default();\n    o.a\n}\n",
+    );
+    write(
+      root,
+      "src/c.rs",
+      "use crate::a::Opts;\n\
+       impl Default for Opts {\n    fn default() -> Self {\n        Opts { a: 1 }\n    }\n}\n\
+       impl From<u8> for Opts {\n    fn from(a: u8) -> Self {\n        Opts { a }\n    }\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/a.rs",
+          "pub struct Opts {\n    pub a: u8,\n}\n// edited\n",
+        )
+      },
+      &|r| write(r, "src/d.rs", "pub fn other() {}\n"),
+      &|r| {
+        write(
+          r,
+          "src/c.rs",
+          "use crate::a::Opts;\n\
+           impl Default for Opts {\n    fn default() -> Self {\n        Opts { a: 1 }\n    }\n}\n\
+           impl From<u8> for Opts {\n    fn from(a: u8) -> Self {\n        Opts { a }\n    }\n}\n// edited\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_rust_path_into_a_type_that_goes_and_returns() {
+  // `Holder::new()` binds the project's `Holder::new` while `Holder` is
+  // declared, and is `External` once the type and its module are gone
+  // (#145).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod b;\npub mod holder;\n");
+    write(
+      root,
+      "src/holder.rs",
+      "pub struct Holder;\nimpl Holder {\n    pub fn new() -> Holder { Holder }\n}\n",
+    );
+    write(root, "src/b.rs", "pub fn make() {\n    Holder::new();\n}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| remove(r, "src/holder.rs"), &|r| {
+      write(
+        r,
+        "src/holder.rs",
+        "pub struct Holder;\nimpl Holder {\n    pub fn new() -> Holder { Holder }\n}\n",
+      )
+    }],
+  );
+}
+
+#[test]
+fn a_rust_receiver_type_that_arrives_and_leaves() {
+  // `b.size()` with `b: &Boxx` reaches `Boxx::size` while the project
+  // declares `Boxx`, and no project method while it does not (#277). A
+  // trait it stops implementing, a second `Boxx`, a method its `impl` in
+  // another file adds, and an alias of the name each change the answer
+  // with no edit to the caller.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod boxx;\npub mod extra;\npub mod other;\npub mod u;\n",
+    );
+    write(
+      root,
+      "src/other.rs",
+      "pub trait Shape {\n    fn area(&self) -> usize { 0 }\n}\n\
+       pub struct Other;\nimpl Other {\n    pub fn size(&self) -> usize { 1 }\n    pub fn more(&self) -> usize { 1 }\n    pub fn area(&self) -> usize { 1 }\n}\n",
+    );
+    write(
+      root,
+      "src/u.rs",
+      "use crate::boxx::Boxx;\nuse crate::other::Other;\n\
+       pub fn f(b: &Boxx, o: &Other) -> usize {\n    b.size() + b.more() + b.area() + o.size() + b.len()\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/boxx.rs",
+          "pub struct Boxx;\nimpl Boxx {\n    pub fn size(&self) -> usize { 0 }\n}\n\
+           impl crate::other::Shape for Boxx {}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/boxx.rs",
+          "pub struct Boxx;\nimpl Boxx {\n    pub fn size(&self) -> usize { 0 }\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/extra.rs",
+          "use crate::boxx::Boxx;\nimpl Boxx {\n    pub fn more(&self) -> usize { 0 }\n}\n",
+        )
+      },
+      &|r| remove(r, "src/extra.rs"),
+      &|r| {
+        write(
+          r,
+          "src/extra.rs",
+          "pub struct Boxx;\nimpl Boxx {\n    pub fn size(&self) -> usize { 2 }\n}\n",
+        )
+      },
+      &|r| write(r, "src/boxx.rs", "pub type Boxx = crate::other::Other;\n"),
+      &|r| {
+        remove(r, "src/boxx.rs");
+        remove(r, "src/extra.rs");
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_rust_receiver_type_imported_under_another_name_that_arrives_and_leaves() {
+  // `c.load()` with `c: &Cfg` after `use crate::a::Config as Cfg;` reaches
+  // `Config::load` while the project declares it, and `t.load()` with
+  // `t: TempDir` from outside the project is ruled out by its type while a
+  // project `load` exists, which `callers` reads off the edge (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod a;\npub mod u;\n");
+    write(
+      root,
+      "src/u.rs",
+      "use crate::a::Config as Cfg;\nuse tempfile::TempDir;\n\
+       pub fn f(c: &Cfg, t: TempDir) {\n    c.load();\n    t.load();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/a.rs",
+          "pub struct Config;\nimpl Config {\n    pub fn load(&self) {}\n}\n",
+        )
+      },
+      &|r| write(r, "src/a.rs", "pub struct Config;\n"),
+      &|r| {
+        write(
+          r,
+          "src/a.rs",
+          "pub struct Config;\nimpl Config {\n    pub fn load(&self) {}\n}\n",
+        )
+      },
+      &|r| remove(r, "src/a.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_receiver_type_s_trait_impl_and_another_type_s_method() {
+  // `f.b_default()` with `f: &Foo` reaches the default method of a trait
+  // that an `impl` in another file gives `Foo`, and `f.go()` reaches no
+  // method of another struct but one of a trait (#277). Each changes with
+  // no edit to the caller.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod c;\npub mod ext;\npub mod foo;\npub mod u;\n",
+    );
+    write(root, "src/foo.rs", "pub struct Foo;\n");
+    write(
+      root,
+      "src/ext.rs",
+      "pub trait B {\n    fn b_default(&self) {}\n}\n",
+    );
+    write(
+      root,
+      "src/c.rs",
+      "pub struct C;\nimpl C {\n    pub fn go(&self) {}\n}\n",
+    );
+    write(
+      root,
+      "src/u.rs",
+      "use crate::ext::B;\nuse crate::foo::Foo;\n\
+       pub fn f(f: &Foo) {\n    f.b_default();\n    f.go();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/ext.rs",
+          "use crate::foo::Foo;\npub trait B {\n    fn b_default(&self) {}\n}\nimpl B for Foo {}\n",
+        )
+      },
+      &|r| write(r, "src/c.rs", "pub trait C {\n    fn go(&self) {}\n}\n"),
+      &|r| {
+        write(
+          r,
+          "src/ext.rs",
+          "pub trait B {\n    fn b_default(&self) {}\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/c.rs",
+          "pub struct C;\nimpl C {\n    pub fn go(&self) {}\n}\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_rust_project_type_that_implements_a_std_trait_arrives_and_leaves() {
+  // `w.flush()` with `w: &mut dyn Write` reaches the `flush` of a project
+  // type that implements `Write`, and no project method once `Sink` holds
+  // the same method but implements no `Write` (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod s;\npub mod u;\n");
+    write(root, "src/s.rs", "pub struct Sink;\n");
+    write(
+      root,
+      "src/u.rs",
+      "use crate::s::Sink;\nuse std::io::Write;\n\
+       pub fn emit(w: &mut dyn Write, _s: Sink) {\n    let _ = w.flush();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/s.rs",
+          "pub struct Sink;\nimpl std::io::Write for Sink {\n    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) }\n    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/s.rs",
+          "pub struct Sink;\nimpl Sink {\n    pub fn flush(&mut self) {}\n}\n",
+        )
+      },
+      &|r| write(r, "src/s.rs", "pub struct Sink;\n"),
+    ],
+  );
+}
+
+#[test]
+fn a_receiver_type_s_base_that_arrives_and_leaves() {
+  // `s.size()` with `s: Sub` reaches the `size` of `Sub`'s base, and
+  // nothing once `Sub` loses the base or the base loses `size` (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "base.py",
+      "class Base:\n    def size(self):\n        return 0\n",
+    );
+    write(
+      root,
+      "other.py",
+      "class Other:\n    def size(self):\n        return 1\n",
+    );
+    write(
+      root,
+      "sub.py",
+      "from base import Base\n\n\nclass Sub(Base):\n    def run(self):\n        return 1\n",
+    );
+    write(
+      root,
+      "caller.py",
+      "from sub import Sub\nfrom other import Other\n\n\ndef f(s: Sub):\n    return s.size()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "sub.py",
+          "from base import Base\n\n\nclass Sub:\n    def run(self):\n        return 1\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "sub.py",
+          "from base import Base\n\n\nclass Sub(Base):\n    def run(self):\n        return 1\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "sub.py",
+          "from base import Base\n\n\nclass Sub(Base):\n    def size(self):\n        return 3\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "base.py",
+          "class Base:\n    def other(self):\n        return 0\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_rust_receiver_type_whose_crate_becomes_a_project_module_and_goes() {
+  // `e.kind()` with `e: Error` after `use ext::Error;` reaches no project
+  // method while `ext` is another crate, and `ext::Error::kind` once
+  // `src/ext.rs` declares it (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod err;\npub mod u;\n");
+    write(
+      root,
+      "src/err.rs",
+      "pub struct Error;\nimpl Error {\n    pub fn kind(&self) -> u8 { 0 }\n}\n",
+    );
+    write(
+      root,
+      "src/u.rs",
+      "use ext::Error;\npub fn f(e: Error) -> u8 {\n    e.kind()\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(r, "src/lib.rs", "pub mod err;\npub mod ext;\npub mod u;\n");
+        write(
+          r,
+          "src/ext.rs",
+          "pub struct Error;\nimpl Error {\n    pub fn kind(&self) -> u8 { 1 }\n}\n",
+        );
+      },
+      &|r| {
+        write(r, "src/lib.rs", "pub mod err;\npub mod u;\n");
+        remove(r, "src/ext.rs");
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_python_receiver_type_whose_import_becomes_a_project_class_and_goes() {
+  // `d.get_time()` with `d: Date` after `from vendor import Date` keeps its
+  // candidates while the import is external, and reaches `vendor.Date`
+  // once the project declares it (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "model.py",
+      "class Date:\n    def get_time(self):\n        return 0\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from vendor import Date\n\n\ndef t(d: Date):\n    return d.get_time()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "vendor.py",
+          "class Date:\n    def get_time(self):\n        return 1\n",
+        )
+      },
+      &|r| remove(r, "vendor.py"),
+    ],
+  );
+}
+
+#[test]
+fn a_receiver_type_s_second_base_and_a_shared_base_name_that_arrive_and_leave() {
+  // `c.run()` with `c: C` is `Exact` through a single chain of bases, and
+  // not once `C` gains a second project base or another project type
+  // takes its base's name (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "m.py",
+      "class X:\n    def run(self): pass\nclass B:\n    def run(self): pass\n\
+       class A(X):\n    pass\nclass C(A):\n    pass\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from m import C\n\n\ndef go(c: C):\n    return c.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "m.py",
+          "class X:\n    def run(self): pass\nclass B:\n    def run(self): pass\n\
+           class A(X):\n    pass\nclass C(A, B):\n    pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "m.py",
+          "class X:\n    def run(self): pass\nclass B:\n    def run(self): pass\n\
+           class A(X):\n    pass\nclass C(A):\n    pass\n",
+        )
+      },
+      &|r| write(r, "other.py", "class A:\n    def run(self): pass\n"),
+      &|r| remove(r, "other.py"),
+    ],
+  );
+}
+
+#[test]
+fn a_subtype_through_a_renamed_import_that_arrives_and_leaves() {
+  // `x.m()` with `x: Base` is `Exact` while no subtype overrides `m`, and
+  // not once `Child` extends `Base` under the name its import gives it, or
+  // `Grand` below `Child` overrides `m` (#277).
+  let setup = |root: &Path| {
+    write(root, "base.py", "class Base:\n    def m(self): pass\n");
+    write(
+      root,
+      "child.py",
+      "from base import Base as Parent\nclass Child:\n    def m(self): pass\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from base import Base\n\n\ndef go(x: Base):\n    return x.m()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "child.py",
+          "from base import Base as Parent\nclass Child(Parent):\n    def m(self): pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "child.py",
+          "from base import Base as Parent\nclass Child(Parent):\n    pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "grand.py",
+          "from child import Child\nclass Grand(Child):\n    def m(self): pass\n",
+        )
+      },
+      &|r| remove(r, "grand.py"),
+      &|r| {
+        write(
+          r,
+          "child.py",
+          "from base import Base\nclass Child(Base):\n    def m(self): pass\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_subtype_through_two_renamed_imports_that_arrives_and_leaves() {
+  // `x.run()` with `x: Base` is not `Exact` while `Leaf(Q)`, below
+  // `Mid(P)` through a second renamed import, overrides `run` (#277).
+  let setup = |root: &Path| {
+    write(root, "base.py", "class Base:\n    def run(self): pass\n");
+    write(
+      root,
+      "mid.py",
+      "from base import Base as P\nclass Mid(P):\n    pass\n",
+    );
+    write(
+      root,
+      "leaf.py",
+      "from mid import Mid as Q\nclass Leaf(Q):\n    pass\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from base import Base\n\n\ndef go(x: Base):\n    return x.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "leaf.py",
+          "from mid import Mid as Q\nclass Leaf(Q):\n    def run(self): pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "mid.py",
+          "from base import Base\nclass Mid(Base):\n    pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "mid.py",
+          "from base import Base as P\nclass Mid(P):\n    pass\n",
+        )
+      },
+      &|r| remove(r, "leaf.py"),
+    ],
+  );
+}
+
+#[test]
+fn a_base_under_an_import_alias_that_arrives_and_leaves() {
+  // `x.run()` with `x: Child` is not `Exact` to the project's `Parent`
+  // while `Child(Parent)` names `Base` under that alias (#277).
+  let setup = |root: &Path| {
+    write(root, "base.py", "class Base:\n    def run(self): pass\n");
+    write(
+      root,
+      "parent.py",
+      "class Parent:\n    def run(self): pass\n",
+    );
+    write(
+      root,
+      "child.py",
+      "from parent import Parent\nclass Child(Parent):\n    pass\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from child import Child\n\n\ndef go(x: Child):\n    return x.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "child.py",
+          "from base import Base as Parent\nclass Child(Parent):\n    pass\n",
+        )
+      },
+      &|r| remove(r, "base.py"),
+      &|r| write(r, "base.py", "class Base:\n    def run(self): pass\n"),
+      &|r| {
+        write(
+          r,
+          "child.py",
+          "from parent import Parent\nclass Child(Parent):\n    pass\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_receiver_bound_again_in_an_inner_scope_arrives_and_leaves() {
+  // A block-local `const x` beside a module `x`, a subscript write on
+  // `this`, and a Python class name bound again give no type, and the
+  // type comes back when the second binding goes (#277).
+  let ts = |inner: &str, reset: &str| {
+    format!(
+      "export class A {{ work(): void {{}} }}\nexport class B {{ work(): void {{}} }}\n\
+       const x = new B();\nexport function go(flag: boolean) {{\n  if (flag) {{\n    {inner}\n  }}\n  x.work();\n}}\n\
+       export class Host {{\n  f = new B();\n  reset(): void {{ {reset} }}\n  run(): void {{ this.f.work(); }}\n}}\n"
+    )
+  };
+  let py = |rebind: &str| {
+    format!(
+      "class Make:\n    def work(self): pass\n\n\ndef go(factory):\n    {rebind}\n    x = Make()\n    x.work()\n"
+    )
+  };
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "a.ts",
+      &ts("const x = new A();", "this['f'] = new A();"),
+    );
+    write(root, "m.py", &py("Make = factory"));
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(r, "a.ts", &ts("const y = new A();", "this.f = new B();"));
+        write(r, "m.py", &py("pass"));
+      },
+      &|r| {
+        write(r, "a.ts", &ts("const x = new A();", "this[name] = 1;"));
+        write(r, "m.py", &py("Make = factory"));
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_receiver_s_self_or_field_owner_that_comes_and_goes() {
+  // `self.field.work()` reads the field of the struct beside the `impl`
+  // only, a `@staticmethod` has no `self` of the class, and a plain
+  // function in a method has no `this` of the class (#277).
+  let rs = |inner: &str| {
+    format!(
+      "pub struct Right;\nimpl Right {{ pub fn work(&self) {{}} }}\npub struct Wrong;\nimpl Wrong {{ pub fn work(&self) {{}} }}\n\
+       {inner}\nimpl Holder {{\n    pub fn go(&self) {{\n        self.field.work();\n    }}\n}}\n"
+    )
+  };
+  let py = |deco: &str| {
+    format!(
+      "class Wrong:\n    def work(self): pass\n\n\nclass Holder:\n    field: Wrong\n\n    {deco}\n    def go(self):\n        self.field.work()\n"
+    )
+  };
+  let ts = |head: &str| {
+    format!(
+      "export class Foo {{ run(): void {{}} }}\nexport class Host {{\n  field = new Foo();\n  go(): void {{\n    [1].forEach({head} {{\n      this.field.run();\n    }});\n  }}\n}}\n"
+    )
+  };
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      &rs("mod other {\n    pub struct Holder { pub field: super::Wrong }\n}\npub struct Holder;"),
+    );
+    write(root, "m.py", &py("@staticmethod"));
+    write(root, "a.ts", &ts("function ()"));
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/lib.rs",
+          &rs("pub struct Holder { pub field: Wrong }"),
+        );
+        write(r, "m.py", &py("@property"));
+        write(r, "a.ts", &ts("() =>"));
+      },
+      &|r| {
+        write(
+          r,
+          "src/lib.rs",
+          &rs(
+            "mod other {\n    pub struct Holder { pub field: super::Wrong }\n}\npub struct Holder;",
+          ),
+        );
+        write(r, "m.py", &py("@staticmethod"));
+        write(r, "a.ts", &ts("function ()"));
+      },
+    ],
+  );
+}
+
+#[test]
+fn a_receiver_type_s_interface_that_arrives_and_leaves() {
+  // `a.run()` with `a: A` is `Exact` to `X::run` through `B`, and not once
+  // `A` also implements an interface with a signature of `run` (#277).
+  let setup = |root: &Path| {
+    write(root, "x.ts", "export class X {\n  run(): void {}\n}\n");
+    write(
+      root,
+      "b.ts",
+      "import { X } from './x';\nexport class B extends X {}\n",
+    );
+    write(
+      root,
+      "i.ts",
+      "export interface Runner {\n  run(): void;\n}\n",
+    );
+    write(
+      root,
+      "a.ts",
+      "import { B } from './b';\nexport class A extends B {}\n\
+       export function useA(a: A): void {\n  a.run();\n}\n",
+    );
+  };
+  let implements = |r: &Path| {
+    write(
+      r,
+      "a.ts",
+      "import { B } from './b';\nimport { Runner } from './i';\n\
+       export class A extends B implements Runner {}\n\
+       export function useA(a: A): void {\n  a.run();\n}\n",
+    )
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &implements,
+      &|r| remove(r, "i.ts"),
+      &|r| write(r, "i.ts", "export interface Runner {\n  run(): void;\n}\n"),
+      &|r| setup(r),
+    ],
+  );
+}
+
+#[test]
+fn a_python_subtype_s_second_base_that_arrives_and_leaves() {
+  // `x.run()` with `x: A` is `Exact` to `A::run`, and not once a subtype
+  // of `A` in another file also extends `Mixin`, whose `run` its MRO may
+  // reach first (#277).
+  let setup = |root: &Path| {
+    write(root, "a.py", "class A:\n    def run(self): pass\n");
+    write(root, "mixin.py", "class Mixin:\n    def run(self): pass\n");
+    write(
+      root,
+      "c.py",
+      "from a import A\nfrom mixin import Mixin\nclass C(A):\n    pass\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from a import A\n\n\ndef go(x: A):\n    return x.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from a import A\nfrom mixin import Mixin\nclass C(Mixin, A):\n    pass\n",
+        )
+      },
+      &|r| remove(r, "mixin.py"),
+      &|r| write(r, "mixin.py", "class Mixin:\n    def run(self): pass\n"),
+      &|r| remove(r, "c.py"),
+    ],
+  );
+}
+
+#[test]
+fn a_parameter_named_like_a_class_through_unrelated_edits() {
+  // `Service.work()` in `go(Service: Other)` calls `Other.work`, not the
+  // static `Service.work` of the same file, in a cold build and after an
+  // edit to another file (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "a.ts",
+      "export class Service { static work() {} }\nexport class Other { work() {} }\n\
+       export function go(Service: Other) { Service.work(); }\n",
+    );
+    write(root, "b.ts", "export function other() {}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "b.ts",
+          "export function other() {}\nexport function more() { return 1; }\n",
+        )
+      },
+      &|r| write(r, "b.ts", "export class Other { work() {} }\n"),
+      &|r| remove(r, "b.ts"),
+    ],
+  );
+}
+
+#[test]
+fn a_block_local_named_like_a_class_through_edits() {
+  // The `const Service` of the `if` block gives no type after the block,
+  // where the class binds the name, in a cold build and after edits (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "a.ts",
+      "export class Service { static work() {} }\nexport class Other { work() {} }\n\
+       declare const c: boolean;\nexport function go() {\n\
+       \x20 if (c) { const Service = new Other(); Service.work(); }\n  Service.work();\n}\n",
+    );
+    write(root, "b.ts", "export function other() {}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "b.ts", "export class Other { work() {} }\n"),
+      &|r| {
+        write(
+          r,
+          "a.ts",
+          "export class Service { static work() {} }\nexport class Other { work() {} }\n\
+           declare const c: boolean;\nexport function go() {\n  Service.work();\n}\n",
+        )
+      },
+      &|r| remove(r, "b.ts"),
+    ],
+  );
+}
+
+#[test]
+fn a_destructuring_or_logical_assignment_through_edits() {
+  // `[x] = xs` and `x &&= y` bind `x` again, so `x.work()` has no type,
+  // in a cold build and after edits (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "a.js",
+      "export class A { work() {} }\n\
+       export function d1(xs) { let x = new A(); [x] = xs; x.work(); }\n\
+       export function d2(y) { let x = new A(); x &&= y; x.work(); }\n",
+    );
+    write(root, "b.js", "export function other() {}\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "b.js", "export class B { work() {} }\n"),
+      &|r| {
+        write(
+          r,
+          "a.js",
+          "export class A { work() {} }\n\
+           export function d1(xs) { let x = new A(); x.work(); }\n\
+           export function d2(y) { let x = new A(); x ??= y; x.work(); }\n",
+        )
+      },
+      &|r| remove(r, "b.js"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_receiver_type_through_a_chain_of_uses_that_arrives_and_leaves() {
+  // `c.load()` with `c: Config` after `use crate::config as cfg; use
+  // cfg::Config;` reaches `Config::load` while the project declares it
+  // (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod config;\npub mod app;\npub mod other;\n",
+    );
+    write(
+      root,
+      "src/other.rs",
+      "pub struct Other;\nimpl Other { pub fn load(&self) {} }\n",
+    );
+    write(
+      root,
+      "src/app.rs",
+      "use crate::config as cfg;\nuse cfg::Config;\npub fn go(c: Config) { c.load(); }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/config.rs",
+          "pub struct Config;\nimpl Config { pub fn load(&self) {} }\n",
+        )
+      },
+      &|r| write(r, "src/config.rs", "pub struct Config;\n"),
+      &|r| {
+        write(
+          r,
+          "src/config.rs",
+          "pub struct Config;\nimpl Config { pub fn load(&self) {} }\n",
+        )
+      },
+      &|r| remove(r, "src/config.rs"),
+    ],
+  );
+}
+
+#[test]
+fn an_outside_type_s_subtype_with_another_base_that_arrives_and_leaves() {
+  // `x.foo()` with `x: External` from outside the project may run
+  // `Mixin.foo` while a project `Child(Mixin, External)` exists (#277).
+  let setup = |root: &Path| {
+    write(root, "mixin.py", "class Mixin:\n    def foo(self): pass\n");
+    write(
+      root,
+      "use.py",
+      "from ext import External\n\n\ndef go(x: External):\n    return x.foo()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "child.py",
+          "from ext import External\nfrom mixin import Mixin\nclass Child(Mixin, External):\n    pass\n",
+        )
+      },
+      &|r| remove(r, "mixin.py"),
+      &|r| write(r, "mixin.py", "class Mixin:\n    def foo(self): pass\n"),
+      &|r| remove(r, "child.py"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_impl_for_an_outside_type_and_a_project_type_of_its_name_that_come_and_go() {
+  // `p.ext()` on a `std::path::Path` keeps `PathExt::ext` while the
+  // project has an `impl PathExt for Path` and a `struct Path` (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod ext;\npub mod other;\npub mod user;\n",
+    );
+    write(
+      root,
+      "src/ext.rs",
+      "use std::path::Path;\npub trait PathExt { fn ext(&self); }\nimpl PathExt for Path { fn ext(&self) {} }\n",
+    );
+    write(
+      root,
+      "src/user.rs",
+      "use crate::ext::PathExt;\npub fn go(p: &std::path::Path) { p.ext(); }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/other.rs",
+          "pub struct Path;\nimpl Path { pub fn new() -> Path { Path } }\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/ext.rs",
+          "pub trait PathExt { fn ext(&self); }\nimpl PathExt for std::path::Path { fn ext(&self) {} }\n",
+        )
+      },
+      &|r| remove(r, "src/other.rs"),
+      &|r| remove(r, "src/ext.rs"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_type_renamed_from_outside_the_project_that_comes_and_goes() {
+  // `x.work()` with `x: Shared<Thing>` after `use std::sync::Arc as
+  // Shared;` has no receiver type, nor through a project module that
+  // re-exports `Arc`, and the type of the project's own `Shared` once the
+  // `use` names it (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod t;\npub mod u;\n");
+    write(
+      root,
+      "src/t.rs",
+      "pub struct Thing;\nimpl Thing {\n    pub fn work(&self) {}\n}\n\
+       pub struct Other;\nimpl Other {\n    pub fn work(&self) {}\n}\n",
+    );
+    write(
+      root,
+      "src/u.rs",
+      "use std::sync::Arc as Shared;\nuse crate::t::Thing;\n\
+       pub fn go(x: Shared<Thing>) {\n    x.work();\n}\n",
+    );
+  };
+  let with_use = |u: &'static str| {
+    move |r: &Path| {
+      write(
+        r,
+        "src/u.rs",
+        &format!("{u}\nuse crate::t::Thing;\npub fn go(x: Shared<Thing>) {{\n    x.work();\n}}\n"),
+      )
+    }
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(r, "src/lib.rs", "pub mod s;\npub mod t;\npub mod u;\n");
+        write(r, "src/s.rs", "pub use std::sync::Arc;\n");
+      },
+      &with_use("use crate::s::Arc as Shared;"),
+      &|r| {
+        write(
+          r,
+          "src/s.rs",
+          "pub struct Shared<T>(pub T);\nimpl<T> Shared<T> {\n    pub fn work(&self) {}\n}\n",
+        )
+      },
+      &with_use("use crate::s::Shared;"),
+      &with_use("use std::sync::Arc as Shared;"),
+      &|r| remove(r, "src/t.rs"),
+    ],
+  );
+}
+
+#[test]
+fn an_outside_type_s_subtype_through_an_import_alias_that_arrives_and_leaves() {
+  // `x.work()` with `x: External` from outside the project may run
+  // `Child.work` while `Child` extends `External` under an alias, and
+  // after the alias is dropped (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "main.py",
+      "from vendor import External\n\ndef go(x: External):\n    x.work()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "kids.py",
+          "from vendor import External as Parent\n\nclass Child(Parent):\n    def work(self):\n        pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "kids.py",
+          "from vendor import Other as Parent\n\nclass Child(Parent):\n    def work(self):\n        pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "kids.py",
+          "from vendor import External as Parent\n\nclass Child(Parent):\n    def work(self):\n        pass\n",
+        )
+      },
+      &|r| remove(r, "kids.py"),
+    ],
+  );
+}
+
+#[test]
+fn an_outside_type_s_subtype_below_the_walk_s_cap_that_arrives_and_leaves() {
+  // `x.foo()` with `x: list` may run `C17.foo`, eighteen levels below
+  // `list`, while the class tree reaches it (#277).
+  let chain = |top: usize| {
+    let mut src = String::from("class C0(list):\n    pass\n");
+    for i in 1..top {
+      src.push_str(&format!("class C{i}(C{}):\n    pass\n", i - 1));
+    }
+    src.push_str(&format!(
+      "class C{top}(C{}):\n    def foo(self):\n        pass\n",
+      top - 1
+    ));
+    src
+  };
+  let setup = |root: &Path| {
+    write(root, "main.py", "def go(x: list):\n    x.foo()\n");
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "chain.py", &chain(17)),
+      &|r| write(r, "chain.py", &chain(3)),
+      &|r| write(r, "chain.py", &chain(17)),
+      &|r| remove(r, "chain.py"),
+    ],
+  );
+}
+
+#[test]
+fn a_typescript_base_under_an_import_alias_that_arrives_and_leaves() {
+  // `Child extends Parent` after `import { Base as Parent } from './base'`
+  // extends `Base`: `x.run()` with `x: Child` is no `Exact` call to the
+  // project's own `Parent.run` (#277).
+  let setup = |root: &Path| {
+    write(root, "base.ts", "export class Base {\n  run() {}\n}\n");
+    write(root, "parent.ts", "export class Parent {\n  run() {}\n}\n");
+    write(
+      root,
+      "main.ts",
+      "import { Child } from './child';\nexport function go(x: Child) {\n  x.run();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "child.ts",
+          "import { Base as Parent } from './base';\nexport class Child extends Parent {}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "child.ts",
+          "import { Parent } from './parent';\nexport class Child extends Parent {}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "child.ts",
+          "import Parent from './base';\nexport class Child extends Parent {}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "child.ts",
+          "import { Base as Parent } from './base';\nexport class Child extends Parent {}\n",
+        )
+      },
+      &|r| remove(r, "child.ts"),
+    ],
+  );
+}
+
+#[test]
+fn a_python_base_the_tables_cannot_follow_that_arrives_and_leaves() {
+  // `C(Base)` overrides `run`, which a call on `Base` sees. Through a
+  // module-qualified re-export, a star import, a value alias or a class
+  // declared in a function the tables cannot follow the base, and the call
+  // on `Base` is no `Exact` call (#277).
+  let setup = |root: &Path| {
+    write(root, "base.py", "class Base:\n    def run(self): pass\n");
+    write(root, "reexp.py", "from base import Base as Parent\n");
+    write(
+      root,
+      "main.py",
+      "from base import Base\n\ndef go(x: Base):\n    x.run()\n",
+    );
+    write(
+      root,
+      "c.py",
+      "from base import Base\n\nclass C(Base):\n    def run(self): pass\n",
+    );
+  };
+  let plain = |r: &Path| {
+    write(
+      r,
+      "c.py",
+      "from base import Base\n\nclass C(Base):\n    def run(self): pass\n",
+    )
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "import reexp\n\nclass C(reexp.Parent):\n    def run(self): pass\n",
+        )
+      },
+      &plain,
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from reexp import *\n\nclass C(Parent):\n    def run(self): pass\n",
+        )
+      },
+      &plain,
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from base import Base\n\nAlias = Base\n\nclass C(Alias):\n    def run(self): pass\n",
+        )
+      },
+      &plain,
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from base import Base\n\ndef make():\n    class C(Base):\n        def run(self): pass\n    return C\n",
+        )
+      },
+      &plain,
+      // The star import's file leaves and comes back while `c.py` stays.
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from reexp import *\n\nclass C(Parent):\n    def run(self): pass\n",
+        )
+      },
+      &|r| std::fs::remove_file(r.join("reexp.py")).unwrap(),
+      &|r| write(r, "reexp.py", "from base import Base as Parent\n"),
+    ],
+  );
+}
+
+#[test]
+fn a_python_class_named_like_an_unfollowable_base_arrives_and_leaves() {
+  // `C(Parent)` imports `Parent` from `reexp.py`, which binds it to
+  // `Base`. A class `Parent` in `other.py`, which `c.py` does not import,
+  // arrives and leaves; then `c.py` imports it and stops (#277).
+  let setup = |root: &Path| {
+    write(root, "base.py", "class Base:\n    def run(self): pass\n");
+    write(root, "reexp.py", "from base import Base as Parent\n");
+    write(
+      root,
+      "main.py",
+      "from base import Base\n\ndef go(x: Base):\n    x.run()\n",
+    );
+    write(
+      root,
+      "c.py",
+      "from reexp import Parent\n\nclass C(Parent):\n    def run(self): pass\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "other.py", "class Parent:\n    def run(self): pass\n"),
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from other import Parent\n\nclass C(Parent):\n    def run(self): pass\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "from reexp import *\n\nclass C(Parent):\n    def run(self): pass\n",
+        )
+      },
+      &|r| std::fs::remove_file(r.join("other.py")).unwrap(),
+    ],
+  );
+}
+
+#[test]
+fn a_python_local_class_base_a_function_star_import_binds_arrives_and_leaves() {
+  // `C(P)` in `make` overrides `run` of `Base`: through `from base import
+  // Base as P` the tables follow it, through `from reexp import *` they
+  // cannot (#277).
+  let plain = "def make():\n    from base import Base as P\n    class C(P):\n        def run(self): pass\n    return C\n";
+  let setup = move |root: &Path| {
+    write(root, "base.py", "class Base:\n    def run(self): pass\n");
+    write(root, "reexp.py", "from base import Base as P\n");
+    write(
+      root,
+      "main.py",
+      "from base import Base\n\ndef go(x: Base):\n    x.run()\n",
+    );
+    write(root, "c.py", plain);
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "def make():\n    from reexp import *\n    class C(P):\n        def run(self): pass\n    return C\n",
+        )
+      },
+      &move |r| write(r, "c.py", plain),
+    ],
+  );
+}
+
+#[test]
+fn a_typescript_base_a_re_export_renames_arrives_and_leaves() {
+  // `C extends Parent` imports `Parent` from `reexp.ts`, which re-exports
+  // `Base` under that name. `reexp.ts` alone turns into a file that
+  // declares `Parent` and back, a class `Parent` in `other.ts` arrives and
+  // leaves, the class moves into a function, and `c.ts` renames the
+  // import (#277).
+  let setup = |root: &Path| {
+    write(root, "base.ts", "export class Base {\n  run() {}\n}\n");
+    write(
+      root,
+      "reexp.ts",
+      "export { Base as Parent } from './base';\n",
+    );
+    write(
+      root,
+      "main.ts",
+      "import { Base } from './base';\nexport function go(x: Base) {\n  x.run();\n}\n",
+    );
+    write(
+      root,
+      "c.ts",
+      "import { Parent } from './reexp';\nexport class C extends Parent {\n  run() {}\n}\n",
+    );
+  };
+  let re_export = |r: &Path| write(r, "reexp.ts", "export { Base as Parent } from './base';\n");
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "reexp.ts", "export class Parent {\n  run() {}\n}\n"),
+      &re_export,
+      &|r| write(r, "other.ts", "export class Parent {\n  run() {}\n}\n"),
+      &|r| {
+        write(
+          r,
+          "c.ts",
+          "import { Parent } from './reexp';\nexport function make() {\n  class C extends Parent {\n    run() {}\n  }\n  return C;\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "c.ts",
+          "import { Parent as P } from './reexp';\nexport class C extends P {\n  run() {}\n}\n",
+        )
+      },
+      &|r| std::fs::remove_file(r.join("other.ts")).unwrap(),
+      &|r| write(r, "reexp.ts", "export * from './base';\n"),
+      &re_export,
+    ],
+  );
+}
+
+#[test]
+fn a_python_base_an_import_renames_from_a_re_export_arrives_and_leaves() {
+  // `C1(P)` after `from reexp import Parent3 as P`, where `reexp.py` binds
+  // `Parent3` to `Base`, and `use.py` calls `r1` on a `Base`. A class
+  // `Parent3` in `other.py` arrives and leaves, `reexp.py` turns into a
+  // file that declares `Parent3` and back, and `c1.py` imports `other`'s
+  // `Parent3` as `P` (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "base.py",
+      "class Base:\n    def r1(self):\n        pass\n",
+    );
+    write(root, "reexp.py", "from base import Base as Parent3\n");
+    write(
+      root,
+      "c1.py",
+      "from reexp import Parent3 as P\n\nclass C1(P):\n    def r1(self):\n        pass\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from base import Base\n\ndef u1(b: Base):\n    b.r1()\n",
+    );
+  };
+  let re_export = |r: &Path| write(r, "reexp.py", "from base import Base as Parent3\n");
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "other.py", "class Parent3:\n    pass\n"),
+      &|r| {
+        write(
+          r,
+          "reexp.py",
+          "class Parent3:\n    def r1(self):\n        pass\n",
+        )
+      },
+      &re_export,
+      &|r| {
+        write(
+          r,
+          "c1.py",
+          "from other import Parent3 as P\n\nclass C1(P):\n    def r1(self):\n        pass\n",
+        )
+      },
+      &|r| std::fs::remove_file(r.join("other.py")).unwrap(),
+    ],
+  );
+}
+
+#[test]
+fn a_python_value_assignment_to_a_renamed_base_arrives_and_leaves() {
+  // `Child(Parent)` after `from m import Other as Parent`, and `go` calls
+  // `work` on a `Base`. `Parent = Base` arrives and leaves (#277).
+  let plain = "from m import Base\nfrom m import Other as Parent\n\
+               class Child(Parent):\n    def work(self): pass\n\n\
+               def go(x: Base):\n    x.work()\n";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "m.py",
+      "class Base:\n    def work(self): pass\nclass Other:\n    def work(self): pass\n",
+    );
+    write(root, "f.py", plain);
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "f.py",
+          "from m import Base\nfrom m import Other as Parent\nParent = Base\n\
+           class Child(Parent):\n    def work(self): pass\n\n\
+           def go(x: Base):\n    x.work()\n",
+        )
+      },
+      &|r| write(r, "f.py", plain),
+    ],
+  );
+}
+
+#[test]
+fn a_python_class_chain_that_grows_past_the_walk_cap_and_back() {
+  // `go` calls `foo` on an outside type whose subtype `Child(M0,
+  // External)` reaches `Root.foo` through a chain of classes, and on a
+  // project type `L0` below `Root`. Both chains grow from 3 to 20 levels
+  // in their own files, past the ancestry walk's cap, and shrink back
+  // (#277).
+  let chain = |prefix: &str, n: usize| {
+    let mut out = format!("from root import Root\n\nclass {prefix}{n}(Root): pass\n");
+    for i in (0..n).rev() {
+      out.push_str(&format!("class {prefix}{i}({prefix}{}): pass\n", i + 1));
+    }
+    out
+  };
+  let short = (chain("M", 3), chain("L", 3));
+  let long = (chain("M", 20), chain("L", 20));
+  let setup = {
+    let short = short.clone();
+    move |root: &Path| {
+      write(root, "root.py", "class Root:\n    def foo(self): pass\n");
+      write(root, "m.py", &short.0);
+      write(root, "l.py", &short.1);
+      write(
+        root,
+        "a.py",
+        "from vendor import External\nfrom m import M0\nfrom l import L0\n\n\
+         class Child(M0, External): pass\n\n\
+         def go(x: External, y: L0):\n    x.foo()\n    y.foo()\n",
+      );
+    }
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "m.py", &long.0),
+      &|r| write(r, "l.py", &long.1),
+      &|r| write(r, "m.py", &short.0),
+      &|r| write(r, "l.py", &short.1),
+    ],
+  );
+}
+
+#[test]
+fn a_python_receiver_type_from_a_re_export_arrives_and_leaves() {
+  // `x: Parent` after `from reexp import Parent`, and an unrelated
+  // `other.py` declares `Parent`. `reexp.py` turns from a re-export of
+  // `Base` under that name into a file that declares `Parent` and back,
+  // and `other.py` leaves (#277).
+  let re_export = |r: &Path| write(r, "reexp.py", "from base import Base as Parent\n");
+  let setup = move |root: &Path| {
+    write(root, "base.py", "class Base:\n    def run(self): pass\n");
+    re_export(root);
+    write(root, "other.py", "class Parent:\n    def run(self): pass\n");
+    write(
+      root,
+      "use.py",
+      "from reexp import Parent\n\ndef go(x: Parent):\n    x.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "reexp.py", "class Parent:\n    def run(self): pass\n"),
+      &re_export,
+      &|r| std::fs::remove_file(r.join("other.py")).unwrap(),
+    ],
+  );
+}
+
+#[test]
+fn a_namesake_above_a_base_the_tables_cannot_follow_arrives_and_leaves() {
+  // `C1 extends Parent3` imports `Parent3` from `reexp.ts`, which
+  // re-exports `Base` under that name, and `v.ts` calls `r0` on a `C1`. A
+  // class `Parent3` with an `r0` in `other.ts` arrives and leaves, and
+  // `reexp.ts` turns into a file that declares `Parent3` and back (#277).
+  let setup = |root: &Path| {
+    write(root, "base.ts", "export class Base {\n  r0() {}\n}\n");
+    write(
+      root,
+      "reexp.ts",
+      "export { Base as Parent3 } from './base';\n",
+    );
+    write(
+      root,
+      "c1.ts",
+      "import { Parent3 } from './reexp';\nexport class C1 extends Parent3 {\n  r1() {}\n}\n",
+    );
+    write(
+      root,
+      "v.ts",
+      "import { C1 } from './c1';\nexport function v0(c: C1) {\n  c.r0();\n}\n",
+    );
+  };
+  let re_export = |r: &Path| write(r, "reexp.ts", "export { Base as Parent3 } from './base';\n");
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "other.ts", "export class Parent3 {\n  r0() {}\n}\n"),
+      &|r| write(r, "reexp.ts", "export class Parent3 {\n  r0() {}\n}\n"),
+      &re_export,
+      &|r| std::fs::remove_file(r.join("other.ts")).unwrap(),
+    ],
+  );
+}
+
+#[test]
+fn a_typescript_base_the_tables_cannot_follow_that_arrives_and_leaves() {
+  let setup = |root: &Path| {
+    write(root, "base.ts", "export class Base {\n  run() {}\n}\n");
+    write(
+      root,
+      "main.ts",
+      "import { Base } from './base';\nexport function go(x: Base) {\n  x.run();\n}\n",
+    );
+    write(
+      root,
+      "c.ts",
+      "import { Base } from './base';\nexport class C extends Base {\n  run() {}\n}\n",
+    );
+  };
+  let plain = |r: &Path| {
+    write(
+      r,
+      "c.ts",
+      "import { Base } from './base';\nexport class C extends Base {\n  run() {}\n}\n",
+    )
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "c.ts",
+          "import { Base } from './base';\nconst Parent = Base;\nexport class C extends Parent {\n  run() {}\n}\n",
+        )
+      },
+      &plain,
+      &|r| {
+        write(
+          r,
+          "c.ts",
+          "import { Base } from './base';\nexport function make() {\n  class C extends Base {\n    run() {}\n  }\n  return C;\n}\n",
+        )
+      },
+      &plain,
+    ],
   );
 }
