@@ -1170,3 +1170,45 @@ fn two_trait_impls_in_one_file_keep_both_bases_after_an_edit() {
   let warm = callees(&r, "go");
   assert_eq!(warm, cold);
 }
+
+#[test]
+fn a_root_a_glob_use_may_bind_is_decided_as_on_main() {
+  // `Settings` is no project type or module: `pub use … as Settings` in
+  // `re` names `Config`, and `use crate::re::*;` brings it in, in a
+  // module, at the top of a file, in a body or in another file. A path
+  // from it is decided as on main. `std::fs::read(..)` and a glob from
+  // std still start outside.
+  let r = Repo::new();
+  project(
+    &r,
+    "pub mod re {\n    pub use crate::config::Config as Settings;\n}\n\
+     pub mod client {\n    use crate::re::*;\n\
+     \x20   pub fn caller() {\n        Settings::new();\n    }\n\
+     \x20   pub fn reader() {\n        let _ = std::fs::read(\"x\");\n    }\n}\n\
+     pub fn body() {\n    use crate::re::*;\n    Settings::new();\n}\n\
+     pub mod other;\npub mod top;\n\
+     pub mod std_glob {\n    use std::collections::*;\n\
+     \x20   pub fn map() {\n        let _: HashMap<u8, u8> = HashMap::new();\n    }\n}\n",
+  );
+  r.write(
+    "src/other.rs",
+    "use crate::re::*;\npub fn far() {\n    Settings::new();\n}\n",
+  );
+  r.write(
+    "src/top.rs",
+    "pub fn near() {\n    Settings::new();\n}\nuse crate::re::*;\n",
+  );
+  let out = callers(&r, "Config.new");
+  for caller in [
+    "src/lib.rs::client::caller",
+    "src/lib.rs::body",
+    "src/other.rs::far",
+    "src/top.rs::near",
+  ] {
+    assert!(out.contains(caller), "{caller}: {out}");
+  }
+  let out = callers(&r, "read");
+  assert!(!out.contains("reader"), "{out}");
+  let out = callees(&r, "map");
+  assert!(out.contains("[external] HashMap::new"), "{out}");
+}

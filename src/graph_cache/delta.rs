@@ -211,7 +211,7 @@ pub fn apply_delta_to_calls(
     .collect();
   let new_passes: Vec<FilePass> = to_process
     .par_iter()
-    .filter_map(|file| extract_file(root, file))
+    .filter_map(|file| extract_file(root, file, deps))
     .collect();
 
   // The names the changed files define a new function of, for step 8: a
