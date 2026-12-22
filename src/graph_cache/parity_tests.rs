@@ -3169,6 +3169,33 @@ fn a_python_class_chain_that_grows_past_the_walk_cap_and_back() {
 }
 
 #[test]
+fn a_python_receiver_type_from_a_re_export_arrives_and_leaves() {
+  // `x: Parent` after `from reexp import Parent`, and an unrelated
+  // `other.py` declares `Parent`. `reexp.py` turns from a re-export of
+  // `Base` under that name into a file that declares `Parent` and back,
+  // and `other.py` leaves (#277).
+  let re_export = |r: &Path| write(r, "reexp.py", "from base import Base as Parent\n");
+  let setup = move |root: &Path| {
+    write(root, "base.py", "class Base:\n    def run(self): pass\n");
+    re_export(root);
+    write(root, "other.py", "class Parent:\n    def run(self): pass\n");
+    write(
+      root,
+      "use.py",
+      "from reexp import Parent\n\ndef go(x: Parent):\n    x.run()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "reexp.py", "class Parent:\n    def run(self): pass\n"),
+      &re_export,
+      &|r| std::fs::remove_file(r.join("other.py")).unwrap(),
+    ],
+  );
+}
+
+#[test]
 fn a_namesake_above_a_base_the_tables_cannot_follow_arrives_and_leaves() {
   // `C1 extends Parent3` imports `Parent3` from `reexp.ts`, which
   // re-exports `Base` under that name, and `v.ts` calls `r0` on a `C1`. A
