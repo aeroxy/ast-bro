@@ -1,8 +1,10 @@
 use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
 use crate::core::{
-  CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, ParseResult, ReceiverScope,
+  CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, LocalClass, ParseResult,
+  ReceiverScope,
 };
 use ast_grep_core::{Doc, Node};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub struct PythonAdapter;
@@ -14,9 +16,12 @@ impl LanguageAdapter for PythonAdapter {
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
+    CLASS_ATTRS.with(|c| c.borrow_mut().clear());
     _walk_module(&root, source, &mut decls);
+    CLASS_ATTRS.with(|c| c.borrow_mut().clear());
     let mut imports = Vec::new();
     _walk_imports(&root, source, &mut imports);
+    let local_classes = _local_classes(&root, source);
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -26,8 +31,225 @@ impl LanguageAdapter for PythonAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties: Vec::new(),
+      local_classes,
+      inner_imports: Vec::new(),
     }
   }
+}
+
+/// The classes with a base declared inside a function; see
+/// `ParseResult::local_classes`. A base whose first name a function around
+/// the class binds is followed where the function says what it is: a
+/// class declared there stands for its own bases, and `from m import Base
+/// as Parent` for `Base`. Any other such base (a parameter, a local, a
+/// module import) is written `""`, and so is a base no class or
+/// from-import of the functions binds when one of them has a star import
+/// (`from reexp import *`), which may bind it.
+fn _local_classes<'a, D: Doc>(root: &Node<'a, D>, src: &[u8]) -> Vec<LocalClass> {
+  struct Found {
+    name: String,
+    /// The byte range of the outermost function around the class.
+    scope: (usize, usize),
+    bases: Vec<Base>,
+    methods: Vec<String>,
+  }
+  enum Base {
+    Written(String),
+    Class(String),
+    Unknown,
+  }
+  let mut bound: HashMap<(usize, usize), FunctionNames> = HashMap::new();
+  let mut found: Vec<Found> = Vec::new();
+  crate::adapters::base::walk_preorder(root, |c| {
+    if c.kind() != "class_definition" {
+      return true;
+    }
+    let mut functions = Vec::new();
+    let mut up = c.parent();
+    while let Some(p) = up {
+      if p.kind() == "function_definition" {
+        functions.push(p.clone());
+      }
+      up = p.parent();
+    }
+    let Some(outer) = functions.last() else {
+      return true;
+    };
+    let scope = (outer.range().start, outer.range().end);
+    let written: Vec<String> = c
+      .field("superclasses")
+      .map(|list| {
+        list
+          .children()
+          .filter(|a| a.is_named() && !matches!(a.kind().as_ref(), "comment" | "keyword_argument"))
+          .map(|a| a.text().to_string())
+          .filter(|b| b != "object")
+          .collect()
+      })
+      .unwrap_or_default();
+    let bases = written
+      .into_iter()
+      .map(|b| {
+        let head = b
+          .split(['.', '[', '('])
+          .next()
+          .unwrap_or(&b)
+          .trim()
+          .to_string();
+        let mut base = Base::Written(b.clone());
+        // Whether a function nearer the class binds the name by a class or
+        // a from-import.
+        let mut settled = false;
+        for f in &functions {
+          let r = f.range();
+          let names = bound
+            .entry((r.start, r.end))
+            .or_insert_with(|| _function_names(f, src));
+          if names.other.contains(&head) {
+            return Base::Unknown;
+          }
+          if names.classes.contains(&head) && head == b {
+            base = Base::Class(head.clone());
+            settled = true;
+          } else if let Some(imported) = names.from_imports.get(&head) {
+            if head == b {
+              base = Base::Written(imported.clone());
+              settled = true;
+            } else {
+              return Base::Unknown;
+            }
+          } else if names.classes.contains(&head) {
+            return Base::Unknown;
+          } else if names.star && !settled {
+            // A star import of the function may bind the name.
+            return Base::Unknown;
+          }
+        }
+        base
+      })
+      .collect();
+    let methods = c
+      .field("body")
+      .map(|body| {
+        body
+          .children()
+          .filter_map(|m| {
+            let m = if m.kind() == "decorated_definition" {
+              m.field("definition").unwrap_or(m)
+            } else {
+              m
+            };
+            (m.kind() == "function_definition")
+              .then(|| m.field("name").map(|n| n.text().to_string()))
+              .flatten()
+          })
+          .collect()
+      })
+      .unwrap_or_default();
+    let name = c
+      .field("name")
+      .map(|n| n.text().to_string())
+      .unwrap_or_default();
+    found.push(Found {
+      name,
+      scope,
+      bases,
+      methods,
+    });
+    true
+  });
+  // A base that is a class declared in the same function stands for that
+  // class's bases, followed to the end.
+  let resolve = |i: usize| -> Vec<String> {
+    let mut out = Vec::new();
+    let mut todo = vec![i];
+    let mut seen = HashSet::new();
+    while let Some(j) = todo.pop() {
+      if !seen.insert(j) {
+        continue;
+      }
+      for base in &found[j].bases {
+        match base {
+          Base::Written(w) => out.push(w.clone()),
+          Base::Unknown => out.push(String::new()),
+          Base::Class(name) => {
+            let local: Vec<usize> = (0..found.len())
+              .filter(|&k| found[k].name == *name && found[k].scope == found[j].scope)
+              .collect();
+            if local.is_empty() {
+              out.push(String::new());
+            }
+            todo.extend(local);
+          }
+        }
+      }
+    }
+    out.sort();
+    out.dedup();
+    out
+  };
+  (0..found.len())
+    .filter(|&i| !found[i].bases.is_empty())
+    .map(|i| LocalClass {
+      bases: resolve(i),
+      methods: found[i].methods.clone(),
+      base_imports: Vec::new(),
+    })
+    .collect()
+}
+
+/// The names a Python function binds, by what binds them; see
+/// [`_function_names`].
+#[derive(Default)]
+struct FunctionNames {
+  /// The classes declared in it.
+  classes: HashSet<String>,
+  /// `Parent` → `Base` for `from m import Base as Parent` in it.
+  from_imports: HashMap<String, String>,
+  /// Every other name it binds: parameters, locals, module imports.
+  other: HashSet<String>,
+  /// Whether it has a star import (`from m import *`), which may bind any
+  /// name.
+  star: bool,
+}
+
+/// The names the function `f` binds, its nested functions included.
+fn _function_names<'a, D: Doc>(f: &Node<'a, D>, src: &[u8]) -> FunctionNames {
+  let mut out = FunctionNames::default();
+  let Some(body) = f.field("body") else {
+    return out;
+  };
+  out.other.extend(
+    _receiver_types_with(f, &body, false)
+      .all_names()
+      .map(str::to_string),
+  );
+  crate::adapters::base::walk_preorder(&body, |n| {
+    match n.kind().as_ref() {
+      "class_definition" => {
+        out
+          .classes
+          .extend(n.field("name").map(|x| x.text().to_string()));
+      }
+      "import_from_statement" => {
+        out.star |= n.children().any(|c| c.kind() == "wildcard_import");
+        let mut bindings = Vec::new();
+        _handle_import_from(n, src, 0, &mut bindings);
+        for b in bindings {
+          if let Some(imported) = b.imported {
+            out.from_imports.insert(b.local, imported);
+          }
+        }
+      }
+      _ => {}
+    }
+    true
+  });
+  // A name bound only as a class or a from-import is that, not "other".
+  for name in out.classes.iter().chain(out.from_imports.keys()) {
+    out.other.remove(name);
+  }
+  out
 }
 
 fn _walk_module<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
@@ -219,6 +441,7 @@ fn _function_to_decl<'a, D: Doc>(
   let mut calls = Vec::new();
   if let Some(b) = body.as_ref() {
     _walk_calls_in_body(b, src, &mut calls);
+    _receiver_types(node, b).fill(&mut calls);
   }
   Declaration {
     kind,
@@ -349,6 +572,638 @@ fn _visibility_for_name(name: &str) -> String {
 // Call-site extraction
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Receiver types (#277)
+// ---------------------------------------------------------------------------
+
+/// The types the syntax gives the names a function binds, for
+/// `CallSite::receiver_type`: a parameter or a local with an annotation, a
+/// local assigned a class call (`x = Foo()`, `x = mod.Foo()`), `self` in a
+/// method (its class), and `self.f` for an attribute the class annotates
+/// (`f: Foo` in its body) or assigns in a method (`self.f: Foo = …`,
+/// `self.f = Foo()`). Any other binding (a loop, `with` or `except` target,
+/// an assignment of another value) binds the name with no type.
+fn _receiver_types<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+) -> super::base::ReceiverTypes {
+  _receiver_types_with(func, body, true)
+}
+
+/// [`_receiver_types`], with the class's attributes (`self.f`) when
+/// `attributes`; [`_class_attribute_types`] reads a method's own bindings
+/// without them.
+fn _receiver_types_with<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  attributes: bool,
+) -> super::base::ReceiverTypes {
+  let mut out = super::base::ReceiverTypes::default();
+  // A type parameter (`def f[T]`, `class C[T]`) names no type.
+  let mut local_classes = _py_type_params(func);
+  let class = _enclosing_class(func);
+  if let Some(c) = &class {
+    local_classes.extend(_py_type_params(c));
+  }
+  // A static method's first parameter is no instance of the class.
+  let is_static = _py_is_static(func);
+  // The first names of the classes the body calls (`Make` of `Make()`).
+  let mut called = Vec::new();
+  // A parameter `self`'s type, bound after the body, which shows whether
+  // the body binds `self` again.
+  let mut self_param = None;
+  if let Some(params) = func.field("parameters") {
+    for (i, p) in params.children().filter(|c| c.is_named()).enumerate() {
+      let (name, ty) = match p.kind().as_ref() {
+        "identifier" => (Some(p.clone()), None),
+        // `*a` and `**a`: a tuple and a dict, of no type the syntax names.
+        "list_splat_pattern" | "dictionary_splat_pattern" => {
+          (p.children().find(|c| c.kind() == "identifier"), None)
+        }
+        "typed_parameter" => match p.children().find(|c| c.kind() == "identifier") {
+          Some(name) => (Some(name), p.field("type").and_then(|t| _py_type_name(&t))),
+          // `*a: int` annotates each element, not `a`.
+          None => (
+            p.children()
+              .find(|c| c.kind().ends_with("splat_pattern"))
+              .and_then(|s| s.children().find(|c| c.kind() == "identifier")),
+            None,
+          ),
+        },
+        "default_parameter" => (p.field("name"), None),
+        "typed_default_parameter" => (
+          p.field("name"),
+          p.field("type").and_then(|t| _py_type_name(&t)),
+        ),
+        _ => (None, None),
+      };
+      let Some(name) = name else { continue };
+      let name = name.text().to_string();
+      // `self` is the class's instance.
+      let ty = match (&class, i, name.as_str()) {
+        (Some(c), 0, "self") if !is_static => c.field("name").map(|n| n.text().to_string()),
+        _ => ty,
+      };
+      if name == "self" {
+        self_param = Some(ty);
+        continue;
+      }
+      out.bind(&name, ty);
+    }
+  }
+  crate::adapters::base::walk_preorder(body, |n| {
+    match n.kind().as_ref() {
+      // A local class or function binds its name in the body.
+      "class_definition" => {
+        if let Some(name) = n.field("name") {
+          local_classes.push(name.text().to_string());
+          out.bind(&name.text(), None);
+        }
+        return false;
+      }
+      "function_definition" | "lambda" | "decorated_definition" => {
+        let def = n.field("definition").unwrap_or_else(|| n.clone());
+        if let Some(name) = def.field("name") {
+          // A decorated class is a class of the body too, and a function
+          // the body defines binds its name again.
+          if matches!(
+            def.kind().as_ref(),
+            "class_definition" | "function_definition"
+          ) {
+            local_classes.push(name.text().to_string());
+          }
+          out.bind(&name.text(), None);
+        }
+        return false;
+      }
+      // `import other as a` in the body binds `a` to another module.
+      "aliased_import" => {
+        if let Some(alias) = n.field("alias") {
+          out.bind(&alias.text(), None);
+        }
+      }
+      // `from other import a` and `import a.b` bind `a` in the body too.
+      "import_from_statement" => {
+        let module = n.field("module_name");
+        for c in n.children().filter(|c| c.kind() == "dotted_name") {
+          if module.as_ref().is_none_or(|m| m.range() != c.range()) {
+            out.bind(&c.text(), None);
+          }
+        }
+      }
+      "import_statement" => {
+        for c in n.children().filter(|c| c.kind() == "dotted_name") {
+          if let Some(first) = c.children().find(|x| x.kind() == "identifier") {
+            out.bind(&first.text(), None);
+          }
+        }
+      }
+      "assignment" => {
+        let ty = match n.field("type") {
+          Some(t) => _py_type_name(&t),
+          None => {
+            let ty = n.field("right").and_then(|r| _py_class_call(&r));
+            called.extend(
+              ty.as_ref()
+                .and_then(|t| t.split('.').next())
+                .map(str::to_string),
+            );
+            ty
+          }
+        };
+        if let Some(left) = n.field("left") {
+          _py_bind_target(&mut out, &left, ty);
+        }
+      }
+      "augmented_assignment" | "for_statement" | "for_in_clause" => {
+        if let Some(left) = n.field("left") {
+          _py_bind_target(&mut out, &left, None);
+        }
+      }
+      "as_pattern" | "named_expression" => {
+        if let Some(alias) = n.field("alias").or_else(|| n.field("name")) {
+          _py_bind_target(&mut out, &alias, None);
+        } else if let Some(alias) = n
+          .children()
+          .filter(|c| c.is_named())
+          .last()
+          .filter(|c| c.kind() == "identifier")
+        {
+          // `case Bar() as w`: the name after `as`.
+          out.bind(&alias.text(), None);
+        }
+      }
+      // A `case` pattern binds each capture: a plain name (`case [a, b]`,
+      // a keyword's value in `case Foo(y=a)`), and the name behind `*` or
+      // `**` (`case [x, *rest]`, `case {"k": v, **extra}`). A class's name
+      // (`Foo` in `Foo(…)`) and a dotted value (`Color.RED`) bind none.
+      "dotted_name"
+        if n
+          .parent()
+          .is_some_and(|p| matches!(p.kind().as_ref(), "case_pattern" | "keyword_pattern")) =>
+      {
+        let mut parts = n.children().filter(|c| c.is_named());
+        if let (Some(name), None) = (parts.next(), parts.next()) {
+          if name.text() != "_" {
+            out.bind(&name.text(), None);
+          }
+        }
+        return false;
+      }
+      "splat_pattern" => {
+        if let Some(name) = n.children().find(|c| c.kind() == "identifier") {
+          out.bind(&name.text(), None);
+        }
+        return false;
+      }
+      _ => {}
+    }
+    true
+  });
+  // After `self = …`, of any value, `self` may be another object, so its
+  // attributes have no type.
+  let self_rebound = out.names().any(|n| n == "self");
+  if let Some(ty) = self_param {
+    out.bind("self", ty);
+  }
+  // A class name the function calls and binds again (`Make = factory`, a
+  // parameter `Make`) may hold anything, so the call constructs no known
+  // type.
+  local_classes.extend(
+    out
+      .names()
+      .filter(|n| called.iter().any(|c| c == n))
+      .map(str::to_string),
+  );
+  if let Some(class) = class.filter(|_| attributes && !is_static && !self_rebound) {
+    for (attr, ty) in _class_attributes_once(&class) {
+      out.bind(&format!("self.{attr}"), ty);
+    }
+  }
+  out.forget_heads(&local_classes);
+  out
+}
+
+/// Bind the names an assignment target binds: `ty` for a plain name, none
+/// for each name of a tuple or list target. It walks with its own stack,
+/// as a frame per nested tuple overflowed it (#161).
+fn _py_bind_target<'a, D: Doc>(
+  out: &mut super::base::ReceiverTypes,
+  target: &Node<'a, D>,
+  ty: Option<String>,
+) {
+  if target.kind() == "identifier" {
+    out.bind(&target.text(), ty);
+  } else {
+    _py_target_names(target, &mut |name| out.bind(name, None));
+  }
+}
+
+/// Each name an assignment, `for`, `with` or `as` target binds: a plain
+/// name, and each name of a tuple or list target, also behind a `*`
+/// (`first, *rest = xs`) or in parentheses (`with f() as (a, b)`). An
+/// attribute or a subscript binds no name.
+fn _py_target_names<'a, D: Doc>(target: &Node<'a, D>, f: &mut impl FnMut(&str)) {
+  crate::adapters::base::walk_preorder(target, |n| match n.kind().as_ref() {
+    "identifier" => {
+      f(&n.text());
+      false
+    }
+    "pattern_list"
+    | "tuple_pattern"
+    | "list_pattern"
+    | "as_pattern_target"
+    | "tuple"
+    | "list"
+    | "list_splat_pattern"
+    | "list_splat"
+    | "parenthesized_expression" => true,
+    _ => false,
+  });
+}
+
+/// The names of the type parameters a function or a class declares
+/// (`T` and `U` in `def f[T: Base, U]`).
+fn _py_type_params<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  if let Some(params) = node.field("type_parameters") {
+    for p in params.children().filter(|c| c.is_named()) {
+      let mut first = None;
+      crate::adapters::base::walk_preorder(&p, |n| {
+        if first.is_none() && n.kind() == "identifier" {
+          first = Some(n.text().to_string());
+        }
+        first.is_none()
+      });
+      out.extend(first);
+    }
+  }
+  out
+}
+
+/// Whether `func` is decorated `@staticmethod`.
+fn _py_is_static<'a, D: Doc>(func: &Node<'a, D>) -> bool {
+  func
+    .parent()
+    .filter(|p| p.kind() == "decorated_definition")
+    .is_some_and(|p| {
+      p.children()
+        .filter(|c| c.kind() == "decorator")
+        .any(|d| d.text().trim_start_matches('@').trim() == "staticmethod")
+    })
+}
+
+/// The names the module-level statements of a Python source bind, also
+/// inside `if`, `try`, `for`, `while` and `with`: each import (`a` for
+/// `import a.b`), each assignment, `for`, `with`, `except` or walrus
+/// target, and each `def` and `class`, whose bodies are not walked. A star
+/// import, which may bind any name, gives `*`. `CallGraph::package_names`
+/// holds them for a package's `__init__.py`.
+pub fn module_names(source: &[u8]) -> Vec<String> {
+  let Ok(text) = std::str::from_utf8(source) else {
+    return Vec::new();
+  };
+  let Some(ast) = crate::parse::ast_grep(ast_grep_language::SupportLang::Python, text) else {
+    return Vec::new();
+  };
+  let mut out = Vec::new();
+  let mut add = |name: &str| out.push(name.to_string());
+  crate::adapters::base::walk_preorder(&ast.root(), |n| {
+    match n.kind().as_ref() {
+      "function_definition" | "class_definition" => {
+        if let Some(name) = n.field("name") {
+          add(&name.text());
+        }
+        return false;
+      }
+      "lambda" => return false,
+      "import_statement" => {
+        for c in n.children().filter(|c| c.is_named()) {
+          match c.kind().as_ref() {
+            "dotted_name" => {
+              if let Some(first) = c.children().find(|x| x.kind() == "identifier") {
+                add(&first.text());
+              }
+            }
+            "aliased_import" => {
+              if let Some(alias) = c.field("alias") {
+                add(&alias.text());
+              }
+            }
+            _ => {}
+          }
+        }
+        return false;
+      }
+      "import_from_statement" => {
+        let module = n.field("module_name");
+        for c in n.children().filter(|c| c.is_named()) {
+          if module.as_ref().is_some_and(|m| m.range() == c.range()) {
+            continue;
+          }
+          match c.kind().as_ref() {
+            "dotted_name" => add(&c.text()),
+            "aliased_import" => {
+              if let Some(alias) = c.field("alias") {
+                add(&alias.text());
+              }
+            }
+            "wildcard_import" => add("*"),
+            _ => {}
+          }
+        }
+        return false;
+      }
+      "assignment" | "augmented_assignment" | "for_statement" => {
+        if let Some(left) = n.field("left") {
+          _py_target_names(&left, &mut add);
+        }
+      }
+      "named_expression" => {
+        if let Some(name) = n.field("name") {
+          _py_target_names(&name, &mut add);
+        }
+      }
+      "as_pattern" => {
+        if let Some(alias) = n.field("alias") {
+          _py_target_names(&alias, &mut add);
+        }
+      }
+      _ => {}
+    }
+    true
+  });
+  out
+}
+
+/// The class around a method, past a decorator.
+fn _enclosing_class<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let mut n = func.parent();
+  while let Some(cur) = n {
+    match cur.kind().as_ref() {
+      "block" | "decorated_definition" => n = cur.parent(),
+      "class_definition" => return Some(cur),
+      _ => return None,
+    }
+  }
+  None
+}
+
+/// A class's attributes with their types, by the class's byte range.
+type ClassAttrs = std::collections::HashMap<(usize, usize), Vec<(String, Option<String>)>>;
+
+thread_local! {
+  /// [`_class_attribute_types`] of each class of the file being parsed.
+  /// Every method of a class reads them, and a walk of the class per
+  /// method was quadratic in its size. `parse` empties it before and
+  /// after each file.
+  static CLASS_ATTRS: std::cell::RefCell<ClassAttrs> = std::cell::RefCell::default();
+  /// How many classes [`_class_attribute_types`] walked, which a test reads.
+  #[cfg(test)]
+  static CLASS_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`_class_attribute_types`], walked once per class of the file.
+fn _class_attributes_once<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Option<String>)> {
+  let range = class.range();
+  let id = (range.start, range.end);
+  if let Some(found) = CLASS_ATTRS.with(|c| c.borrow().get(&id).cloned()) {
+    return found;
+  }
+  let found = _class_attribute_types(class);
+  CLASS_ATTRS.with(|c| c.borrow_mut().insert(id, found.clone()));
+  found
+}
+
+/// The attributes of `class` with their types: an annotation in its body
+/// (`f: Foo`), and an assignment to `self.f` in any of its methods. An
+/// attribute assigned twice with another type, or with none, has none.
+fn _class_attribute_types<'a, D: Doc>(class: &Node<'a, D>) -> Vec<(String, Option<String>)> {
+  #[cfg(test)]
+  CLASS_WALKS.with(|w| w.set(w.get() + 1));
+  let mut types = super::base::ReceiverTypes::default();
+  let mut names = Vec::new();
+  let mut annotated = Vec::new();
+  let mut unannotated = Vec::new();
+  // The names each method binds, by the method's byte range, read once.
+  let mut bound: MethodBinds = std::collections::HashMap::new();
+  let Some(body) = class.field("body") else {
+    return Vec::new();
+  };
+  crate::adapters::base::walk_preorder(&body, |n| match n.kind().as_ref() {
+    "class_definition" | "lambda" => false,
+    "assignment" => {
+      let Some(left) = n.field("left") else {
+        return true;
+      };
+      let ty = match n.field("type") {
+        Some(t) => _py_type_name(&t),
+        None => n.field("right").and_then(|r| _py_class_call(&r)),
+      };
+      let attr = match left.kind().as_ref() {
+        // `f: Foo` in the class body itself.
+        "identifier" if n.field("type").is_some() && _directly_in(n, &body) => {
+          annotated.push(left.text().to_string());
+          Some(left.text().to_string())
+        }
+        // `f = …` in the class body binds the name again, with no type.
+        "identifier" if _directly_in(n, &body) => {
+          unannotated.push(left.text().to_string());
+          None
+        }
+        "attribute" if left.field("object").is_some_and(|o| o.text() == "self") => {
+          left.field("attribute").map(|a| a.text().to_string())
+        }
+        _ => None,
+      };
+      // `self.f = Client()` in a method that binds `Client` again (a
+      // parameter, a local) may construct anything there.
+      let ty = match ty {
+        Some(t) if n.field("type").is_none() && attr.is_some() => {
+          let head = t.split('.').next().unwrap_or(&t).to_string();
+          (!_method_binds(n, &body, &head, &mut bound)).then_some(t)
+        }
+        ty => ty,
+      };
+      if let Some(attr) = attr {
+        types.bind(&attr, ty);
+        names.push(attr);
+      }
+      // `self.f, rest = …` and `[self.f] = …` write `f` with a value of no
+      // known type.
+      if left.kind() != "attribute" {
+        for a in _self_attributes_written(&left) {
+          types.bind(&a, None);
+          names.push(a);
+        }
+      }
+      true
+    }
+    // `for self.f in …`, `with … as self.f` and `self.f += …` write `f`
+    // with a value of no known type too.
+    "for_statement" | "for_in_clause" | "augmented_assignment" | "as_pattern_target" => {
+      let target = match n.kind().as_ref() {
+        "as_pattern_target" => Some(n.clone()),
+        _ => n.field("left"),
+      };
+      for a in target.iter().flat_map(_self_attributes_written) {
+        types.bind(&a, None);
+        names.push(a);
+      }
+      true
+    }
+    _ => true,
+  });
+  // An annotated attribute the class body also assigns without the
+  // annotation (`f: Foo` and `f = Bar()`) has no type.
+  for attr in unannotated.iter().filter(|a| annotated.contains(a)) {
+    types.bind(attr, None);
+  }
+  names.sort();
+  names.dedup();
+  names
+    .into_iter()
+    .map(|n| {
+      let t = types.get(&n).map(str::to_string);
+      (n, t)
+    })
+    .collect()
+}
+
+/// The attributes of `self` the write target `target` names: `f` of
+/// `self.f`, also inside a tuple or list target, behind `*` or in
+/// parentheses.
+fn _self_attributes_written<'a, D: Doc>(target: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  crate::adapters::base::walk_preorder(target, |m| match m.kind().as_ref() {
+    "attribute" => {
+      if m.field("object").is_some_and(|o| o.text() == "self") {
+        out.extend(m.field("attribute").map(|a| a.text().to_string()));
+      }
+      false
+    }
+    "pattern_list"
+    | "tuple_pattern"
+    | "list_pattern"
+    | "tuple"
+    | "list"
+    | "list_splat_pattern"
+    | "list_splat"
+    | "parenthesized_expression"
+    | "as_pattern_target" => true,
+    _ => false,
+  });
+  out
+}
+
+/// The names a method binds, by the method's byte range.
+type MethodBinds = std::collections::HashMap<(usize, usize), Vec<String>>;
+
+/// Whether a function of the class body `class_body` around the statement
+/// `n` binds `name` (a parameter, a local, a local class or import): the
+/// method, or a function inside it. Each function's names are read once
+/// into `bound`. `false` for a statement in no method.
+fn _method_binds<'a, D: Doc>(
+  n: &Node<'a, D>,
+  class_body: &Node<'a, D>,
+  name: &str,
+  bound: &mut MethodBinds,
+) -> bool {
+  let mut cur = n.parent();
+  while let Some(p) = cur {
+    if p.range() == class_body.range() {
+      return false;
+    }
+    if p.kind() == "function_definition" {
+      let r = p.range();
+      let names = bound.entry((r.start, r.end)).or_insert_with(|| {
+        p.field("body")
+          .map(|b| {
+            _receiver_types_with(&p, &b, false)
+              .all_names()
+              .map(str::to_string)
+              .collect()
+          })
+          .unwrap_or_default()
+      });
+      if names.iter().any(|b| b == name) {
+        return true;
+      }
+    }
+    cur = p.parent();
+  }
+  false
+}
+
+/// Whether the statement `n` sits directly in the class body `body`.
+fn _directly_in<'a, D: Doc>(n: &Node<'a, D>, body: &Node<'a, D>) -> bool {
+  n.parent()
+    .and_then(|p| p.parent())
+    .is_some_and(|b| b.range() == body.range())
+}
+
+/// The class a call constructs, by Python's naming convention: `Foo` for
+/// `Foo(…)` and `mod.Foo` for `mod.Foo(…)`, a capitalised name that is not
+/// all capitals. The module stays, so its import decides the type.
+fn _py_class_call<'a, D: Doc>(value: &Node<'a, D>) -> Option<String> {
+  if value.kind() != "call" {
+    return None;
+  }
+  let func = value.field("function")?;
+  let name = match func.kind().as_ref() {
+    "identifier" => func.text().to_string(),
+    "attribute" => func.field("attribute")?.text().to_string(),
+    _ => return None,
+  };
+  let capital = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+  let all_caps = !name.chars().any(|c| c.is_ascii_lowercase());
+  (capital && !all_caps).then(|| func.text().to_string())
+}
+
+/// Wrappers whose value may be another type than the one they name.
+const PY_WRAPPERS: &[&str] = &[
+  "Annotated",
+  "ClassVar",
+  "Final",
+  "Optional",
+  "Type",
+  "Union",
+  "type",
+];
+
+/// An annotation as a type name: `Foo` for `Foo` and `Foo[int]`, `mod.Foo`
+/// for `mod.Foo` (the module's import decides the type);
+/// `list` for `list[str]`. `None` for a string annotation, a union
+/// (`Foo | None`), `Optional[Foo]` and the other wrappers.
+fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
+  // Peel in a loop: a frame per level overflowed the stack on deeply
+  // nested annotations (#161).
+  let mut ty = ty.clone();
+  loop {
+    match ty.kind().as_ref() {
+      "type" => {
+        let inner = ty.children().find(|c| c.is_named());
+        ty = inner?;
+      }
+      "identifier" => {
+        let name = ty.text().to_string();
+        return (!PY_WRAPPERS.contains(&name.as_str())).then_some(name);
+      }
+      "attribute" => {
+        let name = ty.field("attribute")?.text().to_string();
+        return (!PY_WRAPPERS.contains(&name.as_str())).then(|| ty.text().to_string());
+      }
+      "generic_type" | "subscript" => {
+        let base = ty
+          .field("value")
+          .or_else(|| ty.children().find(|c| c.is_named()));
+        ty = base?;
+      }
+      _ => return None,
+    }
+  }
+}
+
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
   crate::adapters::base::walk_preorder(node, |node| {
     let kind = node.kind();
@@ -381,6 +1236,11 @@ fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Ca
     receiver_scope: ReceiverScope::None,
     imports: Vec::new(),
     arity: None,
+    path_root: None,
+    receiver_type: None,
+    through_path: false,
+    receiver_local: false,
+    path_in_project: false,
   })
 }
 
@@ -448,12 +1308,16 @@ fn _handle_import_statement<'a, D: Doc>(
     match k {
       "dotted_name" => {
         let module = String::from_utf8_lossy(&src[child.range()]).to_string();
+        // `import pkg.utils` binds `pkg`, not `utils`: only `import utils`
+        // binds the module under the name the binding records.
+        let whole_module = !module.contains('.');
         let local = module.split('.').next_back().unwrap_or(&module).to_string();
         out.push(ImportBinding {
           local,
           module,
           imported: None,
           line,
+          whole_module,
         });
       }
       "aliased_import" => {
@@ -467,6 +1331,7 @@ fn _handle_import_statement<'a, D: Doc>(
             module,
             imported: None,
             line,
+            whole_module: true,
           });
         }
       }
@@ -523,6 +1388,7 @@ fn _handle_import_from<'a, D: Doc>(
           local: bare,
           module,
           line,
+          whole_module: false,
         });
       }
       "aliased_import" => {
@@ -537,6 +1403,7 @@ fn _handle_import_from<'a, D: Doc>(
             module,
             imported: Some(bare),
             line,
+            whole_module: false,
           });
         }
       }
@@ -549,6 +1416,22 @@ fn _handle_import_from<'a, D: Doc>(
 #[cfg(test)]
 mod tests {
   use super::_is_property_decorator;
+
+  #[test]
+  fn a_class_s_attributes_are_read_once_for_all_its_methods() {
+    // Each method's `self.f` reads the class's attributes. A walk of the
+    // class per method was quadratic in the class's size.
+    let mut src = String::from("class Big:\n    f: int = 0\n");
+    for i in 0..30 {
+      src.push_str(&format!(
+        "    def m{i}(self):\n        self.g{i} = Big()\n        self.f.bit_length()\n"
+      ));
+    }
+    super::CLASS_WALKS.with(|w| w.set(0));
+    let parsed = crate::main_helpers::parse_source(std::path::Path::new("big.py"), src).unwrap();
+    assert_eq!(parsed.declarations[0].children.len(), 31);
+    assert_eq!(super::CLASS_WALKS.with(|w| w.get()), 1);
+  }
 
   #[test]
   fn property_accessor_decorators_are_recognized_by_their_name() {

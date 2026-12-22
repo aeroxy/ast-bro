@@ -75,6 +75,7 @@ impl LanguageAdapter for ElixirAdapter {
         module: d.module,
         imported: None,
         line: d.line,
+        whole_module: false,
       })
       .collect();
     ParseResult {
@@ -86,6 +87,8 @@ impl LanguageAdapter for ElixirAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties: Vec::new(),
+      local_classes: Vec::new(),
+      inner_imports: Vec::new(),
     }
   }
 }
@@ -980,6 +983,11 @@ impl<'s> Walker<'s> {
           receiver_scope: ReceiverScope::Absolute,
           imports: Vec::new(),
           arity: Some(arity),
+          path_root: None,
+          receiver_type: None,
+          through_path: false,
+          receiver_local: false,
+          path_in_project: false,
         });
       }
       return out;
@@ -1278,6 +1286,11 @@ impl<'s> Walker<'s> {
       receiver_scope,
       imports,
       arity,
+      path_root: None,
+      receiver_type: None,
+      through_path: false,
+      receiver_local: false,
+      path_in_project: false,
     }
   }
 

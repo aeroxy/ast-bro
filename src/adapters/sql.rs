@@ -131,6 +131,8 @@ pub fn parse_sql(path: &Path, source: &str) -> ParseResult {
     error_count: 0,
     imports: Vec::new(),
     object_properties: Vec::new(),
+    local_classes: Vec::new(),
+    inner_imports: Vec::new(),
   }
 }
 

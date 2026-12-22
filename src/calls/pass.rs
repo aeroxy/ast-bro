@@ -23,6 +23,9 @@ pub struct FilePass {
   pub callable_locations: Vec<CallableMeta>,
   /// `local_name → module spec` from `use`/`import`/`using` statements.
   pub imports: Vec<ImportBinding>,
+  /// The Rust `use` bindings below the top of the file; see
+  /// `ParseResult::inner_imports`.
+  pub inner_imports: Vec<ImportBinding>,
   /// The properties of the file's module-level objects that hold a name;
   /// see `ObjectProperty`.
   pub object_properties: Vec<ObjectProperty>,
@@ -47,6 +50,13 @@ pub struct FilePass {
   /// the source of those calls' edges, and found by name as one, but they are
   /// not in `defined`: no call binds to a field.
   pub members: Vec<(Qn, CallableMeta)>,
+  /// The type aliases; see `CallGraph::type_aliases`.
+  pub type_aliases: Vec<Qn>,
+  /// See `CallGraph::local_classes`.
+  pub local_classes: Vec<crate::core::LocalClass>,
+  /// The module-level names of a Python `__init__.py`; see
+  /// `CallGraph::package_names`.
+  pub package_names: Vec<Qn>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +81,23 @@ pub struct RawEdge {
   pub object_receiver: bool,
   /// See `CallEdge::receiver_import`; the resolver sets it.
   pub receiver_import: Option<ImportBinding>,
+  /// `CallSite::path_root`, which the resolver replaces with the first
+  /// segment of the module a `use` binding of it names; see
+  /// `CallEdge::path_root`.
+  pub path_root: Option<String>,
+  /// See `CallEdge::module_ref`; the resolver sets it.
+  pub module_ref: Option<crate::calls::graph::ModuleRef>,
+  /// `CallSite::receiver_type`; see `CallEdge::receiver_type`.
+  pub receiver_type: Option<String>,
+  /// `CallSite::through_path`.
+  pub through_path: bool,
+  /// See `CallEdge::receiver_type_import`; the resolver sets it.
+  pub receiver_type_import: Option<ImportBinding>,
+  /// `CallSite::receiver_local`: the receiver is a value the caller binds,
+  /// so it names no module.
+  pub receiver_local: bool,
+  /// `CallSite::path_in_project`.
+  pub path_in_project: bool,
 }
 
 pub fn qn_from(rel_file: &str, parents: &[String]) -> Qn {
@@ -115,5 +142,11 @@ pub(crate) fn raw_to_edge(
     import: raw.import,
     object_receiver: raw.object_receiver,
     receiver_import: raw.receiver_import,
+    path_root: raw.path_root,
+    module_ref: raw.module_ref,
+    receiver_type: raw.receiver_type,
+    through_path: raw.through_path,
+    receiver_type_import: raw.receiver_type_import,
+    ruled_out_by_type: false,
   }
 }

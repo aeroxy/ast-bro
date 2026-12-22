@@ -74,8 +74,18 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
       surface_imports::UseSegmentKind::Item => ImportKind::Use,
       surface_imports::UseSegmentKind::Glob => ImportKind::Glob,
     };
+    // A first segment that names an inline module the file declares
+    // beside the `use` (`mod a { pub mod b; }`, then `use a::b::f;`) is
+    // that module, which has no file of its own: the path starts at the
+    // file's module, as `self::a::b::f` does.
+    let head = u.path.split("::").next().unwrap_or_default();
+    let path = if names_inline_module(&imports.mods, &u.inline, head) {
+      format!("self::{}", u.path)
+    } else {
+      u.path.clone()
+    };
     out.push(RawImport {
-      spec: u.path.clone(),
+      spec: rust_path_from_file(&path, &u.inline),
       kind,
       line: u.line as u32,
       statement: u.statement,
@@ -87,8 +97,16 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
     if !m.is_external_file {
       continue;
     }
+    // `#[path = "…"]` on a `mod x;` at the top of the file names the file,
+    // relative to the importer's folder. Inside an inline module the
+    // folder also depends on the inline modules, so that form keeps the
+    // module walk.
+    let spec = match &m.path_attr {
+      Some(rel) if m.inline.is_empty() => format!("{MOD_PATH_ATTR}{rel}"),
+      _ => rust_path_from_file(&format!("self::{}", m.name), &m.inline),
+    };
     out.push(RawImport {
-      spec: format!("self::{}", m.name),
+      spec,
       kind: ImportKind::Mod,
       line: m.line as u32,
       statement: format!("mod {};", m.name),
@@ -97,6 +115,55 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
     });
   }
   out
+}
+
+/// The start of the spec of a Rust `mod x;` with `#[path = "…"]`: the
+/// rest is the path as written (`resolver::resolve_mod`).
+pub const MOD_PATH_ATTR: &str = "#[path]";
+
+/// Whether `mods` holds an inline module `name` declared in the inline
+/// modules `inline` (the same level as a `use` there), with a module
+/// file below it (`mod a { pub mod b; }`): only then can a path through
+/// `name` reach a file the walk finds.
+fn names_inline_module(mods: &[surface_imports::ModRef], inline: &[String], name: &str) -> bool {
+  let declared = mods
+    .iter()
+    .any(|m| !m.is_external_file && m.name == name && m.inline == inline);
+  declared
+    && mods.iter().any(|m| {
+      m.is_external_file
+        && m.inline.len() > inline.len()
+        && m.inline[..inline.len()] == *inline
+        && m.inline[inline.len()] == name
+    })
+}
+
+/// A Rust path written inside the inline modules `inline` (`mod a { … }`),
+/// as a path from the file's own module: `self::x` in `mod a` is
+/// `self::a::x`, and each `super` first leaves one inline module, so
+/// `super::f` in `mod tests` is `self::f`. Other paths are unchanged.
+pub(crate) fn rust_path_from_file(path: &str, inline: &[String]) -> String {
+  if inline.is_empty() {
+    return path.to_string();
+  }
+  let segs: Vec<&str> = path.split("::").collect();
+  let ups = segs.iter().take_while(|s| **s == "super").count();
+  let rest = if segs[0] == "self" {
+    &segs[1..]
+  } else if ups > 0 {
+    &segs[ups..]
+  } else {
+    return path.to_string();
+  };
+  let mut out: Vec<&str> = if ups > inline.len() {
+    vec!["super"; ups - inline.len()]
+  } else {
+    let mut v = vec!["self"];
+    v.extend(inline[..inline.len() - ups].iter().map(String::as_str));
+    v
+  };
+  out.extend_from_slice(rest);
+  out.join("::")
 }
 
 // ---- Python ----

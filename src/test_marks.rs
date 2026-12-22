@@ -50,6 +50,16 @@ impl<'g> TestMarks<'g> {
     }
   }
 
+  /// `CallGraph::namespaces`: the module and namespace declarations.
+  pub(crate) fn namespaces(&self) -> &'g HashSet<Qn> {
+    self.namespaces
+  }
+
+  /// `CallGraph::external_modules`: the Rust `mod x;` declarations.
+  pub(crate) fn external_modules(&self) -> &'g HashSet<Qn> {
+    self.external_modules
+  }
+
   /// Whether `caller`, declared in the repo-relative `file`, is test code:
   /// its file is, it is a test or sits inside one, or a module enclosing it
   /// is named `tests` or `test`. The declaration's own name is not a module

@@ -16,7 +16,7 @@ use crate::calls::graph::{
 };
 use crate::calls::pass::{file_rel, qn_from, FilePass, RawEdge};
 use crate::calls::resolve::{self, qn_lang};
-use crate::core::{CallSite, Declaration, DeclarationKind, ReceiverScope};
+use crate::core::{CallSite, Declaration, DeclarationKind, ImportBinding, ReceiverScope};
 use crate::deps::DepGraph;
 use crate::main_helpers::parse_file_for_hook;
 use rayon::prelude::*;
@@ -30,7 +30,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
 
   let passes: Vec<FilePass> = files
     .par_iter()
-    .filter_map(|file| extract_file(root, file))
+    .filter_map(|file| extract_file(root, file, deps))
     .collect();
 
   // Pull the type half + per-callable locations out before passing the
@@ -43,16 +43,24 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   let mut namespaces: HashSet<Qn> = HashSet::new();
   let mut tests: HashSet<Qn> = HashSet::new();
   let mut external_modules: HashSet<Qn> = HashSet::new();
+  let mut type_aliases: HashSet<Qn> = HashSet::new();
+  let mut local_classes: HashMap<Qn, Vec<crate::core::LocalClass>> = HashMap::new();
+  let mut package_names: HashSet<Qn> = HashSet::new();
   for fp in &passes {
+    if !fp.local_classes.is_empty() {
+      local_classes.insert(Qn::new(file_rel(root, &fp.file)), fp.local_classes.clone());
+    }
+    package_names.extend(fp.package_names.iter().cloned());
     namespaces.extend(fp.namespaces.iter().cloned());
     tests.extend(fp.tests.iter().cloned());
     external_modules.extend(fp.external_modules.iter().cloned());
+    type_aliases.extend(fp.type_aliases.iter().cloned());
     for (qn, meta) in fp.defined.iter().zip(fp.callable_locations.iter()) {
       add_callable(&mut callable_meta, qn, meta);
     }
     add_members(&mut callable_meta, &fp.members);
     for (qn, meta) in &fp.types {
-      types.insert(qn.clone(), meta.clone());
+      add_type(&mut types, qn, meta);
       let lang = qn_lang(qn);
       type_by_name
         .entry(type_key_of(qn, &meta.kind))
@@ -78,7 +86,24 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   // Callers and candidates are judged as test code the way `--tests` judges
   // them, from the marks gathered above (#177).
   let marks = crate::test_marks::TestMarks::of(root, &tests, &namespaces, &external_modules);
-  let resolved = resolve::run(root, deps, passes, &type_by_name, &callable_meta, &marks);
+  let tables = crate::calls::receiver::TypeTables::new(
+    &types,
+    &type_by_name,
+    &type_aliases,
+    &local_classes,
+    &implementors,
+    deps,
+  );
+  let resolved = resolve::run(
+    root,
+    deps,
+    passes,
+    &type_by_name,
+    &callable_meta,
+    &package_names,
+    &marks,
+    &tables,
+  );
   let mut graph = CallGraph::empty(root.to_path_buf());
   graph.symbol_table = resolved.symbol_table;
   graph.forward = resolved.forward;
@@ -87,6 +112,9 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   graph.namespaces = namespaces;
   graph.tests = tests;
   graph.external_modules = external_modules;
+  graph.type_aliases = type_aliases;
+  graph.local_classes = local_classes;
+  graph.package_names = package_names;
   graph.type_by_name = type_by_name;
   graph.implementors = implementors;
   graph.rebuild_reverse();
@@ -115,7 +143,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
 /// Phase 1 per-file: parse, walk Declarations, emit qns + raw edges + types.
 /// Public so the incremental updater in `crate::graph_cache::delta` can
 /// re-extract individual files without re-walking the project.
-pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
+pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePass> {
   let parse = parse_file_for_hook(file)?;
   let rel = file_rel(root, file);
 
@@ -156,12 +184,60 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     .cloned()
     .collect();
   let external_modules = marks.external_modules;
+  let mut type_aliases = marks.type_aliases;
+  if parse.language == "rust" {
+    let module_uses = inline_module_renames(
+      &parse.declarations,
+      deps.imports.get(file).map_or(&[][..], Vec::as_slice),
+    );
+    rename_rust_bases(&parse.imports, &module_uses, &mut types);
+    // `extern crate self as facade;` names the crate in every file of it
+    // (the extern prelude), so a path from `facade` starts in the project
+    // wherever it is written. No `use` binds a module that is `self`
+    // alone.
+    type_aliases.extend(
+      parse
+        .imports
+        .iter()
+        .filter(|b| b.module == "self")
+        .map(|b| qn_from(&rel, std::slice::from_ref(&b.local))),
+    );
+    type_aliases.extend(
+      renaming_uses(deps.imports.get(file).map_or(&[][..], Vec::as_slice))
+        .map(|alias| qn_from(&rel, std::slice::from_ref(&alias))),
+    );
+  }
+  let mut local_classes = parse.local_classes;
+  if parse.language == "typescript" {
+    rename_ts_bases(&parse.imports, &mut types);
+    for (_, meta) in types.iter_mut() {
+      meta.base_imports = ts_base_imports(&parse.imports, &meta.bases);
+    }
+    for class in &mut local_classes {
+      class.base_imports = ts_base_imports(&parse.imports, &class.bases);
+    }
+  }
+  if matches!(parse.language, "python" | "typescript") {
+    mark_value_bases(&parse.declarations, &mut types);
+  }
+  // The names a package's `__init__.py` binds at module level, which
+  // Python takes before a submodule of the same name.
+  let package_names: Vec<Qn> =
+    if parse.language == "python" && rel.rsplit('/').next() == Some("__init__.py") {
+      crate::adapters::python::module_names(&parse.source)
+        .into_iter()
+        .map(|name| Qn::new(format!("{rel}::{name}")))
+        .collect()
+    } else {
+      Vec::new()
+    };
 
   Some(FilePass {
     file: file.to_path_buf(),
     defined,
     callable_locations,
     imports: parse.imports,
+    inner_imports: parse.inner_imports,
     object_properties: parse.object_properties,
     raw_edges,
     types,
@@ -169,7 +245,66 @@ pub fn extract_file(root: &Path, file: &Path) -> Option<FilePass> {
     tests,
     external_modules,
     members,
+    type_aliases,
+    local_classes,
+    package_names,
   })
+}
+
+/// The names a module-level Rust `use` renames something to, at the top
+/// of a file or in an inline module (`Settings` for `pub use
+/// crate::cfg::Config as Settings;`), less those of a path from `std`,
+/// `core` or `alloc`, which lead outside the project. A glob `use`
+/// (`use crate::re::*;`) may bring such a name into any module, so a path
+/// from it may start in the project: the resolver decides it as on main
+/// (`CallGraph::type_aliases`). A file that binds the name itself is
+/// followed through its own `use` first, and one that neither binds it
+/// nor has a glob cannot name it. A name a `use` does not rename is the
+/// name of what it brings in: a type or a module the project's names hold
+/// already, or something outside the project.
+fn renaming_uses(imports: &[crate::deps::extract::RawImport]) -> impl Iterator<Item = String> + '_ {
+  imports
+    .iter()
+    .filter(|i| i.kind == crate::deps::graph::ImportKind::Use)
+    .filter_map(|i| {
+      let alias = i.local_name.as_deref()?;
+      let path = i.raw_path.as_deref()?.trim_start_matches("::");
+      let first = path.split("::").next().unwrap_or(path);
+      let last = path.rsplit("::").next().unwrap_or(path);
+      (alias != "_" && alias != last && !matches!(first, "std" | "core" | "alloc"))
+        .then(|| alias.to_string())
+    })
+}
+
+/// Record a type of a file's pass. Two Rust impls of one outside type in a
+/// file (`impl Default for Opts`, `impl From<u8> for Opts`) are two records
+/// of one synthetic `impl_Opts`: the type keeps the bases of both, as the
+/// resolver reads them from the passes.
+pub(crate) fn add_type(types: &mut HashMap<Qn, TypeMeta>, qn: &Qn, meta: &TypeMeta) {
+  let mut meta = meta.clone();
+  // The later record keeps its place, as before; the bases of both stay,
+  // the first record's first.
+  if let Some(mut had) = types.remove(qn) {
+    for base in meta.bases.drain(..) {
+      if !had.bases.contains(&base) {
+        had.bases.push(base);
+      }
+    }
+    for rename in meta.base_renames.drain(..) {
+      if !had.base_renames.contains(&rename) {
+        had.base_renames.push(rename);
+      }
+    }
+    for import in meta.base_imports.drain(..) {
+      if !had.base_imports.contains(&import) {
+        had.base_imports.push(import);
+      }
+    }
+    meta.bases = had.bases;
+    meta.base_renames = had.base_renames;
+    meta.base_imports = had.base_imports;
+  }
+  types.insert(qn.clone(), meta);
 }
 
 /// Record a file's `members` (see `FilePass::members`) after its callables.
@@ -183,6 +318,159 @@ pub(crate) fn add_members(
     callable_meta
       .entry(qn.clone())
       .or_insert_with(|| meta.clone());
+  }
+}
+
+/// The `use … as` renames of each inline module, keyed by the line of each
+/// type declared directly in it, each as (alias, path): `("D",
+/// "std::default::Default")` for `impl D for Opts` in `mod inner { use
+/// std::default::Default as D; … }`. A `use` belongs to the module when
+/// its line is inside the module and outside every item of it (a `use` in
+/// a function body binds in that body only). A `use` on the line of an
+/// item of the module is not read, so a module written on one line keeps
+/// the file's renames.
+fn inline_module_renames(
+  decls: &[Declaration],
+  imports: &[crate::deps::extract::RawImport],
+) -> HashMap<u32, Vec<(String, String)>> {
+  fn walk(
+    decls: &[Declaration],
+    imports: &[crate::deps::extract::RawImport],
+    out: &mut HashMap<u32, Vec<(String, String)>>,
+  ) {
+    for d in decls {
+      if d.kind == DeclarationKind::Namespace && !d.children.is_empty() {
+        let own: Vec<(String, String)> = imports
+          .iter()
+          .filter(|i| i.kind == crate::deps::graph::ImportKind::Use)
+          .filter(|i| {
+            let line = i.line as usize;
+            line >= d.start_line
+              && line <= d.end_line
+              && !d
+                .children
+                .iter()
+                .any(|c| line >= c.start_line && line <= c.end_line)
+          })
+          .filter_map(|i| {
+            let alias = i.local_name.as_deref()?;
+            let path = i.raw_path.as_deref()?.trim_start_matches("::");
+            let last = path.rsplit("::").next().unwrap_or(path);
+            (alias != "_" && alias != last).then(|| (alias.to_string(), path.to_string()))
+          })
+          .collect();
+        if !own.is_empty() {
+          for c in d.children.iter().filter(|c| is_type(c)) {
+            out.insert(c.start_line as u32, own.clone());
+          }
+        }
+      }
+      walk(&d.children, imports, out);
+    }
+  }
+  let mut out = HashMap::new();
+  walk(decls, imports, &mut out);
+  out
+}
+
+/// Record each Rust base that a `use … as` renames, with the path it
+/// renames (`TypeMeta::base_renames`): `impl StdError for MyErr` after
+/// `use std::error::Error as StdError;` implements `std::error::Error`,
+/// whose last name a call through the outside path reads
+/// (`resolve::outside_receiver`). The `use`s of the type's own inline
+/// module come first (`module_uses`, from `inline_module_renames`), then
+/// the file's.
+fn rename_rust_bases(
+  imports: &[ImportBinding],
+  module_uses: &HashMap<u32, Vec<(String, String)>>,
+  types: &mut [(Qn, TypeMeta)],
+) {
+  for (_, meta) in types.iter_mut() {
+    let own = module_uses.get(&meta.line);
+    for base in &meta.bases {
+      let written = base.split('<').next().unwrap_or(base).trim();
+      let renamed = own
+        .and_then(|own| own.iter().find(|(alias, _)| alias == written))
+        .map(|(_, path)| path.as_str())
+        .or_else(|| {
+          imports
+            .iter()
+            .filter(|b| b.local == written)
+            .find(|b| b.imported.as_deref().is_some_and(|name| name != written))
+            .map(|b| b.module.as_str())
+        });
+      if let Some(renamed) = renamed {
+        meta
+          .base_renames
+          .push((written.to_string(), renamed.to_string()));
+      }
+    }
+  }
+}
+
+/// Record each TypeScript base that an import of the file names under
+/// another name, with the name it renames (`TypeMeta::base_renames`):
+/// `("Parent", "Base")` for `class Child extends Parent` after `import {
+/// Base as Parent } from './base'`, and `("Parent", "")` after the default
+/// import `import Parent from './base'`, whose declared name the file does
+/// not say. The dep graph keeps no imported names for TypeScript, so the
+/// receiver rule reads them from here (`receiver::renamed_bases`).
+fn rename_ts_bases(imports: &[ImportBinding], types: &mut [(Qn, TypeMeta)]) {
+  for (_, meta) in types.iter_mut() {
+    for base in &meta.bases {
+      let written = base.split('<').next().unwrap_or(base).trim();
+      let renamed = imports
+        .iter()
+        .filter(|b| b.local == written)
+        .find(|b| b.imported.as_deref() != Some(written));
+      if let Some(b) = renamed {
+        let declared = b.imported.clone().unwrap_or_default();
+        meta.base_renames.push((written.to_string(), declared));
+      }
+    }
+  }
+}
+
+/// The TypeScript bases whose first name an import of the file binds, each
+/// with the module the import names (`TypeMeta::base_imports`). Which file
+/// that module is, and what it declares, is the dep graph's to say when
+/// the tables are built, so an update reads it as a cold build does.
+fn ts_base_imports(imports: &[ImportBinding], bases: &[String]) -> Vec<(String, String)> {
+  let mut out = Vec::new();
+  for base in bases {
+    let written = base.split(['<', '[']).next().unwrap_or(base).trim();
+    let head = written.split('.').next().unwrap_or(written);
+    if let Some(b) = imports.iter().find(|b| b.local == head) {
+      let pair = (written.to_string(), b.module.clone());
+      if !out.contains(&pair) {
+        out.push(pair);
+      }
+    }
+  }
+  out
+}
+
+/// Record each Python or TypeScript base that names a value the file
+/// declares at its top level (`Alias = Base`, `const Parent = Base`), with
+/// no declared name (`TypeMeta::base_renames`): the tables cannot follow
+/// it to the type it holds (`receiver::undecided_types`).
+fn mark_value_bases(decls: &[Declaration], types: &mut [(Qn, TypeMeta)]) {
+  let values: HashSet<&str> = decls
+    .iter()
+    .filter(|d| !is_type(d) && !d.name.is_empty())
+    .map(|d| d.name.as_str())
+    .collect();
+  if values.is_empty() {
+    return;
+  }
+  for (_, meta) in types.iter_mut() {
+    for base in &meta.bases {
+      let written = base.split(['<', '[']).next().unwrap_or(base).trim();
+      let head = written.split('.').next().unwrap_or(written);
+      if values.contains(head) && !meta.base_renames.iter().any(|(w, _)| w == written) {
+        meta.base_renames.push((written.to_string(), String::new()));
+      }
+    }
   }
 }
 
@@ -209,6 +497,8 @@ struct Marks<'s> {
   production: Vec<Qn>,
   /// Rust `mod x;` declarations, which load their module from a file.
   external_modules: Vec<Qn>,
+  /// Rust `type X = …;` declarations.
+  type_aliases: Vec<Qn>,
 }
 
 /// Recursive walker collecting:
@@ -245,6 +535,18 @@ fn walk(
       path
     });
 
+    // A TypeScript `type X = …` is a field in the IR; its signature says so.
+    let ts_alias = language == "typescript"
+      && d.kind == DeclarationKind::Field
+      && parents.is_empty()
+      && d
+        .signature
+        .trim_start_matches("export ")
+        .trim_start_matches("declare ")
+        .starts_with("type ");
+    if ((marks.rust && d.kind == DeclarationKind::Delegate) || ts_alias) && !d.name.is_empty() {
+      marks.type_aliases.push(qn_from(rel_file, &next_parents));
+    }
     let named =
       (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace || !d.calls.is_empty())
         && !d.name.is_empty();
@@ -289,6 +591,8 @@ fn walk(
           file: PathBuf::from(rel_file),
           line: d.start_line as u32,
           bases: d.bases.clone(),
+          base_renames: Vec::new(),
+          base_imports: Vec::new(),
         },
       ));
     } else if d.kind == DeclarationKind::Namespace && !d.name.is_empty() {
@@ -382,5 +686,12 @@ fn call_to_raw(source: Qn, cs: &CallSite, nesting: &Nesting) -> RawEdge {
     import: None,
     object_receiver: false,
     receiver_import: None,
+    path_root: cs.path_root.clone(),
+    module_ref: None,
+    receiver_type: cs.receiver_type.clone(),
+    through_path: cs.through_path,
+    receiver_type_import: None,
+    receiver_local: cs.receiver_local,
+    path_in_project: cs.path_in_project,
   }
 }

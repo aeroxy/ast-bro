@@ -153,6 +153,8 @@ pub fn parse_markdown(path: &Path, source: &[u8]) -> Option<ParseResult> {
     error_count: 0, // Simplified for manual ts
     imports: Vec::new(),
     object_properties: Vec::new(),
+    local_classes: Vec::new(),
+    inner_imports: Vec::new(),
   })
 }
 

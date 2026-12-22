@@ -311,6 +311,161 @@ fn a_function_removed_from_a_mod_rs_is_still_called_through_its_directory() {
 }
 
 #[test]
+fn a_call_into_a_removed_module_is_still_called_by_its_old_path() {
+  let r = Repo::new();
+  let app = "pub fn run() {\n  utilities::read();\n}\n\n\
+             pub fn other(p: &str) -> usize {\n  std::fs::read(p).map(|b| b.len()).unwrap_or(0)\n}\n";
+  r.write("src/lib.rs", &format!("mod utilities;\n\n{app}"));
+  r.write("src/utilities.rs", "pub fn read() {}\n");
+  r.commit("one");
+  // The module goes, its caller stays: `utilities::read()` now starts at
+  // no project module, and is still a call to the removed `read`.
+  std::fs::remove_file(r.path().join("src/utilities.rs")).unwrap();
+  r.write("src/lib.rs", app);
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("## still called by a name that is gone: 1\n"),
+    "{s}"
+  );
+  assert!(s.contains("src/lib.rs:2  run"), "{s}");
+  assert!(!s.contains("other"), "{s}");
+}
+
+#[test]
+fn a_call_into_a_removed_nested_module_is_still_called_by_its_old_path() {
+  let r = Repo::new();
+  let app = "pub fn run() {\n  a::b::read();\n}\n";
+  r.write("src/lib.rs", &format!("mod a;\n\n{app}"));
+  r.write("src/a.rs", "pub mod b;\n");
+  r.write("src/a/b.rs", "pub fn read() {}\n");
+  r.commit("one");
+  // `read` lived in `src/a/b.rs`; the call names it by its whole module
+  // path, which now starts at no project module.
+  std::fs::remove_file(r.path().join("src/a/b.rs")).unwrap();
+  std::fs::remove_file(r.path().join("src/a.rs")).unwrap();
+  r.write("src/lib.rs", app);
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("## still called by a name that is gone: 1\n"),
+    "{s}"
+  );
+  assert!(s.contains("src/lib.rs:2  run"), "{s}");
+}
+
+#[test]
+fn a_removed_module_named_like_a_std_module_is_not_called_by_std_paths() {
+  let r = Repo::new();
+  let app =
+    "pub fn other(p: &str) -> usize {\n  std::fs::read(p).map(|b| b.len()).unwrap_or(0)\n}\n";
+  r.write("src/lib.rs", &format!("mod fs;\n\n{app}"));
+  r.write("src/fs.rs", "pub fn read() {}\n");
+  r.commit("one");
+  // `std::fs::read` ends in the removed module's name, and is still std's.
+  std::fs::remove_file(r.path().join("src/fs.rs")).unwrap();
+  r.write("src/lib.rs", app);
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(!s.contains("still called by a name that is gone"), "{s}");
+}
+
+#[test]
+fn a_std_module_reached_by_a_use_is_no_removed_module() {
+  let r = Repo::new();
+  let b = "use std::fs;\n\npub fn load() {\n  let _ = fs::read(\"file\");\n}\n";
+  r.write("src/lib.rs", "mod fs;\nmod b;\n");
+  r.write("src/fs.rs", "pub fn read() {}\n");
+  r.write("src/b.rs", b);
+  r.commit("one");
+  // `fs` in `src/b.rs` is `std::fs` by its `use`, not the removed module.
+  std::fs::remove_file(r.path().join("src/fs.rs")).unwrap();
+  r.write("src/lib.rs", "mod b;\n");
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(!s.contains("still called by a name that is gone"), "{s}");
+}
+
+#[test]
+fn a_removed_module_reached_by_a_renaming_use_is_still_called_by_it() {
+  let r = Repo::new();
+  let user = "use a as renamed;\n\npub fn caller() {\n  renamed::b::read();\n}\n";
+  r.write("src/lib.rs", "mod a;\nmod user;\n");
+  r.write("src/a.rs", "pub mod b;\n");
+  r.write("src/a/b.rs", "pub fn read() {}\n");
+  r.write("src/user.rs", user);
+  r.commit("one");
+  // `renamed::b` is `a::b`, the removed `src/a/b.rs`, by its `use`.
+  std::fs::remove_file(r.path().join("src/a/b.rs")).unwrap();
+  std::fs::remove_file(r.path().join("src/a.rs")).unwrap();
+  r.write("src/lib.rs", "mod user;\n");
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("## still called by a name that is gone: 1\n"),
+    "{s}"
+  );
+  assert!(s.contains("src/user.rs:4  caller"), "{s}");
+}
+
+#[test]
+fn a_path_from_a_leading_double_colon_is_still_a_call_into_a_removed_module() {
+  let r = Repo::new();
+  let user = "pub fn caller() {\n  ::a::b::read();\n}\n";
+  r.write("src/lib.rs", "mod a;\nmod user;\n");
+  r.write("src/a.rs", "pub mod b;\n");
+  r.write("src/a/b.rs", "pub fn read() {}\n");
+  r.write("src/user.rs", user);
+  r.commit("one");
+  // `::a::b` is reported as main reports it, as the removed `src/a/b.rs`.
+  std::fs::remove_file(r.path().join("src/a/b.rs")).unwrap();
+  std::fs::remove_file(r.path().join("src/a.rs")).unwrap();
+  r.write("src/lib.rs", "mod user;\n");
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("## still called by a name that is gone: 1\n"),
+    "{s}"
+  );
+  assert!(s.contains("src/user.rs:2  caller"), "{s}");
+}
+
+#[test]
+fn a_removed_module_reached_by_a_use_is_still_called_by_it() {
+  let r = Repo::new();
+  let app = "use a::b;\n\npub fn run() {\n  b::read();\n}\n";
+  r.write("src/lib.rs", &format!("mod a;\n\n{app}"));
+  r.write("src/a.rs", "pub mod b;\n");
+  r.write("src/a/b.rs", "pub fn read() {}\n");
+  r.commit("one");
+  // `b` is the removed `src/a/b.rs` by its `use`.
+  std::fs::remove_file(r.path().join("src/a/b.rs")).unwrap();
+  std::fs::remove_file(r.path().join("src/a.rs")).unwrap();
+  r.write("src/lib.rs", app);
+  r.commit("two");
+  let o = r.run(&["review", "HEAD~1..HEAD"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(
+    s.contains("## still called by a name that is gone: 1\n"),
+    "{s}"
+  );
+  assert!(s.contains("src/lib.rs:4  run"), "{s}");
+}
+
+#[test]
 fn a_call_through_another_crates_path_is_not_a_project_call() {
   let r = Repo::new();
   let lib = |work: &str| {
