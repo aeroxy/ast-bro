@@ -175,6 +175,46 @@ fn a_field_written_through_an_escaped_string_key_has_no_type() {
 }
 
 #[test]
+fn a_field_write_where_the_method_binds_the_class_name_has_no_type() {
+  // `reset(Client)` binds `Client` again: `new Client()` there constructs
+  // whatever the argument holds, so the write gives the field no type,
+  // in TypeScript and in JavaScript, also through a local of the name.
+  let r = Repo::new();
+  r.write(
+    "a.ts",
+    "export class Client { work(): void {} }\n\
+     export class Other { work(): void {} }\n\
+     export class Holder {\n\
+     \x20 field = new Client();\n\
+     \x20 reset(Client: new () => Client | Other): void { this.field = new Client(); }\n\
+     \x20 go(): void { this.field.work(); }\n\
+     }\n",
+  );
+  r.write(
+    "b.js",
+    "class A { work() {} }\n\
+     class B { work() {} }\n\
+     class Holder {\n\
+     \x20 f = new A();\n\
+     \x20 reset(A) { this.f = new A(); }\n\
+     \x20 go() { this.f.work(); }\n\
+     }\n\
+     class Local {\n\
+     \x20 g = new A();\n\
+     \x20 reset() { const A = pick(); this.g = new A(); }\n\
+     \x20 go() { this.g.work(); }\n\
+     }\n\
+     function pick() { return B; }\n",
+  );
+  let out = callees(&r, "a.ts:Holder.go");
+  assert!(!row(&out, "a.ts:6").contains("(Exact)"), "{out}");
+  let out = callees(&r, "b.js:Holder.go");
+  assert!(!row(&out, "b.js:6").contains("(Exact)"), "{out}");
+  let out = callees(&r, "b.js:Local.go");
+  assert!(!row(&out, "b.js:11").contains("(Exact)"), "{out}");
+}
+
+#[test]
 fn a_rust_name_bound_inside_a_macro_argument_has_no_outer_type() {
   // `{ let x = Bar {}; x.run() }` inside `println!` binds `x` again:
   // the parameter `x: Foo` gives that call no type.

@@ -1385,6 +1385,27 @@ fn _ts_class_fields<'a, D: Doc>(
   // gives no field a type of its own.
   let typed: Vec<String> = out.iter().map(|(n, _)| n.clone()).collect();
   let mut again = Vec::new();
+  // The names each member binds, by its byte range: a class name it binds
+  // again (`reset(Client) { this.f = new Client(); }`) may hold any class,
+  // so `new Client()` there gives the field no type.
+  let mut bound: std::collections::HashMap<(usize, usize), Vec<String>> =
+    std::collections::HashMap::new();
+  let mut rebinds = |n: &Node<'a, D>, t: &str| {
+    let head = t.split('.').next().unwrap_or(t);
+    let mut member = n.clone();
+    while let Some(p) = member.parent() {
+      if p.range() == body.range() {
+        break;
+      }
+      member = p;
+    }
+    let range = member.range();
+    bound
+      .entry((range.start, range.end))
+      .or_insert_with(|| _ts_bound_names(&member))
+      .iter()
+      .any(|b| b == head)
+  };
   crate::adapters::base::walk_preorder(&body, |n| {
     match n.kind().as_ref() {
       "class" | "class_declaration" | "function_declaration" | "function_expression" => {
@@ -1405,7 +1426,8 @@ fn _ts_class_fields<'a, D: Doc>(
         } else {
           let t = (n.kind() == "assignment_expression")
             .then(|| n.field("right").and_then(|v| _ts_new_type(&v)))
-            .flatten();
+            .flatten()
+            .filter(|t| !rebinds(n, t));
           _ts_this_field_written(&left, &typed, t, &mut again);
         }
       }
@@ -1414,6 +1436,59 @@ fn _ts_class_fields<'a, D: Doc>(
     true
   });
   out.extend(again);
+  out
+}
+
+/// The names a class member binds anywhere in it, its nested functions
+/// included: parameters, declarations, `catch` and loop variables, and a
+/// name it assigns (`Make = other`).
+fn _ts_bound_names<'a, D: Doc>(member: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
+  crate::adapters::base::walk_preorder(member, |n| {
+    match n.kind().as_ref() {
+      "formal_parameters" => {
+        out.extend(_ts_pattern_names(n));
+        return false;
+      }
+      "arrow_function" => {
+        if let Some(p) = n.field("parameter") {
+          out.extend(_ts_pattern_names(&p));
+        }
+      }
+      "variable_declarator" => {
+        if let Some(name) = n.field("name") {
+          out.extend(_ts_pattern_names(&name));
+        }
+      }
+      "function_declaration"
+      | "generator_function_declaration"
+      | "function_expression"
+      | "generator_function"
+      | "class_declaration"
+      | "class" => {
+        if let Some(name) = n.field("name") {
+          out.push(name.text().to_string());
+        }
+      }
+      "catch_clause" => {
+        if let Some(p) = n.field("parameter") {
+          out.extend(_ts_pattern_names(&p));
+        }
+      }
+      "for_in_statement" => {
+        if let Some(left) = n.field("left") {
+          out.extend(_ts_pattern_names(&left));
+        }
+      }
+      "assignment_expression" => {
+        if let Some(left) = n.field("left").filter(|l| l.kind() == "identifier") {
+          out.push(left.text().to_string());
+        }
+      }
+      _ => {}
+    }
+    true
+  });
   out
 }
 
