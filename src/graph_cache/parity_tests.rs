@@ -3045,6 +3045,56 @@ fn a_typescript_base_a_re_export_renames_arrives_and_leaves() {
 }
 
 #[test]
+fn a_python_base_an_import_renames_from_a_re_export_arrives_and_leaves() {
+  // `C1(P)` after `from reexp import Parent3 as P`, where `reexp.py` binds
+  // `Parent3` to `Base`, and `use.py` calls `r1` on a `Base`. A class
+  // `Parent3` in `other.py` arrives and leaves, `reexp.py` turns into a
+  // file that declares `Parent3` and back, and `c1.py` imports `other`'s
+  // `Parent3` as `P` (#277).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "base.py",
+      "class Base:\n    def r1(self):\n        pass\n",
+    );
+    write(root, "reexp.py", "from base import Base as Parent3\n");
+    write(
+      root,
+      "c1.py",
+      "from reexp import Parent3 as P\n\nclass C1(P):\n    def r1(self):\n        pass\n",
+    );
+    write(
+      root,
+      "use.py",
+      "from base import Base\n\ndef u1(b: Base):\n    b.r1()\n",
+    );
+  };
+  let re_export = |r: &Path| write(r, "reexp.py", "from base import Base as Parent3\n");
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "other.py", "class Parent3:\n    pass\n"),
+      &|r| {
+        write(
+          r,
+          "reexp.py",
+          "class Parent3:\n    def r1(self):\n        pass\n",
+        )
+      },
+      &re_export,
+      &|r| {
+        write(
+          r,
+          "c1.py",
+          "from other import Parent3 as P\n\nclass C1(P):\n    def r1(self):\n        pass\n",
+        )
+      },
+      &|r| std::fs::remove_file(r.join("other.py")).unwrap(),
+    ],
+  );
+}
+
+#[test]
 fn a_namesake_above_a_base_the_tables_cannot_follow_arrives_and_leaves() {
   // `C1 extends Parent3` imports `Parent3` from `reexp.ts`, which
   // re-exports `Base` under that name, and `v.ts` calls `r0` on a `C1`. A

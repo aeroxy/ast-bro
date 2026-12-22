@@ -31,7 +31,7 @@ use crate::deps::graph::ImportKind;
 use crate::deps::resolver::Lang;
 use crate::deps::DepGraph;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1024,8 +1024,21 @@ fn undecided_types(tables: &TypeTables, deps: &DepGraph) -> (HashSet<Qn>, HashSe
       let renamed = tables.aliased_bases.contains(&(qn.clone(), key.clone()));
       let import = base_import(&meta.base_imports, written);
       let from = import_targets(lang, &meta.file, import, deps);
+      let renaming = python_renaming(lang, &meta.file, &key, renamed, deps);
       let to_project = renamed
-        && if from.is_empty() {
+        && if !renaming.is_empty() {
+          // `from reexp import Parent3 as P`: the name it renames is a
+          // project type only when `reexp.py` declares it, as for a name
+          // no import renames ([`base_kind`]).
+          renaming.iter().any(|(target, declared)| {
+            tables
+              .type_by_name
+              .get(&type_key(lang, declared))
+              .into_iter()
+              .flatten()
+              .any(|t| *target == deps.root.join(t.file()))
+          })
+        } else if from.is_empty() {
           tables
             .renamed_bases
             .iter()
@@ -1081,6 +1094,42 @@ fn undecided_types(tables: &TypeTables, deps: &DepGraph) -> (HashSet<Qn>, HashSe
     }
   }
   (out, bases)
+}
+
+/// Python: for the base written `key` of a type in `file` that an import
+/// of the file renames (`renamed`), the project file each such import is
+/// from and the name it renames (`P` after `from reexp import Parent3 as
+/// P`: `reexp.py` and `Parent3`). None for another language, or for an
+/// import from outside the project.
+fn python_renaming(
+  lang: Option<Lang>,
+  file: &Path,
+  key: &str,
+  renamed: bool,
+  deps: &DepGraph,
+) -> Vec<(PathBuf, String)> {
+  if lang != Some(Lang::Python) || !renamed {
+    return Vec::new();
+  }
+  let file = deps.root.join(file);
+  let declared: Vec<&str> = deps
+    .imports
+    .get(&file)
+    .into_iter()
+    .flatten()
+    .filter(|i| i.local_name.as_deref() == Some(key))
+    .filter_map(|i| i.raw_path.as_deref())
+    .map(|path| path.rsplit(['.', ':']).next().unwrap_or(path))
+    .filter(|d| !d.is_empty() && *d != key)
+    .collect();
+  deps
+    .forward
+    .get(&file)
+    .into_iter()
+    .flatten()
+    .filter(|e| e.local_name.as_deref() == Some(key))
+    .flat_map(|e| declared.iter().map(|d| (e.target.clone(), d.to_string())))
+    .collect()
 }
 
 /// What the tables know of a Python or TypeScript base; see

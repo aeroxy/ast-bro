@@ -2243,3 +2243,41 @@ fn a_base_the_tables_cannot_follow_is_not_walked_up_by_name() {
   std::fs::remove_file(r.path().join("other.py")).unwrap();
   check(&r);
 }
+
+#[test]
+fn a_python_base_an_import_renames_is_a_project_type_only_where_its_file_declares_it() {
+  // `P` in `c1.py` is `from reexp import Parent3 as P`, and `reexp.py`
+  // binds `Parent3` to `Base`: a base the tables cannot follow, though an
+  // unrelated `other.py` declares a class `Parent3`. `c6.py` imports
+  // `other`'s `Parent3` as `Q` and stays its subtype, so it overrides no
+  // method of `Base`.
+  let r = Repo::new();
+  r.write(
+    "base.py",
+    "class Base:\n    def r0(self): pass\n    def r1(self): pass\n    def r7(self): pass\n",
+  );
+  r.write("reexp.py", "from base import Base as Parent3\n");
+  r.write("other.py", "class Parent3:\n    def r6(self): pass\n");
+  r.write(
+    "c1.py",
+    "from reexp import Parent3 as P\n\nclass C1(P):\n    def r1(self): pass\n",
+  );
+  r.write(
+    "c6.py",
+    "from other import Parent3 as Q\n\nclass C6(Q):\n    def r6(self): pass\n    def r7(self): pass\n",
+  );
+  r.write(
+    "use.py",
+    "from base import Base\nfrom other import Parent3\n\n\
+     def u0(b: Base): b.r0()\ndef u1(b: Base): b.r1()\ndef u6(p: Parent3): p.r6()\n\
+     def u7(b: Base): b.r7()\n",
+  );
+  let out = callees(&r, "u0");
+  assert_eq!(edge(&out, "Base::r0"), Some("Exact"), "{out}");
+  let out = callees(&r, "u1");
+  assert_eq!(edge(&out, "Base::r1"), Some("Inferred"), "{out}");
+  let out = callees(&r, "u6");
+  assert_ne!(edge(&out, "Parent3::r6"), Some("Exact"), "{out}");
+  let out = callees(&r, "u7");
+  assert_eq!(edge(&out, "Base::r7"), Some("Exact"), "{out}");
+}
