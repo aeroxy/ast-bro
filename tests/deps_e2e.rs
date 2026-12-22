@@ -2819,6 +2819,44 @@ fn rust_a_first_segment_is_a_module_only_when_a_mod_names_it() {
 }
 
 #[test]
+fn rust_a_cargo_target_beside_a_folder_owns_no_file_in_it() {
+  // `[[bin]] path = "src.rs"` is a crate root, whose children sit beside
+  // it: it is no module that owns `src/`, so `src/lib.rs` stays the
+  // library's root and its `mod util;` is `src/util.rs`.
+  let (_tmp, edges, external) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"demo\"\n\n[[bin]]\nname = \"tool\"\npath = \"src.rs\"\n",
+    ),
+    ("src.rs", "fn main() {}\n"),
+    ("src/lib.rs", "mod util;\npub fn f() { util::g(); }\n"),
+    ("src/util.rs", "pub fn g() {}\n"),
+  ]);
+  assert!(has_edge(&edges, "src/lib.rs", "src/util.rs"), "{edges}");
+  assert!(
+    externals_of(&external, "src/lib.rs").is_empty(),
+    "{external}"
+  );
+  // An update that renames the target and names it again gives the cold
+  // answer.
+  incremental_matches_cold(_tmp.path(), |root| {
+    write_in(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"demo\"\n\n[[bin]]\nname = \"tool\"\npath = \"tool.rs\"\n",
+    );
+  });
+  let edges = incremental_matches_cold(_tmp.path(), |root| {
+    write_in(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"demo\"\n\n[[bin]]\nname = \"tool\"\npath = \"src.rs\"\n",
+    );
+  });
+  assert!(has_edge(&edges, "src/lib.rs", "src/util.rs"), "{edges}");
+}
+
+#[test]
 fn rust_a_cfg_attr_path_keeps_the_default_module_file() {
   // `#[cfg_attr(pred, path = "…")]` names the file only when `pred` holds,
   // which the code does not say: the module keeps its default file.

@@ -147,7 +147,7 @@ fn is_crate_root(file: &Path, idx: &SuffixIndex) -> bool {
     // A `[lib] path` that names another file in the folder is the
     // library's root, so `lib.rs` there is a module of it.
     "lib.rs" if lib_path_in(folder, idx).is_some_and(|lib| lib != file) => false,
-    "lib.rs" | "main.rs" => ![beside(folder), Some(folder.join("mod.rs"))]
+    "lib.rs" | "main.rs" => ![owning_beside(folder, idx), Some(folder.join("mod.rs"))]
       .into_iter()
       .flatten()
       .any(|c| idx.by_file.contains_key(&c)),
@@ -185,7 +185,7 @@ fn folder_owner(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
     }
     let bin = || first_indexed(idx.rust_targets_in.get(folder), idx);
     let found = [
-      beside(folder),
+      owning_beside(folder, idx),
       Some(folder.join("mod.rs")),
       lib_path_in(folder, idx),
       Some(folder.join("lib.rs")),
@@ -223,7 +223,7 @@ fn target_folder(folder: &Path, idx: &SuffixIndex) -> bool {
         .unwrap_or(parent)
         .components()
         .any(|c| c.as_os_str() == "src");
-      !below_src && !beside(folder).is_some_and(has) && !has(folder.join("mod.rs"))
+      !below_src && !owning_beside(folder, idx).is_some_and(has) && !has(folder.join("mod.rs"))
     }
     _ => false,
   }
@@ -248,6 +248,13 @@ fn beside(folder: &Path) -> Option<PathBuf> {
   let mut name = folder.file_name()?.to_os_string();
   name.push(".rs");
   Some(folder.parent()?.join(name))
+}
+
+/// [`beside`], unless `Cargo.toml` names that file by `path`: a crate root
+/// keeps its children beside itself, so it owns no folder of its name
+/// (`[[bin]] path = "src.rs"` owns no file in `src/`).
+fn owning_beside(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
+  beside(folder).filter(|b| !idx.rust_targets.contains(b))
 }
 
 /// The crate root of `file`: its chain of parent modules ends there. A
