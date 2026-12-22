@@ -812,3 +812,29 @@ fn a_bare_path_through_a_module_the_file_declares_reaches_its_file() {
     "{out}"
   );
 }
+
+#[test]
+fn an_extern_crate_self_alias_is_no_module_of_the_file() {
+  // `extern crate self as facade;` names the crate, wherever it is
+  // written. In `src/other/mod.rs`, `facade::cfg` is `src/cfg.rs`, not
+  // the file's own child `src/other/cfg.rs`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+  r.write("src/lib.rs", "pub mod cfg;\npub mod other;\n");
+  let config = "pub struct Config;\nimpl Config {\n    pub fn new() -> Self { Config }\n}\n";
+  r.write("src/cfg.rs", config);
+  r.write("src/other/cfg.rs", config);
+  r.write(
+    "src/other/mod.rs",
+    "pub mod cfg;\nextern crate self as facade;\npub fn go() { facade::cfg::Config::new(); }\n",
+  );
+  let out = callees(&r, "src/other/mod.rs:go");
+  let row = rows(&out, "src/other/mod.rs", 3);
+  assert!(!row.is_empty(), "{out}");
+  assert!(
+    !row
+      .iter()
+      .any(|r| r == "src/other/cfg.rs::Config::new  (Exact)"),
+    "{out}"
+  );
+}

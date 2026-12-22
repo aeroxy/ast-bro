@@ -2258,8 +2258,10 @@ pub(crate) fn module_ref_of(
           if let Some(b) = heads.get(head) {
             // A `use` sits at the top of the file, so its path starts at
             // the file's module whatever module the call is in: a call in
-            // `mod tests` sees it through `use super::*`.
-            if !b.module.split("::").all(plain_segment) {
+            // `mod tests` sees it through `use super::*`. The `self` of
+            // `extern crate self as facade;` is the crate, not the file's
+            // module, and is not looked up.
+            if b.module == "self" || !b.module.split("::").all(plain_segment) {
               return None;
             }
             let mut path = b.module.clone();
