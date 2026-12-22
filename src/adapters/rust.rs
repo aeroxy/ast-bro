@@ -848,6 +848,7 @@ fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Ca
     receiver_type: None,
     through_path: _through_path(&func),
     receiver_local: false,
+    path_in_project: false,
   })
 }
 
@@ -866,6 +867,7 @@ fn _call_site_from_struct<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<
     receiver_type: None,
     through_path: false,
     receiver_local: false,
+    path_in_project: false,
   })
 }
 
@@ -884,6 +886,7 @@ fn _call_site_from_macro<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<C
     receiver_type: None,
     through_path: _through_path(&macro_name),
     receiver_local: false,
+    path_in_project: false,
   })
 }
 
@@ -1029,10 +1032,13 @@ fn _settle_path_roots<'a, D: Doc>(
     if cs.path_root.as_ref().is_some_and(|r| local.contains(r)) {
       cs.path_root = None;
     } else if !uses.is_empty() || !outer.is_empty() {
-      cs.path_root = crate::calls::resolve::path_root_through(cs.path_root.take(), |n| {
+      let rooted = cs.path_root.is_some();
+      let followed = crate::calls::resolve::path_root_through(cs.path_root.take(), |n| {
         uses.iter().find(|b| b.local == n)
-      })
-      .filter(|r| !outer.contains(r));
+      });
+      // Followed into the project: no root, but still a path call.
+      cs.path_in_project = rooted && !uses.is_empty() && followed.is_none();
+      cs.path_root = followed.filter(|r| !outer.contains(r));
     }
   }
 }

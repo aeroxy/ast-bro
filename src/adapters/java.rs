@@ -635,6 +635,7 @@ fn _call_site_from_method_invocation<'a, D: Doc>(
     receiver_type: None,
     through_path: false,
     receiver_local: false,
+    path_in_project: false,
   })
 }
 
@@ -658,6 +659,7 @@ fn _call_site_from_object_creation<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     receiver_type: None,
     through_path: false,
     receiver_local: false,
+    path_in_project: false,
   })
 }
 

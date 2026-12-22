@@ -96,6 +96,8 @@ pub struct RawEdge {
   /// `CallSite::receiver_local`: the receiver is a value the caller binds,
   /// so it names no module.
   pub receiver_local: bool,
+  /// `CallSite::path_in_project`.
+  pub path_in_project: bool,
 }
 
 pub fn qn_from(rel_file: &str, parents: &[String]) -> Qn {
