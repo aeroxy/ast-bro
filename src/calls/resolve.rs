@@ -1881,6 +1881,7 @@ pub(crate) fn resolve_via_imports(
     base_url: aliases.ts_base_url.as_deref(),
     php_psr4: &aliases.php_psr4,
     rust_crate_name: aliases.rust_crate_name.as_deref(),
+    rust_mods: None,
   };
   // A Python relative binding keeps its leading dots (`.globals.helper`),
   // while the resolver reads the `./` form the dep graph builds from the

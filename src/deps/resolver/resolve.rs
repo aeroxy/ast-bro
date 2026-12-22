@@ -35,6 +35,12 @@ pub struct ResolveCtx<'a> {
   /// The Rust crate name of the root package (`[package] name`, `-` as
   /// `_`): a path that starts with it starts at the library root.
   pub rust_crate_name: Option<&'a str>,
+  /// Rust: the names of the `mod x;` declarations at the top of the
+  /// importer, when the caller has them. Only a `mod` makes a name a child
+  /// module: a first segment that names a module file no `mod` declares
+  /// (`use foo::run;` beside `src/foo/mod.rs`) starts outside the crate.
+  /// `None` reads any child module file as one.
+  pub rust_mods: Option<&'a [String]>,
 }
 
 impl<'a> ResolveCtx<'a> {
@@ -47,6 +53,7 @@ impl<'a> ResolveCtx<'a> {
       base_url: None,
       php_psr4: &[],
       rust_crate_name: None,
+      rust_mods: None,
     }
   }
 }

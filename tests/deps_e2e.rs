@@ -2767,6 +2767,58 @@ fn rust_a_mod_with_a_path_attribute_reaches_that_file() {
 }
 
 #[test]
+fn rust_a_first_segment_is_a_module_only_when_a_mod_names_it() {
+  // `use foo::run;` with `src/foo/mod.rs` and no `mod foo;`: no module of
+  // the crate is `foo`, so the path starts outside it.
+  let (_tmp, edges, external) = rust_crate(&[
+    (
+      "Cargo.toml",
+      "[package]\nname = \"demo\"\n\n[dependencies]\nfoo = \"1\"\n",
+    ),
+    ("src/main.rs", "use foo::run;\nfn main() { run(); }\n"),
+    ("src/foo/mod.rs", "pub fn run() {}\n"),
+  ]);
+  assert!(
+    !has_edge(&edges, "src/main.rs", "src/foo/mod.rs"),
+    "{edges}"
+  );
+  assert_eq!(externals_of(&external, "src/main.rs"), vec!["foo::run"]);
+  // A `mod foo;` that arrives and leaves in an update gives the cold
+  // answer.
+  let edges = incremental_matches_cold(_tmp.path(), |root| {
+    write_in(
+      root,
+      "src/main.rs",
+      "mod foo;\nuse foo::run;\nfn main() { run(); }\n",
+    );
+  });
+  assert!(
+    has_use_edge(&edges, "src/main.rs", "src/foo/mod.rs"),
+    "{edges}"
+  );
+  let edges = incremental_matches_cold(_tmp.path(), |root| {
+    write_in(root, "src/main.rs", "use foo::run;\nfn main() { run(); }\n");
+  });
+  assert!(
+    !has_edge(&edges, "src/main.rs", "src/foo/mod.rs"),
+    "{edges}"
+  );
+  // With `mod foo;` it is the module.
+  let (_tmp, edges, _) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+    (
+      "src/main.rs",
+      "mod foo;\nuse foo::run;\nfn main() { run(); }\n",
+    ),
+    ("src/foo/mod.rs", "pub fn run() {}\n"),
+  ]);
+  assert!(
+    has_use_edge(&edges, "src/main.rs", "src/foo/mod.rs"),
+    "{edges}"
+  );
+}
+
+#[test]
 fn rust_a_cfg_attr_path_keeps_the_default_module_file() {
   // `#[cfg_attr(pred, path = "…")]` names the file only when `pred` holds,
   // which the code does not say: the module keeps its default file.

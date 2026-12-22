@@ -74,6 +74,18 @@ pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &Pro
       let Some(info) = idx.by_file.get(file) else {
         return (file.clone(), Vec::new(), Vec::new());
       };
+      // The `mod x;` declarations at the top of the file: `self::x`, or
+      // the file a `#[path]` names.
+      let rust_mods: Vec<String> = imports
+        .iter()
+        .filter(|ri| ri.kind == ImportKind::Mod)
+        .filter_map(|ri| {
+          let name = ri.raw_path.as_ref()?;
+          let top = ri.spec == format!("self::{name}")
+            || ri.spec.starts_with(crate::deps::extract::MOD_PATH_ATTR);
+          top.then(|| name.clone())
+        })
+        .collect();
       let ctx = ResolveCtx {
         from_file: file,
         lang: info.language,
@@ -81,6 +93,7 @@ pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &Pro
         base_url: aliases.ts_base_url.as_deref(),
         php_psr4: &aliases.php_psr4,
         rust_crate_name: aliases.rust_crate_name.as_deref(),
+        rust_mods: Some(&rust_mods),
       };
       let mut edges = Vec::new();
       let mut external = Vec::new();
