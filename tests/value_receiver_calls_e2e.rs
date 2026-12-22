@@ -2050,3 +2050,28 @@ fn a_project_class_named_like_an_unfollowable_python_base_makes_no_exact_call() 
   let out = callees(&r, "u6");
   assert_ne!(edge(&out, "Parent3::r6"), Some("Exact"), "{out}");
 }
+
+#[test]
+fn a_local_class_whose_base_a_function_star_import_may_bind_makes_no_exact_call() {
+  // `P` in `make` is `Base` by `from reexp import *` in the function
+  // (Python 2 allows a star import there), which binds no name the
+  // function's own table holds: the class may override `r1` of `Base`.
+  let r = Repo::new();
+  r.write(
+    "base.py",
+    "class Base:\n    def r0(self): pass\n    def r1(self): pass\n",
+  );
+  r.write("reexp.py", "from base import Base as P\n");
+  r.write(
+    "c.py",
+    "def make():\n    from reexp import *\n    class C(P):\n        def r1(self): pass\n    return C\n",
+  );
+  r.write(
+    "use.py",
+    "from base import Base\n\ndef u0(b: Base): b.r0()\ndef u1(b: Base): b.r1()\n",
+  );
+  let out = callees(&r, "u0");
+  assert_eq!(edge(&out, "Base::r0"), Some("Exact"), "{out}");
+  let out = callees(&r, "u1");
+  assert_ne!(edge(&out, "Base::r1"), Some("Exact"), "{out}");
+}
