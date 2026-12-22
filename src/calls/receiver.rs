@@ -1059,16 +1059,10 @@ fn base_kind(
   if written.is_empty() || written.contains('(') || unnamed {
     return BaseKind::Undecided;
   }
-  if !renamed && tables.type_by_name.contains_key(&type_key(lang, written)) {
-    return BaseKind::Project;
-  }
-  if lang != Some(Lang::Python)
-    || python_plain_base(written)
-    || builtin_type(lang, written, &type_key(lang, written))
-  {
-    return BaseKind::Outside;
-  }
-  let file = deps.root.join(file);
+  let python = lang == Some(Lang::Python);
+  let key = type_key(lang, written);
+  let rel = file;
+  let file = deps.root.join(rel);
   let edges = deps.forward.get(&file).map_or(&[][..], Vec::as_slice);
   let imports = deps.imports.get(&file).map_or(&[][..], Vec::as_slice);
   let head = written.split('.').next().unwrap_or(written);
@@ -1080,6 +1074,32 @@ fn base_kind(
     }
     _ => false,
   };
+  if !renamed {
+    if let Some(types) = tables.type_by_name.get(&key) {
+      // In Python a project type of the name is the base only where the
+      // file sees it: it declares it, or an import that binds the name (or
+      // a star import) is from its file. `from reexp import Parent3`, which
+      // `reexp.py` binds to `Base`, is no subtype of another file's
+      // `class Parent3`.
+      let sees = |qn: &Qn| {
+        Path::new(qn.file()) == rel
+          || edges.iter().any(|e| {
+            e.target == deps.root.join(qn.file())
+              && (e.kind == ImportKind::StarFrom || binds(e.kind, &e.local_name, &e.raw_path))
+          })
+      };
+      if !python || types.iter().any(sees) {
+        return BaseKind::Project;
+      }
+      if python_plain_base(written) || builtin_type(lang, written, &key) {
+        return BaseKind::Outside;
+      }
+      return BaseKind::Undecided;
+    }
+  }
+  if !python || python_plain_base(written) || builtin_type(lang, written, &key) {
+    return BaseKind::Outside;
+  }
   // An import from a project file binds the name.
   if edges
     .iter()
