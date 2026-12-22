@@ -620,6 +620,7 @@ pub fn run_with_table(
           callable_meta,
           package_names,
           marks.namespaces(),
+          marks.external_modules(),
         );
         raw.module_ref = Some(module);
         if let Some(qn) = found {
@@ -2305,7 +2306,7 @@ pub(crate) fn module_ref_of(
 /// items of the path inside it, and the declaration must sit under them:
 /// `crate::engine::Engine::new` is `src/engine.rs::Engine::new`, and
 /// `super::f` from a file under an inline `mod a { mod child; }` is
-/// `src/lib.rs::a::f`. Python
+/// `src/lib.rs::a::f`, when `a` declares that file's module. Python
 /// and TS/JS: a function or a type at the top of the file. Python's
 /// `from pkg import a` names a module only when `pkg` neither declares
 /// nor imports an `a` (Python takes the attribute first) and `pkg/a.py` or
@@ -2322,6 +2323,7 @@ pub(crate) fn module_call(
   callable_meta: &HashMap<Qn, CallableMeta>,
   package_names: &HashSet<Qn>,
   namespaces: &HashSet<Qn>,
+  external_modules: &HashSet<Qn>,
 ) -> Option<Qn> {
   let lang = Lang::from_path(from_file)?;
   let ctx = resolve_ctx(from_file, lang, aliases);
@@ -2351,6 +2353,21 @@ pub(crate) fn module_call(
         _ => (path.clone(), 0),
       };
       let (file, inline, items) = crate::deps::resolver::resolve_rust_item(&spec, &ctx, idx)?;
+      // The walk reads folders, so an inline module it enters from another
+      // file must declare the child that file is (`mod tcp;` inside
+      // `mod net`), as for `use super::f;` in `resolve_via_imports`: a
+      // `#[path]` module is not declared by the name of its file, so its
+      // `super` is not known.
+      if !inline.is_empty()
+        && !crate::deps::resolver::rust_inline_decls(&spec, &ctx, idx)
+          .iter()
+          .all(|(decl_file, path)| {
+            let decl = format!("{}::{}", file_rel(root, decl_file), path.join("::"));
+            external_modules.contains(&Qn::new(decl))
+          })
+      {
+        return None;
+      }
       let segs: Vec<&str> = spec.split("::").collect();
       if segs.len() - 1 - items < head {
         return None;

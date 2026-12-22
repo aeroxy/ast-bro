@@ -648,6 +648,7 @@ pub fn apply_delta_to_calls(
           &calls.callable_meta,
           &calls.package_names,
           &calls.namespaces,
+          &calls.external_modules,
         ) {
           Some(qn) => {
             e.target = CallTarget::Resolved(qn);

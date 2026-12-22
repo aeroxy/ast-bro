@@ -647,6 +647,48 @@ fn a_function_imported_through_super_from_a_path_module_is_not_the_inline_module
 }
 
 #[test]
+fn a_super_path_from_a_path_module_names_no_inline_module_s_item() {
+  // As for `use super::helper;`: `#[path = "net/tcp.rs"] pub mod tcp;` sits
+  // at the crate root, so `super::helper()` in `src/net/tcp.rs` is never
+  // the inline `net`'s `helper`. No inline module declares the file by its
+  // name, so the module lookup names no declaration, and `callers` of the
+  // root's `helper` keeps the site. `super::helper()` from a file that
+  // `mod a { mod child; }` declares is still `a::helper`.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+  r.write(
+    "src/lib.rs",
+    "#[path = \"net/tcp.rs\"]\npub mod tcp;\npub mod net {\n    pub fn helper() {}\n}\npub fn helper() {}\n\
+     mod a {\n    pub fn helper() {}\n    mod child;\n}\n",
+  );
+  r.write(
+    "src/net/tcp.rs",
+    "pub fn caller() {\n    super::helper();\n}\n",
+  );
+  r.write(
+    "src/a/child.rs",
+    "pub fn kept() {\n    super::helper();\n}\n",
+  );
+  let out = callees(&r, "caller");
+  assert!(
+    !rows(&out, "src/net/tcp.rs", 2)
+      .iter()
+      .any(|r| r.ends_with("(Exact)")),
+    "`super::helper()` in a `#[path]` module at the root:\n{out}"
+  );
+  let out = r.run(&["callers", "src/lib.rs:helper", "."]);
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+  let out = stdout(&out).replace('\\', "/");
+  assert!(out.contains("src/net/tcp.rs:2 "), "{out}");
+  let out = callees(&r, "kept");
+  assert_eq!(
+    rows(&out, "src/a/child.rs", 2),
+    ["src/lib.rs::a::helper  (Exact)"],
+    "`super::helper()` under `mod a`:\n{out}"
+  );
+}
+
+#[test]
 fn a_function_imported_through_super_super_from_nested_inline_modules_is_the_outer_module_s() {
   // `src/a/b/child.rs` is `mod child;` inside `mod a { mod b { … } }`:
   // `use super::super::f;` imports `a::f`.
