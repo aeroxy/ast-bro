@@ -1130,6 +1130,39 @@ fn a_rust_use_that_renames_an_impl_s_trait_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_use_in_an_inline_module_that_renames_an_impl_s_trait_arrives_and_leaves() {
+  // The same with the `use` and the impl in an inline module of `a.rs`.
+  let impl_ = "#[derive(Debug)]\n    pub struct MyErr;\n    \
+               impl std::fmt::Display for MyErr {\n        fn fmt(&self, _f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) }\n    }\n    \
+               impl StdError for MyErr {\n        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { None }\n    }\n";
+  let with_use = format!("pub mod m {{\n    use std::error::Error as StdError;\n    {impl_}}}\n");
+  let without = format!("pub mod m {{\n    {impl_}}}\n");
+  let setup = {
+    let with_use = with_use.clone();
+    move |root: &Path| {
+      write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+      );
+      write(root, "src/lib.rs", "pub mod a;\npub mod b;\n");
+      write(root, "src/a.rs", &with_use);
+      write(
+        root,
+        "src/b.rs",
+        "use crate::a::m::MyErr;\npub fn go(e: &MyErr) {\n    let _ = std::error::Error::source(e);\n}\n",
+      );
+    }
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| write(r, "src/a.rs", &without), &|r| {
+      write(r, "src/a.rs", &with_use)
+    }],
+  );
+}
+
+#[test]
 fn a_rust_std_type_with_a_project_impl_that_becomes_a_project_alias() {
   // `String::make()` starts outside the project, and the project's
   // `impl Factory for String` is its one possible callee, until a file
