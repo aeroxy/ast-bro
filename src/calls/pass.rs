@@ -49,6 +49,8 @@ pub struct FilePass {
   pub members: Vec<(Qn, CallableMeta)>,
   /// The type aliases; see `CallGraph::type_aliases`.
   pub type_aliases: Vec<Qn>,
+  /// See `CallGraph::local_classes`.
+  pub local_classes: Vec<crate::core::LocalClass>,
 }
 
 #[derive(Debug, Clone)]

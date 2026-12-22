@@ -99,6 +99,7 @@ impl LanguageAdapter for GoAdapter {
       error_count: count_parse_errors(root.clone()),
       imports: Vec::new(),
       object_properties: Vec::new(),
+      local_classes: Vec::new(),
     }
   }
 }
