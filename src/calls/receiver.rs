@@ -984,9 +984,10 @@ fn mro_beside(
 /// (`renamed_bases`), and it is not known to come from outside the
 /// project:
 /// - a call or other expression (`Mix(Base)`);
-/// - a name the file declares as a value (`Alias = Base`), or a TypeScript
-///   default import, both recorded with no declared name
-///   (`TypeMeta::base_renames`);
+/// - a name the file declares as a value (`Alias = Base`), also one an
+///   import of the file binds as well (`from m import Other as Parent`,
+///   then `Parent = Base`), or a TypeScript default import, both recorded
+///   with no declared name (`TypeMeta::base_renames`);
 /// - Python: a name, or a module-qualified name's module, that an import
 ///   of the file brings in from a project file (`from reexp import
 ///   Parent3`, `import reexp` then `reexp.Parent3`), or a name no import
@@ -1025,7 +1026,11 @@ fn undecided_types(tables: &TypeTables, deps: &DepGraph) -> (HashSet<Qn>, HashSe
       let import = base_import(&meta.base_imports, written);
       let from = import_targets(lang, &meta.file, import, deps);
       let renaming = python_renaming(lang, &meta.file, &key, renamed, deps);
+      // A name the file also binds as a value (`Parent = Base` beside
+      // `from m import Other as Parent`) is bound twice: the import does
+      // not say which value the base is.
       let to_project = renamed
+        && !unnamed
         && if !renaming.is_empty() {
           // `from reexp import Parent3 as P`: the name it renames is a
           // project type only when `reexp.py` declares it, as for a name
