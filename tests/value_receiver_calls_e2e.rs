@@ -2154,3 +2154,92 @@ fn a_local_class_whose_base_a_function_star_import_may_bind_makes_no_exact_call(
   let out = callees(&r, "u1");
   assert_ne!(edge(&out, "Base::r1"), Some("Exact"), "{out}");
 }
+
+#[test]
+fn a_base_the_tables_cannot_follow_is_not_walked_up_by_name() {
+  // `C1 extends Parent3` imports `Parent3` from `reexp.ts`, which
+  // re-exports `Base` under that name: a base the tables cannot follow.
+  // `c.r0()` on a `C1` reaches `Base::r0`, not the `r0` of the unrelated
+  // `class Parent3` in `other.ts`, and without `other.ts` it is no less a
+  // caller of `Base.r0`: the call keeps its candidates, as on main, also
+  // for a builtin method name (`c.get()`), as the type is known. `c3`
+  // extends `Base` itself and `c.r1()` is `C1`'s own method: both stay
+  // `Exact`.
+  let r = Repo::new();
+  r.write(
+    "base.ts",
+    "export class Base {\n  r0(): void {}\n  r1(): void {}\n  get(): void {}\n}\n",
+  );
+  r.write("reexp.ts", "export { Base as Parent3 } from './base';\n");
+  r.write(
+    "c1.ts",
+    "import { Parent3 } from './reexp';\nexport class C1 extends Parent3 {\n  r1(): void {}\n}\n",
+  );
+  r.write(
+    "c3.ts",
+    "import { Base } from './base';\nexport class C3 extends Base {}\n",
+  );
+  r.write("other.ts", "export class Parent3 {\n  r0(): void {}\n}\n");
+  r.write(
+    "v.ts",
+    "import { C1 } from './c1';\nimport { C3 } from './c3';\n\
+     export function v0(c: C1): void { c.r0(); }\n\
+     export function v1(c: C1): void { c.r1(); }\n\
+     export function v3(c: C3): void { c.r0(); }\n\
+     export function v4(c: C1): void { c.get(); }\n",
+  );
+  let check = |r: &Repo| {
+    let out = callees(r, "v0");
+    assert_eq!(edge(&out, "Base::r0"), Some("Inferred"), "{out}");
+    assert!(!out.contains("Parent3::r0"), "{out}");
+    let out = callers(r, "Base.r0");
+    assert!(out.lines().any(|l| l.contains("depth=1 v.ts::v0")), "{out}");
+    let out = callers(r, "Base.get");
+    assert!(out.lines().any(|l| l.contains("depth=1 v.ts::v4")), "{out}");
+    let out = callees(r, "v1");
+    assert_eq!(edge(&out, "C1::r1"), Some("Exact"), "{out}");
+    let out = callees(r, "v3");
+    assert_eq!(edge(&out, "Base::r0"), Some("Exact"), "{out}");
+  };
+  check(&r);
+  std::fs::remove_file(r.path().join("other.ts")).unwrap();
+  check(&r);
+  // The same in Python, where `reexp.py` binds `Parent3` to `Base`.
+  let r = Repo::new();
+  r.write(
+    "base.py",
+    "class Base:\n    def r0(self): pass\n    def r1(self): pass\n    def get(self): pass\n",
+  );
+  r.write("reexp.py", "from base import Base as Parent3\n");
+  r.write(
+    "c1.py",
+    "from reexp import Parent3\n\nclass C1(Parent3):\n    def r1(self): pass\n",
+  );
+  r.write(
+    "c3.py",
+    "from base import Base\n\nclass C3(Base):\n    pass\n",
+  );
+  r.write("other.py", "class Parent3:\n    def r0(self): pass\n");
+  r.write(
+    "v.py",
+    "from c1 import C1\nfrom c3 import C3\n\n\
+     def v0(c: C1): c.r0()\ndef v1(c: C1): c.r1()\ndef v3(c: C3): c.r0()\n\
+     def v4(c: C1): c.get()\n",
+  );
+  let check = |r: &Repo| {
+    let out = callees(r, "v0");
+    assert_eq!(edge(&out, "Base::r0"), Some("Inferred"), "{out}");
+    assert!(!out.contains("Parent3::r0"), "{out}");
+    let out = callers(r, "Base.r0");
+    assert!(out.lines().any(|l| l.contains("depth=1 v.py::v0")), "{out}");
+    let out = callers(r, "Base.get");
+    assert!(out.lines().any(|l| l.contains("depth=1 v.py::v4")), "{out}");
+    let out = callees(r, "v1");
+    assert_eq!(edge(&out, "C1::r1"), Some("Exact"), "{out}");
+    let out = callees(r, "v3");
+    assert_eq!(edge(&out, "Base::r0"), Some("Exact"), "{out}");
+  };
+  check(&r);
+  std::fs::remove_file(r.path().join("other.py")).unwrap();
+  check(&r);
+}
