@@ -241,6 +241,16 @@ fn _find_path_attr<'a, D: Doc>(node: &Node<'a, D>, _src: &str) -> Option<String>
         return true;
       }
       let text = prev.text().into_owned();
+      // `#[cfg_attr(pred, path = "…")]` names the file only when `pred`
+      // holds, which the code does not say: the module keeps its default
+      // file.
+      let inner = text
+        .trim_start_matches('#')
+        .trim_start_matches('[')
+        .trim_start();
+      if inner.starts_with("cfg_attr") {
+        return true;
+      }
       // Look for #[path = "..."]
       if let Some(start) = text.find("path") {
         let after = &text[start..];
