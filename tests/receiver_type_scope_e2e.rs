@@ -658,6 +658,41 @@ fn a_python_parameter_of_a_type_parameter_has_no_type() {
 }
 
 #[test]
+fn a_rust_use_in_an_inline_module_gives_its_names_no_type() {
+  // A `use` binds a name in its own module: `Alias` in `mod inner` is the
+  // `Right` its own `use` names, not the `Wrong` of the file's `use`,
+  // also in a module inside it. The type is not followed: it has none.
+  // With no `use` of an inline module binding the name, the file's
+  // `use` gives the type, as before.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod types;\npub mod user;\n");
+  r.write(
+    "src/types.rs",
+    "pub struct Wrong;\nimpl Wrong {\n    pub fn work(&self) {}\n}\n\
+     pub struct Right;\nimpl Right {\n    pub fn work(&self) {}\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "#[allow(unused_imports)]\nuse crate::types::Wrong as Alias;\n\
+     pub mod inner {\n    use crate::types::Right as Alias;\n\
+     \x20   pub fn go(x: Alias) {\n        x.work();\n    }\n\
+     \x20   pub mod deeper {\n        use super::*;\n\
+     \x20       pub fn far(x: Alias) {\n            x.work();\n        }\n    }\n}\n\
+     pub fn kept(x: Alias) {\n    x.work();\n}\n",
+  );
+  for (f, site) in [("go", "src/user.rs:6"), ("far", "src/user.rs:11")] {
+    let out = callees(&r, f);
+    assert!(!row(&out, site).contains("(Exact)"), "{f}: {out}");
+  }
+  let out = callees(&r, "kept");
+  assert!(
+    row(&out, "src/user.rs:16").contains("src/types.rs::Wrong::work  (Exact)"),
+    "{out}"
+  );
+}
+
+#[test]
 fn a_rust_use_in_a_function_body_gives_its_names_no_type() {
   // A `use` in the body or a block of it binds a name the type of a `let`
   // may mean: `Path` there is `std::path::Path`, not the project's. So may

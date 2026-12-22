@@ -534,9 +534,11 @@ fn _function_to_decl<'a, D: Doc>(
     _settle_path_roots(node, &body, src, &mut calls);
     let local = _local_type_names(node, &body);
     // A `use` in the body binds a name a type there may mean, which the
-    // file's own `use`s do not say: such a type has none.
+    // file's own `use`s do not say: such a type has none. So does a `use`
+    // of an inline module around the function.
     let mut typed_local = local;
     typed_local.extend(_body_use_names(&body, src));
+    typed_local.extend(_inline_module_use_names(node, src));
     _receiver_types(node, &body, src, &typed_local, owner).fill(&mut calls);
   }
 
@@ -1560,6 +1562,22 @@ fn _body_use_names<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> Vec<String> {
     names.push(ANY_NAME.to_string());
   }
   names
+}
+
+/// The names the `use`s of the inline modules around a function bind
+/// (`Alias` of `use crate::Right as Alias;` in `mod inner { … }`). The
+/// resolver reads the file's `use`s only, and a `use` binds a name in its
+/// own module, so a type of such a name has none.
+fn _inline_module_use_names<'a, D: Doc>(func: &Node<'a, D>, src: &[u8]) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut node = func.parent();
+  while let Some(n) = node {
+    if n.kind() == "declaration_list" && n.parent().is_some_and(|p| p.kind() == "mod_item") {
+      out.extend(_scope_uses_once(&n, src).into_iter().map(|b| b.local));
+    }
+    node = n.parent();
+  }
+  out
 }
 
 /// In the names a function's types may not mean: a glob `use` in its body,
