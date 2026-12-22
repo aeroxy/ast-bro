@@ -145,28 +145,97 @@ pub fn parse_go_module(path: &Path) -> Option<String> {
   None
 }
 
-/// Pull `[package].name` out of a Cargo.toml without depending on `toml`.
-fn parse_cargo_name(path: &Path) -> Option<String> {
+/// A `Cargo.toml` as `toml_edit` reads it. `None` when the file cannot be
+/// read or is not valid TOML: such a manifest names no crate and no
+/// dependency.
+pub(crate) fn read_cargo_manifest(path: &Path) -> Option<toml_edit::Document<String>> {
   let s = crate::file_filter::read_regular_to_string(path).ok()?;
-  let mut in_package = false;
-  for line in s.lines() {
-    let t = line.trim();
-    if t.starts_with('[') {
-      in_package = t == "[package]";
-      continue;
+  toml_edit::Document::parse(s).ok()
+}
+
+/// The library's crate name from a Cargo.toml: `[lib].name` when the
+/// manifest sets one, else `[package].name`, with hyphens as underscores.
+/// The package's other crates (`main.rs`, `src/bin/`, `tests/`) write that
+/// name to reach the library.
+pub(crate) fn parse_cargo_name(path: &Path) -> Option<String> {
+  let doc = read_cargo_manifest(path)?;
+  let name = |table: &str| {
+    let name = doc.get(table)?.get("name")?.as_str()?;
+    (!name.is_empty()).then(|| name.replace('-', "_"))
+  };
+  name("lib").or_else(|| name("package"))
+}
+
+/// The names a `Cargo.toml` gives its dependencies at the start of a path,
+/// with hyphens as underscores, in file order, once each: each key of a
+/// `[dependencies]` table, a `[dev-dependencies]` or `[build-dependencies]`
+/// one, their `[target.…]` forms and `[workspace.dependencies]`. A key is the name
+/// the code writes, also when `package = "…"` renames the crate. `true`
+/// beside a name marks a `path` dependency, a crate in the project's own
+/// tree.
+pub(crate) fn parse_cargo_dependencies(path: &Path) -> Vec<(String, bool)> {
+  let Some(doc) = read_cargo_manifest(path) else {
+    return Vec::new();
+  };
+  let mut found: Vec<(usize, String, bool)> = Vec::new();
+  dependency_keys(doc.as_table(), &mut found);
+  found.sort_by_key(|(at, _, _)| *at);
+  let mut out: Vec<(String, bool)> = Vec::new();
+  for (_, name, path) in found {
+    match out.iter_mut().find(|(n, _)| *n == name) {
+      Some(dep) => dep.1 |= path,
+      None => out.push((name, path)),
     }
-    if in_package {
-      if let Some(rest) = t.strip_prefix("name") {
-        if let Some(eq) = rest.find('=') {
-          let val = rest[eq + 1..].trim().trim_matches('"').trim_matches('\'');
-          if !val.is_empty() {
-            return Some(val.replace('-', "_"));
-          }
-        }
+  }
+  out
+}
+
+/// The dependencies of the dependency tables Cargo reads, each with the
+/// offset of its key in the file: `dependencies`, `dev-dependencies` and
+/// `build-dependencies` at the top of the manifest and under each
+/// `target.<cfg>`, and `workspace.dependencies`. A table of that name
+/// anywhere else (`[package.metadata.tool.dependencies]`) is a tool's,
+/// not Cargo's. A dependency is a `path` dependency when its value is a
+/// table with a `path` key: `{ path = "…" }`, `foo.path = "…"` or
+/// `[dependencies.foo]` with `path = "…"`. A section can be an inline
+/// table (`dependencies = { … }`), as Cargo reads it.
+fn dependency_keys(doc: &dyn toml_edit::TableLike, found: &mut Vec<(usize, String, bool)>) {
+  fn sections(t: &dyn toml_edit::TableLike) -> Vec<&dyn toml_edit::TableLike> {
+    ["dependencies", "dev-dependencies", "build-dependencies"]
+      .iter()
+      .filter_map(|k| t.get(k).and_then(|i| i.as_table_like()))
+      .collect()
+  }
+  let mut tables: Vec<&dyn toml_edit::TableLike> = Vec::new();
+  tables.extend(sections(doc));
+  if let Some(targets) = doc.get("target").and_then(|i| i.as_table_like()) {
+    for (_, target) in targets.iter() {
+      if let Some(target) = target.as_table_like() {
+        tables.extend(sections(target));
       }
     }
   }
-  None
+  if let Some(deps) = doc
+    .get("workspace")
+    .and_then(|i| i.as_table_like())
+    .and_then(|w| w.get("dependencies"))
+    .and_then(|i| i.as_table_like())
+  {
+    tables.push(deps);
+  }
+  for sub in tables {
+    for (name, dep) in sub.iter() {
+      if name.is_empty() {
+        continue;
+      }
+      let at = sub
+        .key(name)
+        .and_then(|k| k.span())
+        .map_or(usize::MAX, |span| span.start);
+      let path = dep.as_table_like().is_some_and(|t| t.contains_key("path"));
+      found.push((at, name.replace('-', "_"), path));
+    }
+  }
 }
 
 /// The TS resolver settings of a project: the root `tsconfig.json`, or
@@ -524,6 +593,242 @@ pub fn cargo_workspace_members(root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn deps(toml: &str) -> Vec<(String, bool)> {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("Cargo.toml");
+    std::fs::write(&path, toml).unwrap();
+    parse_cargo_dependencies(&path)
+  }
+
+  #[test]
+  fn every_dependency_table_names_its_dependencies() {
+    let got = deps(
+      "[package]\nname = \"app\"\n\n\
+       [dependencies]\nserde = \"1\"\nfoo-core = { path = \"../core\" }\n\
+       kernel = { package = \"foo-core\", path = \"../core\" }\n\
+       anyhow.workspace = true\n\
+       # a comment = no key\n\n\
+       [dev-dependencies]\ntempfile = \"3\"\n\n\
+       [build-dependencies]\ncc = { version = \"1\" }\n\n\
+       [target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n\n\
+       [dependencies.local]\npath = \"../local\"\n\n\
+       [dependencies.remote]\nversion = \"1\"\n\n\
+       [features]\ndefault = []\n",
+    );
+    let want: Vec<(String, bool)> = [
+      ("serde", false),
+      ("foo_core", true),
+      ("kernel", true),
+      ("anyhow", false),
+      ("tempfile", false),
+      ("cc", false),
+      ("libc", false),
+      ("local", true),
+      ("remote", false),
+    ]
+    .into_iter()
+    .map(|(n, p)| (n.to_string(), p))
+    .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn an_inline_dependency_table_names_its_dependencies() {
+    // Each dependency section in inline-table form, as Cargo reads it.
+    let got = deps(
+      "dependencies = { kernel = { package = \"foo-core\", path = \"core\" }, serde = \"1\" }\n\
+       dev-dependencies = { tempfile = \"3\" }\n\
+       build-dependencies = { cc = { version = \"1\" } }\n\
+       target = { 'cfg(unix)' = { dependencies = { libc = \"0.2\" } } }\n\
+       workspace = { dependencies = { local = { path = \"../local\" } } }\n\n\
+       [package]\nname = \"app\"\n",
+    );
+    let want: Vec<(String, bool)> = [
+      ("kernel", true),
+      ("serde", false),
+      ("tempfile", false),
+      ("cc", false),
+      ("libc", false),
+      ("local", true),
+    ]
+    .into_iter()
+    .map(|(n, p)| (n.to_string(), p))
+    .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn a_dependencies_table_elsewhere_names_no_dependency() {
+    // Cargo reads dependencies at the top of the manifest, under
+    // `[target.…]` and under `[workspace]` only: a tool's table in
+    // `[package.metadata]` or `[workspace.metadata]` with that name is
+    // its own, in table and in inline-table form.
+    let got = deps(
+      "[package]\nname = \"app\"\n\n\
+       [dependencies]\nvendor = \"1\"\n\n\
+       [package.metadata.example]\ndependencies = { vendor = { path = \"unused\" } }\n\n\
+       [package.metadata.tool.dependencies]\nother = { path = \"unused\" }\n\n\
+       [workspace.metadata.dependencies]\nthird = { path = \"unused\" }\n\n\
+       [target.'cfg(unix)'.metadata.dependencies]\nfourth = { path = \"unused\" }\n\n\
+       [workspace.dependencies]\nlocal = { path = \"../local\" }\n\n\
+       [target.'cfg(unix)'.dev-dependencies]\nlibc = \"0.2\"\n",
+    );
+    let want: Vec<(String, bool)> = [("vendor", false), ("local", true), ("libc", false)]
+      .into_iter()
+      .map(|(n, p)| (n.to_string(), p))
+      .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn a_dotted_path_key_names_a_path_dependency() {
+    let got = deps(
+      "[package]\nname = \"app\"\n\n[dependencies]\n\
+       dotted.path = \"../core\"\ndotted.package = \"foo-core\"\n\
+       other.version = \"1\"\n",
+    );
+    let want: Vec<(String, bool)> = [("dotted", true), ("other", false)]
+      .into_iter()
+      .map(|(n, p)| (n.to_string(), p))
+      .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn a_single_quoted_key_names_its_dependency() {
+    let got = deps(
+      "[package]\nname = \"app\"\n\n[dependencies]\n\
+       'kernel' = { package = \"foo-core\", path = \"../core\" }\n\n\
+       [dependencies.'local']\npath = \"../local\"\n",
+    );
+    let want: Vec<(String, bool)> = [("kernel", true), ("local", true)]
+      .into_iter()
+      .map(|(n, p)| (n.to_string(), p))
+      .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn a_comment_after_an_inline_table_is_no_key_of_it() {
+    let got = deps(
+      "[package]\nname = \"app\"\n\n[dependencies]\n\
+       vendor = { version = \"1\" } # previously, path = \"../vendor\"\n\
+       hash = { version = \"1\", features = [\"a#b\"] }\n",
+    );
+    let want: Vec<(String, bool)> = [("vendor", false), ("hash", false)]
+      .into_iter()
+      .map(|(n, p)| (n.to_string(), p))
+      .collect();
+    assert_eq!(got, want);
+  }
+
+  #[test]
+  fn a_table_header_inside_a_multiline_string_is_text() {
+    let got = deps(
+      "[package]\nname = \"app\"\ndescription = \"\"\"\n[dependencies]\nfake = { path = \"x\" }\n\"\"\"\n\
+       [dependencies]\nreal = \"1\"\n",
+    );
+    assert_eq!(got, vec![("real".to_string(), false)]);
+  }
+
+  #[test]
+  fn a_lone_triple_quote_in_a_comment_or_a_one_line_string_opens_no_string() {
+    let kernel = vec![("kernel".to_string(), true)];
+    for line in [
+      "# TOML has a ''' literal form",
+      "description = \"reads the ''' form\"",
+    ] {
+      let toml = format!(
+        "[package]\nname = \"app\"\n{line}\n\n[dependencies]\n\
+         kernel = {{ path = \"../core\", package = \"zreal\" }}\n"
+      );
+      assert_eq!(deps(&toml), kernel, "{toml}");
+    }
+    assert_eq!(
+      cargo_name("# a \"\"\" block is not used here\n[package]\nname = \"zreal\"\n").as_deref(),
+      Some("zreal")
+    );
+  }
+
+  #[test]
+  fn an_escaped_quote_in_a_string_ends_no_string() {
+    let got = deps(
+      "[package]\nname = \"app\"\n\n[dependencies]\n\
+       kernel = { package = \"zreal\", features = [\"a\\\"#b\"], path = \"../core\" }\n",
+    );
+    assert_eq!(got, vec![("kernel".to_string(), true)]);
+  }
+
+  #[test]
+  fn a_manifest_that_does_not_parse_names_nothing() {
+    let toml = "[package]\nname = \"app\"\n\n[dependencies]\nkernel = { path = \"../core\"\n";
+    assert_eq!(deps(toml), Vec::new());
+    assert_eq!(cargo_name(toml), None);
+  }
+
+  #[test]
+  fn a_toml_1_1_inline_table_names_its_dependency() {
+    let toml = "[package]\nname = \"app\"\n\n[dependencies]\n\
+                kernel = { path = \"../core\",\n  package = \"zreal\", }\n";
+    assert_eq!(deps(toml), vec![("kernel".to_string(), true)]);
+    assert_eq!(cargo_name(toml).as_deref(), Some("app"));
+  }
+
+  fn cargo_name(toml: &str) -> Option<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(CARGO_TOML);
+    std::fs::write(&path, toml).unwrap();
+    parse_cargo_name(&path)
+  }
+
+  #[test]
+  fn the_crate_name_is_the_lib_name_else_the_package_name() {
+    assert_eq!(
+      cargo_name("[package]\nname = \"my-pkg\"\n").as_deref(),
+      Some("my_pkg")
+    );
+    assert_eq!(
+      cargo_name("[package]\nname = \"my-pkg\"\n\n[lib]\nname = \"mylib\"\n").as_deref(),
+      Some("mylib")
+    );
+    // A `[lib]` before `[package]`, and one with a path only.
+    assert_eq!(
+      cargo_name("[lib]\nname = \"a\" # c\n[package]\nname = \"b\"\n").as_deref(),
+      Some("a")
+    );
+    assert_eq!(
+      cargo_name("[package]\nname = \"b\"\n[lib]\npath = \"lib.rs\"\n").as_deref(),
+      Some("b")
+    );
+    // A header with a comment or spaces is still that table.
+    assert_eq!(
+      cargo_name("[package]\nname = \"pkg\"\n[lib] # public library\nname = \"public_api\"\n")
+        .as_deref(),
+      Some("public_api")
+    );
+    assert_eq!(
+      cargo_name("[ package ] # c\nname = \"pkg\"\n").as_deref(),
+      Some("pkg")
+    );
+    // Another table's `name` is not the crate's.
+    assert_eq!(
+      cargo_name("[[bin]]\nname = \"tool\"\n[package]\nname = \"b\"\n").as_deref(),
+      Some("b")
+    );
+    // A header inside a multiline string is text, not a table; a string
+    // that closes on its own line opens none.
+    for quote in ["'''", "\"\"\""] {
+      let toml = format!(
+        "[package]\nname = \"actual_crate\"\ndescription = {quote}\nA crate.\n[lib]\nname = \"wrong\"\n{quote}\n"
+      );
+      assert_eq!(cargo_name(&toml).as_deref(), Some("actual_crate"), "{toml}");
+      let toml = format!(
+        "[package]\nname = \"pkg\"\ndescription = {quote}one line{quote}\n[lib]\nname = \"lib_name\"\n"
+      );
+      assert_eq!(cargo_name(&toml).as_deref(), Some("lib_name"), "{toml}");
+    }
+  }
 
   fn base_url(json: &str) -> Option<String> {
     let tmp = tempfile::tempdir().unwrap();

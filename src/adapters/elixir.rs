@@ -86,6 +86,7 @@ impl LanguageAdapter for ElixirAdapter {
       error_count: count_parse_errors(root.clone()),
       imports,
       object_properties: Vec::new(),
+      local_classes: Vec::new(),
     }
   }
 }
@@ -980,6 +981,9 @@ impl<'s> Walker<'s> {
           receiver_scope: ReceiverScope::Absolute,
           imports: Vec::new(),
           arity: Some(arity),
+          path_root: None,
+          receiver_type: None,
+          through_path: false,
         });
       }
       return out;
@@ -1278,6 +1282,9 @@ impl<'s> Walker<'s> {
       receiver_scope,
       imports,
       arity,
+      path_root: None,
+      receiver_type: None,
+      through_path: false,
     }
   }
 
