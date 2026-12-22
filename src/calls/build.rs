@@ -161,7 +161,11 @@ pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePas
   let external_modules = marks.external_modules;
   let mut type_aliases = marks.type_aliases;
   if parse.language == "rust" {
-    rename_rust_bases(&parse.imports, &mut types);
+    let module_uses = inline_module_renames(
+      &parse.declarations,
+      deps.imports.get(file).map_or(&[][..], Vec::as_slice),
+    );
+    rename_rust_bases(&parse.imports, &module_uses, &mut types);
     // `extern crate self as facade;` names the crate in every file of it
     // (the extern prelude), so a path from `facade` starts in the project
     // wherever it is written. No `use` binds a module that is `self`
@@ -259,20 +263,84 @@ pub(crate) fn add_members(
   }
 }
 
-/// Record each Rust base that a top-level `use … as` of the file renames,
-/// with the path it renames (`TypeMeta::base_renames`): `impl StdError
-/// for MyErr` after `use std::error::Error as StdError;` implements
-/// `std::error::Error`, whose last name a call through the outside path
-/// reads (`resolve::outside_receiver`).
-fn rename_rust_bases(imports: &[ImportBinding], types: &mut [(Qn, TypeMeta)]) {
+/// The `use … as` renames of each inline module, keyed by the line of each
+/// type declared directly in it, each as (alias, path): `("D",
+/// "std::default::Default")` for `impl D for Opts` in `mod inner { use
+/// std::default::Default as D; … }`. A `use` belongs to the module when
+/// its line is inside the module and outside every item of it (a `use` in
+/// a function body binds in that body only). A `use` on the line of an
+/// item of the module is not read, so a module written on one line keeps
+/// the file's renames.
+fn inline_module_renames(
+  decls: &[Declaration],
+  imports: &[crate::deps::extract::RawImport],
+) -> HashMap<u32, Vec<(String, String)>> {
+  fn walk(
+    decls: &[Declaration],
+    imports: &[crate::deps::extract::RawImport],
+    out: &mut HashMap<u32, Vec<(String, String)>>,
+  ) {
+    for d in decls {
+      if d.kind == DeclarationKind::Namespace && !d.children.is_empty() {
+        let own: Vec<(String, String)> = imports
+          .iter()
+          .filter(|i| i.kind == crate::deps::graph::ImportKind::Use)
+          .filter(|i| {
+            let line = i.line as usize;
+            line >= d.start_line
+              && line <= d.end_line
+              && !d
+                .children
+                .iter()
+                .any(|c| line >= c.start_line && line <= c.end_line)
+          })
+          .filter_map(|i| {
+            let alias = i.local_name.as_deref()?;
+            let path = i.raw_path.as_deref()?.trim_start_matches("::");
+            let last = path.rsplit("::").next().unwrap_or(path);
+            (alias != "_" && alias != last).then(|| (alias.to_string(), path.to_string()))
+          })
+          .collect();
+        if !own.is_empty() {
+          for c in d.children.iter().filter(|c| is_type(c)) {
+            out.insert(c.start_line as u32, own.clone());
+          }
+        }
+      }
+      walk(&d.children, imports, out);
+    }
+  }
+  let mut out = HashMap::new();
+  walk(decls, imports, &mut out);
+  out
+}
+
+/// Record each Rust base that a `use … as` renames, with the path it
+/// renames (`TypeMeta::base_renames`): `impl StdError for MyErr` after
+/// `use std::error::Error as StdError;` implements `std::error::Error`,
+/// whose last name a call through the outside path reads
+/// (`resolve::outside_receiver`). The `use`s of the type's own inline
+/// module come first (`module_uses`, from `inline_module_renames`), then
+/// the file's.
+fn rename_rust_bases(
+  imports: &[ImportBinding],
+  module_uses: &HashMap<u32, Vec<(String, String)>>,
+  types: &mut [(Qn, TypeMeta)],
+) {
   for (_, meta) in types.iter_mut() {
+    let own = module_uses.get(&meta.line);
     for base in &meta.bases {
       let written = base.split('<').next().unwrap_or(base).trim();
-      let renamed = imports
-        .iter()
-        .filter(|b| b.local == written)
-        .find(|b| b.imported.as_deref().is_some_and(|name| name != written))
-        .map(|b| b.module.as_str());
+      let renamed = own
+        .and_then(|own| own.iter().find(|(alias, _)| alias == written))
+        .map(|(_, path)| path.as_str())
+        .or_else(|| {
+          imports
+            .iter()
+            .filter(|b| b.local == written)
+            .find(|b| b.imported.as_deref().is_some_and(|name| name != written))
+            .map(|b| b.module.as_str())
+        });
       if let Some(renamed) = renamed {
         meta
           .base_renames

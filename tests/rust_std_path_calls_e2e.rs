@@ -862,6 +862,65 @@ use crate::MyErr;
 }
 
 #[test]
+fn an_impl_in_an_inline_module_is_decided_by_the_name_its_module_renames() {
+  // The `use` that renames the trait is in the impl's own inline module,
+  // and two modules give `D` two meanings: `Opts` implements `Default`,
+  // `Shown` implements `Display`. A call through either std path stays a
+  // possible call to the project's method.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "mod inner {
+    use std::default::Default as D;
+    pub struct Opts;
+    impl D for Opts {
+        fn default() -> Self {
+            Opts
+        }
+    }
+}
+mod other {
+    use std::fmt::Display as D;
+    pub struct Shown;
+    impl D for Shown {
+        fn fmt(&self, _f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            Ok(())
+        }
+    }
+}
+pub fn by_full() {
+    let _o: inner::Opts = std::default::Default::default();
+}
+pub fn by_bare() {
+    let _o: inner::Opts = Default::default();
+}
+pub fn show_full(s: &other::Shown, f: &mut std::fmt::Formatter) {
+    let _ = std::fmt::Display::fmt(s, f);
+}
+",
+  );
+  for (f, name) in [
+    ("by_full", "default"),
+    ("by_bare", "default"),
+    ("show_full", "fmt"),
+  ] {
+    let out = callees(&r, f);
+    assert!(
+      out.contains(&format!("[unresolved] {name}  (Ambiguous)")),
+      "{f}: {out}"
+    );
+  }
+  let out = callers(&r, "Opts.default");
+  for f in ["by_full", "by_bare"] {
+    assert!(out.contains(f), "{f}: {out}");
+  }
+  // `D` is `Display` in `other` only: `Opts` does not implement it.
+  let out = callers(&r, "Shown.fmt");
+  assert!(out.contains("show_full"), "{out}");
+}
+
+#[test]
 fn a_raw_identifier_path_is_not_taken_for_a_path_outside_the_project() {
   // `r#type::work()` starts at the module `r#type`, inline or in
   // `src/type.rs`: its root is not `r`, and it is not outside the project.
