@@ -41,7 +41,9 @@ impl LanguageAdapter for PythonAdapter {
 /// the class binds is followed where the function says what it is: a
 /// class declared there stands for its own bases, and `from m import Base
 /// as Parent` for `Base`. Any other such base (a parameter, a local, a
-/// module import) is written `""`.
+/// module import) is written `""`, and so is a base no class or
+/// from-import of the functions binds when one of them has a star import
+/// (`from reexp import *`), which may bind it.
 fn _local_classes<'a, D: Doc>(root: &Node<'a, D>, src: &[u8]) -> Vec<LocalClass> {
   struct Found {
     name: String,
@@ -94,6 +96,9 @@ fn _local_classes<'a, D: Doc>(root: &Node<'a, D>, src: &[u8]) -> Vec<LocalClass>
           .trim()
           .to_string();
         let mut base = Base::Written(b.clone());
+        // Whether a function nearer the class binds the name by a class or
+        // a from-import.
+        let mut settled = false;
         for f in &functions {
           let r = f.range();
           let names = bound
@@ -104,13 +109,18 @@ fn _local_classes<'a, D: Doc>(root: &Node<'a, D>, src: &[u8]) -> Vec<LocalClass>
           }
           if names.classes.contains(&head) && head == b {
             base = Base::Class(head.clone());
+            settled = true;
           } else if let Some(imported) = names.from_imports.get(&head) {
             if head == b {
               base = Base::Written(imported.clone());
+              settled = true;
             } else {
               return Base::Unknown;
             }
           } else if names.classes.contains(&head) {
+            return Base::Unknown;
+          } else if names.star && !settled {
+            // A star import of the function may bind the name.
             return Base::Unknown;
           }
         }
@@ -196,6 +206,9 @@ struct FunctionNames {
   from_imports: HashMap<String, String>,
   /// Every other name it binds: parameters, locals, module imports.
   other: HashSet<String>,
+  /// Whether it has a star import (`from m import *`), which may bind any
+  /// name.
+  star: bool,
 }
 
 /// The names the function `f` binds, its nested functions included.
@@ -217,6 +230,7 @@ fn _function_names<'a, D: Doc>(f: &Node<'a, D>, src: &[u8]) -> FunctionNames {
           .extend(n.field("name").map(|x| x.text().to_string()));
       }
       "import_from_statement" => {
+        out.star |= n.children().any(|c| c.kind() == "wildcard_import");
         let mut bindings = Vec::new();
         _handle_import_from(n, src, 0, &mut bindings);
         for b in bindings {

@@ -2961,6 +2961,37 @@ fn a_python_class_named_like_an_unfollowable_base_arrives_and_leaves() {
 }
 
 #[test]
+fn a_python_local_class_base_a_function_star_import_binds_arrives_and_leaves() {
+  // `C(P)` in `make` overrides `run` of `Base`: through `from base import
+  // Base as P` the tables follow it, through `from reexp import *` they
+  // cannot (#277).
+  let plain = "def make():\n    from base import Base as P\n    class C(P):\n        def run(self): pass\n    return C\n";
+  let setup = move |root: &Path| {
+    write(root, "base.py", "class Base:\n    def run(self): pass\n");
+    write(root, "reexp.py", "from base import Base as P\n");
+    write(
+      root,
+      "main.py",
+      "from base import Base\n\ndef go(x: Base):\n    x.run()\n",
+    );
+    write(root, "c.py", plain);
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "c.py",
+          "def make():\n    from reexp import *\n    class C(P):\n        def run(self): pass\n    return C\n",
+        )
+      },
+      &move |r| write(r, "c.py", plain),
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_base_the_tables_cannot_follow_that_arrives_and_leaves() {
   let setup = |root: &Path| {
     write(root, "base.ts", "export class Base {\n  run() {}\n}\n");
