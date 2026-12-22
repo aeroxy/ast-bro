@@ -1212,3 +1212,60 @@ fn a_root_a_glob_use_may_bind_is_decided_as_on_main() {
   let out = callees(&r, "map");
   assert!(out.contains("[external] HashMap::new"), "{out}");
 }
+
+#[test]
+fn a_use_binds_no_path_root_in_a_child_inline_module() {
+  // A `use` binds a name in its own module only. `use std::io::Error;` in
+  // `mod outer` does not reach `mod inner`, which declares its own
+  // `Error`, and `use std::fs as Settings;` at the top of the file does
+  // not reach `mod child`: both calls reach the project's `new`, as on
+  // main. A child module's own `use` still binds its root.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "#[allow(unused_imports)]\nuse std::fs as Settings;\n\
+     mod outer {\n    #[allow(unused_imports)]\n    use std::io::Error;\n\
+     \x20   pub mod inner {\n        pub struct Error;\n\
+     \x20       impl Error {\n            pub fn new() -> Self {\n                Error\n            }\n        }\n\
+     \x20       pub fn caller() {\n            let _ = Error::new();\n        }\n    }\n}\n\
+     pub mod child {\n    pub struct Settings;\n\
+     \x20   impl Settings {\n        pub fn new() -> Self {\n            Settings\n        }\n    }\n\
+     \x20   pub fn maker() {\n        let _ = Settings::new();\n    }\n\
+     \x20   pub mod own {\n        use std::fs as Settings;\n\
+     \x20       pub fn reader() {\n            let _ = Settings::read(\"x\");\n        }\n    }\n}\n",
+  );
+  let out = callers(&r, "Error.new");
+  assert!(out.contains("src/lib.rs::outer::inner::caller"), "{out}");
+  let out = callers(&r, "Settings.new");
+  assert!(out.contains("src/lib.rs::child::maker"), "{out}");
+  let out = callees(&r, "reader");
+  assert!(out.contains("[external] Settings::read"), "{out}");
+}
+
+#[test]
+fn a_glob_use_of_super_binds_the_parent_module_s_uses() {
+  // `use super::*;` in `mod tests` brings in the names the file's `use`s
+  // bind, so `PathBuf::from()` there starts at `std`. An item of the
+  // module shadows the glob: `mod shadow` declares its own `PathBuf`. A
+  // module with no such glob (`mod plain`) is decided as on main.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "use std::path::PathBuf;\npub struct Config;\n\
+     impl Config {\n    pub fn from(_: &str) -> Self {\n        Config\n    }\n}\n\
+     mod tests {\n    use super::*;\n\
+     \x20   pub fn in_tests() {\n        let _ = PathBuf::from(\"x\");\n    }\n\
+     \x20   mod shadow {\n        use super::*;\n        pub struct PathBuf;\n\
+     \x20       impl PathBuf {\n            pub fn from(_: &str) -> Self {\n                PathBuf\n            }\n        }\n\
+     \x20       pub fn in_shadow() {\n            let _ = PathBuf::from(\"x\");\n        }\n    }\n\
+     \x20   mod plain {\n        pub fn in_plain() {\n            let _ = PathBuf::from(\"x\");\n        }\n    }\n}\n",
+  );
+  let out = callees(&r, "in_tests");
+  assert!(out.contains("[external] PathBuf::from"), "{out}");
+  let out = callees(&r, "in_shadow");
+  assert!(!out.contains("[external]"), "{out}");
+  let out = callees(&r, "in_plain");
+  assert!(!out.contains("[external]"), "{out}");
+}
