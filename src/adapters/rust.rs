@@ -189,7 +189,7 @@ fn _node_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarati
     return Some(_trait_to_decl(node, src));
   }
   if kind == "function_item" {
-    return Some(_function_to_decl(node, src, false, Vis::Owned));
+    return Some(_function_to_decl(node, src, false, Vis::Owned, None));
   }
   if kind == "mod_item" {
     return Some(_mod_to_decl(node, src));
@@ -384,10 +384,20 @@ fn _trait_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
 
   let mut children = Vec::new();
   if let Some(body) = node.field("body") {
+    let owner = SelfScope {
+      self_type: Some(name.clone()),
+      fields: Vec::new(),
+    };
     for item in body.children() {
       match item.kind().as_ref() {
         "function_signature_item" | "function_item" => {
-          children.push(_function_to_decl(&item, src, true, Vis::Inherited));
+          children.push(_function_to_decl(
+            &item,
+            src,
+            true,
+            Vis::Inherited,
+            Some(&owner),
+          ));
         }
         "associated_type" => {
           if let Some(d) = _associated_type_to_decl(&item, src) {
@@ -453,9 +463,10 @@ fn _impl_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
     } else {
       Vis::Owned
     };
+    let owner = SelfScope::of_impl(node, src);
     for item in body.children() {
       match item.kind().as_ref() {
-        "function_item" => children.push(_function_to_decl(&item, src, true, vis)),
+        "function_item" => children.push(_function_to_decl(&item, src, true, vis, Some(&owner))),
         "const_item" => {
           if let Some(d) = _const_or_static_to_field(&item, src, vis) {
             children.push(d);
@@ -501,6 +512,7 @@ fn _function_to_decl<'a, D: Doc>(
   src: &[u8],
   is_method: bool,
   vis: Vis,
+  owner: Option<&SelfScope<'a, D>>,
 ) -> Declaration {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
 
@@ -525,7 +537,7 @@ fn _function_to_decl<'a, D: Doc>(
     // file's own `use`s do not say: such a type has none.
     let mut typed_local = local;
     typed_local.extend(_body_use_names(&body, src));
-    _receiver_types(node, &body, src, &typed_local).fill(&mut calls);
+    _receiver_types(node, &body, src, &typed_local, owner).fill(&mut calls);
   }
 
   Declaration {
@@ -1082,6 +1094,7 @@ fn _receiver_types<'a, D: Doc>(
   body: &Node<'a, D>,
   src: &[u8],
   local: &[String],
+  owner: Option<&SelfScope<'a, D>>,
 ) -> super::base::ReceiverTypes {
   let mut out = super::base::ReceiverTypes::default();
   let ty = |t: &Node<'a, D>| _receiver_type_name(t, src, local);
@@ -1095,7 +1108,11 @@ fn _receiver_types<'a, D: Doc>(
           }
         }
         "self_parameter" => {
-          out.bind("self", _self_type(func, src));
+          let t = match owner {
+            Some(o) => o.self_type.clone(),
+            None => _self_type(func, src),
+          };
+          out.bind("self", t);
         }
         _ => {}
       }
@@ -1149,12 +1166,60 @@ fn _receiver_types<'a, D: Doc>(
     true
   });
   // `self.f`: the struct of the `impl` around the function, in its module.
-  if let Some(owner) = _self_type(func, src) {
-    for (field, t) in _struct_fields(func, &owner, src, local) {
-      out.bind(&format!("self.{field}"), t);
+  match owner {
+    Some(o) => {
+      for (field, t) in &o.fields {
+        let t = t.as_ref().and_then(|t| _receiver_type_name(t, src, local));
+        out.bind(&format!("self.{field}"), t);
+      }
+    }
+    None => {
+      if let Some(ty) = _self_type(func, src) {
+        if let Some(imp) = _impl_around(func) {
+          for (field, t) in _struct_fields(&imp, &ty) {
+            let t = t.and_then(|t| _receiver_type_name(&t, src, local));
+            out.bind(&format!("self.{field}"), t);
+          }
+        }
+      }
     }
   }
   out
+}
+
+/// The `impl` or trait a method sits in, read once for all its methods
+/// rather than by walking up from each: a walk up from a method passes
+/// its `impl`'s body, which costs a step per method before it.
+struct SelfScope<'a, D: Doc> {
+  /// The type `self` has (`_self_type`).
+  self_type: Option<String>,
+  /// The fields of the struct beside an `impl`, with their types as
+  /// written (`_struct_fields`).
+  fields: Vec<(String, Option<Node<'a, D>>)>,
+}
+
+impl<'a, D: Doc> SelfScope<'a, D> {
+  fn of_impl(imp: &Node<'a, D>, src: &[u8]) -> Self {
+    let self_type = imp.field("type").and_then(|t| _type_name(&t, src, false));
+    let fields = self_type
+      .as_deref()
+      .map(|owner| _struct_fields(imp, owner))
+      .unwrap_or_default();
+    Self { self_type, fields }
+  }
+}
+
+/// The `impl` around `func`, when no function or trait comes first.
+fn _impl_around<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let mut imp = func.parent();
+  while let Some(cur) = imp {
+    match cur.kind().as_ref() {
+      "impl_item" => return Some(cur),
+      "function_item" | "trait_item" => return None,
+      _ => imp = cur.parent(),
+    }
+  }
+  None
 }
 
 /// Bind every name a pattern binds: `t` for a plain name, none for the
@@ -1200,26 +1265,18 @@ fn _self_type<'a, D: Doc>(func: &Node<'a, D>, src: &[u8]) -> Option<String> {
   None
 }
 
-/// The fields of the struct `owner` declares beside the `impl` around
-/// `func`, in the same module, with their types. A struct of that name in
-/// another module gives none: the `impl` is then for another type (one a
-/// `use` brings in, or a path such as `other::Holder`).
+/// The fields of the struct `owner` declares beside the `impl` `imp`, in
+/// the same module, with their types as written. A struct of that name
+/// in another module gives none: the `impl` is then for another type (one
+/// a `use` brings in, or a path such as `other::Holder`).
 fn _struct_fields<'a, D: Doc>(
-  func: &Node<'a, D>,
+  imp: &Node<'a, D>,
   owner: &str,
-  src: &[u8],
-  local: &[String],
-) -> Vec<(String, Option<String>)> {
+) -> Vec<(String, Option<Node<'a, D>>)> {
+  #[cfg(test)]
+  FIELD_SCANS.with(|w| w.set(w.get() + 1));
   let mut out = Vec::new();
-  let mut imp = func.parent();
-  while let Some(cur) = imp.clone() {
-    match cur.kind().as_ref() {
-      "impl_item" => break,
-      "function_item" | "trait_item" => return out,
-      _ => imp = cur.parent(),
-    }
-  }
-  let Some(scope) = imp.and_then(|i| i.parent()) else {
+  let Some(scope) = imp.parent() else {
     return out;
   };
   for n in scope.children() {
@@ -1229,10 +1286,7 @@ fn _struct_fields<'a, D: Doc>(
     if let Some(body) = n.field("body") {
       for f in body.children().filter(|c| c.kind() == "field_declaration") {
         if let Some(name) = f.field("name") {
-          let t = f
-            .field("type")
-            .and_then(|t| _receiver_type_name(&t, src, local));
-          out.push((name.text().to_string(), t));
+          out.push((name.text().to_string(), f.field("type")));
         }
       }
     }
@@ -1336,6 +1390,10 @@ thread_local! {
   /// How many scopes [`_scope_uses`] scanned, which a test reads.
   #[cfg(test)]
   static SCOPE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  /// How many times the fields of the struct beside an `impl` were read,
+  /// which a test reads.
+  #[cfg(test)]
+  static FIELD_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The items of a module body that has `use super::*;`, which shadow the
@@ -1812,7 +1870,7 @@ fn _foreign_mod_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declarati
     for item in body.children() {
       match item.kind().as_ref() {
         "function_signature_item" => {
-          children.push(_function_to_decl(&item, src, false, Vis::Owned));
+          children.push(_function_to_decl(&item, src, false, Vis::Owned, None));
         }
         "static_item" => {
           if let Some(d) = _const_or_static_to_field(&item, src, Vis::Owned) {
@@ -2145,5 +2203,33 @@ mod tests {
     assert_eq!(parsed.declarations[1].children.len(), 30);
     // One scan each for `inner` and for the file around it.
     assert_eq!(super::SCOPE_SCANS.with(|w| w.get()), 2);
+  }
+
+  #[test]
+  fn an_impl_s_struct_fields_are_read_once_for_all_its_methods() {
+    // Each method's `self.f` reads the fields of the struct beside its
+    // `impl`. A scan per method walked up from it each time, which was
+    // quadratic in the size of the `impl`.
+    let mut src = String::from(
+      "pub struct B;\nimpl B { pub fn work(&self) {} }\npub struct A { pub f: B }\nimpl A {\n",
+    );
+    for i in 0..30 {
+      src.push_str(&format!("    pub fn m{i}(&self) {{ self.f.work(); }}\n"));
+    }
+    src.push_str("}\n");
+    super::FIELD_SCANS.with(|w| w.set(0));
+    let parsed = crate::main_helpers::parse_source(std::path::Path::new("big.rs"), src).unwrap();
+    let methods: Vec<_> = parsed
+      .declarations
+      .iter()
+      .flat_map(|d| &d.children)
+      .filter(|m| m.name.starts_with('m'))
+      .collect();
+    assert_eq!(methods.len(), 30);
+    assert!(methods
+      .iter()
+      .all(|m| m.calls[0].receiver_type.as_deref() == Some("B")));
+    // Once for each of the two `impl`s.
+    assert_eq!(super::FIELD_SCANS.with(|w| w.get()), 2);
   }
 }
