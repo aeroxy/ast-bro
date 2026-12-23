@@ -1059,11 +1059,13 @@ fn c_caller_skips_namespaced_cpp_function_unless_extern_c() {
     "C must not reach extern \"C++\" app::read:\n{callers}"
   );
 
-  // Namespaced function with extern "C" (single or braced): reachable from C.
+  // Namespaced function with extern "C" (direct, braced, or via earlier prototype): reachable from C.
   for source in [
     "namespace app { extern \"C\" int read(int fd, void *b, int n) { return 0; } }\n",
     "namespace app { extern \"C\" { int read(int fd, void *b, int n) { return 0; } } }\n",
     "extern \"C\" { namespace app { int read(int fd, void *b, int n) { return 0; } } }\n",
+    "namespace app {\nextern \"C\" int read(int fd, void *b, int n);\nint read(int fd, void *b, int n) { return 0; }\n}\n",
+    "namespace app {\nextern \"C\" { int read(int fd, void *b, int n); }\nint read(int fd, void *b, int n) { return 0; }\n}\n",
   ] {
     let callers = callers_of("read", &[("app.cpp", source), main_c]);
     assert!(

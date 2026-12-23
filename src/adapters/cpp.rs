@@ -269,6 +269,8 @@ struct Prototypes {
   path: Vec<String>,
   /// Where each `static` prototype stands, by its key; see [`_function_key`].
   statics: HashMap<(Vec<String>, Vec<String>), Vec<usize>>,
+  /// Where each `extern "C"` prototype stands, by its key; see [`_function_key`].
+  extern_cs: HashMap<(Vec<String>, Vec<String>), Vec<usize>>,
   /// The file's conditionals that have an `#else` or `#elif`.
   conditionals: Vec<Conditional>,
   /// The branches built only with a macro defined, or only without it.
@@ -283,14 +285,31 @@ struct Prototypes {
 }
 
 impl Prototypes {
-  /// Whether a `static` prototype of `key` applies to a definition at byte
+  /// Whether a prototype in `map` for `key` applies to a definition at byte
   /// `at`: one in a branch that is never built together with it does not.
-  fn is_internal(&self, key: &(Vec<String>, Vec<String>), at: usize) -> bool {
-    self.statics.get(key).is_some_and(|protos| {
+  fn has_applicable(
+    &self,
+    map: &HashMap<(Vec<String>, Vec<String>), Vec<usize>>,
+    key: &(Vec<String>, Vec<String>),
+    at: usize,
+  ) -> bool {
+    map.get(key).is_some_and(|protos| {
       protos.iter().any(|&proto| {
         !self.conditionals.iter().any(|c| c.separates(proto, at)) && !self.guards_exclude(proto, at)
       })
     })
+  }
+
+  /// Whether a `static` prototype of `key` applies to a definition at byte
+  /// `at`: one in a branch that is never built together with it does not.
+  fn is_internal(&self, key: &(Vec<String>, Vec<String>), at: usize) -> bool {
+    self.has_applicable(&self.statics, key, at)
+  }
+
+  /// Whether an `extern "C"` prototype of `key` applies to a definition at
+  /// byte `at`.
+  fn is_extern_c(&self, key: &(Vec<String>, Vec<String>), at: usize) -> bool {
+    self.has_applicable(&self.extern_cs, key, at)
   }
 
   /// Whether byte `a` needs a macro defined that byte `b` needs undefined,
@@ -497,12 +516,19 @@ fn _walk_namespace<'a, D: Doc>(
   let children = children_through_conditionals(node);
   for child in &children {
     let item = _templated(child);
-    if item.kind() == "declaration" && _is_static(&item) {
-      // `static int f(int), g(int);` declares both.
-      for declarator in item.field_children("declarator") {
-        if let Some(key) = _function_key(&declarator, &protos.path, protos.is_c) {
-          let at = item.range().start;
-          protos.statics.entry(key).or_default().push(at);
+    if item.kind() == "declaration" {
+      let is_static = _is_static(&item);
+      if is_static || protos.extern_c {
+        // `static int f(int), g(int);` declares both.
+        let target = if is_static {
+          &mut protos.statics
+        } else {
+          &mut protos.extern_cs
+        };
+        for declarator in item.field_children("declarator") {
+          if let Some(key) = _function_key(&declarator, &protos.path, protos.is_c) {
+            target.entry(key).or_default().push(item.range().start);
+          }
         }
       }
     }
@@ -511,14 +537,23 @@ fn _walk_namespace<'a, D: Doc>(
     let start = out.len();
     _namespace_item(&child, src, protos, out);
     let item = _templated(&child);
-    if item.kind() == "function_definition"
-      && item
+    if item.kind() == "function_definition" {
+      if let Some(key) = item
         .field("declarator")
         .and_then(|d| _function_key(&d, &protos.path, protos.is_c))
-        .is_some_and(|key| protos.is_internal(&key, item.range().start))
-    {
-      for d in &mut out[start..] {
-        d.visibility = "private".to_string();
+      {
+        let at = item.range().start;
+        if protos.is_internal(&key, at) {
+          for d in &mut out[start..] {
+            d.visibility = "private".to_string();
+          }
+        } else if protos.is_extern_c(&key, at) {
+          for d in &mut out[start..] {
+            if d.visibility.is_empty() {
+              d.visibility = "extern \"C\"".to_string();
+            }
+          }
+        }
       }
     }
   }
@@ -674,6 +709,17 @@ fn _namespace_item<'a, D: Doc>(
     // `declaration`. Only surface named definitions that carry a body so
     // variable declarations like `struct Point p;` are ignored.
     "declaration" => {
+      if protos.extern_c && !_is_static(child) {
+        for declarator in child.field_children("declarator") {
+          if let Some(key) = _function_key(&declarator, &protos.path, protos.is_c) {
+            protos
+              .extern_cs
+              .entry(key)
+              .or_default()
+              .push(child.range().start);
+          }
+        }
+      }
       if let Some(ty) = child.field("type") {
         if ty.field("name").is_some() && ty.field("body").is_some() {
           match ty.kind().as_ref() {
