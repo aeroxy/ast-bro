@@ -519,14 +519,15 @@ fn _walk_namespace<'a, D: Doc>(
     if item.kind() == "declaration" {
       let is_static = _is_static(&item);
       if is_static || protos.extern_c {
-        // `static int f(int), g(int);` declares both.
-        let target = if is_static {
-          &mut protos.statics
+        // `static int f(int), g(int);` declares both. C linkage cannot be
+        // overloaded, so `extern "C"` prototypes match by name alone.
+        let (target, name_only) = if is_static {
+          (&mut protos.statics, protos.is_c)
         } else {
-          &mut protos.extern_cs
+          (&mut protos.extern_cs, true)
         };
         for declarator in item.field_children("declarator") {
-          if let Some(key) = _function_key(&declarator, &protos.path, protos.is_c) {
+          if let Some(key) = _function_key(&declarator, &protos.path, name_only) {
             target.entry(key).or_default().push(item.range().start);
           }
         }
@@ -538,16 +539,17 @@ fn _walk_namespace<'a, D: Doc>(
     _namespace_item(&child, src, protos, out);
     let item = _templated(&child);
     if item.kind() == "function_definition" {
-      if let Some(key) = item
-        .field("declarator")
-        .and_then(|d| _function_key(&d, &protos.path, protos.is_c))
-      {
+      if let Some(decl) = item.field("declarator") {
         let at = item.range().start;
-        if protos.is_internal(&key, at) {
+        if _function_key(&decl, &protos.path, protos.is_c)
+          .is_some_and(|key| protos.is_internal(&key, at))
+        {
           for d in &mut out[start..] {
             d.visibility = "private".to_string();
           }
-        } else if protos.is_extern_c(&key, at) {
+        } else if _function_key(&decl, &protos.path, true)
+          .is_some_and(|key| protos.is_extern_c(&key, at))
+        {
           for d in &mut out[start..] {
             if d.visibility.is_empty() {
               d.visibility = "extern \"C\"".to_string();
@@ -711,7 +713,7 @@ fn _namespace_item<'a, D: Doc>(
     "declaration" => {
       if protos.extern_c && !_is_static(child) {
         for declarator in child.field_children("declarator") {
-          if let Some(key) = _function_key(&declarator, &protos.path, protos.is_c) {
+          if let Some(key) = _function_key(&declarator, &protos.path, true) {
             protos
               .extern_cs
               .entry(key)

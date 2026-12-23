@@ -1066,6 +1066,7 @@ fn c_caller_skips_namespaced_cpp_function_unless_extern_c() {
     "extern \"C\" { namespace app { int read(int fd, void *b, int n) { return 0; } } }\n",
     "namespace app {\nextern \"C\" int read(int fd, void *b, int n);\nint read(int fd, void *b, int n) { return 0; }\n}\n",
     "namespace app {\nextern \"C\" { int read(int fd, void *b, int n); }\nint read(int fd, void *b, int n) { return 0; }\n}\n",
+    "namespace app {\ntypedef int fd_t;\nextern \"C\" int read(fd_t fd, int (*cb)(int));\nint read(int fd, int (*cb)(int x)) { return 0; }\n}\n",
   ] {
     let callers = callers_of("read", &[("app.cpp", source), main_c]);
     assert!(
