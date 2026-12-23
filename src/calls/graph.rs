@@ -255,10 +255,11 @@ pub struct CallableMeta {
   #[serde(default)]
   pub cpp_member: bool,
   /// Unreachable from a bare C call in another file: true when every
-  /// definition of this qn is either `file_local` or `cpp_member`. Tracked
-  /// separately so merging a `static` free function with an out-of-line C++
-  /// member stays unreachable from C, while merging a `static` free function
-  /// with an external free function stays reachable.
+  /// definition of this qn is `file_local`, `cpp_member`, or a non-`extern "C"`
+  /// C++ function inside a namespace. Tracked separately so merging a `static`
+  /// free function with an out-of-line C++ member stays unreachable from C,
+  /// while merging a `static` free function with an external free function
+  /// stays reachable.
   #[serde(default)]
   pub c_unreachable_external: bool,
 }

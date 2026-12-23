@@ -443,6 +443,13 @@ fn walk(
           DeclarationKind::Function => names_class_member(&d.signature, &d.name),
           _ => false,
         };
+      // A C++ function inside a namespace is mangled under that namespace and
+      // unreachable from C unless declared `extern "C"`. Global C++ functions
+      // stay reachable because `extern "C"` is often only in the header.
+      let cpp_namespaced = language == "cpp"
+        && d.kind == DeclarationKind::Function
+        && !parents.is_empty()
+        && d.visibility != "extern \"C\"";
       callable_locations.push(CallableMeta {
         file: PathBuf::from(rel_file),
         line: d.start_line as u32,
@@ -453,7 +460,7 @@ fn walk(
         // still callable from the class's other files.
         file_local,
         cpp_member,
-        c_unreachable_external: file_local || cpp_member,
+        c_unreachable_external: file_local || cpp_member || cpp_namespaced,
       });
       for cs in &d.calls {
         raw_edges.push(call_to_raw(qn.clone(), cs, nesting));
@@ -519,15 +526,6 @@ fn walk(
   }
 }
 
-/// Whether `d` is a node of the call graph.
-///
-/// A property counts when it is declared as a function: a Python `@property`
-/// and its `@x.setter` are `def`s, and `--no-fields` needs them to be
-/// properties, but `callees` and `callers` still look them up as functions.
-/// A C# or Kotlin property is not one, and its accessors carry no call sites.
-/// Whether `signature` declares `name` scoped under a class or namespace
-/// (`void Clock::tick() {}`), rather than merely containing `::` in a return
-/// or parameter type (`extern "C" std::size_t answer(void)`).
 fn skip_template_args(s: &str) -> &str {
   let trimmed = s.trim_start();
   if !trimmed.starts_with('<') {
@@ -552,6 +550,9 @@ fn skip_template_args(s: &str) -> &str {
   s
 }
 
+/// Whether `signature` declares `name` scoped under a class or namespace
+/// (`void Clock::tick() {}`), rather than merely containing `::` in a return
+/// or parameter type (`extern "C" std::size_t answer(void)`).
 fn names_class_member(signature: &str, name: &str) -> bool {
   let scoped = format!("::{name}");
   // The declarator comes before the parameter list, where a parameter type
@@ -564,6 +565,12 @@ fn names_class_member(signature: &str, name: &str) -> bool {
   })
 }
 
+/// Whether `d` is a node of the call graph.
+///
+/// A property counts when it is declared as a function: a Python `@property`
+/// and its `@x.setter` are `def`s, and `--no-fields` needs them to be
+/// properties, but `callees` and `callers` still look them up as functions.
+/// A C# or Kotlin property is not one, and its accessors carry no call sites.
 fn is_callable(d: &Declaration) -> bool {
   use DeclarationKind::*;
   match d.kind {

@@ -1010,3 +1010,65 @@ fn c_bare_call_does_not_reach_cpp_member_with_parenthesized_template_arg() {
     "C must not reach Clock::tick<(1>0)>():\n{callers}"
   );
 }
+
+#[test]
+fn c_caller_skips_namespaced_cpp_function_unless_extern_c() {
+  let main_c = (
+    "main.c",
+    "#include <unistd.h>\nint c_caller(int fd, void *b) { return read(fd, b, 4); }\n",
+  );
+  let other_cpp = (
+    "other.cpp",
+    "namespace app { int read(int fd, void *b, int n); }\nint cpp_caller(int fd, void *b) { return app::read(fd, b, 4); }\n",
+  );
+
+  // Plain namespaced C++ function: unreachable from C, reachable from C++.
+  let callers = callers_of(
+    "read",
+    &[
+      (
+        "app.cpp",
+        "namespace app { int read(int fd, void *b, int n) { return 0; } }\n",
+      ),
+      main_c,
+      other_cpp,
+    ],
+  );
+  assert!(
+    !callers.contains("::c_caller"),
+    "C must not reach app::read:\n{callers}"
+  );
+  assert!(
+    callers.contains("::cpp_caller"),
+    "C++ must still reach app::read:\n{callers}"
+  );
+
+  // Nested extern "C++" inside extern "C": still unreachable from C.
+  let callers = callers_of(
+    "read",
+    &[
+      (
+        "app.cpp",
+        "namespace app { extern \"C\" { extern \"C++\" { int read(int fd, void *b, int n) { return 0; } } } }\n",
+      ),
+      main_c,
+    ],
+  );
+  assert!(
+    !callers.contains("::c_caller"),
+    "C must not reach extern \"C++\" app::read:\n{callers}"
+  );
+
+  // Namespaced function with extern "C" (single or braced): reachable from C.
+  for source in [
+    "namespace app { extern \"C\" int read(int fd, void *b, int n) { return 0; } }\n",
+    "namespace app { extern \"C\" { int read(int fd, void *b, int n) { return 0; } } }\n",
+    "extern \"C\" { namespace app { int read(int fd, void *b, int n) { return 0; } } }\n",
+  ] {
+    let callers = callers_of("read", &[("app.cpp", source), main_c]);
+    assert!(
+      callers.contains("::c_caller"),
+      "C should reach extern \"C\" read in:\n{source}\n{callers}"
+    );
+  }
+}

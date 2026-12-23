@@ -278,6 +278,8 @@ struct Prototypes {
   /// C has no function overloading, so an earlier `static int f();` gives
   /// `int f(int x) { ... }` internal linkage regardless of parameter list.
   is_c: bool,
+  /// Whether the walk is currently inside an `extern "C"` linkage specification.
+  extern_c: bool,
 }
 
 impl Prototypes {
@@ -653,7 +655,17 @@ fn _namespace_item<'a, D: Doc>(
     "class_specifier" | "struct_specifier" | "union_specifier" => {
       out.extend(_class_to_decl(child, src))
     }
-    "function_definition" => out.extend(_function_to_decl(child, src, false)),
+    "function_definition" => {
+      let start = out.len();
+      out.extend(_function_to_decl(child, src, false));
+      if protos.extern_c {
+        for d in &mut out[start..] {
+          if d.visibility.is_empty() {
+            d.visibility = "extern \"C\"".to_string();
+          }
+        }
+      }
+    }
     "template_declaration" => out.extend(_template_to_decl(child, src)),
     "enum_specifier" => out.extend(_enum_to_decl(child, src)),
     // `typedef struct { … } Point;` defines the type it names.
@@ -677,21 +689,28 @@ fn _namespace_item<'a, D: Doc>(
     // `extern "C"` changes linkage, not scope: what it holds is declared
     // where it stands, a braced list or a single declaration.
     "linkage_specification" => {
+      let prev_extern_c = protos.extern_c;
       // A chain of single-declaration specifiers is unwrapped in a loop, not
       // a frame each.
-      let mut body = child.field("body");
-      while let Some(inner) = body
-        .as_ref()
-        .filter(|b| b.kind() == "linkage_specification")
-        .map(|b| b.field("body"))
-      {
-        body = inner;
+      let mut spec = child.clone();
+      loop {
+        if let Some(val) = spec.field("value") {
+          protos.extern_c = val.text().as_ref() == "\"C\"";
+        }
+        match spec.field("body") {
+          Some(inner) if inner.kind() == "linkage_specification" => spec = inner,
+          Some(body) if body.kind() == "declaration_list" => {
+            _walk_namespace(&body, src, protos, out);
+            break;
+          }
+          Some(body) => {
+            _namespace_item(&body, src, protos, out);
+            break;
+          }
+          None => break,
+        }
       }
-      match body {
-        Some(body) if body.kind() == "declaration_list" => _walk_namespace(&body, src, protos, out),
-        Some(body) => _namespace_item(&body, src, protos, out),
-        None => {}
-      }
+      protos.extern_c = prev_extern_c;
     }
     _ => {}
   }
@@ -773,7 +792,9 @@ fn _is_translation_unit(path: &Path) -> bool {
 /// class's members keep their access.
 fn _clear_internal(decls: &mut [Declaration]) {
   for d in decls {
-    d.visibility.clear();
+    if d.visibility == "private" {
+      d.visibility.clear();
+    }
     if d.kind == DeclarationKind::Namespace {
       _clear_internal(&mut d.children);
     }
