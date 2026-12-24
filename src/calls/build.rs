@@ -564,6 +564,17 @@ fn names_class_member(signature: &str, name: &str) -> bool {
   })
 }
 
+/// Whether the apostrophe at `at` separates the digits of a number (`1'000`,
+/// `0xFF'FF`) rather than opening a character literal (`L'('`): it does when
+/// the alphanumeric token it sits in begins with a digit.
+fn is_digit_separator(chars: &[char], at: usize) -> bool {
+  let start = chars[..at]
+    .iter()
+    .rposition(|c| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '\''))
+    .map_or(0, |p| p + 1);
+  chars.get(start).is_some_and(|c| c.is_ascii_digit())
+}
+
 /// Whether what follows `before` in a signature can be the declared name:
 /// neither inside parentheses, where a parameter type such as `Clock::tick t`
 /// names no member, nor in a trailing return type (`auto f() -> Clock::tick`).
@@ -572,19 +583,31 @@ fn in_declarator(before: &str) -> bool {
   let chars: Vec<char> = before.chars().collect();
   let mut parens = 0usize;
   let mut angles = 0usize;
+  // The template depth outside each open parenthesis, restored at its `)`,
+  // so a comparison in `decltype(1 < 2)` does not open a template.
+  let mut outer_angles: Vec<usize> = Vec::new();
   let mut i = 0;
   while i < chars.len() {
     match chars[i] {
       // A string or character literal holds no parenthesis or arrow. An
-      // apostrophe after a digit is a digit separator (`1'000`), not a literal.
-      quote @ ('"' | '\'') if quote == '"' || !(i > 0 && chars[i - 1].is_ascii_digit()) => {
+      // apostrophe inside a number is a digit separator (`1'000`, `0xFF'FF`).
+      quote @ ('"' | '\'') if quote == '"' || !is_digit_separator(&chars, i) => {
         i += 1;
         while i < chars.len() && chars[i] != quote {
           i += if chars[i] == '\\' { 2 } else { 1 };
         }
       }
-      '(' => parens += 1,
-      ')' => parens = parens.saturating_sub(1),
+      '(' => {
+        parens += 1;
+        outer_angles.push(angles);
+        angles = 0;
+      }
+      ')' => {
+        if parens > 0 {
+          parens -= 1;
+          angles = outer_angles.pop().unwrap_or(0);
+        }
+      }
       '<' => angles += 1,
       '>' => angles = angles.saturating_sub(1),
       // A trailing return type follows the parameters, outside any template

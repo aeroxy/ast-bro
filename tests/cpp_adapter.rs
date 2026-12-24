@@ -1047,6 +1047,12 @@ fn c_bare_call_tells_members_apart_whatever_parentheses_the_signature_holds() {
       false,
     ),
     ("decltype(1'000) Clock::tick() { return 1; }\n", false),
+    ("decltype(0xA'B) Clock::tick() { return 0; }\n", false),
+    ("decltype(0xFF'FF) Clock::tick() { return 0; }\n", false),
+    (
+      "struct Clock { using tick = int; };\nextern \"C\" auto tick(decltype(0 < 1) v) -> Clock::tick { return v; }\n",
+      true,
+    ),
     (
       "template<int> struct Box {};\nstruct S { int value; };\nconstexpr S s{1};\nconstexpr const S *p = &s;\nstruct Clock { Box<p->value> tick(); };\nBox<p->value> Clock::tick() { return {}; }\n",
       false,
