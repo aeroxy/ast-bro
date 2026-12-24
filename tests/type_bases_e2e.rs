@@ -226,3 +226,19 @@ fn direct_implements_does_not_claim_transitive_matches() {
     "{all}"
   );
 }
+
+#[test]
+fn javascript_base_classes_are_recorded() {
+  // The JavaScript grammar has no `extends_clause`: the base expression sits
+  // directly under `class_heritage` (#304).
+  let r = Repo::new();
+  r.write(
+    "shapes.js",
+    "export class Base {}\nexport class Child extends Base {}\nexport class Spaced extends /* why */ ns.Base {}\nexport class Alone {}\n",
+  );
+  assert_eq!(bases(&r, "shapes.js", "Child"), ["Base"]);
+  assert_eq!(bases(&r, "shapes.js", "Spaced"), ["ns.Base"]);
+  assert!(bases(&r, "shapes.js", "Alone").is_empty());
+  let implementors = ok(r.run(&["implements", "Base", "."]));
+  assert!(implementors.contains("class Child"), "{implementors}");
+}

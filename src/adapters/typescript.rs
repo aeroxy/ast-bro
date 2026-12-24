@@ -660,11 +660,18 @@ fn _class_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
   for child in node.children() {
     if child.kind() == "class_heritage" {
       for h in child.children() {
-        if !h.is_named() {
+        if !h.is_named() || h.kind() == "comment" {
           continue;
         }
-        for inner in h.children() {
-          if !inner.is_named() {
+        // TypeScript wraps the bases in a clause. JavaScript has the base
+        // expression right here.
+        let bases: Vec<_> = if h.kind().ends_with("_clause") {
+          h.children().collect()
+        } else {
+          vec![h]
+        };
+        for inner in bases {
+          if !inner.is_named() || inner.kind() == "comment" {
             continue;
           }
           let t = collapse_ws(&inner.text()).trim_end_matches(',').to_string();
