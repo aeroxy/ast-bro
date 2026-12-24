@@ -246,7 +246,7 @@ fn explore_tools_note(path: &Path, on_disk: &str, legacy_replaced: bool) -> Opti
   if legacy_replaced
     && LEGACY_EXPLORE_FRONTMATTERS
       .iter()
-      .any(|f| on_disk.starts_with(f))
+      .any(|f| on_disk.replace("\r\n", "\n").starts_with(f))
   {
     return None;
   }
@@ -539,6 +539,35 @@ mod tests {
   }
 
   #[test]
+  fn install_subagents_accepts_crlf_line_ends() {
+    let dir = TempDir::new().unwrap();
+    let scope = local_scope(&dir);
+    let opts = InstallOpts::default();
+    ClaudeCode.install_subagents(&scope, &opts).unwrap();
+    let agent_path = dir.path().join(".claude/agents/Explore.md");
+    let current = std::fs::read_to_string(&agent_path).unwrap();
+    let crlf = current.replace('\n', "\r\n");
+    std::fs::write(&agent_path, &crlf).unwrap();
+
+    let changes = ClaudeCode.install_subagents(&scope, &opts).unwrap();
+    assert!(matches!(changes[0], Change::Skipped { .. }));
+    assert_eq!(std::fs::read_to_string(&agent_path).unwrap(), crlf);
+
+    // An untouched old frontmatter is still recognized after the conversion.
+    let block = current.strip_prefix(EXPLORE_FRONTMATTER).unwrap();
+    let legacy = LEGACY_EXPLORE_FRONTMATTERS[0];
+    std::fs::write(
+      &agent_path,
+      format!("{legacy}{block}").replace('\n', "\r\n"),
+    )
+    .unwrap();
+
+    let changes = ClaudeCode.install_subagents(&scope, &opts).unwrap();
+    assert!(matches!(changes[0], Change::Updated(_)));
+    assert_eq!(std::fs::read_to_string(&agent_path).unwrap(), crlf);
+  }
+
+  #[test]
   fn explore_tools_note_names_a_user_frontmatter_without_tools() {
     let path = std::path::Path::new(".claude/agents/Explore.md");
     let legacy = LEGACY_EXPLORE_FRONTMATTERS[0];
@@ -548,9 +577,6 @@ mod tests {
         "---\r\nname: Explore\r\ndescription: mine\r\n---\r\nKeep me.\r\n".into(),
         true,
       ),
-      // An old frontmatter turned to CRLF is not replaced: a re-install of a
-      // CRLF file fails on its marker block today (#257), so name it instead.
-      (format!("{legacy}body\n").replace('\n', "\r\n"), true),
       // An old frontmatter the install did not replace, because it stopped
       // on an edited marker block.
       (format!("{legacy}body\n"), false),
@@ -575,6 +601,8 @@ mod tests {
       "---\nname: Explore\ntools:\n  - Read\n  - Grep\n---\nbody\n".into(),
       format!("{EXPLORE_FRONTMATTER}body\n"),
       format!("{legacy}body\n"),
+      // The install replaces an old frontmatter turned to CRLF too (#257).
+      format!("{legacy}body\n").replace('\n', "\r\n"),
       // The old frontmatter with the `tools` line the note asks for, added by
       // hand. It still does not parse as YAML, so only the line check sees it.
       format!(

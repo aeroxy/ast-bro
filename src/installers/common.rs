@@ -78,13 +78,14 @@ pub fn install_subagent_in(
   // marker_block::apply appends the block after it rather than at offset 0.
   // A frontmatter an earlier version wrote, still byte for byte as written,
   // is ours to replace; any other frontmatter is the user's.
+  let eol = marker_block::line_end(&on_disk);
   let existing = if is_new {
     frontmatter.to_string()
   } else if let Some(rest) = legacy_frontmatters
     .iter()
-    .find_map(|old| on_disk.strip_prefix(old))
+    .find_map(|old| on_disk.strip_prefix(old.replace('\n', eol).as_str()))
   {
-    format!("{frontmatter}{rest}")
+    format!("{}{rest}", frontmatter.replace('\n', eol))
   } else {
     on_disk.clone()
   };
