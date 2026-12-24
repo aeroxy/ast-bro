@@ -25,9 +25,44 @@ pub fn apply(
   version: &str,
   force: bool,
 ) -> (String, ApplyOutcome) {
+  // A file whose lines all end with CRLF is handled as LF and written back as
+  // CRLF. Once: `\r\r\n` line ends must not be converted again.
+  let crlf = file_contents.matches("\r\n").count();
+  if crlf == 0 || crlf != file_contents.matches('\n').count() {
+    return apply_lf(
+      file_contents,
+      new_block_body,
+      expected_block_body,
+      legacy_snippet,
+      version,
+      force,
+    );
+  }
+  let (out, outcome) = apply_lf(
+    &file_contents.replace("\r\n", "\n"),
+    new_block_body,
+    expected_block_body,
+    legacy_snippet,
+    version,
+    force,
+  );
+  match outcome {
+    ApplyOutcome::UserEditsBlocked(_) => (file_contents.to_string(), outcome),
+    _ => (out.replace('\n', "\r\n"), outcome),
+  }
+}
+
+fn apply_lf(
+  file_contents: &str,
+  new_block_body: &str,
+  expected_block_body: &str,
+  legacy_snippet: &str,
+  version: &str,
+  force: bool,
+) -> (String, ApplyOutcome) {
   if let Some((start, end)) = find_block(file_contents) {
     let current_body = &file_contents[start.body_start..end.body_end];
-    if !force && current_body.trim() != expected_block_body.trim() {
+    if !force && current_body.replace("\r\n", "\n").trim() != expected_block_body.trim() {
       let diff = simple_diff(current_body, new_block_body);
       return (
         file_contents.to_string(),
@@ -67,8 +102,12 @@ pub fn remove(file_contents: &str) -> (String, bool) {
   if let Some((start, end)) = find_block(file_contents) {
     let mut prefix = file_contents[..start.line_start].to_string();
     // Strip the blank-line separator that `apply` inserts before the block.
-    if prefix.ends_with("\n\n") {
-      prefix.pop();
+    // Its own line end decides, whatever the rest of the file uses.
+    if let Some(eol) = ["\r\n", "\n"]
+      .into_iter()
+      .find(|eol| prefix.strip_suffix(eol).is_some_and(|p| p.ends_with('\n')))
+    {
+      prefix.truncate(prefix.len() - eol.len());
     }
     let tail = file_contents[end.line_end..].to_string();
     return (format!("{}{}", prefix, tail), true);
@@ -349,5 +388,85 @@ mod tests {
       false,
     );
     assert!(has_unmanaged_brand_content(&with_block));
+  }
+
+  #[test]
+  fn crlf_block_is_not_a_user_edit() {
+    let lf = format!(
+      "Top.\n\n<!-- ast-bro:begin v=1.0.0 -->\n{}<!-- ast-bro:end -->\nBottom.\n",
+      BODY
+    );
+    let crlf = lf.replace('\n', "\r\n");
+    let (out, outcome) = apply(&crlf, BODY, BODY, "", "1.0.0", false);
+    assert_eq!(outcome, ApplyOutcome::Replaced);
+    assert_eq!(out, crlf);
+  }
+
+  #[test]
+  fn crlf_file_keeps_its_line_ends() {
+    let (old, _) = apply("Top.\n", BODY, BODY, "", "1.0.0", false);
+    let (out, outcome) = apply(
+      &old.replace('\n', "\r\n"),
+      NEW_BODY,
+      BODY,
+      "",
+      "2.0.0",
+      false,
+    );
+    assert_eq!(outcome, ApplyOutcome::Replaced);
+    assert_eq!(
+      out,
+      apply("Top.\n", NEW_BODY, NEW_BODY, "", "2.0.0", false)
+        .0
+        .replace('\n', "\r\n")
+    );
+  }
+
+  #[test]
+  fn crlf_block_in_an_lf_file_is_not_a_user_edit() {
+    let initial = format!(
+      "<!-- ast-bro:begin v=1.0.0 -->\n{}<!-- ast-bro:end -->\n",
+      BODY.replace('\n', "\r\n")
+    );
+    let (_, outcome) = apply(&initial, BODY, BODY, "", "1.0.0", false);
+    assert_eq!(outcome, ApplyOutcome::Replaced);
+  }
+
+  #[test]
+  fn crlf_user_edit_is_still_blocked() {
+    let initial = "<!-- ast-bro:begin v=1.0.0 -->\r\nUSER EDITED.\r\n<!-- ast-bro:end -->\r\n";
+    let (out, outcome) = apply(initial, NEW_BODY, BODY, "", "2.0.0", false);
+    assert_eq!(out, initial);
+    assert!(matches!(outcome, ApplyOutcome::UserEditsBlocked(_)));
+  }
+
+  #[test]
+  fn remove_strips_blank_line_in_a_crlf_file() {
+    let with_block = apply("Top.\n", BODY, BODY, "", "1.0.0", false)
+      .0
+      .replace('\n', "\r\n");
+    assert_eq!(remove(&with_block), ("Top.\r\n".to_string(), true));
+  }
+
+  #[test]
+  fn remove_strips_a_crlf_blank_line_in_a_mixed_file() {
+    let with_block = apply("Top.\n", BODY, BODY, "", "1.0.0", false)
+      .0
+      .replace('\n', "\r\n")
+      + "Added.\n";
+    assert_eq!(remove(&with_block), ("Top.\r\nAdded.\n".to_string(), true));
+  }
+
+  #[test]
+  fn doubled_carriage_returns_are_converted_once() {
+    let (out, _) = apply("Top.\r\r\n", BODY, BODY, "", "1.0.0", false);
+    assert!(
+      out.starts_with("Top.\r\r\n\r\n<!-- ast-bro:begin"),
+      "{out:?}"
+    );
+    assert!(
+      out.ends_with("Line.\r\n<!-- ast-bro:end -->\r\n"),
+      "{out:?}"
+    );
   }
 }
