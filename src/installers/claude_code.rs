@@ -244,9 +244,7 @@ impl Installer for ClaudeCode {
 /// frontmatter of ours when `legacy_replaced` says the install replaced it.
 fn explore_tools_note(path: &Path, on_disk: &str, legacy_replaced: bool) -> Option<String> {
   if legacy_replaced
-    && LEGACY_EXPLORE_FRONTMATTERS
-      .iter()
-      .any(|f| on_disk.replace("\r\n", "\n").starts_with(f))
+    && common::strip_legacy_frontmatter(on_disk, LEGACY_EXPLORE_FRONTMATTERS).is_some()
   {
     return None;
   }
@@ -565,6 +563,21 @@ mod tests {
     let changes = ClaudeCode.install_subagents(&scope, &opts).unwrap();
     assert!(matches!(changes[0], Change::Updated(_)));
     assert_eq!(std::fs::read_to_string(&agent_path).unwrap(), crlf);
+
+    // A later line that ends with LF only does not hide the old frontmatter.
+    let mixed = format!("{legacy}{block}").replace('\n', "\r\n") + "Mine.\n";
+    std::fs::write(&agent_path, mixed).unwrap();
+
+    let changes = ClaudeCode.install_subagents(&scope, &opts).unwrap();
+    assert!(matches!(changes[0], Change::Updated(_)));
+    let out = std::fs::read_to_string(&agent_path).unwrap();
+    assert_eq!(
+      out,
+      format!("{crlf}Mine.\n").replace(
+        &block.trim_start().replace('\n', "\r\n"),
+        block.trim_start(),
+      )
+    );
   }
 
   #[test]
@@ -577,6 +590,8 @@ mod tests {
         "---\r\nname: Explore\r\ndescription: mine\r\n---\r\nKeep me.\r\n".into(),
         true,
       ),
+      // An old frontmatter with mixed line ends is not replaced.
+      (format!("{legacy}body\n").replacen('\n', "\r\n", 1), true),
       // An old frontmatter the install did not replace, because it stopped
       // on an edited marker block.
       (format!("{legacy}body\n"), false),

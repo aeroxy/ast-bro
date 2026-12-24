@@ -61,6 +61,20 @@ pub fn install_prompt_in(path: &Path, snippet: &str, opts: &InstallOpts) -> Resu
   }
 }
 
+/// A frontmatter an earlier version wrote, at the top of `on_disk` with LF or
+/// CRLF line ends: what follows it, and that line end. The rest of the file
+/// may use either.
+pub fn strip_legacy_frontmatter<'a>(
+  on_disk: &'a str,
+  legacy_frontmatters: &[&str],
+) -> Option<(&'a str, &'static str)> {
+  legacy_frontmatters.iter().find_map(|old| {
+    ["\n", "\r\n"]
+      .into_iter()
+      .find_map(|eol| Some((on_disk.strip_prefix(&old.replace('\n', eol))?, eol)))
+  })
+}
+
 /// Like `install_prompt_in` but seeds an empty file with `frontmatter` before
 /// appending the marker block. This keeps valid YAML frontmatter at offset 0
 /// for Claude Code sub-agent files, while still allowing users who already
@@ -78,13 +92,9 @@ pub fn install_subagent_in(
   // marker_block::apply appends the block after it rather than at offset 0.
   // A frontmatter an earlier version wrote, still byte for byte as written,
   // is ours to replace; any other frontmatter is the user's.
-  let eol = marker_block::line_end(&on_disk);
   let existing = if is_new {
     frontmatter.to_string()
-  } else if let Some(rest) = legacy_frontmatters
-    .iter()
-    .find_map(|old| on_disk.strip_prefix(old.replace('\n', eol).as_str()))
-  {
+  } else if let Some((rest, eol)) = strip_legacy_frontmatter(&on_disk, legacy_frontmatters) {
     format!("{}{rest}", frontmatter.replace('\n', eol))
   } else {
     on_disk.clone()
