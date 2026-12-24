@@ -1012,6 +1012,47 @@ fn c_bare_call_does_not_reach_cpp_member_with_parenthesized_template_arg() {
 }
 
 #[test]
+fn c_caller_reaches_a_static_function_in_an_extern_c_block_of_a_header() {
+  let header = "#ifdef __cplusplus\nnamespace api { extern \"C\" {\n#endif\nstatic inline int clamp(int x) { return x; }\n#ifdef __cplusplus\n} }\n#endif\n";
+  let plain = "namespace api { extern \"C\" {\nstatic inline int clamp(int x) { return x; }\n} }\n";
+  let main = (
+    "main.c",
+    "#include \"util.h\"\nint c_caller(void) { return clamp(1); }\n",
+  );
+  for source in [header, plain] {
+    let callers = callers_of("clamp", &[("util.h", source), main]);
+    assert!(callers.contains("::c_caller"), "{source}\n{callers}");
+  }
+  // In a translation unit it stays internal.
+  let callers = callers_of("clamp", &[("util.cpp", plain), main]);
+  assert!(!callers.contains("::c_caller"), "{callers}");
+}
+
+#[test]
+fn c_bare_call_tells_members_apart_whatever_parentheses_the_signature_holds() {
+  let main = (
+    "main.c",
+    "void tick(void);\nvoid c_caller(void) { tick(); }\n",
+  );
+  for (source, reached) in [
+    ("decltype(0) Clock::tick() { return 1; }\n", false),
+    (
+      "std::function<void()> Clock::tick() { return {}; }\n",
+      false,
+    ),
+    ("int tick(Clock::tick (*fp)()) { return 1; }\n", true),
+    ("auto tick() -> Clock::tick { return {}; }\n", true),
+  ] {
+    let callers = callers_of("tick", &[("clock.cpp", source), main]);
+    assert_eq!(
+      callers.contains("::c_caller"),
+      reached,
+      "{source}\n{callers}"
+    );
+  }
+}
+
+#[test]
 fn extern_c_is_a_modifier_and_not_a_visibility() {
   for source in [
     "extern \"C\" int one(void) { return 1; }\n",

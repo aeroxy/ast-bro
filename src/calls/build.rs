@@ -558,14 +558,27 @@ fn skip_template_args(s: &str) -> &str {
 /// or parameter type (`extern "C" std::size_t answer(void)`).
 fn names_class_member(signature: &str, name: &str) -> bool {
   let scoped = format!("::{name}");
-  // The declarator comes before the parameter list, where a parameter type
-  // such as `Clock::tick t` names no member. A name with a `(` in it
-  // (`operator()`) opens before the parameters, so it is let through.
-  let params = signature.find('(').unwrap_or(signature.len());
   signature.match_indices(&scoped).any(|(at, _)| {
     let rest = skip_template_args(&signature[at + scoped.len()..]).trim_start();
-    (at < params || name.contains('(')) && (rest.is_empty() || rest.starts_with('('))
+    in_declarator(&signature[..at]) && (rest.is_empty() || rest.starts_with('('))
   })
+}
+
+/// Whether what follows `before` in a signature can be the declared name:
+/// neither inside parentheses, where a parameter type such as `Clock::tick t`
+/// names no member, nor in a trailing return type (`auto f() -> Clock::tick`).
+/// A return type may hold parentheses of its own (`decltype(0) Clock::tick()`).
+fn in_declarator(before: &str) -> bool {
+  let mut parens = 0usize;
+  for (i, c) in before.char_indices() {
+    match c {
+      '(' => parens += 1,
+      ')' => parens = parens.saturating_sub(1),
+      '-' if parens == 0 && before[i..].starts_with("->") => return false,
+      _ => {}
+    }
+  }
+  parens == 0
 }
 
 /// Whether `d` is a node of the call graph.

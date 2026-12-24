@@ -561,11 +561,12 @@ fn _walk_namespace<'a, D: Doc>(
 /// when it is declared in a namespace.
 pub(crate) const EXTERN_C: &str = "extern \"C\"";
 
-/// Marks functions as having C linkage, except those already internal: a
-/// `static` function in an `extern "C"` block stays so.
+/// Marks the functions of an `extern "C"` block or prototype. A `static` one
+/// is marked too: in a header, each C file that includes it can call it, and
+/// in a translation unit its `private` still keeps other files' calls off.
 fn _mark_extern_c(decls: &mut [Declaration]) {
   for d in decls {
-    if d.visibility != "private" && !d.modifiers.iter().any(|m| m == EXTERN_C) {
+    if !d.modifiers.iter().any(|m| m == EXTERN_C) {
       d.modifiers.push(EXTERN_C.to_string());
     }
   }
