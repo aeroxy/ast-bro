@@ -4,7 +4,7 @@ use ast_grep_core::Language;
 use ast_grep_language::SupportLang;
 
 use crate::adapters::base::LanguageAdapter;
-use crate::adapters::cpp::CppAdapter;
+use crate::adapters::cpp::{CAdapter, CppAdapter};
 use crate::adapters::csharp::CSharpAdapter;
 use crate::adapters::elixir::ElixirAdapter;
 use crate::adapters::go::GoAdapter;
@@ -43,6 +43,16 @@ pub fn can_parse_for_hook(path: &Path) -> bool {
 /// `source`. `None` for a file no tree-sitter adapter handles, which
 /// includes SQL and Markdown (those parse without `ast-grep`).
 pub(crate) fn tree_language(path: &Path, source: &[u8]) -> Option<SupportLang> {
+  // ast-grep maps `.h` to C, which misparses C++ headers (`namespace`, `class`,
+  // templates — #235). Parse `.h` with C++, which reads both C and C++ headers
+  // and matches `Lang::from_path`.
+  if path
+    .extension()
+    .and_then(|e| e.to_str())
+    .is_some_and(|e| e.eq_ignore_ascii_case("h"))
+  {
+    return Some(SupportLang::Cpp);
+  }
   SupportLang::from_path(path)
     .or_else(|| {
       if path.extension().is_none() {
@@ -74,6 +84,7 @@ fn is_supported_adapter(lang: SupportLang) -> bool {
       | SupportLang::Java
       | SupportLang::Kotlin
       | SupportLang::Scala
+      | SupportLang::C
       | SupportLang::Cpp
       | SupportLang::Ruby
       | SupportLang::Php
@@ -129,9 +140,9 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
   }
 
   let lang = tree_language(path, source.as_bytes())?;
-  // C++ is parsed with its export macros blanked (#184); the adapter reads
+  // C and C++ are parsed with export macros blanked (#184); the adapter reads
   // the file's own bytes, which keep every offset.
-  let blanked = matches!(lang, SupportLang::Cpp)
+  let blanked = matches!(lang, SupportLang::C | SupportLang::Cpp)
     .then(|| crate::adapters::cpp::blank_export_macros(&source))
     .flatten();
   let Some(ast) = crate::parse::ast_grep(lang, blanked.as_deref().unwrap_or(&source)) else {
@@ -150,6 +161,7 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
     SupportLang::Java => JavaAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Kotlin => KotlinAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Scala => ScalaAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::C => CAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Cpp => CppAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Ruby => RubyAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Php => PhpAdapter.parse(path, source.as_bytes(), root),

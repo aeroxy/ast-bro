@@ -434,17 +434,36 @@ fn walk(
     if is_callable(d) && !d.name.is_empty() {
       let qn = qn_from(rel_file, &next_parents);
       defined.push(qn.clone());
+      let file_local = matches!(language, "c" | "cpp")
+        && d.kind == DeclarationKind::Function
+        && d.visibility == "private";
+      let cpp_member = language == "cpp"
+        && match d.kind {
+          DeclarationKind::Constructor | DeclarationKind::Destructor => true,
+          DeclarationKind::Function => names_class_member(&d.signature, &d.name),
+          _ => false,
+        };
+      // A C++ function inside a namespace is mangled under that namespace and
+      // unreachable from C unless declared `extern "C"`. Global C++ functions
+      // stay reachable because `extern "C"` is often only in the header.
+      let cpp_namespaced = language == "cpp"
+        && d.kind == DeclarationKind::Function
+        && !parents.is_empty()
+        && !d
+          .modifiers
+          .iter()
+          .any(|m| m == crate::adapters::cpp::EXTERN_C);
       callable_locations.push(CallableMeta {
         file: PathBuf::from(rel_file),
         line: d.start_line as u32,
         kind: d.kind.to_string(),
         arities: crate::calls::elixir::arities(rel_file, d),
-        // A C++ free function has no access level, so `private` on one is
+        // A C/C++ free function has no access level, so `private` on one is
         // the adapter's mark for internal linkage. A private method is
         // still callable from the class's other files.
-        file_local: language == "cpp"
-          && d.kind == DeclarationKind::Function
-          && d.visibility == "private",
+        file_local,
+        cpp_member,
+        c_unreachable_external: file_local || cpp_member || cpp_namespaced,
       });
       for cs in &d.calls {
         raw_edges.push(call_to_raw(qn.clone(), cs, nesting));
@@ -476,6 +495,8 @@ fn walk(
           kind: d.kind.to_string(),
           arities: Vec::new(),
           file_local: false,
+          cpp_member: false,
+          c_unreachable_external: false,
         },
       ));
       for cs in &d.calls {
@@ -506,6 +527,103 @@ fn walk(
       );
     }
   }
+}
+
+fn skip_template_args(s: &str) -> &str {
+  let trimmed = s.trim_start();
+  if !trimmed.starts_with('<') {
+    return s;
+  }
+  let mut depth = 0usize;
+  let mut parens = 0usize;
+  for (i, c) in trimmed.char_indices() {
+    match c {
+      '(' => parens += 1,
+      ')' => parens = parens.saturating_sub(1),
+      '<' if parens == 0 => depth += 1,
+      '>' if parens == 0 => {
+        depth -= 1;
+        if depth == 0 {
+          return &trimmed[i + 1..];
+        }
+      }
+      _ => {}
+    }
+  }
+  s
+}
+
+/// Whether `signature` declares `name` scoped under a class or namespace
+/// (`void Clock::tick() {}`), rather than merely containing `::` in a return
+/// or parameter type (`extern "C" std::size_t answer(void)`).
+fn names_class_member(signature: &str, name: &str) -> bool {
+  let scoped = format!("::{name}");
+  signature.match_indices(&scoped).any(|(at, _)| {
+    let rest = skip_template_args(&signature[at + scoped.len()..]).trim_start();
+    in_declarator(&signature[..at]) && (rest.is_empty() || rest.starts_with('('))
+  })
+}
+
+/// Whether the apostrophe at `at` separates the digits of a number (`1'000`,
+/// `0xFF'FF`) rather than opening a character literal (`L'('`): it does when
+/// the alphanumeric token it sits in begins with a digit.
+fn is_digit_separator(chars: &[char], at: usize) -> bool {
+  let start = chars[..at]
+    .iter()
+    .rposition(|c| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '\''))
+    .map_or(0, |p| p + 1);
+  chars.get(start).is_some_and(|c| c.is_ascii_digit())
+}
+
+/// Whether what follows `before` in a signature can be the declared name:
+/// neither inside parentheses, where a parameter type such as `Clock::tick t`
+/// names no member, nor in a trailing return type (`auto f() -> Clock::tick`).
+/// A return type may hold parentheses of its own (`decltype(0) Clock::tick()`).
+fn in_declarator(before: &str) -> bool {
+  let chars: Vec<char> = before.chars().collect();
+  let mut parens = 0usize;
+  let mut angles = 0usize;
+  // The template depth outside each open parenthesis, restored at its `)`,
+  // so a comparison in `decltype(1 < 2)` does not open a template.
+  let mut outer_angles: Vec<usize> = Vec::new();
+  let mut i = 0;
+  while i < chars.len() {
+    match chars[i] {
+      // A string or character literal holds no parenthesis or arrow. An
+      // apostrophe inside a number is a digit separator (`1'000`, `0xFF'FF`).
+      quote @ ('"' | '\'') if quote == '"' || !is_digit_separator(&chars, i) => {
+        i += 1;
+        while i < chars.len() && chars[i] != quote {
+          i += if chars[i] == '\\' { 2 } else { 1 };
+        }
+      }
+      '(' => {
+        parens += 1;
+        outer_angles.push(angles);
+        angles = 0;
+      }
+      ')' => {
+        if parens > 0 {
+          parens -= 1;
+          angles = outer_angles.pop().unwrap_or(0);
+        }
+      }
+      '<' => angles += 1,
+      '>' => angles = angles.saturating_sub(1),
+      // A trailing return type follows the parameters, outside any template
+      // argument (`Box<p->value>`), so only an arrow there ends the declarator.
+      '-' if chars.get(i + 1) == Some(&'>') => {
+        if parens == 0 && angles == 0 {
+          return false;
+        }
+        i += 2;
+        continue;
+      }
+      _ => {}
+    }
+    i += 1;
+  }
+  parens == 0
 }
 
 /// Whether `d` is a node of the call graph.

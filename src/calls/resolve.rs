@@ -182,14 +182,16 @@ pub fn run_with_table(
         raw.bare_name = binding.local.clone();
       }
       raw.object_receiver =
-        held.is_none() && receiver_is_object(raw.receiver.as_deref(), imports_name);
+        held.is_none() && receiver_is_object_for(lang, raw.receiver.as_deref(), imports_name);
       // A receiver that is an object but for an import binding: the binding
       // decides once its module is resolved (see `on_object`). A held import
       // decides the same way: from an external package (`get` from "axios"),
       // `api.get()` reaches no project function.
       raw.receiver_import = match raw.receiver.as_deref() {
         _ if held.is_some() => held.clone(),
-        Some(recv) if !raw.object_receiver && receiver_is_object(Some(recv), |_| false) => {
+        Some(recv)
+          if !raw.object_receiver && receiver_is_object_for(lang, Some(recv), |_| false) =>
+        {
           import_lookup.get(receiver_head(recv)).cloned()
         }
         _ => None,
@@ -326,7 +328,7 @@ pub fn run_with_table(
       // bind locally, and a type-qualified call (`Foo::bar()`,
       // `Foo.bar()`) binds only to a local qn actually scoped under
       // that type.
-      let self_like = receiver_is_self_like(raw.receiver.as_deref());
+      let self_like = receiver_is_self_like_for(lang, raw.receiver.as_deref());
       // `crate`/`super` name a *different* scope than the caller's
       // own: `crate::helper()` means the crate root and
       // `super::helper()` the parent module, never a sibling. Route
@@ -772,6 +774,16 @@ pub(crate) fn receiver_is_self_like(recv: Option<&str>) -> bool {
   )
 }
 
+/// Language-aware [`receiver_is_self_like`]: C has no `self`/`this`/`cls`
+/// receiver keywords, so any named receiver (`self->run()`) is an ordinary
+/// object receiver.
+pub(crate) fn receiver_is_self_like_for(lang: Option<Lang>, recv: Option<&str>) -> bool {
+  if lang == Some(Lang::C) {
+    return recv.is_none();
+  }
+  receiver_is_self_like(recv)
+}
+
 /// A scope-keyword receiver that names a scope *other than* the caller's
 /// own — the refinement pass A and pass B apply on top of
 /// [`receiver_is_self_like`] (see its doc). Keyword *chains*
@@ -787,13 +799,23 @@ pub(crate) fn receiver_is_scope_shifting(recv: Option<&str>) -> bool {
 /// `utils` in `utils.helper()` after `import utils` is a module. An import
 /// whose module is external is an object too, but that depends on the dep
 /// graph, so `on_object` decides it when the candidates are dropped.
-pub(crate) fn receiver_is_object(recv: Option<&str>, imports: impl Fn(&str) -> bool) -> bool {
+pub(crate) fn receiver_is_object_for(
+  lang: Option<Lang>,
+  recv: Option<&str>,
+  imports: impl Fn(&str) -> bool,
+) -> bool {
   let Some(recv) = recv else {
     return false;
   };
+  // C has no namespaces, modules or self keywords to name in a receiver, so
+  // a `::` in one stands in a string (`lookup("::")->run()`).
+  if lang == Some(Lang::C) {
+    return true;
+  }
   // A string literal is no path, whatever it holds (`"a::b".upper()`).
   let literal = recv.starts_with(['"', '\'', '`']);
-  if receiver_is_self_like(Some(recv)) || (!literal && (recv.contains("::") || recv.contains('\\')))
+  if receiver_is_self_like_for(lang, Some(recv))
+    || (!literal && (recv.contains("::") || recv.contains('\\')))
   {
     return false;
   }
@@ -888,7 +910,7 @@ fn receiver_head(recv: &str) -> &str {
 pub(crate) fn bare_call_reaches_methods(lang: Option<Lang>) -> bool {
   !matches!(
     lang,
-    Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust)
+    Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust | Lang::C)
   )
 }
 
@@ -903,7 +925,9 @@ pub(crate) fn admits_by_method_rule(
 ) -> bool {
   recv.is_some()
     || bare_call_reaches_methods(lang)
-    || callable_meta.get(qn).is_none_or(|m| m.kind != "method")
+    || callable_meta
+      .get(qn)
+      .is_none_or(|m| m.kind != "method" && !(lang == Some(Lang::C) && m.cpp_member))
 }
 
 /// `cands` without the methods a call with no receiver (`recv`) cannot reach
@@ -930,9 +954,16 @@ pub(crate) fn admits_by_linkage(
   qn: &Qn,
   callable_meta: &HashMap<Qn, CallableMeta>,
 ) -> bool {
-  callable_meta
-    .get(qn)
-    .is_none_or(|m| !m.file_local || m.file == caller_file)
+  let c_caller = Lang::from_path(caller_file) == Some(Lang::C);
+  callable_meta.get(qn).is_none_or(|m| {
+    if m.file == caller_file {
+      true
+    } else if c_caller && m.c_unreachable_external {
+      false
+    } else {
+      !m.file_local
+    }
+  })
 }
 
 /// `cands` without the file-local callables of other files than
@@ -1091,6 +1122,12 @@ pub(crate) fn drop_free_functions(
     Some(Lang::Kotlin | Lang::Scala | Lang::Elixir | Lang::Cpp)
   ) {
     return cands;
+  }
+  // C has no modules, namespaces, or methods, so a receiver (`ops.run()` /
+  // `ops->run()`) is always a struct function-pointer member and never a
+  // free function or C++ method.
+  if lang == Some(Lang::C) {
+    return Vec::new();
   }
   let head = receiver_head(recv.unwrap_or_default());
   if resolved_alias(head) {
@@ -1578,12 +1615,14 @@ pub(crate) fn qn_lang(qn: &Qn) -> Option<Lang> {
 }
 
 /// The languages whose bare calls reach one another's functions: TypeScript,
-/// TSX and JavaScript are one family, Java, Kotlin and Scala another, and
-/// every other language is on its own.
+/// TSX and JavaScript are one family, Java, Kotlin and Scala another, C and
+/// C++ another (so `.c` calls reach `.h` declarations), and every other
+/// language is on its own.
 pub(crate) fn lang_family(lang: Lang) -> Lang {
   match lang {
     Lang::Tsx | Lang::JavaScript => Lang::TypeScript,
     Lang::Kotlin | Lang::Scala => Lang::Java,
+    Lang::C => Lang::Cpp,
     other => other,
   }
 }

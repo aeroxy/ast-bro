@@ -57,13 +57,15 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// `CallEdge::path_root`, `CallGraph::type_aliases` and
 /// `TypeMeta::base_renames`, so an update
 /// decides whether a Rust path starts in the project as a cold build does
-/// (#145).
+/// (#145); v17 adds `CallableMeta::cpp_member` and
+/// `CallableMeta::c_unreachable_external`, so a C call binds to no C++
+/// function it cannot reach.
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
 /// extraction change reaches every file with the next release. Two builds
 /// of one version share a cache; `--rebuild` covers that during review.
-pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v16";
+pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v17";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy, Default)]
 pub enum DeclarationKind {

@@ -250,6 +250,18 @@ pub struct CallableMeta {
   /// or in an unnamed namespace, which has internal linkage (#172).
   #[serde(default)]
   pub file_local: bool,
+  /// An out-of-line C++ member/qualified definition (`void Clock::tick() {}`)
+  /// emitted as `kind == "function"` in the IR, unreachable from bare C calls.
+  #[serde(default)]
+  pub cpp_member: bool,
+  /// Unreachable from a bare C call in another file: true when every
+  /// definition of this qn is `file_local`, `cpp_member`, or a non-`extern "C"`
+  /// C++ function inside a namespace. Tracked separately so merging a `static`
+  /// free function with an out-of-line C++ member stays unreachable from C,
+  /// while merging a `static` free function with an external free function
+  /// stays reachable.
+  #[serde(default)]
+  pub c_unreachable_external: bool,
 }
 
 /// The argument counts one definition accepts, `min..=max`, and whether an
@@ -293,6 +305,8 @@ pub(crate) fn add_callable(
   if let Some(old) = callable_meta.get(qn) {
     meta.arities.extend(&old.arities);
     meta.file_local &= old.file_local;
+    meta.cpp_member &= old.cpp_member;
+    meta.c_unreachable_external &= old.c_unreachable_external;
   }
   callable_meta.insert(qn.clone(), meta);
 }

@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use super::build::{Lang, SuffixIndex};
+use crate::calls::resolve::lang_family;
 
 /// Per-call resolution context — what file is doing the import, and which
 /// language we're resolving for.
@@ -57,14 +58,14 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
   // `self::x` → relative-to-current-dir, `super::x` → ascend one.
   if ctx.lang == Lang::Rust {
     let resolve_with_fallback = |key: String| -> Option<PathBuf> {
-      if let Some(p) = pick_closest(idx.lookup(&key), ctx.from_file) {
+      if let Some(p) = pick_closest(idx.lookup(&key), ctx) {
         return Some(p);
       }
       let mut parts: Vec<&str> = key.split('/').collect();
       while parts.len() > 1 {
         parts.pop();
         let trimmed = parts.join("/");
-        if let Some(p) = pick_closest(idx.lookup(&trimmed), ctx.from_file) {
+        if let Some(p) = pick_closest(idx.lookup(&trimmed), ctx) {
           return Some(p);
         }
       }
@@ -226,13 +227,13 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
   ) {
     let key = spec.replace('.', "/");
     // Try as-is first (matches `<package>/<TypeName>` index entries).
-    if let Some(p) = pick_closest(idx.lookup(&key), ctx.from_file) {
+    if let Some(p) = pick_closest(idx.lookup(&key), ctx) {
       return Some(p);
     }
     // Try with last segment stripped — handles `import foo.Bar.Inner`
     // where Inner is a nested class inside `foo/Bar.java`.
     if let Some((parent, _)) = key.rsplit_once('/') {
-      if let Some(p) = pick_closest(idx.lookup(parent), ctx.from_file) {
+      if let Some(p) = pick_closest(idx.lookup(parent), ctx) {
         return Some(p);
       }
     }
@@ -250,7 +251,7 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
         } else {
           format!("{}/{}", dir.trim_end_matches('/'), rest)
         };
-        if let Some(p) = pick_closest(idx.lookup(&key), ctx.from_file) {
+        if let Some(p) = pick_closest(idx.lookup(&key), ctx) {
           return Some(p);
         }
         // Direct file existence check — handles cases where the
@@ -264,14 +265,14 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
     }
     // 2. Direct suffix lookup — covers projects without composer.json
     // where the file layout happens to mirror the namespace.
-    if let Some(p) = pick_closest(idx.lookup(spec), ctx.from_file) {
+    if let Some(p) = pick_closest(idx.lookup(spec), ctx) {
       return Some(p);
     }
     // 3. Last-segment fallback — class name only (e.g. `Foo` from
     // `App\Core\Foo`). Mirrors the Java nested-class fallback above.
     if let Some(last) = spec.rsplit('/').next() {
       if last != spec {
-        if let Some(p) = pick_closest(idx.lookup(last), ctx.from_file) {
+        if let Some(p) = pick_closest(idx.lookup(last), ctx) {
           return Some(p);
         }
       }
@@ -279,9 +280,9 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
     return None;
   }
 
-  // C++: only relative includes resolve. System headers (`<vector>` etc.)
+  // C / C++: only relative includes resolve. System headers (`<vector>` etc.)
   // arrive here without a `./` prefix and have no project-local target.
-  if ctx.lang == Lang::Cpp {
+  if matches!(ctx.lang, Lang::C | Lang::Cpp) {
     return None;
   }
 
@@ -294,10 +295,7 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
   // Elixir: the file defining the module, by exact name — `Foo.Missing`
   // must not fall back to `Foo`. Stdlib and dependency modules stay external.
   if ctx.lang == Lang::Elixir {
-    return pick_closest(
-      idx.elixir_modules.get(spec).map(|v| v.as_slice()),
-      ctx.from_file,
-    );
+    return pick_closest(idx.elixir_modules.get(spec).map(|v| v.as_slice()), ctx);
   }
 
   // Python `from a.b import c` arrives normalised to `a/b/c` already; see
@@ -311,7 +309,7 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
   // finds `src/a/b/__init__.py` as well as `a/b/__init__.py`.
   let key = spec.replace('.', "/");
   if ctx.lang != Lang::Python {
-    return pick_closest(idx.lookup(&key), ctx.from_file);
+    return pick_closest(idx.lookup(&key), ctx);
   }
   let package = format!("{key}/__init__");
   let mut cands: Vec<PathBuf> = [key.as_str(), package.as_str()]
@@ -322,7 +320,7 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
     .collect();
   cands.sort();
   cands.dedup();
-  pick_closest(Some(&cands), ctx.from_file)
+  pick_closest(Some(&cands), ctx)
 }
 
 /// Whether `file`, found under the slash-joined Python module `key`, is
@@ -391,7 +389,7 @@ fn resolve_relative_path(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) ->
       .join("/"),
     Err(_) => target.display().to_string(),
   };
-  pick_closest(idx.lookup(&rel), ctx.from_file)
+  pick_closest(idx.lookup(&rel), ctx)
 }
 
 /// The file `target` names: the path itself, with the language's
@@ -555,7 +553,7 @@ fn resolve_relative(
       .join("/"),
     Err(_) => return None,
   };
-  pick_closest(idx.lookup(&rel), ctx.from_file)
+  pick_closest(idx.lookup(&rel), ctx)
 }
 
 /// For Go: given a relative directory like `pkg/foo`, return any source
@@ -576,7 +574,13 @@ fn find_dir_file(idx: &SuffixIndex, rel_dir: &str, importer: &Path) -> Option<Pa
   idx
     .by_file
     .keys()
-    .filter(|f| f.parent() == Some(dir_abs.as_path()))
+    .filter(|f| {
+      f.parent() == Some(dir_abs.as_path())
+        && f
+          .extension()
+          .and_then(|e| e.to_str())
+          .is_some_and(|e| e.eq_ignore_ascii_case("go"))
+    })
     .min_by_key(|f| (is_test(f), f.as_path() == importer, f.as_path()))
     .cloned()
 }
@@ -591,18 +595,18 @@ fn shared_leading_segments(a: &Path, b: &Path) -> usize {
 }
 
 /// When multiple files match a suffix, prefer the one whose path shares
-/// the most leading components with the importer.
-fn pick_closest(candidates: Option<&[PathBuf]>, from_file: &Path) -> Option<PathBuf> {
-  let cands = candidates?;
-  if cands.is_empty() {
-    return None;
-  }
-  if cands.len() == 1 {
-    return Some(cands[0].clone());
-  }
+/// the most leading components with the importer. The index holds every
+/// language's files under extensionless keys, so a file the importer's
+/// language cannot import is no match: `util.c` is not `./util` in
+/// JavaScript, nor `App/Foo.c` the class `App\Foo` in PHP.
+fn pick_closest(candidates: Option<&[PathBuf]>, ctx: &ResolveCtx<'_>) -> Option<PathBuf> {
+  let family = lang_family(ctx.lang);
   let mut best: Option<(usize, &PathBuf)> = None;
-  for c in cands {
-    let common = shared_leading_segments(from_file, c);
+  for c in candidates? {
+    if Lang::from_path(c).map(lang_family) != Some(family) {
+      continue;
+    }
+    let common = shared_leading_segments(ctx.from_file, c);
     match best {
       None => best = Some((common, c)),
       Some((prev_common, prev_c)) => {
