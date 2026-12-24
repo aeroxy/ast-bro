@@ -550,13 +550,23 @@ fn _walk_namespace<'a, D: Doc>(
         } else if _function_key(&decl, &protos.path, true)
           .is_some_and(|key| protos.is_extern_c(&key, at))
         {
-          for d in &mut out[start..] {
-            if d.visibility.is_empty() {
-              d.visibility = "extern \"C\"".to_string();
-            }
-          }
+          _mark_extern_c(&mut out[start..]);
         }
       }
+    }
+  }
+}
+
+/// The modifier on a function with C linkage, which C code can call even
+/// when it is declared in a namespace.
+pub(crate) const EXTERN_C: &str = "extern \"C\"";
+
+/// Marks functions as having C linkage, except those already internal: a
+/// `static` function in an `extern "C"` block stays so.
+fn _mark_extern_c(decls: &mut [Declaration]) {
+  for d in decls {
+    if d.visibility != "private" && !d.modifiers.iter().any(|m| m == EXTERN_C) {
+      d.modifiers.push(EXTERN_C.to_string());
     }
   }
 }
@@ -696,11 +706,7 @@ fn _namespace_item<'a, D: Doc>(
       let start = out.len();
       out.extend(_function_to_decl(child, src, false));
       if protos.extern_c {
-        for d in &mut out[start..] {
-          if d.visibility.is_empty() {
-            d.visibility = "extern \"C\"".to_string();
-          }
-        }
+        _mark_extern_c(&mut out[start..]);
       }
     }
     "template_declaration" => out.extend(_template_to_decl(child, src)),
@@ -840,9 +846,7 @@ fn _is_translation_unit(path: &Path) -> bool {
 /// class's members keep their access.
 fn _clear_internal(decls: &mut [Declaration]) {
   for d in decls {
-    if d.visibility == "private" {
-      d.visibility.clear();
-    }
+    d.visibility.clear();
     if d.kind == DeclarationKind::Namespace {
       _clear_internal(&mut d.children);
     }

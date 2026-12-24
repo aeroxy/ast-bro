@@ -449,7 +449,10 @@ fn walk(
       let cpp_namespaced = language == "cpp"
         && d.kind == DeclarationKind::Function
         && !parents.is_empty()
-        && d.visibility != "extern \"C\"";
+        && !d
+          .modifiers
+          .iter()
+          .any(|m| m == crate::adapters::cpp::EXTERN_C);
       callable_locations.push(CallableMeta {
         file: PathBuf::from(rel_file),
         line: d.start_line as u32,

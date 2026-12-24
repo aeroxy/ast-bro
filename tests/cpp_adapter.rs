@@ -1012,6 +1012,42 @@ fn c_bare_call_does_not_reach_cpp_member_with_parenthesized_template_arg() {
 }
 
 #[test]
+fn extern_c_is_a_modifier_and_not_a_visibility() {
+  for source in [
+    "extern \"C\" int one(void) { return 1; }\n",
+    "extern \"C\" { int one(void) { return 1; } }\n",
+    "extern \"C\" int one(void);\nint one(void) { return 1; }\n",
+  ] {
+    let dir = project(&[("one.cpp", source)]);
+    let map = run(&[
+      "map",
+      "--json",
+      dir.path().join("one.cpp").to_str().expect("utf8"),
+    ]);
+    let json: serde_json::Value = serde_json::from_str(&map).expect("json");
+    let one = find_named(&json, "one").expect("one() in the map");
+    assert_eq!(one["visibility"], "", "{source}\n{map}");
+    assert_eq!(
+      one["modifiers"],
+      serde_json::json!(["extern \"C\""]),
+      "{source}\n{map}"
+    );
+  }
+}
+
+/// The first object in `json` whose `name` is `name`.
+fn find_named<'a>(json: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+  if json["name"] == name {
+    return Some(json);
+  }
+  match json {
+    serde_json::Value::Array(items) => items.iter().find_map(|v| find_named(v, name)),
+    serde_json::Value::Object(fields) => fields.values().find_map(|v| find_named(v, name)),
+    _ => None,
+  }
+}
+
+#[test]
 fn c_caller_skips_namespaced_cpp_function_unless_extern_c() {
   let main_c = (
     "main.c",
