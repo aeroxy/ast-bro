@@ -569,14 +569,36 @@ fn names_class_member(signature: &str, name: &str) -> bool {
 /// names no member, nor in a trailing return type (`auto f() -> Clock::tick`).
 /// A return type may hold parentheses of its own (`decltype(0) Clock::tick()`).
 fn in_declarator(before: &str) -> bool {
+  let chars: Vec<char> = before.chars().collect();
   let mut parens = 0usize;
-  for (i, c) in before.char_indices() {
-    match c {
+  let mut angles = 0usize;
+  let mut i = 0;
+  while i < chars.len() {
+    match chars[i] {
+      // A string or character literal holds no parenthesis or arrow. An
+      // apostrophe after a digit is a digit separator (`1'000`), not a literal.
+      quote @ ('"' | '\'') if quote == '"' || !(i > 0 && chars[i - 1].is_ascii_digit()) => {
+        i += 1;
+        while i < chars.len() && chars[i] != quote {
+          i += if chars[i] == '\\' { 2 } else { 1 };
+        }
+      }
       '(' => parens += 1,
       ')' => parens = parens.saturating_sub(1),
-      '-' if parens == 0 && before[i..].starts_with("->") => return false,
+      '<' => angles += 1,
+      '>' => angles = angles.saturating_sub(1),
+      // A trailing return type follows the parameters, outside any template
+      // argument (`Box<p->value>`), so only an arrow there ends the declarator.
+      '-' if chars.get(i + 1) == Some(&'>') => {
+        if parens == 0 && angles == 0 {
+          return false;
+        }
+        i += 2;
+        continue;
+      }
       _ => {}
     }
+    i += 1;
   }
   parens == 0
 }

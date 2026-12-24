@@ -1042,6 +1042,15 @@ fn c_bare_call_tells_members_apart_whatever_parentheses_the_signature_holds() {
     ),
     ("int tick(Clock::tick (*fp)()) { return 1; }\n", true),
     ("auto tick() -> Clock::tick { return {}; }\n", true),
+    (
+      "decltype(\"(\") Clock::tick() { return {}; }\n",
+      false,
+    ),
+    ("decltype(1'000) Clock::tick() { return 1; }\n", false),
+    (
+      "template<int> struct Box {};\nstruct S { int value; };\nconstexpr S s{1};\nconstexpr const S *p = &s;\nstruct Clock { Box<p->value> tick(); };\nBox<p->value> Clock::tick() { return {}; }\n",
+      false,
+    ),
   ] {
     let callers = callers_of("tick", &[("clock.cpp", source), main]);
     assert_eq!(
