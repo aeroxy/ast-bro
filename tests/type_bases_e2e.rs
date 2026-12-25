@@ -226,3 +226,41 @@ fn direct_implements_does_not_claim_transitive_matches() {
     "{all}"
   );
 }
+
+#[test]
+fn javascript_base_classes_are_recorded() {
+  // The JavaScript grammar has no `extends_clause`: the base expression sits
+  // directly under `class_heritage` (#304).
+  let r = Repo::new();
+  r.write(
+    "shapes.js",
+    "export class Base {}\nexport class Child extends Base {}\nexport class Spaced extends /* why */ ns.Base {}\nexport class Alone {}\n",
+  );
+  assert_eq!(bases(&r, "shapes.js", "Child"), ["Base"]);
+  assert_eq!(bases(&r, "shapes.js", "Spaced"), ["ns.Base"]);
+  assert!(bases(&r, "shapes.js", "Alone").is_empty());
+  let implementors = ok(r.run(&["implements", "Base", "."]));
+  assert!(implementors.contains("class Child"), "{implementors}");
+}
+
+#[test]
+fn javascript_parenthesized_base_is_unwrapped() {
+  let r = Repo::new();
+  r.write("p.js", "class Base {}\nclass Child extends (Base) {}\n");
+  assert_eq!(bases(&r, "p.js", "Child"), ["Base"]);
+  let implementors = ok(r.run(&["implements", "Base", "."]));
+  assert!(implementors.contains("class Child"), "{implementors}");
+}
+
+#[test]
+fn javascript_base_expression_forms() {
+  let r = Repo::new();
+  r.write(
+    "f.js",
+    "class Nested extends (/* why */ (ns.Base)) {}\nclass Dotted extends ns./* why */Base {}\nclass Empty extends null {}\nclass Wrapped extends (null) {}\n",
+  );
+  assert_eq!(bases(&r, "f.js", "Nested"), ["ns.Base"]);
+  assert_eq!(bases(&r, "f.js", "Dotted"), ["ns.Base"]);
+  assert!(bases(&r, "f.js", "Empty").is_empty());
+  assert!(bases(&r, "f.js", "Wrapped").is_empty());
+}
