@@ -670,11 +670,27 @@ fn _class_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
         } else {
           vec![h]
         };
-        for inner in bases {
-          if !inner.is_named() || inner.kind() == "comment" {
+        for mut inner in bases {
+          while inner.kind() == "parenthesized_expression" {
+            let kid = inner
+              .children()
+              .find(|c| c.is_named() && c.kind() != "comment");
+            let Some(c) = kid else {
+              break;
+            };
+            inner = c;
+          }
+          // `extends null` is a class without a base.
+          if !inner.is_named() || matches!(&*inner.kind(), "comment" | "null") {
             continue;
           }
-          let t = collapse_ws(&inner.text()).trim_end_matches(',').to_string();
+          let text: String = if inner.kind() == "member_expression" {
+            let parts = inner.children().filter(|c| c.kind() != "comment");
+            parts.map(|c| c.text().to_string()).collect()
+          } else {
+            inner.text().to_string()
+          };
+          let t = collapse_ws(&text).trim_end_matches(',').to_string();
           if !t.is_empty() {
             out.push(t);
           }

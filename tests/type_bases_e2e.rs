@@ -242,3 +242,25 @@ fn javascript_base_classes_are_recorded() {
   let implementors = ok(r.run(&["implements", "Base", "."]));
   assert!(implementors.contains("class Child"), "{implementors}");
 }
+
+#[test]
+fn javascript_parenthesized_base_is_unwrapped() {
+  let r = Repo::new();
+  r.write("p.js", "class Base {}\nclass Child extends (Base) {}\n");
+  assert_eq!(bases(&r, "p.js", "Child"), ["Base"]);
+  let implementors = ok(r.run(&["implements", "Base", "."]));
+  assert!(implementors.contains("class Child"), "{implementors}");
+}
+
+#[test]
+fn javascript_base_expression_forms() {
+  let r = Repo::new();
+  r.write(
+    "f.js",
+    "class Nested extends (/* why */ (ns.Base)) {}\nclass Dotted extends ns./* why */Base {}\nclass Empty extends null {}\nclass Wrapped extends (null) {}\n",
+  );
+  assert_eq!(bases(&r, "f.js", "Nested"), ["ns.Base"]);
+  assert_eq!(bases(&r, "f.js", "Dotted"), ["ns.Base"]);
+  assert!(bases(&r, "f.js", "Empty").is_empty());
+  assert!(bases(&r, "f.js", "Wrapped").is_empty());
+}
