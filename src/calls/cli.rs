@@ -513,7 +513,7 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
   let bare = type_key_of(type_qn, &kind);
 
   // Implementations — qns whose `bases` contained this type's normalized
-  // name. Stable order: file path then line.
+  // name. Stable order: file path, line, then qn.
   let mut implementations: Vec<ImplHit> = calls
     .implementors_of(type_qn)
     .into_iter()
@@ -528,7 +528,7 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
       })
     })
     .collect();
-  implementations.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
+  implementations.sort_by(|a, b| (&a.file, a.line, &a.qn).cmp(&(&b.file, b.line, &b.qn)));
 
   // Constructions — call edges with kind == Construct that resolve to the
   // type, or, unresolved, name it. Caller-side metadata (source qn, file,
@@ -603,7 +603,11 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
     }
   }
 
-  constructions.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
+  // The rows arrive in `HashMap` order. Sorting by the whole dedup key makes
+  // equal rows adjacent, and the strongest confidence is the one kept.
+  constructions.sort_by(|a, b| {
+    (&a.file, a.line, &a.source, a.confidence).cmp(&(&b.file, b.line, &b.source, b.confidence))
+  });
   constructions.dedup_by(|a, b| a.file == b.file && a.line == b.line && a.source == b.source);
 
   let implementations_total = implementations.len();
