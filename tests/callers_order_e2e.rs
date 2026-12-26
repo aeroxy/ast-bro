@@ -95,3 +95,25 @@ fn a_test_caller_does_not_crowd_out_a_production_implementation() {
   assert!(capped.contains("class Impl"), "{capped}");
   assert!(!capped.contains("test_make"), "{capped}");
 }
+
+/// Minified JavaScript puts several callers on one line. The rows come from a
+/// hash map, so a caller's two rows are deduplicated only if the sort keeps
+/// them together (#303).
+#[test]
+fn a_type_with_several_callers_on_one_line_answers_the_same_every_time() {
+  let r = Repo::new();
+  r.write(
+    "app.js",
+    "class Foo{static make(){return new Foo()}}function a(){new Foo();Foo.make()}function b(){new Foo()}\n",
+  );
+  let first = ok(r.run(&["callers", "Foo"]));
+  assert!(first.contains("## 3 construction(s)"), "{first}");
+  let kept = first
+    .lines()
+    .find(|l| l.contains("app.js::a "))
+    .unwrap_or_else(|| panic!("no row for a: {first}"));
+  assert!(kept.contains("(Exact)"), "{first}");
+  for _ in 0..30 {
+    assert_eq!(ok(r.run(&["callers", "Foo"])), first);
+  }
+}

@@ -48,7 +48,8 @@ impl std::fmt::Display for Qn {
   }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Ordered strongest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Confidence {
   /// Resolved via single same-file or single-import match — high trust.
   Exact,
