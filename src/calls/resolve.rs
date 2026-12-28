@@ -1266,6 +1266,9 @@ pub struct Scopes {
   /// `impl Default for Config`). An `impl` in another file than its type
   /// (`impl_Config`) counts for the type.
   rust_traits: HashMap<String, HashSet<(String, String)>>,
+  /// The project's Rust modules named `std`, `core` or `alloc`, by qn
+  /// (`src/lib.rs::core` for `mod core;` or `mod core { … }` there).
+  pub(crate) rust_std_modules: HashSet<String>,
 }
 
 /// Every scope path the project declares, with the language that declares
@@ -1326,6 +1329,9 @@ pub(crate) fn scope_paths<'a>(
       rust_files.push(qn);
       if drop == 0 {
         rust_scopes.push(qn);
+        if matches!(qn.name(), "std" | "core" | "alloc") {
+          out.rust_std_modules.insert(qn.0.clone());
+        }
       }
     }
   };

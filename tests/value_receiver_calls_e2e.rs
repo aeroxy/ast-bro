@@ -2526,3 +2526,85 @@ fn a_python_type_s_method_comes_from_the_type_the_import_names_not_from_its_name
     "{out}"
   );
 }
+
+/// A project `File` with `as_raw_fd`, and `use std::fs::File;` in
+/// `src/reaper.rs`; `root` adds lines to `src/lib.rs`.
+fn std_module_project(r: &Repo, root: &str) {
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    &format!("pub mod fs;\npub mod reaper;\n{root}"),
+  );
+  r.write("src/fs/mod.rs", "pub mod file;\npub use file::File;\n");
+  r.write(
+    "src/fs/file.rs",
+    "pub struct File;\n\nimpl File {\n    pub fn as_raw_fd(&self) -> i32 {\n        0\n    }\n}\n",
+  );
+  r.write(
+    "src/reaper.rs",
+    "use std::fs::File;\nuse std::os::fd::AsRawFd;\n\npub fn go(f: &File) -> i32 {\n    f.as_raw_fd()\n}\n",
+  );
+}
+
+#[test]
+fn a_project_module_named_std_does_not_make_std_a_project_path() {
+  // tokio has `src/loom/std/`. A module named `std` anywhere in the tree
+  // does not make `use std::fs::File;` a project type: the call is not
+  // `Exact` to the project's `File::as_raw_fd`, and stays a possible
+  // caller of it.
+  for (root, extra) in [("pub(crate) mod loom;\n", true), ("mod std {}\n", false)] {
+    let r = Repo::new();
+    std_module_project(&r, root);
+    if extra {
+      r.write("src/loom/mod.rs", "pub(crate) mod std;\n");
+      r.write("src/loom/std/mod.rs", "pub(crate) mod sys {}\n");
+    }
+    let out = callees(&r, "go");
+    assert_ne!(
+      edge(&out, "src/fs/file.rs::File::as_raw_fd"),
+      Some("Exact"),
+      "{root}: {out}"
+    );
+    let out = callers(&r, "File.as_raw_fd");
+    assert!(out.contains("src/reaper.rs::go"), "{root}: {out}");
+  }
+}
+
+#[test]
+fn a_module_named_core_that_the_caller_s_file_declares_is_the_project_s() {
+  // `pub mod core;` in `src/lib.rs` makes `core::Thing` there the
+  // project's type, as `pub mod std;` does for `std::Mutexx` in
+  // `src/loom/mod.rs`: the call keeps its project method, also for a
+  // builtin method name.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod core;\npub mod loom;\n\npub fn go(y: core::Thing) -> usize {\n    y.len()\n}\n",
+  );
+  r.write(
+    "src/core.rs",
+    "pub struct Thing;\n\nimpl Thing {\n    pub fn len(&self) -> usize {\n        0\n    }\n}\n",
+  );
+  r.write(
+    "src/loom/mod.rs",
+    "pub mod std;\n\npub fn in_loom(m: std::Mutexx) -> usize {\n    m.len()\n}\n",
+  );
+  r.write(
+    "src/loom/std.rs",
+    "pub struct Mutexx;\n\nimpl Mutexx {\n    pub fn len(&self) -> usize {\n        0\n    }\n}\n",
+  );
+  let out = callers(&r, "Thing.len");
+  assert!(out.contains("depth=1 src/lib.rs::go"), "{out}");
+  let out = callers(&r, "Mutexx.len");
+  assert!(out.contains("depth=1 src/loom/mod.rs::in_loom"), "{out}");
+  // The same for an inline module.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "mod core {\n    pub struct T;\n    impl T {\n        pub fn len(&self) -> usize {\n            0\n        }\n    }\n}\n\npub fn g(t: core::T) -> usize {\n    t.len()\n}\n",
+  );
+  let out = callers(&r, "T.len");
+  assert!(out.contains("depth=1 src/lib.rs::g"), "{out}");
+}

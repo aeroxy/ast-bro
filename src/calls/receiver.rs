@@ -484,6 +484,7 @@ pub(crate) fn type_head(ty: &str) -> &str {
     .next()
     .unwrap_or(ty)
 }
+
 /// Whether `target`, the file of a Python import edge, is the submodule
 /// `name` (`name.py` or `name/__init__.py`) rather than the module that
 /// holds it.
@@ -544,7 +545,17 @@ pub(crate) fn type_origin(
     let root = path_root_through(Some(head.to_string()), |n| binding.filter(|b| b.local == n));
     let origin = if path_outside(root.as_deref(), scopes) {
       Origin::Outside
-    } else if root.as_deref().is_some_and(|r| path_unsure(r, scopes)) {
+    } else if root.as_deref().is_some_and(|r| {
+      // A project module named `std`, `core` or `alloc` makes the root a
+      // project name (tokio's `src/loom/std/`), but only the file that
+      // declares it (`mod std;` or `mod std { … }`) means that module by it.
+      path_unsure(r, scopes)
+        || (matches!(r, "std" | "core" | "alloc")
+          && !scopes.rust_std_modules.contains(&format!(
+            "{}::{r}",
+            crate::calls::pass::file_rel(&deps.root, file)
+          )))
+    }) {
       Origin::Unsure
     } else {
       Origin::Project
