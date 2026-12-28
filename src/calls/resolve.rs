@@ -2385,7 +2385,23 @@ pub(crate) fn module_call(
   external_modules: &HashSet<Qn>,
 ) -> Option<Qn> {
   let lang = Lang::from_path(from_file)?;
-  let ctx = resolve_ctx(from_file, lang, aliases);
+  // Rust: the modules the file declares at its top (`mod engine;` is the
+  // namespace `src/main.rs::engine`), so a first segment that names a
+  // module file no `mod` declares is no module of the crate, and the
+  // package's own name in `main.rs` after `mod engine;` is the module,
+  // as the dep graph reads them.
+  let rel = file_rel(root, from_file);
+  let mods: Vec<String> = namespaces
+    .iter()
+    .chain(external_modules)
+    .filter_map(|qn| qn.0.strip_prefix(&rel)?.strip_prefix("::"))
+    .filter(|m| !m.contains("::"))
+    .map(str::to_string)
+    .collect();
+  let mut ctx = resolve_ctx(from_file, lang, aliases);
+  if lang == Lang::Rust {
+    ctx.rust_mods = Some(&mods);
+  }
   let is_type = |qn: &Qn| {
     type_by_name
       .get(&crate::calls::graph::type_key(Some(lang), qn.name()))

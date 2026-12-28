@@ -188,9 +188,14 @@ fn start(segs: &[&str], ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Start
         // name, and in another crate, where a `mod` must declare it,
         // rustc rejects the path as ambiguous, so the module is the answer
         // kept from before. Without the file's `mod` list (the call
-        // resolver) a module file there is not known to be declared.
-        if child && (ctx.rust_mods.is_some() || crate_root(from, idx).as_ref() == Some(&lib)) {
+        // resolver) a module file there is not known to be declared, and
+        // in a call path a declared module comes before the extern crate:
+        // the path may name either, so it starts at no module of the crate.
+        let in_lib = crate_root(from, idx).as_ref() == Some(&lib);
+        if child && (ctx.rust_mods.is_some() || in_lib) {
           Start::At(here, 0)
+        } else if child {
+          Start::Outside(0)
         } else {
           Start::At(module_of(lib, idx), 1)
         }

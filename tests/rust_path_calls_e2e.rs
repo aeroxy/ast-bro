@@ -916,3 +916,26 @@ fn a_path_to_a_constant_or_static_reaches_no_declaration() {
     );
   }
 }
+
+#[test]
+fn a_module_main_declares_named_like_the_package_is_not_the_library() {
+  // Package `engine`, `src/main.rs` with `mod engine;` and a call
+  // `engine::run()`: in a call path the module comes before the extern
+  // crate, so the call is not the library's `run`. The call resolver has
+  // no `mod` list to tell it from a module file nothing declares, so the
+  // call keeps main's answer.
+  let r = Repo::new();
+  r.write("Cargo.toml", "[package]\nname = \"engine\"\n");
+  r.write("src/lib.rs", "pub fn run() {}\n");
+  r.write("src/engine.rs", "pub fn run() {}\n");
+  r.write(
+    "src/main.rs",
+    "mod engine;\nfn main() {\n    engine::run();\n}\n",
+  );
+  let out = callees(&r, "main");
+  assert_ne!(
+    rows(&out, "src/main.rs", 3),
+    ["src/lib.rs::run  (Exact)"],
+    "{out}"
+  );
+}

@@ -3692,6 +3692,39 @@ fn a_rust_use_through_a_path_attribute_follows_the_attribute_s_edits() {
 }
 
 #[test]
+fn a_rust_call_by_the_package_s_name_follows_main_s_mod_line() {
+  // Package `engine`: `engine::run()` in `src/main.rs` is the module after
+  // `mod engine;` and the library without it (#282). The line arrives and
+  // leaves, and the module file goes.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"engine\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub fn run() {}\n");
+    write(root, "src/engine.rs", "pub fn run() {}\n");
+    write(root, "src/main.rs", "fn main() {\n    engine::run();\n}\n");
+  };
+  let with_mod = |r: &Path| {
+    write(
+      r,
+      "src/main.rs",
+      "mod engine;\nfn main() {\n    engine::run();\n}\n",
+    )
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &with_mod,
+      &|r| write(r, "src/main.rs", "fn main() {\n    engine::run();\n}\n"),
+      &with_mod,
+      &|r| std::fs::remove_file(r.join("src/engine.rs")).unwrap(),
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_receiver_type_through_a_barrel_follows_the_barrel_s_edits() {
   // `x: Svc` imported from the barrel `a/index.ts` reads the files the
   // barrel leads to (#277): the barrel turns from `export *` into a named
