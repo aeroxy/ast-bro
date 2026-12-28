@@ -2932,3 +2932,40 @@ fn a_rust_type_beside_a_glob_from_outside_stays_the_project_s_where_it_is_known(
     "{out}"
   );
 }
+
+// ---------- Review 18 ----------
+
+#[test]
+fn a_rust_type_beside_a_glob_from_outside_keeps_main_s_caller() {
+  // `use crate::types::*;` and `use std::io::prelude::*;`: `x.len()` on
+  // `x: T` keeps main's `Inferred` row, though a name std also has.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod types;\npub mod user;\n");
+  r.write(
+    "src/types.rs",
+    "pub struct T;\nimpl T {\n    pub fn len(&self) -> usize {\n        0\n    }\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::types::*;\nuse std::io::prelude::*;\npub fn go(x: T) {\n    x.len();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(edge(&out, "src/types.rs::T::len").is_some(), "{out}");
+  assert_ne!(edge(&out, "src/types.rs::T::len"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_typescript_type_through_a_named_re_export_keeps_main_s_caller() {
+  // `a/index.ts` has `export { Svc } from "./svc"`, which is not followed:
+  // `x.get()` keeps a row to `a/svc.ts`, though a name builtins have.
+  let r = Repo::new();
+  r.write("a/svc.ts", "export class Svc {\n  get(): void {}\n}\n");
+  r.write("a/index.ts", "export { Svc } from \"./svc\";\n");
+  r.write(
+    "main.ts",
+    "import { Svc } from \"./a\";\nexport function go(x: Svc): void {\n  x.get();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(edge(&out, "a/svc.ts::Svc::get").is_some(), "{out}");
+}

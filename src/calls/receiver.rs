@@ -466,6 +466,7 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
         };
       }
       Kind::Unknown => {}
+      Kind::Undecided => return Narrowed::Unchanged(cands),
     }
   }
   if call.on_value && builtin_method(lang, call.name) {
@@ -732,6 +733,12 @@ enum Kind {
   /// outside (a Python type variable, a DOM type), or one it
   /// declares as an alias: its methods are not known.
   Unknown,
+  /// A project type of the name that the import does not show to be the
+  /// type (a Rust glob from outside the project beside it, a TypeScript
+  /// import the walk did not follow to the declaring file): the call is
+  /// decided as without a receiver type, by main's rule, so no candidate
+  /// is held back for a builtin method name.
+  Undecided,
 }
 
 /// What the receiver's type `ty` is, after the import that renames it.
@@ -807,14 +814,22 @@ fn classify(
     && !types.is_empty()
     && !types.iter().any(|t| t.file() == file)
   {
-    return Kind::Unknown;
+    return if origin.unbound {
+      Kind::Unknown
+    } else {
+      Kind::Undecided
+    };
   }
   // Python: `from reexp import Parent`, where `reexp.py` binds `Parent`
   // to `Base`, is no project class `Parent` that another file declares.
   if !origin.seen_in.is_empty() && !types.is_empty() {
     let seen = |t: &Qn| t.file() == file || origin.seen_in.iter().any(|f| Path::new(t.file()) == f);
     if !types.iter().any(seen) {
-      return Kind::Unknown;
+      return if lang.map(lang_family) == Some(Lang::TypeScript) {
+        Kind::Undecided
+      } else {
+        Kind::Unknown
+      };
     }
     types.retain(seen);
   }
