@@ -3000,6 +3000,61 @@ fn rust_a_use_through_a_mod_with_a_path_attribute_reaches_that_file() {
 }
 
 #[test]
+fn rust_two_cfg_arms_of_a_path_module_place_neither() {
+  // tokio's `process/mod.rs`: `#[cfg(unix)] #[path = "unix/mod.rs"] mod
+  // imp;` and `#[cfg(windows)] #[path = "windows.rs"] mod imp;`. A path
+  // through `imp` is not known to reach either file, so it reaches
+  // neither.
+  let (_tmp, edges, _external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+    ("src/lib.rs", "pub mod process;\n"),
+    (
+      "src/process/mod.rs",
+      "#[cfg(unix)]\n#[path = \"unix/mod.rs\"]\nmod imp;\n#[cfg(windows)]\n#[path = \"windows.rs\"]\nmod imp;\npub mod user;\n",
+    ),
+    ("src/process/unix/mod.rs", "pub mod orphan;\n"),
+    ("src/process/unix/orphan.rs", "pub fn o() {}\n"),
+    ("src/process/windows.rs", "pub fn w() {}\n"),
+    (
+      "src/process/user.rs",
+      "use crate::process::imp::orphan::o;\npub fn go() { o(); }\n",
+    ),
+  ]);
+  assert!(
+    !has_use_edge(&edges, "src/process/user.rs", "src/process/windows.rs"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn rust_a_path_through_an_inline_module_takes_no_namesake_the_file_places() {
+  // `#[path = "arch/general.rs"] pub mod general;` beside `pub mod inl {
+  // pub mod general; }`: `crate::inl::general` is `src/inl/general.rs`,
+  // the inline module's child, not the file the attribute places.
+  let (_tmp, edges, _external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+    (
+      "src/lib.rs",
+      "#[path = \"arch/general.rs\"]\npub mod general;\npub mod inl {\n    pub mod general;\n}\npub mod user;\n",
+    ),
+    ("src/arch/general.rs", "pub fn g() {}\n"),
+    ("src/inl/general.rs", "pub fn h() {}\n"),
+    (
+      "src/user.rs",
+      "use crate::inl::general::h;\nuse crate::general::g;\npub fn go() { h(); g(); }\n",
+    ),
+  ]);
+  assert!(
+    has_use_edge(&edges, "src/user.rs", "src/inl/general.rs"),
+    "{edges}"
+  );
+  assert!(
+    has_use_edge(&edges, "src/user.rs", "src/arch/general.rs"),
+    "{edges}"
+  );
+}
+
+#[test]
 fn rust_a_module_of_main_named_like_the_package_is_that_module() {
   // Package `engine`, `src/main.rs` with `mod engine; use engine::run;`:
   // the module `main.rs` declares, not the library (#281 review,

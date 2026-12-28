@@ -98,7 +98,8 @@ pub(super) fn resolve_rust(
 /// an inline module (`mod a { … }`), whose children live in `<dir>/a/`,
 /// so the walk goes on below it. The answer is the last module file found,
 /// or the start module's file when no segment names one.
-/// A module `#[path = "…"]` places goes on from the file it names.
+/// A module `#[path = "…"]` places goes on from the file it names; only
+/// at the top of a file, as one below an inline module is that module's.
 fn walk(
   start: Module,
   segs: &[&str],
@@ -107,9 +108,13 @@ fn walk(
 ) -> Option<(PathBuf, bool)> {
   let Module { mut file, mut dir } = start;
   let mut last_is_file = false;
+  // The walk is at the top of `file`, not inside one of its inline
+  // modules.
+  let mut at_top = true;
   for seg in segs {
     let placed = ctx
       .rust_path_mods
+      .filter(|_| at_top)
       .and_then(|m| m.get(&(file.clone(), seg.to_string())))
       .cloned();
     if let Some(placed) = placed {
@@ -122,6 +127,7 @@ fn walk(
     let child = child_module(&dir, seg, idx);
     dir = dir.join(seg);
     last_is_file = child.is_some();
+    at_top = child.is_some();
     if let Some(child) = child {
       file = child;
     }

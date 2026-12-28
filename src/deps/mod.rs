@@ -70,20 +70,36 @@ pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &Pro
   // The Rust modules `#[path = "…"]` places, by declaring file and name,
   // read from every file's imports: a path through such a module (`use
   // crate::general::g;`) walks into the file the attribute names.
-  let rust_path_mods: std::collections::HashMap<(PathBuf, String), PathBuf> = graph
-    .imports
-    .iter()
-    .flat_map(|(file, imports)| {
-      imports.iter().filter_map(move |ri| {
-        let rel = ri.spec.strip_prefix(crate::deps::extract::MOD_PATH_ATTR)?;
-        let name = ri.raw_path.clone()?;
-        let target = resolver::resolve::lexical_join(file.parent()?, rel);
-        idx
-          .by_file
-          .contains_key(&target)
-          .then(|| ((file.clone(), name), target))
-      })
-    })
+  // Two `cfg` arms that place one name at two files (tokio's `mod imp;`
+  // for unix and for windows) place it nowhere the walk can know.
+  let mut rust_path_mods: std::collections::HashMap<(PathBuf, String), Option<PathBuf>> =
+    std::collections::HashMap::new();
+  for (file, imports) in &graph.imports {
+    for ri in imports {
+      let (Some(rel), Some(name), Some(dir)) = (
+        ri.spec.strip_prefix(crate::deps::extract::MOD_PATH_ATTR),
+        ri.raw_path.clone(),
+        file.parent(),
+      ) else {
+        continue;
+      };
+      let target = resolver::resolve::lexical_join(dir, rel);
+      if !idx.by_file.contains_key(&target) {
+        continue;
+      }
+      rust_path_mods
+        .entry((file.clone(), name))
+        .and_modify(|t| {
+          if t.as_ref() != Some(&target) {
+            *t = None;
+          }
+        })
+        .or_insert(Some(target));
+    }
+  }
+  let rust_path_mods: std::collections::HashMap<(PathBuf, String), PathBuf> = rust_path_mods
+    .into_iter()
+    .filter_map(|(k, t)| Some((k, t?)))
     .collect();
   let resolved: Vec<(PathBuf, Vec<DepEdge>, Vec<String>)> = graph
     .imports
