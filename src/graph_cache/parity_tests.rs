@@ -3570,6 +3570,59 @@ fn a_typescript_base_the_tables_cannot_follow_that_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_receiver_type_in_an_inline_module_follows_the_module_s_edits() {
+  // `go` moves into `mod tests`, where the file's `use` is not its scope,
+  // and back; an `impl` of the name for a namesake comes and goes (#281).
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod a;\npub mod c;\npub mod user;\n",
+    );
+    let ty = "pub struct T;\nimpl T {\n    pub fn work(&self) {}\n}\n";
+    write(root, "src/a.rs", ty);
+    write(root, "src/c.rs", "pub struct T;\n");
+    write(
+      root,
+      "src/user.rs",
+      "use crate::a::T;\npub fn go(x: T) {\n    x.work();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/user.rs",
+          "use crate::a::T;\nmod tests {\n    pub fn go(x: super::T) {\n        x.work();\n    }\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/user.rs",
+          "use crate::a::T;\npub fn go(x: T) {\n    x.work();\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/c.rs",
+          "pub struct T;\nimpl T {\n    pub fn work(&self) {}\n}\n",
+        )
+      },
+      &|r| write(r, "src/c.rs", "pub struct T;\n"),
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_base_no_import_binds_through_edits() {
   // `class Child extends Error` with no import: a project `class Error` in
   // another file arrives and leaves, the file declares its own `Error`,

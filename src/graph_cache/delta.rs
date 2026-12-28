@@ -784,6 +784,11 @@ pub fn apply_delta_to_calls(
             idx: &imports.idx,
             aliases: &imports.aliases,
             type_by_name: &calls.type_by_name,
+          })
+          .filter(|_| {
+            !crate::calls::receiver::in_inline_module(&e.source, |q| {
+              calls.namespaces.contains(q) && !calls.external_modules.contains(q)
+            })
           }),
         ),
         file: &caller_file,

@@ -3262,6 +3262,150 @@ fn a_python_name_a_package_declares_beside_a_submodule_of_its_name_is_the_packag
   assert!(edge(&out, "pkg/__init__.py::T::append").is_some(), "{out}");
 }
 
+const LEN: &str =
+  "impl T {\n    pub fn work(&self) {}\n    pub fn len(&self) -> usize {\n        0\n    }\n}\n";
+
+#[test]
+fn a_rust_type_a_glob_finds_beside_a_test_module_s_glob_keeps_main_s_caller() {
+  // `use crate::types::*;`, and `use super::*;` in `mod tests`: the test
+  // module's glob is not the file's.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod types;\npub mod user;\n");
+  r.write("src/types.rs", &format!("pub struct T;\n{LEN}"));
+  r.write(
+    "src/user.rs",
+    "use crate::types::*;\npub fn go(x: T) {\n    x.len();\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {\n        go(T);\n    }\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(edge(&out, "src/types.rs::T::len").is_some(), "{out}");
+}
+
+#[test]
+fn a_rust_type_a_glob_finds_beside_an_enum_s_glob_keeps_main_s_caller() {
+  // `use Kind::*;` brings in `Kind`'s variants, no type.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod types;\npub mod user;\n");
+  r.write("src/types.rs", &format!("pub struct T;\n{LEN}"));
+  r.write(
+    "src/user.rs",
+    "use crate::types::*;\nuse Kind::*;\npub enum Kind {\n    A,\n}\npub fn go(x: T, k: Kind) {\n    x.len();\n    match k {\n        A => {}\n    }\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(edge(&out, "src/types.rs::T::len").is_some(), "{out}");
+}
+
+#[test]
+fn a_rust_type_a_module_re_exports_beside_a_prelude_s_re_export_keeps_main_s_caller() {
+  // `lib.rs` has `pub use error::Error;` and `pub mod prelude { pub use
+  // crate::Error; }`: both lead to `src/error.rs`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod error;\npub mod user;\npub use error::Error;\npub mod prelude {\n    pub use crate::Error;\n}\n",
+  );
+  r.write(
+    "src/error.rs",
+    &format!("pub struct Error;\n{}", LEN.replace('T', "Error")),
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::Error;\npub fn go(e: Error) {\n    e.len();\n}\npub fn go2(e: crate::prelude::Error) {\n    e.len();\n}\n",
+  );
+  for f in ["go", "go2"] {
+    let out = callees(&r, f);
+    assert!(
+      edge(&out, "src/error.rs::Error::len").is_some(),
+      "{f}: {out}"
+    );
+  }
+}
+
+#[test]
+fn a_rust_type_past_many_globs_keeps_main_s_caller() {
+  // `lib.rs` has 40 times `pub mod mN; pub use mN::*;`; `m3.rs` declares
+  // `T`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  let mut lib = String::from("pub mod user;\n");
+  for i in 0..40 {
+    lib.push_str(&format!("pub mod m{i};\npub use m{i}::*;\n"));
+    let body = if i == 3 {
+      format!("pub struct T;\n{LEN}")
+    } else {
+      rust_type(&format!("S{i}"))
+    };
+    r.write(&format!("src/m{i}.rs"), &body);
+  }
+  r.write("src/lib.rs", &lib);
+  r.write(
+    "src/user.rs",
+    "use crate::T;\npub fn go(x: &T) -> usize {\n    x.len()\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert!(edge(&out, "src/m3.rs::T::len").is_some(), "{out}");
+}
+
+#[test]
+fn a_rust_type_in_an_inline_module_is_not_read_from_the_file_s_scope() {
+  // `super::T` in `mod tests` of `a.rs` is `a::T`; `T` and `self::T` in
+  // `mod sub` are `sub::T`, whatever the file's `use` binds.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    &format!("pub mod a;\npub mod b;\npub mod other;\npub struct T;\n{LEN}"),
+  );
+  r.write(
+    "src/a.rs",
+    &format!("pub struct T;\n{}mod tests {{\n    pub fn go(x: super::T) {{\n        x.work();\n    }}\n}}\n", LEN.replace("0\n", "1\n")),
+  );
+  r.write("src/other.rs", &format!("pub struct T;\n{LEN}"));
+  r.write(
+    "src/b.rs",
+    &format!("use crate::other::T;\npub mod sub {{\npub struct T;\n{LEN}pub fn inner(x: T) {{\n    x.work();\n}}\npub fn inner2(x: self::T) {{\n    x.work();\n}}\n}}\n"),
+  );
+  let out = callees(&r, "tests.go");
+  assert_ne!(edge(&out, "src/lib.rs::T::work"), Some("Exact"), "{out}");
+  for f in ["inner", "inner2"] {
+    let out = callees(&r, &format!("sub.{f}"));
+    assert_ne!(
+      edge(&out, "src/other.rs::T::work"),
+      Some("Exact"),
+      "{f}: {out}"
+    );
+  }
+}
+
+#[test]
+fn a_rust_type_followed_to_its_file_takes_no_impl_of_a_namesake() {
+  // `d.rs` has `use crate::c::T; impl T { … }`: its methods are `c::T`'s,
+  // not those of the `a::T` that `user.rs` follows to.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod a;\npub mod c;\npub mod d;\npub mod user;\n",
+  );
+  r.write(
+    "src/a.rs",
+    "pub struct T;\npub trait W {\n    fn work(&self) {}\n}\nimpl W for T {}\n",
+  );
+  r.write("src/c.rs", "pub struct T;\n");
+  r.write(
+    "src/d.rs",
+    "use crate::c::T;\nimpl T {\n    pub fn work(&self) {}\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::a::{T, W};\npub fn go(x: T) {\n    x.work();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "src/d.rs::impl_T::work"), Some("Exact"), "{out}");
+}
+
 #[test]
 fn a_typescript_base_no_import_binds_is_not_another_file_s_class() {
   // `class Child extends Error {}` with no import of `Error` extends the

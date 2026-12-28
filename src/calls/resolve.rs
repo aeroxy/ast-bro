@@ -684,6 +684,11 @@ pub fn run_with_table(
             idx: &suffix_idx,
             aliases: &aliases,
             type_by_name,
+          })
+          .filter(|_| {
+            !receiver::in_inline_module(&raw.source, |q| {
+              fp.namespaces.contains(q) && !fp.external_modules.contains(q)
+            })
           }),
         ),
         file: &caller_file,

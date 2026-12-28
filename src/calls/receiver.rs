@@ -322,6 +322,28 @@ pub(crate) struct RustFollowCtx<'a> {
   pub type_by_name: &'a HashMap<String, Vec<Qn>>,
 }
 
+/// Whether the caller `source` is inside an inline module (`mod tests {
+/// … }`) of its file, by `inline`, which says whether a qualified name is
+/// one: its scope is that module's, which the file's `use`s do not show,
+/// so [`rust_follow`] does not follow its types.
+pub(crate) fn in_inline_module(source: &Qn, inline: impl Fn(&Qn) -> bool) -> bool {
+  let file = source.file();
+  let Some(rest) = source
+    .0
+    .strip_prefix(file)
+    .and_then(|r| r.strip_prefix("::"))
+  else {
+    return false;
+  };
+  let mut prefix = file.to_string();
+  let segs: Vec<&str> = rest.split("::").collect();
+  segs[..segs.len().saturating_sub(1)].iter().any(|seg| {
+    prefix.push_str("::");
+    prefix.push_str(seg);
+    inline(&Qn::new(prefix.clone()))
+  })
+}
+
 /// The names of the `mod x;` declarations at the top of `file`, as the dep
 /// graph reads them (`deps::resolve_all`).
 fn rust_mods_of(deps: &DepGraph, file: &Path) -> Vec<String> {
@@ -1156,13 +1178,26 @@ fn classify(
   // the project.
   if !types.is_empty() {
     match &origin.rust {
+      // An `impl` of the name apart from the file, beside a namesake, may
+      // be for either type (`use crate::c::T; impl T { … }`): the answer
+      // stays by name.
+      Some(Followed::File(f))
+        if types.len() > 1
+          && tables
+            .type_by_name
+            .get(&type_key(lang, &format!("impl_{key}")))
+            .is_some_and(|qns| qns.iter().any(|qn| Path::new(qn.file()) != f)) => {}
       Some(Followed::File(f)) => {
         types.retain(|t| Path::new(t.file()) == f);
         if types.is_empty() {
-          return Kind::Unknown;
+          return Kind::Undecided;
         }
       }
-      Some(Followed::Unknown) => return Kind::Unknown,
+      // No project type of the name is known to be the type, nor known
+      // not to be (two bindings, a glob that leads nowhere the dep graph
+      // shows, one from outside): the call is decided as without its
+      // type, as on main, so a builtin method name keeps its caller.
+      Some(Followed::Unknown) => return Kind::Undecided,
       // A path the dep graph does not show the end of (a sibling crate's
       // name, a re-export a macro writes) keeps the answer by name: as
       // `Unknown` it cost tokio's `JoinSet` and `ReadBuf` callers.
