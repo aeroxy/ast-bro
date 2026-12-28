@@ -73,9 +73,13 @@ pub(super) fn resolve_rust(
           return suffix_lookup(&segs, ctx, idx);
         }
         // The crate's own name is an extern crate only to the package's
-        // other crates (`main.rs`, `src/bin/`, `tests/`): inside the
-        // library, a child module of the name comes first.
-        if child && crate_root(from, idx).as_ref() == Some(&lib) {
+        // other crates (`main.rs`, `src/bin/`, `tests/`). A child module
+        // of the name comes first: inside the library it shadows the
+        // name, and in another crate, where a `mod` must declare it,
+        // rustc rejects the path as ambiguous, so the module is the answer
+        // kept from before. Without the file's `mod` list (the call
+        // resolver) a module file there is not known to be declared.
+        if child && (ctx.rust_mods.is_some() || crate_root(from, idx).as_ref() == Some(&lib)) {
           (here, &segs[..])
         } else {
           (module_of(lib, idx), &segs[1..])

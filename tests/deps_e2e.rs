@@ -2970,3 +2970,28 @@ fn rust_an_example_bench_or_test_path_is_a_crate_root() {
     "{edges}"
   );
 }
+
+#[test]
+fn rust_a_module_of_main_named_like_the_package_is_that_module() {
+  // Package `engine`, `src/main.rs` with `mod engine; use engine::run;`:
+  // the module `main.rs` declares, not the library (#281 review,
+  // CodeRabbit `rust_path.rs:78`). rustc rejects the path as ambiguous
+  // when both exist, so the module is main's answer kept.
+  let (_tmp, edges, _external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"engine\"\n"),
+    ("src/lib.rs", "pub fn run() {}\n"),
+    ("src/engine.rs", "pub fn run() {}\n"),
+    (
+      "src/main.rs",
+      "mod engine;\nuse engine::run;\nfn main() { run(); }\n",
+    ),
+  ]);
+  assert!(
+    has_use_edge(&edges, "src/main.rs", "src/engine.rs"),
+    "{edges}"
+  );
+  assert!(
+    !has_use_edge(&edges, "src/main.rs", "src/lib.rs"),
+    "{edges}"
+  );
+}
