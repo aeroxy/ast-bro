@@ -2387,3 +2387,109 @@ fn a_python_receiver_type_is_a_project_type_only_where_its_import_s_file_declare
     assert!(out.contains("use.py::go"), "{user}: {out}");
   }
 }
+
+// ---------- Review round on the rebased stack (aeroxy, #284) ----------
+
+/// `lzma.py` only re-exports `LZMADecompressor` from a C module, and an
+/// unrelated `zipfile.py` declares a class of that name.
+fn lzma_project(r: &Repo, import: &str) {
+  r.write(
+    "lzma.py",
+    "from _lzma import LZMACompressor, LZMADecompressor\n",
+  );
+  r.write(
+    "zipfile.py",
+    "class LZMADecompressor:\n    def decompress(self, data):\n        return data\n",
+  );
+  r.write(
+    "test_lzma.py",
+    &format!(
+      "{import}\n\ndef go(lzd: LZMADecompressor):\n    lzd.decompress(b\"\")\n\ndef make():\n    lzd = LZMADecompressor()\n    lzd.decompress(b\"\")\n"
+    ),
+  );
+}
+
+#[test]
+fn a_python_name_after_the_first_of_an_import_is_read_from_its_module() {
+  // The type of the second name of `from lzma import A, B` comes from
+  // `lzma.py` as the first's does: `lzma.py` does not declare it, so the
+  // receiver has no project type, and `zipfile.py`'s class of that name is
+  // not it (cpython's `test_lzma.py`).
+  let r = Repo::new();
+  lzma_project(&r, "from lzma import LZMACompressor, LZMADecompressor");
+  for f in ["go", "make"] {
+    let out = callees(&r, f);
+    assert_ne!(
+      edge(&out, "zipfile.py::LZMADecompressor::decompress"),
+      Some("Exact"),
+      "{f}: {out}"
+    );
+  }
+  let out = callers(&r, "LZMADecompressor.decompress");
+  assert!(out.contains("test_lzma.py::go"), "{out}");
+  assert!(out.contains("test_lzma.py::make"), "{out}");
+}
+
+#[test]
+fn a_python_name_first_or_alone_in_its_import_is_read_from_its_module() {
+  // Guards for the fix above: the first name, and a name imported alone,
+  // already came from their module.
+  for import in [
+    "from lzma import LZMADecompressor, LZMACompressor",
+    "from lzma import LZMADecompressor",
+  ] {
+    let r = Repo::new();
+    lzma_project(&r, import);
+    let out = callees(&r, "go");
+    assert_ne!(
+      edge(&out, "zipfile.py::LZMADecompressor::decompress"),
+      Some("Exact"),
+      "{import}: {out}"
+    );
+  }
+}
+
+#[test]
+fn a_sibling_submodule_of_a_python_import_is_not_the_module_it_names() {
+  // `from app import models, schemas` reads `models.User` from the package
+  // `app/models/`, which only re-exports it. The sibling `app/schemas.py`
+  // is another module, so its own `User` is not the receiver's type. The
+  // same for `from a import X, b`, where `a/b.py` declares another `X`.
+  let r = Repo::new();
+  r.write("app/__init__.py", "");
+  r.write("app/models/__init__.py", "from .user import User\n");
+  r.write(
+    "app/models/user.py",
+    "class User:\n    def verify(self):\n        pass\n",
+  );
+  r.write(
+    "app/schemas.py",
+    "class User:\n    def verify(self):\n        pass\n",
+  );
+  r.write(
+    "app/api.py",
+    "from app import models, schemas\n\ndef handler(u: models.User):\n    u.verify()\n",
+  );
+  r.write(
+    "app/api_rel.py",
+    "from . import models, schemas\n\ndef handler_rel(u: models.User):\n    u.verify()\n",
+  );
+  for f in ["handler", "handler_rel"] {
+    let out = callees(&r, f);
+    assert_ne!(
+      edge(&out, "app/schemas.py::User::verify"),
+      Some("Exact"),
+      "{f}: {out}"
+    );
+  }
+  let r = Repo::new();
+  r.write("a/__init__.py", "from c import X\n");
+  r.write("a/b.py", "class X:\n    def run(self):\n        pass\n");
+  r.write("c.py", "class X:\n    def run(self):\n        pass\n");
+  r.write(
+    "main.py",
+    "from a import X, b\n\ndef go(x: X):\n    x.run()\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "a/b.py::X::run"), Some("Exact"), "{out}");
+}

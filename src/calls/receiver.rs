@@ -474,6 +474,21 @@ pub(crate) fn type_head(ty: &str) -> &str {
     .next()
     .unwrap_or(ty)
 }
+/// Whether `target`, the file of a Python import edge, is the submodule
+/// `name` (`name.py` or `name/__init__.py`) rather than the module that
+/// holds it.
+fn names_submodule(target: &Path, name: &str) -> bool {
+  let stem = target.file_stem().and_then(|s| s.to_str());
+  if stem == Some("__init__") {
+    target
+      .parent()
+      .and_then(|p| p.file_name())
+      .and_then(|n| n.to_str())
+      == Some(name)
+  } else {
+    stem == Some(name)
+  }
+}
 
 /// Where the import of a receiver's type leads, by the import of its first
 /// name (`binding`, `CallEdge::receiver_type_import`), and the name the
@@ -548,7 +563,20 @@ pub(crate) fn type_origin(
         .into_iter()
         .flatten()
         .filter(|e| {
-          e.kind != ImportKind::StarFrom && python_binds(e.kind, &e.local_name, &e.raw_path, head)
+          e.kind != ImportKind::StarFrom
+            && (python_binds(e.kind, &e.local_name, &e.raw_path, head)
+              || binding.is_some_and(|b| {
+                let (Some(name), Some(path)) = (&b.imported, &e.raw_path) else {
+                  return false;
+                };
+                // Another name of the same `from` statement: its edge goes to
+                // the module's own file, not to a submodule of that name
+                // (`schemas` in `from app import models, schemas`).
+                b.module
+                  .strip_suffix(name.as_str())
+                  .and_then(|m| path.strip_prefix(m))
+                  .is_some_and(|rest| !rest.contains('.') && !names_submodule(&e.target, rest))
+              }))
         })
         .filter_map(|e| e.target.strip_prefix(&deps.root).ok())
         .map(Path::to_path_buf)
