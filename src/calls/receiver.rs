@@ -282,6 +282,11 @@ pub(crate) struct TypeOrigin {
   /// the file may re-export another class under the name. Empty when no
   /// such import is known.
   pub seen_in: Vec<PathBuf>,
+  /// Rust: a plain name no `use` binds, in a file with a glob `use` from
+  /// outside the project (`use std::path::*;`), which may bring the name
+  /// in. A project type of the name is then the type only where the
+  /// caller's file declares it (item 6 of the #284 review).
+  pub outside_glob: bool,
 }
 
 /// Narrow the candidates of `call` by its receiver; see the module docs.
@@ -562,10 +567,41 @@ pub(crate) fn type_origin(
       .and_then(renamed)
   };
   if lang == Some(Lang::Rust) {
+    // Whether a path from `root` may start outside the project: at a root
+    // that is also a dependency, or at `std`, `core` or `alloc` where a
+    // project module of the name makes it a project name (tokio's
+    // `src/loom/std/`) but only the file that declares it (`mod std;` or
+    // `mod std { … }`) means that module by it.
+    let root_unsure = |r: &str| {
+      path_unsure(r, scopes)
+        || (matches!(r, "std" | "core" | "alloc")
+          && !scopes.rust_std_modules.contains(&format!(
+            "{}::{r}",
+            crate::calls::pass::file_rel(&deps.root, file)
+          )))
+    };
     let declared = from_binding();
     if binding.is_none() && !ty.contains("::") {
-      // A plain name with no `use`: a project type or not, by its name.
-      return TypeOrigin::default();
+      // A plain name with no `use`: a project type or not, by its name,
+      // unless a glob from outside the project may bring it in. A glob
+      // from a root that may also be a project module (`vendor` beside
+      // `mod vendor;`) counts too.
+      let outside_glob = deps.imports.get(file).into_iter().flatten().any(|i| {
+        i.kind == ImportKind::Glob && {
+          let root = i
+            .spec
+            .trim_start_matches("::")
+            .split("::")
+            .next()
+            .unwrap_or("");
+          !matches!(root, "" | "crate" | "self" | "super")
+            && (path_outside(Some(root), scopes) || root_unsure(root))
+        }
+      });
+      return TypeOrigin {
+        outside_glob,
+        ..TypeOrigin::default()
+      };
     }
     let head = type_head(ty);
     if matches!(head, "crate" | "self" | "super" | "Self") {
@@ -574,17 +610,7 @@ pub(crate) fn type_origin(
     let root = path_root_through(Some(head.to_string()), |n| binding.filter(|b| b.local == n));
     let origin = if path_outside(root.as_deref(), scopes) {
       Origin::Outside
-    } else if root.as_deref().is_some_and(|r| {
-      // A project module named `std`, `core` or `alloc` makes the root a
-      // project name (tokio's `src/loom/std/`), but only the file that
-      // declares it (`mod std;` or `mod std { … }`) means that module by it.
-      path_unsure(r, scopes)
-        || (matches!(r, "std" | "core" | "alloc")
-          && !scopes.rust_std_modules.contains(&format!(
-            "{}::{r}",
-            crate::calls::pass::file_rel(&deps.root, file)
-          )))
-    }) {
+    } else if root.as_deref().is_some_and(root_unsure) {
       Origin::Unsure
     } else {
       Origin::Project
@@ -594,6 +620,7 @@ pub(crate) fn type_origin(
       declared,
       unbound: false,
       seen_in: Vec::new(),
+      outside_glob: false,
     };
   }
   // Python and TypeScript: the adapter records the import binding.
@@ -690,6 +717,7 @@ pub(crate) fn type_origin(
     declared,
     unbound: binding.is_none(),
     seen_in,
+    outside_glob: false,
   }
 }
 
@@ -775,7 +803,10 @@ fn classify(
     .filter(|qn| can_reach(lang, qn))
     .cloned()
     .collect();
-  if origin.unbound && !types.is_empty() && !types.iter().any(|t| t.file() == file) {
+  if (origin.unbound || origin.outside_glob)
+    && !types.is_empty()
+    && !types.iter().any(|t| t.file() == file)
+  {
     return Kind::Unknown;
   }
   // Python: `from reexp import Parent`, where `reexp.py` binds `Parent`

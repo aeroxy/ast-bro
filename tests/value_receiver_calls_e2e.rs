@@ -2860,3 +2860,75 @@ fn a_typescript_type_is_the_class_its_import_names_through_export_star() {
     );
   }
 }
+
+#[test]
+fn a_rust_type_a_glob_from_outside_may_bring_in_is_not_a_project_namesake() {
+  // `use std::path::*;` (or a dependency's `use vendor::*;`) and a project
+  // `mine::Path` the file does not import: `p.is_file()` may be
+  // `std::path::Path`'s, so it is not the project's (item 6 of the #284
+  // review).
+  for glob in ["std::path::*", "vendor::*"] {
+    let r = Repo::new();
+    r.write("Cargo.toml", CARGO);
+    // A project module named `std` elsewhere (tokio's `src/loom/std/`)
+    // does not make the caller's `std` the project's.
+    r.write(
+      "src/lib.rs",
+      "pub mod mine;\npub mod user;\npub mod loom;\n",
+    );
+    r.write("src/loom/mod.rs", "pub mod std;\n");
+    r.write("src/loom/std/mod.rs", "pub struct Mutex;\n");
+    r.write(
+      "src/mine.rs",
+      "pub struct Path;\nimpl Path {\n    pub fn is_file(&self) -> bool {\n        true\n    }\n}\n",
+    );
+    r.write(
+      "src/user.rs",
+      &format!("use {glob};\npub fn go(p: &Path) -> bool {{\n    p.is_file()\n}}\n"),
+    );
+    let out = callees(&r, "go");
+    assert_ne!(
+      edge(&out, "src/mine.rs::Path::is_file"),
+      Some("Exact"),
+      "{glob}: {out}"
+    );
+  }
+}
+
+#[test]
+fn a_rust_type_beside_a_glob_from_outside_stays_the_project_s_where_it_is_known() {
+  // A project glob (`use crate::mine::*;`) brings in the project's type,
+  // and a type of the caller's own file is that file's, also beside a glob
+  // from outside.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod mine;\npub mod a;\n");
+  r.write(
+    "src/mine.rs",
+    "pub struct Path;\nimpl Path {\n    pub fn is_file(&self) -> bool {\n        true\n    }\n}\n",
+  );
+  r.write(
+    "src/a.rs",
+    "use crate::mine::*;\npub fn by_glob(p: &Path) -> bool {\n    p.is_file()\n}\n",
+  );
+  let out = callees(&r, "by_glob");
+  assert_eq!(
+    edge(&out, "src/mine.rs::Path::is_file"),
+    Some("Exact"),
+    "{out}"
+  );
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod b;\n");
+  r.write(
+    "src/b.rs",
+    "use std::path::*;\npub struct Path;\nimpl Path {\n    pub fn is_file(&self) -> bool {\n        true\n    }\n}\n\
+     pub fn own(p: &Path) -> bool {\n    p.is_file()\n}\n",
+  );
+  let out = callees(&r, "own");
+  assert_eq!(
+    edge(&out, "src/b.rs::Path::is_file"),
+    Some("Exact"),
+    "{out}"
+  );
+}

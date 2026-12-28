@@ -3076,6 +3076,47 @@ fn a_python_local_class_base_a_function_star_import_binds_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_glob_from_outside_arrives_and_leaves() {
+  // `p: &Path` with a project `mine::Path`: a glob from outside the
+  // project (`use std::path::*;`) arrives in the caller's file and leaves,
+  // turns into a project glob, and the caller's file declares a `Path`.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod mine;\npub mod user;\n");
+    write(
+      root,
+      "src/mine.rs",
+      "pub struct Path;\nimpl Path {\n    pub fn is_file(&self) -> bool {\n        true\n    }\n}\n",
+    );
+    write(
+      root,
+      "src/user.rs",
+      "pub fn go(p: &Path) -> bool {\n    p.is_file()\n}\n",
+    );
+  };
+  let body = "pub fn go(p: &Path) -> bool {\n    p.is_file()\n}\n";
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "src/user.rs", &format!("use std::path::*;\n{body}")),
+      &|r| write(r, "src/user.rs", body),
+      &|r| write(r, "src/user.rs", &format!("use crate::mine::*;\n{body}")),
+      &|r| {
+        write(
+          r,
+          "src/user.rs",
+          &format!("use std::path::*;\npub struct Path;\nimpl Path {{\n    pub fn is_file(&self) -> bool {{\n        true\n    }}\n}}\n{body}"),
+        )
+      },
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_receiver_type_through_a_barrel_follows_the_barrel_s_edits() {
   // `x: Svc` imported from the barrel `a/index.ts` reads the files the
   // barrel leads to (#277): the barrel turns from `export *` into a named
