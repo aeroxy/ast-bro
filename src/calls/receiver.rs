@@ -29,7 +29,7 @@ use crate::calls::resolve::{
 use crate::core::ImportBinding;
 use crate::deps::graph::ImportKind;
 use crate::deps::resolver::Lang;
-use crate::deps::DepGraph;
+use crate::deps::{DepEdge, DepGraph};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -605,57 +605,52 @@ pub(crate) fn type_origin(
     Origin::Project
   };
   let seen_in = match binding {
-    Some(_) if lang == Some(Lang::Python) && !external => {
+    Some(b) if lang == Some(Lang::Python) && !external => {
       let head = type_head(ty);
-      // Whether the type's first name is a submodule of the module it is
-      // imported from, by the edge of its own import.
-      let head_is_submodule = binding.is_some_and(|b| {
-        let Some(name) = &b.imported else {
-          return false;
-        };
-        let Some(m) = b.module.strip_suffix(name.as_str()) else {
-          return false;
-        };
-        deps.forward.get(file).into_iter().flatten().any(|e| {
-          e.raw_path.as_deref() == Some(b.module.as_str())
-            && names_submodule(&e.target, &deps.root, file, python_parent(m), name)
-        })
-      });
-      deps
-        .forward
-        .get(file)
-        .into_iter()
-        .flatten()
-        .filter(|e| {
-          e.kind != ImportKind::StarFrom
-            && (python_binds(e.kind, &e.local_name, &e.raw_path, head)
-              || binding.is_some_and(|b| {
-                let (Some(name), Some(path)) = (&b.imported, &e.raw_path) else {
-                  return false;
-                };
-                // `models.User` after `from app import models, helper` is
-                // read through the submodule `app/models.py` that `models`
-                // binds, so the module's own file says nothing about it. A
-                // name the module itself holds (`Outer.Inner`, `m.B` after
-                // `import extlib as m` there) is read from that file.
-                if ty != head && head_is_submodule {
-                  return false;
-                }
-                // Another name of the same `from` statement: its edge goes to
-                // the module's own file, not to a submodule of that name
-                // (`schemas` in `from app import models, schemas`).
-                b.module
-                  .strip_suffix(name.as_str())
-                  .and_then(|m| Some((m, path.strip_prefix(m)?)))
-                  .is_some_and(|(m, rest)| {
-                    !rest.contains('.')
-                      && !names_submodule(&e.target, &deps.root, file, python_parent(m), rest)
-                  })
-              }))
-        })
-        .filter_map(|e| e.target.strip_prefix(&deps.root).ok())
-        .map(Path::to_path_buf)
-        .collect()
+      let edges = || {
+        deps
+          .forward
+          .get(file)
+          .into_iter()
+          .flatten()
+          .filter(|e| e.kind != ImportKind::StarFrom)
+      };
+      let rel = |e: &DepEdge| {
+        e.target
+          .strip_prefix(&deps.root)
+          .ok()
+          .map(Path::to_path_buf)
+      };
+      let seen: Vec<PathBuf> = edges()
+        .filter(|e| python_binds(e.kind, &e.local_name, &e.raw_path, head))
+        .filter_map(rel)
+        .collect();
+      // The dep graph keeps one edge per target file, so a later name of
+      // the statement may have none of its own (aeroxy's patch in the #284
+      // review). Then another name of the same `from` statement shows the
+      // file: its edge goes to the module's own file, not to a submodule of
+      // that name (`schemas` in `from app import models, schemas`). A name
+      // with an edge of its own (`models` in `from app import models,
+      // helper`, read through `app/models.py`) takes no other.
+      if seen.is_empty() {
+        edges()
+          .filter(|e| {
+            let (Some(name), Some(path)) = (&b.imported, &e.raw_path) else {
+              return false;
+            };
+            b.module
+              .strip_suffix(name.as_str())
+              .and_then(|m| Some((m, path.strip_prefix(m)?)))
+              .is_some_and(|(m, rest)| {
+                !rest.contains('.')
+                  && !names_submodule(&e.target, &deps.root, file, python_parent(m), rest)
+              })
+          })
+          .filter_map(rel)
+          .collect()
+      } else {
+        seen
+      }
     }
     _ => Vec::new(),
   };
