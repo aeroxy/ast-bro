@@ -3064,3 +3064,55 @@ fn a_python_name_a_package_declares_beside_a_submodule_of_its_name_is_the_packag
   let out = callees(&r, "r1");
   assert!(edge(&out, "pkg/__init__.py::T::append").is_some(), "{out}");
 }
+
+#[test]
+fn a_typescript_base_no_import_binds_is_not_another_file_s_class() {
+  // `class Child extends Error {}` with no import of `Error` extends the
+  // global `Error`: an ES module sees another file's class only through an
+  // import, so the project's unrelated `class Error` is not the base
+  // (Greptile on #281, `receiver.rs:1428`).
+  let r = Repo::new();
+  r.write(
+    "other.ts",
+    "export class Error {\n  toString() {\n    return \"wrong\";\n  }\n}\n",
+  );
+  r.write(
+    "child.ts",
+    "class Child extends Error {}\nexport function go(x: Child) {\n  return x.toString();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(
+    edge(&out, "other.ts::Error::toString"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_typescript_base_a_declare_const_binds_is_not_another_file_s_class() {
+  // `declare const Base: any;` binds the base in the file itself, so the
+  // project's `class Base` in another file is not it.
+  let r = Repo::new();
+  r.write(
+    "base.ts",
+    "export class Root {\n  stop() {}\n}\nexport class Base extends Root {}\n",
+  );
+  r.write(
+    "a.ts",
+    "declare const Base: any;\nexport class Child extends Base {}\nexport function go(c: Child) {\n  c.stop();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "base.ts::Root::stop"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_typescript_base_the_file_declares_stays_the_project_s() {
+  // The guard: a base the caller's file declares is still that class.
+  let r = Repo::new();
+  r.write(
+    "child.ts",
+    "class Base {\n  run() {}\n}\nclass Child extends Base {}\nexport function go(c: Child) {\n  c.run();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "child.ts::Base::run"), Some("Exact"), "{out}");
+}

@@ -1518,6 +1518,15 @@ fn base_kind(
       if !python && import.is_some() && from.is_empty() {
         return BaseKind::Undecided;
       }
+      // A TypeScript base no import binds is a name of the file itself or
+      // a global (`extends Error`, a `declare const Base`): an ES module
+      // sees another file's class only through an import.
+      if import.is_none()
+        && lang.map(lang_family) == Some(Lang::TypeScript)
+        && !types.iter().any(|qn| Path::new(qn.file()) == rel)
+      {
+        return BaseKind::Undecided;
+      }
       if !from.is_empty() {
         let declares = |qn: &Qn| {
           Path::new(qn.file()) == rel || from.iter().any(|t| *t == deps.root.join(qn.file()))

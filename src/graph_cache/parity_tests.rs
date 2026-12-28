@@ -3445,3 +3445,44 @@ fn a_typescript_base_the_tables_cannot_follow_that_arrives_and_leaves() {
     ],
   );
 }
+
+#[test]
+fn a_typescript_base_no_import_binds_through_edits() {
+  // `class Child extends Error` with no import: a project `class Error` in
+  // another file arrives and leaves, the file declares its own `Error`,
+  // and an import of `Error` arrives.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "child.ts",
+      "class Child extends Error {}\nexport function go(x: Child) {\n  return x.toString();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "other.ts",
+          "export class Error {\n  toString() {\n    return '';\n  }\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "child.ts",
+          "class Error {\n  toString() {\n    return '';\n  }\n}\nclass Child extends Error {}\nexport function go(x: Child) {\n  return x.toString();\n}\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "child.ts",
+          "import { Error } from './other';\nclass Child extends Error {}\nexport function go(x: Child) {\n  return x.toString();\n}\n",
+        )
+      },
+      &|r| std::fs::remove_file(r.join("other.ts")).unwrap(),
+    ],
+  );
+}
