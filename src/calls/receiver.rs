@@ -652,6 +652,37 @@ pub(crate) fn type_origin(
         seen
       }
     }
+    // TypeScript: the file the import names, and the files it leads to
+    // through a barrel (`export * from './client'`). A named re-export
+    // (`export { Client } from './client'`) is not followed: the dep graph
+    // does not tell it from an import of the barrel's own.
+    Some(b) if !external => {
+      let rel = file.strip_prefix(&deps.root).unwrap_or(file);
+      let mut seen: Vec<PathBuf> = Vec::new();
+      let mut todo: Vec<PathBuf> = import_targets(lang, rel, Some(&b.module), deps)
+        .into_iter()
+        .map(Path::to_path_buf)
+        .collect();
+      while let Some(f) = todo.pop() {
+        let Ok(r) = f.strip_prefix(&deps.root).map(Path::to_path_buf) else {
+          continue;
+        };
+        if seen.contains(&r) {
+          continue;
+        }
+        seen.push(r);
+        todo.extend(
+          deps
+            .forward
+            .get(&f)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.kind == ImportKind::StarFrom)
+            .map(|e| e.target.clone()),
+        );
+      }
+      seen
+    }
     _ => Vec::new(),
   };
   TypeOrigin {
@@ -1397,6 +1428,10 @@ fn base_kind(
   let from = import_targets(lang, rel, import, deps);
   if !renamed {
     if let Some(types) = tables.type_by_name.get(&key) {
+      // A TypeScript base from a package is no project type of its name.
+      if !python && import.is_some() && from.is_empty() {
+        return BaseKind::Undecided;
+      }
       if !from.is_empty() {
         let declares = |qn: &Qn| {
           Path::new(qn.file()) == rel || from.iter().any(|t| *t == deps.root.join(qn.file()))

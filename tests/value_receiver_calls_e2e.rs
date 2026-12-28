@@ -2769,3 +2769,94 @@ fn a_python_project_folder_named_like_a_module_is_not_its_package() {
     assert_ne!(edge(&out, "bar.py::T::m"), Some("Exact"), "{module}: {out}");
   }
 }
+
+// ---------- TypeScript: a type name is read from the file its import names ----------
+
+#[test]
+fn a_typescript_type_from_a_barrel_that_renames_it_is_not_a_namesake() {
+  // `barrel.ts` has `export { Real as Alias } from "./real"`, and an
+  // unrelated `other.ts` declares a class `Alias`: `x: Alias` from the
+  // barrel is not `other.ts::Alias` (item 4 of the #284 review).
+  let r = Repo::new();
+  r.write("real.ts", "export class Real {\n  work() {}\n}\n");
+  r.write("barrel.ts", "export { Real as Alias } from \"./real\";\n");
+  r.write("other.ts", "export class Alias {\n  work() {}\n}\n");
+  r.write(
+    "main.ts",
+    "import { Alias } from \"./barrel\";\nexport function go(x: Alias) {\n  x.work();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "other.ts::Alias::work"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_typescript_type_the_imported_file_does_not_declare_is_not_a_namesake() {
+  // `typescripts.ts` holds `Symbols` in a form the outline has no class
+  // for, and another folder declares a class `Symbols`: the import names
+  // the first file, so the class is not the receiver's type (the shape
+  // from vscode in the #284 review).
+  let r = Repo::new();
+  r.write(
+    "lib/typescripts.ts",
+    "export namespace Symbols {\n  export function make() {}\n}\n",
+  );
+  r.write(
+    "other/symbols.ts",
+    "export class Symbols {\n  make() {}\n}\n",
+  );
+  r.write(
+    "lib/main.ts",
+    "import { Symbols } from \"./typescripts\";\nexport function go(x: Symbols) {\n  x.make();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(
+    edge(&out, "other/symbols.ts::Symbols::make"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_typescript_base_from_a_package_is_not_a_project_namesake() {
+  // `import { Base } from "vendor"`, `class Child extends Base`, and an
+  // unrelated project `class Base`: `c.run()` on a `Child` is not the
+  // project's `Base::run` (item 5 of the #284 review).
+  let r = Repo::new();
+  r.write(
+    "child.ts",
+    "import { Base } from \"vendor\";\nexport class Child extends Base {}\n",
+  );
+  r.write("other.ts", "export class Base {\n  run() {}\n}\n");
+  r.write(
+    "main.ts",
+    "import { Child } from \"./child\";\nexport function go(c: Child) {\n  c.run();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "other.ts::Base::run"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_typescript_type_is_the_class_its_import_names_through_export_star() {
+  // Two project classes `Svc`: the import, directly or through an
+  // `export *` barrel, names one, so the call is that class's method.
+  let r = Repo::new();
+  r.write("a/svc.ts", "export class Svc {\n  run() {}\n}\n");
+  r.write("b/svc.ts", "export class Svc {\n  run() {}\n}\n");
+  r.write("a/index.ts", "export * from \"./svc\";\n");
+  r.write(
+    "main.ts",
+    "import { Svc } from \"./a/svc\";\nexport function go(x: Svc) {\n  x.run();\n}\n",
+  );
+  r.write(
+    "main2.ts",
+    "import { Svc } from \"./a\";\nexport function go2(x: Svc) {\n  x.run();\n}\n",
+  );
+  for f in ["go", "go2"] {
+    let out = callees(&r, f);
+    assert_eq!(
+      edge(&out, "a/svc.ts::Svc::run"),
+      Some("Exact"),
+      "{f}: {out}"
+    );
+  }
+}

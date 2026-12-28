@@ -3076,6 +3076,35 @@ fn a_python_local_class_base_a_function_star_import_binds_arrives_and_leaves() {
 }
 
 #[test]
+fn a_typescript_receiver_type_through_a_barrel_follows_the_barrel_s_edits() {
+  // `x: Svc` imported from the barrel `a/index.ts` reads the files the
+  // barrel leads to (#277): the barrel turns from `export *` into a named
+  // re-export, into one of `b/svc.ts`'s class, into nothing and back, and
+  // `b/svc.ts` leaves.
+  let setup = |root: &Path| {
+    write(root, "a/svc.ts", "export class Svc {\n  run() {}\n}\n");
+    write(root, "b/svc.ts", "export class Svc {\n  run() {}\n}\n");
+    write(root, "a/index.ts", "export * from './svc';\n");
+    write(
+      root,
+      "main.ts",
+      "import { Svc } from './a';\nexport function go(x: Svc) {\n  x.run();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "a/index.ts", "export { Svc } from './svc';\n"),
+      &|r| write(r, "a/index.ts", "export { Svc } from '../b/svc';\n"),
+      &|r| write(r, "a/index.ts", "export const nothing = 1;\n"),
+      &|r| write(r, "a/index.ts", "export * from './svc';\n"),
+      &|r| std::fs::remove_file(r.join("b/svc.ts")).unwrap(),
+      &|r| write(r, "a/svc.ts", "export class Other {\n  run() {}\n}\n"),
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_base_a_re_export_renames_arrives_and_leaves() {
   // `C extends Parent` imports `Parent` from `reexp.ts`, which re-exports
   // `Base` under that name. `reexp.ts` alone turns into a file that
