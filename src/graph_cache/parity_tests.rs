@@ -3139,6 +3139,22 @@ fn a_typescript_receiver_type_through_a_barrel_follows_the_barrel_s_edits() {
       &|r| write(r, "a/index.ts", "export { Svc } from '../b/svc';\n"),
       &|r| write(r, "a/index.ts", "export const nothing = 1;\n"),
       &|r| write(r, "a/index.ts", "export * from './svc';\n"),
+      &|r| {
+        write(
+          r,
+          "a/index.ts",
+          "import { Svc as S } from './svc';\nexport * from './svc';\nexport const s = S;\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "a/index.ts",
+          "import * as other from '../b/svc';\nexport const o = other;\n",
+        )
+      },
+      &|r| write(r, "a/index.ts", "export * as other from '../b/svc';\n"),
+      &|r| write(r, "a/index.ts", "export * from './svc';\n"),
       &|r| std::fs::remove_file(r.join("b/svc.ts")).unwrap(),
       &|r| write(r, "a/svc.ts", "export class Other {\n  run() {}\n}\n"),
     ],

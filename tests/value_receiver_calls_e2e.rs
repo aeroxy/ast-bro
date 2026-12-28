@@ -2969,3 +2969,53 @@ fn a_typescript_type_through_a_named_re_export_keeps_main_s_caller() {
   let out = callees(&r, "go");
   assert!(edge(&out, "a/svc.ts::Svc::get").is_some(), "{out}");
 }
+
+#[test]
+fn a_typescript_barrel_s_export_star_counts_after_its_own_import_of_the_file() {
+  // The barrel imports `helper` from `./svc` before `export * from
+  // "./svc"`; the dep graph keeps one edge per file, the first.
+  let r = Repo::new();
+  r.write(
+    "a/svc.ts",
+    "export class Svc {\n  get(): void {}\n}\nexport function helper(): void {}\n",
+  );
+  r.write("b/svc.ts", "export class Svc {\n  get(): void {}\n}\n");
+  r.write(
+    "a/index.ts",
+    "import { helper } from \"./svc\";\nexport * from \"./svc\";\nhelper();\n",
+  );
+  r.write(
+    "main.ts",
+    "import { Svc } from \"./a\";\nexport function go(x: Svc): void {\n  x.get();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "a/svc.ts::Svc::get"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_typescript_barrel_s_namespace_line_brings_in_no_name() {
+  // `import * as other from "./other"` and `export * as other from
+  // "./other"` bind the module under one name; neither re-exports `Svc`.
+  for line in [
+    "import * as other from \"./other\";\nexport const o = other;\n",
+    "export * as other from \"./other\";\n",
+  ] {
+    let r = Repo::new();
+    r.write("real.ts", "export class Real {\n  run(): void {}\n}\n");
+    r.write("other.ts", "export class Svc {\n  run(): void {}\n}\n");
+    r.write(
+      "barrel.ts",
+      &format!("{line}export {{ Real as Svc }} from \"./real\";\n"),
+    );
+    r.write(
+      "main.ts",
+      "import { Svc } from \"./barrel\";\nexport function go(x: Svc): void {\n  x.run();\n}\n",
+    );
+    let out = callees(&r, "go");
+    assert_ne!(
+      edge(&out, "other.ts::Svc::run"),
+      Some("Exact"),
+      "{line}{out}"
+    );
+  }
+}

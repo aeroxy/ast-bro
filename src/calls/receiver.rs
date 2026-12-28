@@ -699,13 +699,26 @@ pub(crate) fn type_origin(
           continue;
         }
         seen.push(r);
+        // The file's `export * from` lines, read from its raw imports: the
+        // dep graph keeps one edge per target file, the first, which may
+        // be an import of the file's own (`import { helper } from
+        // './svc'`). A namespace line (`import * as ns`, `export * as
+        // ns`) re-exports no name.
+        let stars: Vec<&str> = deps
+          .imports
+          .get(&f)
+          .into_iter()
+          .flatten()
+          .filter(|i| i.kind == ImportKind::StarFrom && !i.namespace)
+          .filter_map(|i| i.raw_path.as_deref())
+          .collect();
         todo.extend(
           deps
             .forward
             .get(&f)
             .into_iter()
             .flatten()
-            .filter(|e| e.kind == ImportKind::StarFrom)
+            .filter(|e| e.raw_path.as_deref().is_some_and(|p| stars.contains(&p)))
             .map(|e| e.target.clone()),
         );
       }
