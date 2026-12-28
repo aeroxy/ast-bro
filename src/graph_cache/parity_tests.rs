@@ -3120,8 +3120,8 @@ fn a_rust_glob_from_outside_arrives_and_leaves() {
 fn a_typescript_receiver_type_through_a_barrel_follows_the_barrel_s_edits() {
   // `x: Svc` imported from the barrel `a/index.ts` reads the files the
   // barrel leads to (#277): the barrel turns from `export *` into a named
-  // re-export, into one of `b/svc.ts`'s class, into nothing and back, and
-  // `b/svc.ts` leaves.
+  // re-export, into one of `b/svc.ts`'s class, into nothing and back, gains
+  // and loses a named line beside `export *`, and `b/svc.ts` leaves.
   let setup = |root: &Path| {
     write(root, "a/svc.ts", "export class Svc {\n  run() {}\n}\n");
     write(root, "b/svc.ts", "export class Svc {\n  run() {}\n}\n");
@@ -3154,6 +3154,14 @@ fn a_typescript_receiver_type_through_a_barrel_follows_the_barrel_s_edits() {
         )
       },
       &|r| write(r, "a/index.ts", "export * as other from '../b/svc';\n"),
+      &|r| write(r, "a/index.ts", "export * from './svc';\n"),
+      &|r| {
+        write(
+          r,
+          "a/index.ts",
+          "export { Svc } from '../b/svc';\nexport * from './svc';\n",
+        )
+      },
       &|r| write(r, "a/index.ts", "export * from './svc';\n"),
       &|r| std::fs::remove_file(r.join("b/svc.ts")).unwrap(),
       &|r| write(r, "a/svc.ts", "export class Other {\n  run() {}\n}\n"),

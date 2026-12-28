@@ -287,6 +287,10 @@ pub(crate) struct TypeOrigin {
   /// in. A project type of the name is then the type only where the
   /// caller's file declares it (item 6 of the #284 review).
   pub outside_glob: bool,
+  /// TypeScript: a barrel the import leads to re-exports the type's name
+  /// by an `export { … } from` line, which is not followed, so the type may
+  /// be another file's than the ones `seen_in` lists.
+  pub named_re_export: bool,
 }
 
 /// Narrow the candidates of `call` by its receiver; see the module docs.
@@ -601,6 +605,7 @@ pub(crate) fn type_origin(
       });
       return TypeOrigin {
         outside_glob,
+        named_re_export: false,
         ..TypeOrigin::default()
       };
     }
@@ -622,6 +627,7 @@ pub(crate) fn type_origin(
       unbound: false,
       seen_in: Vec::new(),
       outside_glob: false,
+      named_re_export: false,
     };
   }
   // Python and TypeScript: the adapter records the import binding.
@@ -632,6 +638,7 @@ pub(crate) fn type_origin(
   } else {
     Origin::Project
   };
+  let mut named_re_export = false;
   let seen_in = match binding {
     Some(b) if lang == Some(Lang::Python) && !external => {
       let head = type_head(ty);
@@ -711,6 +718,7 @@ pub(crate) fn type_origin(
     // does not tell it from an import of the barrel's own.
     Some(b) if !external => {
       let rel = file.strip_prefix(&deps.root).unwrap_or(file);
+      let name = b.imported.as_deref().unwrap_or(type_head(ty));
       let mut seen: Vec<PathBuf> = Vec::new();
       let mut todo: Vec<PathBuf> = import_targets(lang, rel, Some(&b.module), deps)
         .into_iter()
@@ -737,6 +745,16 @@ pub(crate) fn type_origin(
           .filter(|i| i.kind == ImportKind::StarFrom && !i.namespace)
           .filter_map(|i| i.raw_path.as_deref())
           .collect();
+        // `export { Svc } from './real'` beside `export * from './other'`:
+        // the named line wins, and it is not followed.
+        named_re_export |= deps.imports.get(&f).into_iter().flatten().any(|i| {
+          i.kind == ImportKind::NamedFrom
+            && i.statement.trim_start().starts_with("export")
+            && i
+              .statement
+              .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+              .any(|w| w == name)
+        });
         todo.extend(
           deps
             .forward
@@ -757,6 +775,7 @@ pub(crate) fn type_origin(
     unbound: binding.is_none(),
     seen_in,
     outside_glob: false,
+    named_re_export,
   }
 }
 
@@ -860,6 +879,9 @@ fn classify(
   }
   // Python: `from reexp import Parent`, where `reexp.py` binds `Parent`
   // to `Base`, is no project class `Parent` that another file declares.
+  if origin.named_re_export && !types.is_empty() {
+    return Kind::Undecided;
+  }
   if !origin.seen_in.is_empty() && !types.is_empty() {
     let seen = |t: &Qn| t.file() == file || origin.seen_in.iter().any(|f| Path::new(t.file()) == f);
     if !types.iter().any(seen) {

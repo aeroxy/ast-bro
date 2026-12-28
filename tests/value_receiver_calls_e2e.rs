@@ -3116,3 +3116,45 @@ fn a_typescript_base_the_file_declares_stays_the_project_s() {
   let out = callees(&r, "go");
   assert_eq!(edge(&out, "child.ts::Base::run"), Some("Exact"), "{out}");
 }
+
+#[test]
+fn a_typescript_barrel_s_named_re_export_of_the_name_keeps_main_s_caller() {
+  // `export { Svc } from "./real"` beside `export * from "./other"`: the
+  // named line wins, and it is not followed, so `other.ts`'s `Svc` is not
+  // the type (Greptile and CodeRabbit on the round-19 push).
+  let r = Repo::new();
+  r.write("real.ts", "export class Svc {\n  run() {}\n}\n");
+  r.write("other.ts", "export class Svc {\n  run() {}\n}\n");
+  r.write(
+    "barrel.ts",
+    "export { Svc } from \"./real\";\nexport * from \"./other\";\n",
+  );
+  r.write(
+    "main.ts",
+    "import { Svc } from \"./barrel\";\nexport function go(x: Svc) {\n  x.run();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "other.ts::Svc::run"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_typescript_barrel_s_named_re_export_of_another_name_keeps_the_star() {
+  // The guard: a named line for another name leaves `export *` the source
+  // of `Svc`.
+  let r = Repo::new();
+  r.write(
+    "real.ts",
+    "export class Svc {\n  run() {}\n}\nexport function h() {}\n",
+  );
+  r.write("other.ts", "export class Svc {\n  run() {}\n}\n");
+  r.write(
+    "barrel.ts",
+    "export { h } from \"./real\";\nexport * from \"./other\";\n",
+  );
+  r.write(
+    "main.ts",
+    "import { Svc } from \"./barrel\";\nexport function go(x: Svc) {\n  x.run();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "other.ts::Svc::run"), Some("Exact"), "{out}");
+}
