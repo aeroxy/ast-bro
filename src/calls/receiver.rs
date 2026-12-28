@@ -320,6 +320,8 @@ pub(crate) struct RustFollowCtx<'a> {
   pub idx: &'a crate::deps::resolver::SuffixIndex,
   pub aliases: &'a crate::deps::manifest::ProjectAliases,
   pub type_by_name: &'a HashMap<String, Vec<Qn>>,
+  /// The modules `#[path]` places ([`crate::deps::rust_path_mods`]).
+  pub path_mods: &'a HashMap<(PathBuf, String), PathBuf>,
 }
 
 /// Whether the caller `source` is inside an inline module (`mod tests {
@@ -392,7 +394,7 @@ fn rust_module_file(
     php_psr4: &ctx.aliases.php_psr4,
     rust_crate_name: crate_name,
     rust_mods: Some(&mods),
-    rust_path_mods: None,
+    rust_path_mods: Some(ctx.path_mods),
   };
   crate::deps::resolver::resolve(spec, &rctx, ctx.idx).map(Ok)
 }

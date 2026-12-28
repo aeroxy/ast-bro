@@ -132,6 +132,8 @@ pub fn apply_delta_to_calls(
   root: &Path,
   delta: &Delta,
 ) {
+  // The modules `#[path]` places, as the dep graph read them.
+  let path_mods = crate::deps::rust_path_mods(deps, &imports.idx);
   // Build the set of relative POSIX paths whose qn-bearing entries we
   // need to invalidate. `Qn::file()` returns this same form, so the
   // membership check is a single string lookup.
@@ -784,6 +786,7 @@ pub fn apply_delta_to_calls(
             idx: &imports.idx,
             aliases: &imports.aliases,
             type_by_name: &calls.type_by_name,
+            path_mods: &path_mods,
           })
           .filter(|_| {
             !crate::calls::receiver::in_inline_module(&e.source, |q| {

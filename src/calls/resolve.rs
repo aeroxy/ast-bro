@@ -120,6 +120,7 @@ pub fn run_with_table(
   // ---------- Suffix index for import resolution (reused from deps). ----------
   let aliases = detect_aliases(root);
   let suffix_idx = build_suffix_index(root);
+  let path_mods = crate::deps::rust_path_mods(deps, &suffix_idx);
 
   // ---------- Pass A + B per-file, then pass C with the dep graph. ----------
   let mut forward: HashMap<Qn, Vec<CallEdge>> = HashMap::new();
@@ -684,6 +685,7 @@ pub fn run_with_table(
             idx: &suffix_idx,
             aliases: &aliases,
             type_by_name,
+            path_mods: &path_mods,
           })
           .filter(|_| {
             !receiver::in_inline_module(&raw.source, |q| {

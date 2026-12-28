@@ -3525,3 +3525,33 @@ fn a_python_dotted_type_is_not_read_from_a_submodule_another_import_names() {
   let out = callees(&r, "go2");
   assert!(edge(&out, "pkg/sub.py::User::save").is_some(), "{out}");
 }
+
+#[test]
+fn a_rust_type_through_a_path_module_is_the_placed_file_s() {
+  // `#[path = "arch/general.rs"] pub mod general;` and `#[path =
+  // "general.rs"] pub mod other;`: `crate::general::T` is
+  // `src/arch/general.rs`'s `T`, not `src/general.rs`'s (CodeRabbit on the
+  // round-19 push).
+  let r = Repo::new();
+  r.write(
+    "Cargo.toml",
+    "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+  );
+  r.write(
+    "src/lib.rs",
+    "#[path = \"arch/general.rs\"]\npub mod general;\n#[path = \"general.rs\"]\npub mod other;\npub mod user;\n",
+  );
+  let t = "pub struct T;\nimpl T {\n    pub fn work(&self) {}\n}\n";
+  r.write("src/arch/general.rs", t);
+  r.write("src/general.rs", t);
+  r.write(
+    "src/user.rs",
+    "use crate::general::T;\npub fn go(x: T) {\n    x.work();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(
+    edge(&out, "src/general.rs::T::work"),
+    Some("Exact"),
+    "{out}"
+  );
+}

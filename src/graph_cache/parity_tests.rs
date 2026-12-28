@@ -3662,3 +3662,50 @@ fn a_typescript_base_no_import_binds_through_edits() {
     ],
   );
 }
+
+#[test]
+fn a_rust_receiver_type_through_a_path_module_follows_the_attribute_s_edits() {
+  // `use crate::general::T` where `#[path]` places `general` at
+  // `src/arch/general.rs` and `other` at `src/general.rs`: the attribute
+  // swaps its file and back, a plain `mod general;` arm arrives beside it
+  // and leaves, and the placed file loses `T`.
+  let t = "pub struct T;\nimpl T {\n    pub fn work(&self) {}\n}\n";
+  let lib = "#[path = \"arch/general.rs\"]\npub mod general;\n#[path = \"general.rs\"]\npub mod other;\npub mod user;\n";
+  let setup = move |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "src/lib.rs", lib);
+    write(root, "src/arch/general.rs", t);
+    write(root, "src/general.rs", t);
+    write(
+      root,
+      "src/user.rs",
+      "use crate::general::T;\npub fn go(x: T) {\n    x.work();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/lib.rs",
+          "#[path = \"general.rs\"]\npub mod general;\n#[path = \"arch/general.rs\"]\npub mod other;\npub mod user;\n",
+        )
+      },
+      &move |r| write(r, "src/lib.rs", lib),
+      &|r| {
+        write(
+          r,
+          "src/lib.rs",
+          "#[cfg(unix)]\n#[path = \"arch/general.rs\"]\npub mod general;\n#[cfg(windows)]\npub mod general;\npub mod user;\n",
+        )
+      },
+      &move |r| write(r, "src/lib.rs", lib),
+      &|r| write(r, "src/arch/general.rs", "pub struct U;\n"),
+    ],
+  );
+}
