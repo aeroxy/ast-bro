@@ -2364,7 +2364,8 @@ pub(crate) fn module_ref_of(
 /// items of the path inside it, and the declaration must sit under them:
 /// `crate::engine::Engine::new` is `src/engine.rs::Engine::new`, and
 /// `super::f` from a file under an inline `mod a { mod child; }` is
-/// `src/lib.rs::a::f`, when `a` declares that file's module. Python
+/// `src/lib.rs::a::f`, when `a` declares that file's module. A `const` or
+/// `static` there is no target. Python
 /// and TS/JS: a function or a type at the top of the file. Python's
 /// `from pkg import a` names a module only when `pkg` neither declares
 /// nor imports an `a` (Python takes the attribute first) and `pkg/a.py` or
@@ -2440,7 +2441,10 @@ pub(crate) fn module_call(
         want.push_str(seg);
       }
       let qn = Qn::new(format!("{want}::{name}"));
-      (callable_meta.contains_key(&qn) || is_type(&qn)).then_some(qn)
+      // A `const` or `static` is a field: `HANDLER()` calls the function
+      // the value holds, and the value's own calls are its initializer's.
+      let callable = callable_meta.get(&qn).is_some_and(|m| m.kind != "field");
+      (callable || is_type(&qn)).then_some(qn)
     }
     ModuleRef::Binding(binding) => {
       let spec = binding_module(binding, lang);

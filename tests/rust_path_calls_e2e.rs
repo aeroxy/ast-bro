@@ -880,3 +880,39 @@ fn an_extern_crate_self_alias_is_no_module_of_the_file() {
     "{out}"
   );
 }
+
+#[test]
+fn a_path_to_a_constant_or_static_reaches_no_declaration() {
+  // `crate::handlers::HANDLER()` calls the function the value holds, not
+  // the value's initializer: the constant is no call target, so the call
+  // stays as on main, and `trace` does not run through `select()`. A path
+  // to the function itself still reaches it.
+  for kind in ["static", "const"] {
+    let r = Repo::new();
+    r.write("Cargo.toml", "[package]\nname = \"x\"\n");
+    r.write(
+      "src/lib.rs",
+      "pub mod handlers;\n\npub fn go() {\n    crate::handlers::HANDLER();\n}\n\n\
+       pub fn go_fn() {\n    crate::handlers::select();\n}\n",
+    );
+    r.write(
+      "src/handlers.rs",
+      &format!(
+        "pub fn noop() {{}}\n\npub const fn select() -> fn() {{\n    noop\n}}\n\n\
+         pub {kind} HANDLER: fn() = select();\n"
+      ),
+    );
+    let out = callees(&r, "go");
+    let got = rows(&out, "src/lib.rs", 4);
+    assert!(
+      !got.iter().any(|row| row.contains("handlers.rs::HANDLER")),
+      "{kind}: {got:?}"
+    );
+    let out = callees(&r, "go_fn");
+    assert_eq!(
+      rows(&out, "src/lib.rs", 8),
+      vec!["src/handlers.rs::select  (Exact)".to_string()],
+      "{kind}"
+    );
+  }
+}
