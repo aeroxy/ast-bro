@@ -649,10 +649,35 @@ pub(crate) fn type_origin(
           .ok()
           .map(Path::to_path_buf)
       };
-      let seen: Vec<PathBuf> = edges()
+      let own: Vec<&DepEdge> = edges()
         .filter(|e| python_binds(e.kind, &e.local_name, &e.raw_path, head))
-        .filter_map(rel)
         .collect();
+      let mut seen: Vec<PathBuf> = own.iter().copied().filter_map(rel).collect();
+      // `from pkg import T` whose edge goes to the submodule `pkg/T.py`:
+      // Python reads an attribute `T` of `pkg/__init__.py` first, so that
+      // file shows the name too. A type read through the name
+      // (`models.User`) is the submodule's.
+      for e in own.iter().filter(|_| ty == head) {
+        let Some(name) = &b.imported else { continue };
+        let Some(m) = b.module.strip_suffix(name.as_str()) else {
+          continue;
+        };
+        if e.kind != ImportKind::From
+          || !names_submodule(&e.target, &deps.root, file, python_parent(m), name)
+        {
+          continue;
+        }
+        let dir = if e.target.file_name().is_some_and(|f| f == "__init__.py") {
+          e.target.parent().and_then(Path::parent)
+        } else {
+          e.target.parent()
+        };
+        if let Some(init) = dir.map(|d| d.join("__init__.py")) {
+          if deps.forward.contains_key(&init) {
+            seen.extend(init.strip_prefix(&deps.root).ok().map(Path::to_path_buf));
+          }
+        }
+      }
       // The dep graph keeps one edge per target file, so a later name of
       // the statement may have none of its own (aeroxy's patch in the #284
       // review). Then another name of the same `from` statement shows the
@@ -1387,7 +1412,7 @@ fn python_renaming(
 
 /// Whether a Python import (`kind`, its `local` name and its `path`)
 /// binds the name `head`: `from m import head`, `import m as head`, and
-/// `import head` or `import pkg.head`.
+/// `import head`. `import head.sub` binds `head`, not `sub`.
 fn python_binds(
   kind: ImportKind,
   local: &Option<String>,
@@ -1396,9 +1421,11 @@ fn python_binds(
 ) -> bool {
   match (local, path) {
     (Some(local), _) => local == head,
-    (None, Some(path)) => {
-      kind != ImportKind::StarFrom && (path == head || path.rsplit('.').next() == Some(head))
-    }
+    (None, Some(path)) => match kind {
+      ImportKind::StarFrom => false,
+      ImportKind::From => path == head || path.rsplit('.').next() == Some(head),
+      _ => path.split('.').next() == Some(head),
+    },
     _ => false,
   }
 }

@@ -3019,3 +3019,48 @@ fn a_typescript_barrel_s_namespace_line_brings_in_no_name() {
     );
   }
 }
+
+#[test]
+fn a_python_dotted_import_binds_its_first_name_not_its_last() {
+  // `import services.User` binds `services`; `User` is the one `from
+  // models import helper, User` binds.
+  let r = Repo::new();
+  r.write("services/__init__.py", "");
+  r.write(
+    "services/User.py",
+    "class User:\n    def save(self):\n        pass\n",
+  );
+  r.write(
+    "models.py",
+    "class User:\n    def save(self):\n        pass\n\ndef helper():\n    pass\n",
+  );
+  r.write(
+    "main.py",
+    "import services.User\nfrom models import helper, User\n\ndef run(u: User):\n    u.save()\n",
+  );
+  let out = callees(&r, "run");
+  assert_ne!(
+    edge(&out, "services/User.py::User::save"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_python_name_a_package_declares_beside_a_submodule_of_its_name_is_the_package_s() {
+  // `pkg/__init__.py` declares `class T` and `pkg/T.py` exists: `from pkg
+  // import T, helper` reads the class, as Python takes the attribute
+  // first.
+  let r = Repo::new();
+  r.write(
+    "pkg/__init__.py",
+    "class T:\n    def append(self):\n        return 1\n\ndef helper():\n    return 1\n",
+  );
+  r.write("pkg/T.py", "def other():\n    return 2\n");
+  r.write(
+    "main.py",
+    "from pkg import T, helper\n\ndef r1(t: T):\n    t.append()\n",
+  );
+  let out = callees(&r, "r1");
+  assert!(edge(&out, "pkg/__init__.py::T::append").is_some(), "{out}");
+}
