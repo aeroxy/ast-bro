@@ -3158,3 +3158,29 @@ fn a_typescript_barrel_s_named_re_export_of_another_name_keeps_the_star() {
   let out = callees(&r, "go");
   assert_eq!(edge(&out, "other.ts::Svc::run"), Some("Exact"), "{out}");
 }
+
+#[test]
+fn a_python_dotted_type_is_not_read_from_a_submodule_another_import_names() {
+  // `import pkg` and `import pkg.sub`: `pkg.User` is `pkg/__init__.py`'s
+  // name (here from outside), not `pkg/sub.py`'s `User` (CodeRabbit on the
+  // round-19 push).
+  let r = Repo::new();
+  r.write("pkg/__init__.py", "from vendor import User\n");
+  r.write(
+    "pkg/sub.py",
+    "class User:\n    def save(self):\n        pass\n",
+  );
+  r.write(
+    "main.py",
+    "import pkg\nimport pkg.sub\n\ndef go(u: pkg.User):\n    u.save()\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "pkg/sub.py::User::save"), Some("Exact"), "{out}");
+  // The guard: `pkg.sub.User` keeps the submodule's method.
+  r.write(
+    "main2.py",
+    "import pkg.sub\n\ndef go2(u: pkg.sub.User):\n    u.save()\n",
+  );
+  let out = callees(&r, "go2");
+  assert!(edge(&out, "pkg/sub.py::User::save").is_some(), "{out}");
+}

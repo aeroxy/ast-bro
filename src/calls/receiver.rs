@@ -656,8 +656,18 @@ pub(crate) fn type_origin(
           .ok()
           .map(Path::to_path_buf)
       };
+      // `import pkg.sub` binds `pkg` too, but `pkg.User` is read from
+      // `pkg/__init__.py`, not from `pkg/sub.py`: a dotted bare import
+      // shows the type only when the type is read through it.
+      let through = |e: &&DepEdge| match (&e.local_name, &e.raw_path, e.kind) {
+        (None, Some(p), k) if k != ImportKind::From && p.contains('.') => ty
+          .strip_prefix(p.as_str())
+          .is_some_and(|r| r.starts_with('.')),
+        _ => true,
+      };
       let own: Vec<&DepEdge> = edges()
         .filter(|e| python_binds(e.kind, &e.local_name, &e.raw_path, head))
+        .filter(through)
         .collect();
       let mut seen: Vec<PathBuf> = own.iter().copied().filter_map(rel).collect();
       // `from pkg import T` whose edge goes to the submodule `pkg/T.py`:
