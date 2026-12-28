@@ -291,6 +291,241 @@ pub(crate) struct TypeOrigin {
   /// by an `export { … } from` line, which is not followed, so the type may
   /// be another file's than the ones `seen_in` lists.
   pub named_re_export: bool,
+  /// Rust: where the type's path leads when it is followed through the
+  /// `use`s of the files it passes ([`rust_follow`]). `None` outside Rust
+  /// and for a type from outside the project.
+  pub rust: Option<Followed>,
+}
+
+/// Where a Rust type's path leads ([`TypeOrigin::rust`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Followed {
+  /// To the project file that declares the type, relative to the root.
+  File(PathBuf),
+  /// To more than one binding of the name, to one from outside the
+  /// project, or past a glob from outside: no project type of the name is
+  /// known to be the type.
+  Unknown,
+  /// Nowhere the dep graph shows: a path from a root the resolver does not
+  /// walk, or a file that neither declares nor imports the name (a macro
+  /// may). The type is decided by its name, as before.
+  NoFollow,
+  /// Inside the walk only: the file has nothing for the name, so a glob
+  /// that leads there does not bring it in.
+  Absent,
+}
+
+/// What [`rust_follow`] reads beside the dep graph.
+pub(crate) struct RustFollowCtx<'a> {
+  pub idx: &'a crate::deps::resolver::SuffixIndex,
+  pub aliases: &'a crate::deps::manifest::ProjectAliases,
+  pub type_by_name: &'a HashMap<String, Vec<Qn>>,
+}
+
+/// The names of the `mod x;` declarations at the top of `file`, as the dep
+/// graph reads them (`deps::resolve_all`).
+fn rust_mods_of(deps: &DepGraph, file: &Path) -> Vec<String> {
+  deps
+    .imports
+    .get(file)
+    .into_iter()
+    .flatten()
+    .filter(|ri| ri.kind == ImportKind::Mod)
+    .filter_map(|ri| {
+      let name = ri.raw_path.as_ref()?;
+      let top = ri.spec == format!("self::{name}")
+        || ri.spec.starts_with(crate::deps::extract::MOD_PATH_ATTR);
+      top.then(|| name.clone())
+    })
+    .collect()
+}
+
+/// The project file the Rust path `spec` (module segments, then the item)
+/// names a module of, read from `file`: `Some(Ok(file))` when the path
+/// starts in the crate (`crate`, `self`, `super`, the crate's own name, a
+/// module `file` declares), `Some(Err(()))` when it starts outside the
+/// project, `None` when neither is known.
+fn rust_module_file(
+  spec: &str,
+  file: &Path,
+  deps: &DepGraph,
+  scopes: &Scopes,
+  ctx: &RustFollowCtx<'_>,
+) -> Option<Result<PathBuf, ()>> {
+  let spec = spec.trim_start_matches("::");
+  let head = spec.split("::").next().unwrap_or("");
+  let mods = rust_mods_of(deps, file);
+  let crate_name = ctx.aliases.rust_crate_name.as_deref();
+  let inside = matches!(head, "crate" | "self" | "super")
+    || Some(head) == crate_name
+    || mods.iter().any(|m| m == head);
+  if !inside {
+    return (path_outside(Some(head), scopes) || path_unsure(head, scopes)).then_some(Err(()));
+  }
+  let rctx = crate::deps::resolver::ResolveCtx {
+    from_file: file,
+    lang: Lang::Rust,
+    path_aliases: &ctx.aliases.ts_path_aliases,
+    base_url: ctx.aliases.ts_base_url.as_deref(),
+    php_psr4: &ctx.aliases.php_psr4,
+    rust_crate_name: crate_name,
+    rust_mods: Some(&mods),
+    rust_path_mods: None,
+  };
+  crate::deps::resolver::resolve(spec, &rctx, ctx.idx).map(Ok)
+}
+
+/// Whether the module file `m` the Rust path `spec` led to is the module
+/// just before the item, so that the item is a top-level name of `m`:
+/// `crate::task::JoinSet` in `task/mod.rs`, not `crate::loom::sync::Condvar`
+/// in `loom/mod.rs`, where `sync` is an inline module (or a glob's) the
+/// walk found no file for.
+fn names_the_file(spec: &str, m: &Path, crate_name: Option<&str>) -> bool {
+  let segs: Vec<&str> = spec.trim_start_matches("::").split("::").collect();
+  let Some(prev) = segs.len().checked_sub(2).map(|i| segs[i]) else {
+    return true;
+  };
+  let stem = m.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+  match stem {
+    "mod" => {
+      m.parent()
+        .and_then(|d| d.file_name())
+        .and_then(|d| d.to_str())
+        == Some(prev)
+    }
+    "lib" | "main" => matches!(prev, "crate" | "self" | "super") || Some(prev) == crate_name,
+    _ => prev == stem || matches!(prev, "self" | "super" | "crate"),
+  }
+}
+
+/// [`follow_in`] from the file `spec` leads to: a walk that skipped a
+/// segment of the path may name an inline module's item, so it gives no
+/// file, though two bindings or one from outside still leave the type
+/// unknown.
+fn follow_spec(
+  spec: &str,
+  from: &Path,
+  name: &str,
+  deps: &DepGraph,
+  scopes: &Scopes,
+  ctx: &RustFollowCtx<'_>,
+  seen: &mut Vec<(PathBuf, String)>,
+) -> Followed {
+  match rust_module_file(spec, from, deps, scopes, ctx) {
+    Some(Ok(m)) => {
+      let f = follow_in(&m, name, deps, scopes, ctx, seen);
+      match f {
+        Followed::File(_) if !names_the_file(spec, &m, ctx.aliases.rust_crate_name.as_deref()) => {
+          Followed::NoFollow
+        }
+        f => f,
+      }
+    }
+    Some(Err(())) => Followed::Unknown,
+    None => Followed::NoFollow,
+  }
+}
+
+/// Follow the Rust path `spec` of a type, read from `file`, to the file
+/// that declares it (aeroxy's rule in the #284 review: `Exact` only for a
+/// type followed to its declaration). From the module file the path
+/// names, a file that declares the name ends the walk; else the one `use`
+/// that binds the name there leads on, and else the file's globs do. Two
+/// bindings of the name (a `cfg` pair, tokio's `crate::loom`), one from
+/// outside the project, or a glob from outside leave the type unknown.
+pub(crate) fn rust_follow(
+  spec: &str,
+  file: &Path,
+  deps: &DepGraph,
+  scopes: &Scopes,
+  ctx: &RustFollowCtx<'_>,
+) -> Followed {
+  let name = spec.rsplit("::").next().unwrap_or(spec);
+  top(follow_spec(
+    spec,
+    file,
+    name,
+    deps,
+    scopes,
+    ctx,
+    &mut Vec::new(),
+  ))
+}
+
+/// A walk that found nothing for the name leads nowhere the dep graph
+/// shows: a macro may declare or import it.
+fn top(f: Followed) -> Followed {
+  match f {
+    Followed::Absent => Followed::NoFollow,
+    f => f,
+  }
+}
+
+/// [`rust_follow`] from the module file `m`, for the name `name`.
+fn follow_in(
+  m: &Path,
+  name: &str,
+  deps: &DepGraph,
+  scopes: &Scopes,
+  ctx: &RustFollowCtx<'_>,
+  seen: &mut Vec<(PathBuf, String)>,
+) -> Followed {
+  let key = (m.to_path_buf(), name.to_string());
+  if seen.contains(&key) || seen.len() > 32 {
+    return Followed::NoFollow;
+  }
+  seen.push(key);
+  let rel = crate::calls::pass::file_rel(&deps.root, m);
+  let decls: Vec<&Qn> = ctx
+    .type_by_name
+    .get(&type_key(Some(Lang::Rust), name))
+    .into_iter()
+    .flatten()
+    .filter(|qn| qn.file() == rel && qn.name() == name)
+    .collect();
+  // Only a top-level declaration is the name the path reads; one in an
+  // inline module (`mod inner { pub struct T; }`) is `inner::T`.
+  if decls.iter().any(|qn| qn.0 == format!("{rel}::{name}")) {
+    return Followed::File(PathBuf::from(rel));
+  }
+  let nested = !decls.is_empty();
+  let imports: Vec<_> = deps.imports.get(m).into_iter().flatten().collect();
+  let bindings: Vec<_> = imports
+    .iter()
+    .filter(|ri| ri.kind == ImportKind::Use)
+    .filter(|ri| {
+      let last = ri.spec.rsplit("::").next().unwrap_or(&ri.spec);
+      ri.local_name.as_deref().unwrap_or(last) == name
+    })
+    .collect();
+  match bindings.as_slice() {
+    [] => {}
+    [b] => {
+      let imported = b.spec.rsplit("::").next().unwrap_or(&b.spec);
+      return follow_spec(&b.spec, m, imported, deps, scopes, ctx, seen);
+    }
+    _ => return Followed::Unknown,
+  }
+  let mut found: Option<PathBuf> = None;
+  let mut open = false;
+  for g in imports.iter().filter(|ri| ri.kind == ImportKind::Glob) {
+    // The glob's spec names the module (`self::std`); give it a name to
+    // read the module file of.
+    let spec = format!("{}::{name}", g.spec.trim_end_matches("::*"));
+    let next = follow_spec(&spec, m, name, deps, scopes, ctx, seen);
+    match next {
+      Followed::File(f) if found.as_ref().is_none_or(|g| *g == f) => found = Some(f),
+      Followed::File(_) | Followed::Unknown => return Followed::Unknown,
+      Followed::NoFollow => open = true,
+      Followed::Absent => {}
+    }
+  }
+  match found {
+    Some(f) if !open && !nested => Followed::File(f),
+    Some(_) => Followed::Unknown,
+    None if open || nested => Followed::NoFollow,
+    None => Followed::Absent,
+  }
 }
 
 /// Narrow the candidates of `call` by its receiver; see the module docs.
@@ -557,6 +792,7 @@ pub(crate) fn type_origin(
   deps: &DepGraph,
   file: &Path,
   scopes: &Scopes,
+  follow: Option<&RustFollowCtx<'_>>,
 ) -> TypeOrigin {
   let Some(ty) = ty else {
     return TypeOrigin::default();
@@ -603,15 +839,41 @@ pub(crate) fn type_origin(
             && (path_outside(Some(root), scopes) || root_unsure(root))
         }
       });
+      let rust = follow.map(|ctx| {
+        let name = ty.split('<').next().unwrap_or(ty).trim();
+        top(follow_in(file, name, deps, scopes, ctx, &mut Vec::new()))
+      });
       return TypeOrigin {
         outside_glob,
         named_re_export: false,
+        rust,
         ..TypeOrigin::default()
       };
     }
     let head = type_head(ty);
-    if matches!(head, "crate" | "self" | "super" | "Self") {
+    // The path the type is reached by: the `use` that binds its first
+    // name, then the rest as written (`task::JoinSet` after `use
+    // crate::task;`).
+    let spec = {
+      let ty = ty.split('<').next().unwrap_or(ty).trim();
+      match binding.filter(|b| b.local == head) {
+        Some(b) => format!("{}{}", b.module, &ty[head.len()..]),
+        None => ty.to_string(),
+      }
+    };
+    let rust = |origin: &Origin| {
+      follow
+        .filter(|_| *origin == Origin::Project)
+        .map(|ctx| rust_follow(&spec, file, deps, scopes, ctx))
+    };
+    if head == "Self" {
       return TypeOrigin::default();
+    }
+    if matches!(head, "crate" | "self" | "super") {
+      return TypeOrigin {
+        rust: rust(&Origin::Project),
+        ..TypeOrigin::default()
+      };
     }
     let root = path_root_through(Some(head.to_string()), |n| binding.filter(|b| b.local == n));
     let origin = if path_outside(root.as_deref(), scopes) {
@@ -622,6 +884,7 @@ pub(crate) fn type_origin(
       Origin::Project
     };
     return TypeOrigin {
+      rust: rust(&origin),
       origin,
       declared,
       unbound: false,
@@ -786,6 +1049,7 @@ pub(crate) fn type_origin(
     seen_in,
     outside_glob: false,
     named_re_export,
+    rust: None,
   }
 }
 
@@ -886,6 +1150,24 @@ fn classify(
     } else {
       Kind::Undecided
     };
+  }
+  // Rust: a project type of the name is the type only in the file its path
+  // leads to, and none is where the path leads to two bindings or out of
+  // the project.
+  if !types.is_empty() {
+    match &origin.rust {
+      Some(Followed::File(f)) => {
+        types.retain(|t| Path::new(t.file()) == f);
+        if types.is_empty() {
+          return Kind::Unknown;
+        }
+      }
+      Some(Followed::Unknown) => return Kind::Unknown,
+      // A path the dep graph does not show the end of (a sibling crate's
+      // name, a re-export a macro writes) keeps the answer by name: as
+      // `Unknown` it cost tokio's `JoinSet` and `ReadBuf` callers.
+      _ => {}
+    }
   }
   // Python: `from reexp import Parent`, where `reexp.py` binds `Parent`
   // to `Base`, is no project class `Parent` that another file declares.

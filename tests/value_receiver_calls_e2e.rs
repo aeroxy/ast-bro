@@ -2933,6 +2933,203 @@ fn a_rust_type_beside_a_glob_from_outside_stays_the_project_s_where_it_is_known(
   );
 }
 
+// ---------- Rust: a type is the project's only when its path is followed to its declaration ----------
+
+const METHOD: &str = "impl T {\n    pub fn work(&self) {}\n}\n";
+
+fn rust_type(name: &str) -> String {
+  format!("pub struct {name};\n{}", METHOD.replace('T', name))
+}
+
+#[test]
+fn a_rust_type_a_cfg_pair_of_globs_re_exports_is_not_one_of_them() {
+  // tokio's `crate::loom`: `loom/mod.rs` globs `self::std::*` in one `cfg`
+  // and `self::mocked::*` in another, and `std`'s inline `mod sync` binds
+  // `Condvar` from the project in one `cfg` and from `std` in another.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod loom;\npub mod user;\n");
+  r.write(
+    "src/loom/mod.rs",
+    "#[cfg(not(loom))]\nmod std;\n#[cfg(not(loom))]\npub(crate) use self::std::*;\n\
+     #[cfg(loom)]\nmod mocked;\n#[cfg(loom)]\npub(crate) use self::mocked::*;\n",
+  );
+  r.write(
+    "src/loom/std/mod.rs",
+    "mod parking_lot;\npub(crate) mod sync {\n    #[cfg(feature = \"parking_lot\")]\n    \
+     pub(crate) use crate::loom::std::parking_lot::Condvar;\n    \
+     #[cfg(not(feature = \"parking_lot\"))]\n    pub(crate) use std::sync::Condvar;\n}\n",
+  );
+  r.write("src/loom/std/parking_lot.rs", &rust_type("Condvar"));
+  r.write(
+    "src/loom/mocked.rs",
+    "pub(crate) mod sync {\n    pub(crate) use loom::sync::*;\n}\n",
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::loom::sync::Condvar;\npub fn go(c: &Condvar) {\n    c.work();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(
+    edge(&out, "src/loom/std/parking_lot.rs::Condvar::work"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_rust_type_a_module_re_exports_from_a_submodule_is_that_type() {
+  // `task/mod.rs` has `mod join_set; pub use join_set::JoinSet;`, and
+  // another module declares a `JoinSet`: `use crate::task::JoinSet;`
+  // names `task/join_set.rs`'s, by `use`, by a written path, and by the
+  // crate's own name from an integration test.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod task;\npub mod other;\npub mod user;\n",
+  );
+  r.write(
+    "src/task/mod.rs",
+    "mod join_set;\npub use join_set::JoinSet;\n",
+  );
+  r.write("src/task/join_set.rs", &rust_type("JoinSet"));
+  r.write("src/other.rs", &rust_type("JoinSet"));
+  r.write(
+    "src/user.rs",
+    "use crate::task::JoinSet;\npub fn by_use(s: &JoinSet) {\n    s.work();\n}\n\
+     pub fn by_path(s: &crate::task::JoinSet) {\n    s.work();\n}\n",
+  );
+  r.write(
+    "tests/it.rs",
+    "use x::task::JoinSet;\nfn by_crate(s: &JoinSet) {\n    s.work();\n}\n",
+  );
+  for f in ["by_use", "by_path", "by_crate"] {
+    let out = callees(&r, f);
+    assert_eq!(
+      edge(&out, "src/task/join_set.rs::JoinSet::work"),
+      Some("Exact"),
+      "{f}: {out}"
+    );
+  }
+}
+
+#[test]
+fn a_rust_type_by_the_crate_s_name_is_not_an_inline_module_s_namesake() {
+  // `x::sync::RwLock` from an integration test, where `sync/mod.rs`
+  // re-exports `rwlock::RwLock` and `loom/mocked.rs` declares its own
+  // `mod sync { pub struct RwLock; }`: the path names `sync/rwlock.rs`'s.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod sync;\npub mod loom;\n");
+  r.write("src/sync/mod.rs", "mod rwlock;\npub use rwlock::RwLock;\n");
+  r.write("src/sync/rwlock.rs", &rust_type("RwLock"));
+  r.write("src/loom/mod.rs", "pub mod mocked;\n");
+  r.write(
+    "src/loom/mocked.rs",
+    &format!("pub mod sync {{\n{}}}\n", rust_type("RwLock")),
+  );
+  r.write(
+    "tests/it.rs",
+    "use x::sync::RwLock;\nfn by_crate(l: &RwLock) {\n    l.work();\n}\n",
+  );
+  let out = callees(&r, "by_crate");
+  assert_ne!(
+    edge(&out, "src/loom/mocked.rs::sync::RwLock::work"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_rust_type_a_module_re_exports_from_outside_is_not_a_project_namesake() {
+  // `mod a { pub use std::path::Path; }` and `a.rs`'s `pub use
+  // std::path::Path;`: `crate::a::Path` names `std`'s, not a project
+  // `Path` elsewhere.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write("src/lib.rs", "pub mod a;\npub mod b;\npub mod user;\n");
+  r.write("src/a.rs", "pub use std::path::Path;\n");
+  r.write("src/b.rs", &rust_type("Path"));
+  r.write(
+    "src/user.rs",
+    "use crate::a::Path;\npub fn go(p: &Path) {\n    p.work();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(edge(&out, "src/b.rs::Path::work"), Some("Exact"), "{out}");
+}
+
+#[test]
+fn a_rust_type_a_project_glob_brings_in_is_that_type() {
+  // `use crate::task::*;` brings in `task/join_set.rs`'s `JoinSet`
+  // through `task/mod.rs`'s re-export, beside another `JoinSet`.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod task;\npub mod other;\npub mod user;\n",
+  );
+  r.write(
+    "src/task/mod.rs",
+    "mod join_set;\npub use join_set::JoinSet;\n",
+  );
+  r.write("src/task/join_set.rs", &rust_type("JoinSet"));
+  r.write("src/other.rs", &rust_type("JoinSet"));
+  r.write(
+    "src/user.rs",
+    "use crate::task::*;\npub fn go(s: &JoinSet) {\n    s.work();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(
+    edge(&out, "src/task/join_set.rs::JoinSet::work"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_rust_type_re_exported_beside_an_inline_namesake_is_the_re_exported_one() {
+  // `a.rs` re-exports `b.rs`'s `T` and declares another `T` in its inline
+  // `mod inner`: `use crate::a::T;` names `b.rs`'s, and
+  // `crate::a::inner::T` the inline one. And the mirror: `a2.rs` declares
+  // a `T` and its inline `mod inner` re-exports `c.rs`'s.
+  let r = Repo::new();
+  r.write("Cargo.toml", CARGO);
+  r.write(
+    "src/lib.rs",
+    "pub mod a;\npub mod a2;\npub mod b;\npub mod c;\npub mod user;\n",
+  );
+  r.write(
+    "src/a.rs",
+    &format!(
+      "pub use crate::b::T;\npub mod inner {{\n{}}}\n",
+      rust_type("T")
+    ),
+  );
+  r.write("src/b.rs", &rust_type("T"));
+  r.write("src/c.rs", &rust_type("T"));
+  r.write(
+    "src/a2.rs",
+    &format!(
+      "{}pub mod inner {{\n    pub use crate::c::T;\n}}\n",
+      rust_type("T")
+    ),
+  );
+  r.write(
+    "src/user.rs",
+    "use crate::a::T;\npub fn by_use(t: &T) {\n    t.work();\n}\n\
+     pub fn mirror(t: &crate::a2::inner::T) {\n    t.work();\n}\n",
+  );
+  let out = callees(&r, "by_use");
+  assert_ne!(
+    edge(&out, "src/a.rs::inner::T::work"),
+    Some("Exact"),
+    "{out}"
+  );
+  let out = callees(&r, "mirror");
+  assert_ne!(edge(&out, "src/a2.rs::T::work"), Some("Exact"), "{out}");
+}
+
 // ---------- Review 18 ----------
 
 #[test]

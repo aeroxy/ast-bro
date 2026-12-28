@@ -680,6 +680,11 @@ pub fn run_with_table(
           deps,
           &fp.file,
           scopes,
+          Some(&receiver::RustFollowCtx {
+            idx: &suffix_idx,
+            aliases: &aliases,
+            type_by_name,
+          }),
         ),
         file: &caller_file,
       };

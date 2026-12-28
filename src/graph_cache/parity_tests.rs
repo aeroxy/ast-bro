@@ -3117,6 +3117,74 @@ fn a_rust_glob_from_outside_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_receiver_type_follows_the_edits_of_the_module_that_re_exports_it() {
+  // `x: &JoinSet` after `use crate::task::JoinSet;`, which `task/mod.rs`
+  // re-exports (#281): the re-export turns to the other `JoinSet`, gains a
+  // second binding in another `cfg`, turns into a glob from outside, into
+  // a project glob, and goes.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "pub mod task;\npub mod other;\npub mod user;\n",
+    );
+    write(
+      root,
+      "src/task/mod.rs",
+      "mod join_set;\npub use join_set::JoinSet;\n",
+    );
+    let ty = "pub struct JoinSet;\nimpl JoinSet {\n    pub fn work(&self) {}\n}\n";
+    write(root, "src/task/join_set.rs", ty);
+    write(root, "src/other.rs", ty);
+    write(
+      root,
+      "src/user.rs",
+      "use crate::task::JoinSet;\npub fn go(s: &JoinSet) {\n    s.work();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/task/mod.rs",
+          "mod join_set;\npub use crate::other::JoinSet;\n",
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "src/task/mod.rs",
+          "mod join_set;\n#[cfg(a)]\npub use join_set::JoinSet;\n#[cfg(not(a))]\npub use crate::other::JoinSet;\n",
+        )
+      },
+      &|r| write(r, "src/task/mod.rs", "mod join_set;\npub use vendor::*;\n"),
+      &|r| {
+        write(
+          r,
+          "src/task/mod.rs",
+          "mod join_set;\npub use self::join_set::*;\n",
+        )
+      },
+      &|r| write(r, "src/task/mod.rs", "mod join_set;\n"),
+      &|r| {
+        write(
+          r,
+          "src/task/mod.rs",
+          "mod join_set;\npub use join_set::JoinSet;\n",
+        )
+      },
+    ],
+  );
+}
+
+#[test]
 fn a_rust_use_through_a_path_attribute_follows_the_attribute_s_edits() {
   // `use crate::general::g;` goes through `#[path = "…"] mod general;` in
   // the crate root (#281): the attribute names another file, leaves, and

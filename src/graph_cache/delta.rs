@@ -780,6 +780,11 @@ pub fn apply_delta_to_calls(
           deps,
           &root.join(&e.file),
           &scopes,
+          Some(&crate::calls::receiver::RustFollowCtx {
+            idx: &imports.idx,
+            aliases: &imports.aliases,
+            type_by_name: &calls.type_by_name,
+          }),
         ),
         file: &caller_file,
       };
