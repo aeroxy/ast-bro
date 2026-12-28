@@ -2495,6 +2495,90 @@ fn a_sibling_submodule_of_a_python_import_is_not_the_module_it_names() {
 }
 
 #[test]
+fn a_python_module_named_like_a_name_it_declares_is_not_its_own_submodule() {
+  // `from foo import foo, T`: `foo` is a function of `foo.py`, not a
+  // submodule `foo/foo.py`, so its edge is the module's own file, and that
+  // file takes `T` from a package outside the project. The unrelated
+  // `bar.py::T` is not the receiver's type. The same with a relative import
+  // inside a package, and with `foo` second.
+  for (files, main) in [
+    (
+      vec![(
+        "foo.py",
+        "from extpkg import T\n\ndef foo():\n    return 1\n",
+      )],
+      (
+        "main.py",
+        "from foo import foo, T\n\ndef run(t: T):\n    t.m()\n",
+      ),
+    ),
+    (
+      vec![(
+        "foo.py",
+        "from extpkg import T\n\ndef foo():\n    return 1\n",
+      )],
+      (
+        "main.py",
+        "from foo import T, foo\n\ndef run(t: T):\n    t.m()\n",
+      ),
+    ),
+    (
+      vec![
+        ("pkg/__init__.py", ""),
+        (
+          "pkg/foo.py",
+          "from extpkg import T\n\ndef foo():\n    return 1\n",
+        ),
+      ],
+      (
+        "pkg/main.py",
+        "from .foo import foo, T\n\ndef run(t: T):\n    t.m()\n",
+      ),
+    ),
+  ] {
+    let r = Repo::new();
+    r.write("bar.py", "class T:\n    def m(self):\n        return 1\n");
+    for (f, src) in &files {
+      r.write(f, src);
+    }
+    r.write(main.0, main.1);
+    let out = callees(&r, "run");
+    assert_ne!(
+      edge(&out, "bar.py::T::m"),
+      Some("Exact"),
+      "{}: {out}",
+      main.1
+    );
+  }
+}
+
+#[test]
+fn a_python_type_read_through_an_imported_submodule_is_not_from_the_parent_s_file() {
+  // `from app import models, helper` binds `models` to the submodule
+  // `app/models.py`, so `models.User` is the `User` that file names (here
+  // from a package outside the project), not the one `app/__init__.py`
+  // declares beside `helper`. The same with the submodule last.
+  for import in ["models, helper", "helper, models"] {
+    let r = Repo::new();
+    r.write(
+      "app/__init__.py",
+      "class User:\n    def verify(self):\n        return 1\n\ndef helper():\n    return 2\n",
+    );
+    r.write("app/models.py", "from real import User\n");
+    r.write(
+      "main.py",
+      &format!("from app import {import}\n\ndef run(u: models.User):\n    u.verify()\n"),
+    );
+    let out = callees(&r, "run");
+    assert_ne!(
+      edge(&out, "app/__init__.py::User::verify"),
+      Some("Exact"),
+      "{import}: {out}"
+    );
+  }
+}
+
+#[test]
 fn a_python_type_s_method_comes_from_the_type_the_import_names_not_from_its_namesake() {
   // `app/config.py` declares `Config(BaseConfig)` with no `load`, and an
   // unrelated `tools/config.py` declares another `Config` with `load`. The
@@ -2607,4 +2691,81 @@ fn a_module_named_core_that_the_caller_s_file_declares_is_the_project_s() {
   );
   let out = callers(&r, "T.len");
   assert!(out.contains("depth=1 src/lib.rs::g"), "{out}");
+}
+
+#[test]
+fn a_python_name_the_module_holds_is_read_from_its_file_also_when_dotted() {
+  // `m.B` after `from pkg import helper, m`, where `pkg/__init__.py` binds
+  // `m` to a package outside the project: the module's own file says the
+  // type is not the project's `other.py::B`. The same for a class head
+  // (`Outer.B`, with `Outer` from outside).
+  let r = Repo::new();
+  r.write(
+    "pkg/__init__.py",
+    "import extlib as m\nfrom extlib import Outer\n\ndef helper():\n    return 1\n",
+  );
+  r.write(
+    "other.py",
+    "class B:\n    def go(self):\n        return 3\n\nclass Outer:\n    class B:\n        def go2(self):\n            return 1\n",
+  );
+  r.write(
+    "main.py",
+    "from pkg import helper, m, Outer\n\ndef run(x: m.B):\n    x.go()\n\ndef run2(x: Outer.B):\n    x.go2()\n",
+  );
+  for (f, target) in [
+    ("run", "other.py::B::go"),
+    ("run2", "other.py::Outer::B::go2"),
+  ] {
+    let out = callees(&r, f);
+    assert_ne!(edge(&out, target), Some("Exact"), "{f}: {out}");
+  }
+  // A class the module declares, read through its first name after another
+  // name of the import, stays `Exact`.
+  let r = Repo::new();
+  r.write(
+    "m.py",
+    "class Outer:\n    class Inner:\n        def work(self):\n            return 1\n\ndef helper():\n    return 2\n",
+  );
+  r.write(
+    "other.py",
+    "class Inner:\n    def work(self):\n        return 3\n",
+  );
+  r.write(
+    "main.py",
+    "from m import helper, Outer\n\ndef run(x: Outer.Inner):\n    x.work()\n",
+  );
+  let out = callees(&r, "run");
+  assert_eq!(
+    edge(&out, "m.py::Outer::Inner::work"),
+    Some("Exact"),
+    "{out}"
+  );
+}
+
+#[test]
+fn a_python_project_folder_named_like_a_module_is_not_its_package() {
+  // The project's root folder is `foo/`, and `from foo import foo, T`
+  // reads the module `foo.py` (or the package `foo/__init__.py`) in it:
+  // the folder above is not a package `foo`, so `foo.py` is not a
+  // submodule of itself.
+  for module in ["foo.py", "foo/__init__.py"] {
+    let r = Repo::new();
+    r.write(
+      &format!("foo/{module}"),
+      "from extpkg import T\n\ndef foo():\n    return 1\n",
+    );
+    r.write(
+      "foo/bar.py",
+      "class T:\n    def m(self):\n        return 1\n",
+    );
+    // `foo/` is a repository of its own, so it is the project's root.
+    std::fs::create_dir_all(r.path().join("foo/.git")).unwrap();
+    r.write(
+      "foo/main.py",
+      "from foo import foo, T\n\ndef run(t: T):\n    t.m()\n",
+    );
+    let out = r.run_in(&r.path().join("foo"), &["callees", "run", "."]);
+    let out = stdout(&out).replace('\\', "/");
+    assert_ne!(edge(&out, "bar.py::T::m"), Some("Exact"), "{module}: {out}");
+  }
 }

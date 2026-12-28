@@ -485,19 +485,48 @@ pub(crate) fn type_head(ty: &str) -> &str {
     .unwrap_or(ty)
 }
 
-/// Whether `target`, the file of a Python import edge, is the submodule
-/// `name` (`name.py` or `name/__init__.py`) rather than the module that
-/// holds it.
-fn names_submodule(target: &Path, name: &str) -> bool {
-  let stem = target.file_stem().and_then(|s| s.to_str());
-  if stem == Some("__init__") {
-    target
-      .parent()
-      .and_then(|p| p.file_name())
-      .and_then(|n| n.to_str())
-      == Some(name)
+/// The module a `from` import reads its names from, as the import wrote
+/// it: `app.` gives `app`, `..pkg.` gives `..pkg`, and `.` stays `.`.
+fn python_parent(m: &str) -> &str {
+  if m.trim_start_matches('.').is_empty() {
+    m
   } else {
-    stem == Some(name)
+    m.strip_suffix('.').unwrap_or(m)
+  }
+}
+
+/// Whether `target`, the file of a Python import edge, is the submodule
+/// `name` of `parent` (`parent/name.py` or `parent/name/__init__.py`)
+/// rather than the module `parent` itself. `parent` is dotted as the import
+/// wrote it, with its leading dots when relative (`.`, `..pkg`, `app`), and
+/// is read from `file`. A module named like the name it declares is not a
+/// submodule of itself: `foo.py` in `from foo import foo, T`.
+fn names_submodule(target: &Path, root: &Path, file: &Path, parent: &str, name: &str) -> bool {
+  let dots = parent.len() - parent.trim_start_matches('.').len();
+  let parts: Vec<&str> = parent
+    .trim_start_matches('.')
+    .split('.')
+    .filter(|p| !p.is_empty())
+    .collect();
+  let candidates = |dir: PathBuf| {
+    [
+      dir.join(format!("{name}.py")),
+      dir.join(name).join("__init__.py"),
+    ]
+  };
+  if dots > 0 {
+    let mut dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+    for _ in 1..dots {
+      dir = dir.parent().map(Path::to_path_buf).unwrap_or_default();
+    }
+    dir.extend(&parts);
+    candidates(dir).iter().any(|c| c == target)
+  } else {
+    // Below the project root: a project folder named like the module
+    // (`foo/` holding `foo.py`) is not a package of that name.
+    let dir: PathBuf = parts.iter().collect();
+    let target = target.strip_prefix(root).unwrap_or(target);
+    candidates(dir).iter().any(|c| target.ends_with(c))
   }
 }
 
@@ -578,6 +607,20 @@ pub(crate) fn type_origin(
   let seen_in = match binding {
     Some(_) if lang == Some(Lang::Python) && !external => {
       let head = type_head(ty);
+      // Whether the type's first name is a submodule of the module it is
+      // imported from, by the edge of its own import.
+      let head_is_submodule = binding.is_some_and(|b| {
+        let Some(name) = &b.imported else {
+          return false;
+        };
+        let Some(m) = b.module.strip_suffix(name.as_str()) else {
+          return false;
+        };
+        deps.forward.get(file).into_iter().flatten().any(|e| {
+          e.raw_path.as_deref() == Some(b.module.as_str())
+            && names_submodule(&e.target, &deps.root, file, python_parent(m), name)
+        })
+      });
       deps
         .forward
         .get(file)
@@ -590,13 +633,24 @@ pub(crate) fn type_origin(
                 let (Some(name), Some(path)) = (&b.imported, &e.raw_path) else {
                   return false;
                 };
+                // `models.User` after `from app import models, helper` is
+                // read through the submodule `app/models.py` that `models`
+                // binds, so the module's own file says nothing about it. A
+                // name the module itself holds (`Outer.Inner`, `m.B` after
+                // `import extlib as m` there) is read from that file.
+                if ty != head && head_is_submodule {
+                  return false;
+                }
                 // Another name of the same `from` statement: its edge goes to
                 // the module's own file, not to a submodule of that name
                 // (`schemas` in `from app import models, schemas`).
                 b.module
                   .strip_suffix(name.as_str())
-                  .and_then(|m| path.strip_prefix(m))
-                  .is_some_and(|rest| !rest.contains('.') && !names_submodule(&e.target, rest))
+                  .and_then(|m| Some((m, path.strip_prefix(m)?)))
+                  .is_some_and(|(m, rest)| {
+                    !rest.contains('.')
+                      && !names_submodule(&e.target, &deps.root, file, python_parent(m), rest)
+                  })
               }))
         })
         .filter_map(|e| e.target.strip_prefix(&deps.root).ok())
