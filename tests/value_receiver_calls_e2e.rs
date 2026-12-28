@@ -2493,3 +2493,36 @@ fn a_sibling_submodule_of_a_python_import_is_not_the_module_it_names() {
   let out = callees(&r, "go");
   assert_ne!(edge(&out, "a/b.py::X::run"), Some("Exact"), "{out}");
 }
+
+#[test]
+fn a_python_type_s_method_comes_from_the_type_the_import_names_not_from_its_namesake() {
+  // `app/config.py` declares `Config(BaseConfig)` with no `load`, and an
+  // unrelated `tools/config.py` declares another `Config` with `load`. The
+  // receiver's type is `app.config.Config`, so the call is not `Exact` to
+  // `tools/config.py`'s method of a class that only shares the name.
+  let r = Repo::new();
+  r.write("app/__init__.py", "");
+  r.write("tools/__init__.py", "");
+  r.write(
+    "app/base.py",
+    "class BaseConfig:\n    def load(self):\n        return 1\n",
+  );
+  r.write(
+    "app/config.py",
+    "from app.base import BaseConfig\n\nclass Config(BaseConfig):\n    pass\n",
+  );
+  r.write(
+    "tools/config.py",
+    "class Config:\n    def load(self):\n        return 2\n",
+  );
+  r.write(
+    "main.py",
+    "from app.config import Config\n\ndef go(c: Config):\n    c.load()\n",
+  );
+  let out = callees(&r, "go");
+  assert_ne!(
+    edge(&out, "tools/config.py::Config::load"),
+    Some("Exact"),
+    "{out}"
+  );
+}

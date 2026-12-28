@@ -331,15 +331,25 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
           let open = open || cut;
           let (subtypes, subtypes_whole) =
             descendants(lang, &type_key(lang, type_qns[0].name()), tables);
+          let is_own = |qn: &Qn| {
+            qn.0.rsplit_once("::").is_some_and(|(owner, _)| {
+              owner == type_qns[0].0
+                || owner
+                  .rsplit("::")
+                  .next()
+                  .is_some_and(|o| o.starts_with("impl_"))
+            })
+          };
           let owned_by = |qn: &Qn, keys: &HashSet<String>| {
             owner_type(qn).is_some_and(|o| keys.contains(&type_key(lang, o)))
           };
           let (at, kept): (usize, Vec<&Qn>) = levels
             .iter()
-            .map(|level| {
+            .enumerate()
+            .map(|(i, level)| {
               cands
                 .iter()
-                .filter(|qn| owned_by(qn, level))
+                .filter(|qn| owned_by(qn, level) && (i > 0 || is_own(qn)))
                 .collect::<Vec<_>>()
             })
             .enumerate()
