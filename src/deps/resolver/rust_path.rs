@@ -91,17 +91,34 @@ pub(super) fn resolve_rust(
       }
     }
   };
-  walk(start, rest, idx)
+  walk(start, rest, ctx, idx)
 }
 
 /// Follow `segs` down from `start`. A segment with no module file may be
 /// an inline module (`mod a { … }`), whose children live in `<dir>/a/`,
 /// so the walk goes on below it. The answer is the last module file found,
 /// or the start module's file when no segment names one.
-fn walk(start: Module, segs: &[&str], idx: &SuffixIndex) -> Option<(PathBuf, bool)> {
+/// A module `#[path = "…"]` places goes on from the file it names.
+fn walk(
+  start: Module,
+  segs: &[&str],
+  ctx: &ResolveCtx<'_>,
+  idx: &SuffixIndex,
+) -> Option<(PathBuf, bool)> {
   let Module { mut file, mut dir } = start;
   let mut last_is_file = false;
   for seg in segs {
+    let placed = ctx
+      .rust_path_mods
+      .and_then(|m| m.get(&(file.clone(), seg.to_string())))
+      .cloned();
+    if let Some(placed) = placed {
+      last_is_file = true;
+      let module = module_of(placed, idx);
+      file = module.file;
+      dir = module.dir;
+      continue;
+    }
     let child = child_module(&dir, seg, idx);
     dir = dir.join(seg);
     last_is_file = child.is_some();

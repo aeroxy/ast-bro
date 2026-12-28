@@ -3117,6 +3117,53 @@ fn a_rust_glob_from_outside_arrives_and_leaves() {
 }
 
 #[test]
+fn a_rust_use_through_a_path_attribute_follows_the_attribute_s_edits() {
+  // `use crate::general::g;` goes through `#[path = "…"] mod general;` in
+  // the crate root (#281): the attribute names another file, leaves, and
+  // comes back, and the module file it names moves.
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+      root,
+      "src/lib.rs",
+      "#[path = \"arch/general.rs\"]\npub mod general;\npub mod user;\n",
+    );
+    write(root, "src/arch/general.rs", "pub fn g() {}\n");
+    write(root, "src/arch/other.rs", "pub fn g() {}\n");
+    write(
+      root,
+      "src/user.rs",
+      "use crate::general::g;\npub fn go() {\n    g();\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "src/lib.rs",
+          "#[path = \"arch/other.rs\"]\npub mod general;\npub mod user;\n",
+        )
+      },
+      &|r| write(r, "src/lib.rs", "pub mod general;\npub mod user;\n"),
+      &|r| {
+        write(
+          r,
+          "src/lib.rs",
+          "#[path = \"arch/general.rs\"]\npub mod general;\npub mod user;\n",
+        )
+      },
+      &|r| std::fs::remove_file(r.join("src/arch/general.rs")).unwrap(),
+    ],
+  );
+}
+
+#[test]
 fn a_typescript_receiver_type_through_a_barrel_follows_the_barrel_s_edits() {
   // `x: Svc` imported from the barrel `a/index.ts` reads the files the
   // barrel leads to (#277): the barrel turns from `export *` into a named

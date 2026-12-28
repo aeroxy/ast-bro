@@ -67,6 +67,24 @@ pub fn build_graph(root: &Path) -> Result<DepGraph, DepError> {
 /// here, so an unchanged file resolves the same way in both (#93). Leaves
 /// `stats.build_ms` to the caller.
 pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &ProjectAliases) {
+  // The Rust modules `#[path = "…"]` places, by declaring file and name,
+  // read from every file's imports: a path through such a module (`use
+  // crate::general::g;`) walks into the file the attribute names.
+  let rust_path_mods: std::collections::HashMap<(PathBuf, String), PathBuf> = graph
+    .imports
+    .iter()
+    .flat_map(|(file, imports)| {
+      imports.iter().filter_map(move |ri| {
+        let rel = ri.spec.strip_prefix(crate::deps::extract::MOD_PATH_ATTR)?;
+        let name = ri.raw_path.clone()?;
+        let target = resolver::resolve::lexical_join(file.parent()?, rel);
+        idx
+          .by_file
+          .contains_key(&target)
+          .then(|| ((file.clone(), name), target))
+      })
+    })
+    .collect();
   let resolved: Vec<(PathBuf, Vec<DepEdge>, Vec<String>)> = graph
     .imports
     .par_iter()
@@ -94,6 +112,7 @@ pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &Pro
         php_psr4: &aliases.php_psr4,
         rust_crate_name: aliases.rust_crate_name.as_deref(),
         rust_mods: Some(&rust_mods),
+        rust_path_mods: Some(&rust_path_mods),
       };
       let mut edges = Vec::new();
       let mut external = Vec::new();

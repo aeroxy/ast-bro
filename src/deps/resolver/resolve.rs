@@ -42,6 +42,11 @@ pub struct ResolveCtx<'a> {
   /// (`use foo::run;` beside `src/foo/mod.rs`) starts outside the crate.
   /// `None` reads any child module file as one.
   pub rust_mods: Option<&'a [String]>,
+  /// Rust: the module files `#[path = "…"]` names, by the file that
+  /// declares the module and its name (`src/lib.rs`, `general` →
+  /// `src/arch/general.rs`), so a path through the module reaches its file.
+  /// `None` when the caller has no imports of other files to read.
+  pub rust_path_mods: Option<&'a std::collections::HashMap<(PathBuf, String), PathBuf>>,
 }
 
 impl<'a> ResolveCtx<'a> {
@@ -55,6 +60,7 @@ impl<'a> ResolveCtx<'a> {
       php_psr4: &[],
       rust_crate_name: None,
       rust_mods: None,
+      rust_path_mods: None,
     }
   }
 }

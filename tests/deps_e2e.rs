@@ -2972,6 +2972,34 @@ fn rust_an_example_bench_or_test_path_is_a_crate_root() {
 }
 
 #[test]
+fn rust_a_use_through_a_mod_with_a_path_attribute_reaches_that_file() {
+  // `#[path = "arch/general.rs"] pub mod general;` in the crate root, then
+  // `use crate::general::g;`: the path goes through the module the
+  // attribute names, not to the crate root (#281 review, Greptile
+  // `rust_path.rs:117`). Also from a module below, by `super::`.
+  let (_tmp, edges, _external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+    (
+      "src/lib.rs",
+      "#[path = \"arch/general.rs\"]\npub mod general;\npub mod user;\n",
+    ),
+    ("src/arch/general.rs", "pub fn g() {}\n"),
+    (
+      "src/user.rs",
+      "use crate::general::g;\nuse super::general;\npub fn go() { g(); general::g(); }\n",
+    ),
+  ]);
+  assert!(
+    has_use_edge(&edges, "src/user.rs", "src/arch/general.rs"),
+    "{edges}"
+  );
+  assert!(
+    !has_use_edge(&edges, "src/user.rs", "src/lib.rs"),
+    "{edges}"
+  );
+}
+
+#[test]
 fn rust_a_module_of_main_named_like_the_package_is_that_module() {
   // Package `engine`, `src/main.rs` with `mod engine; use engine::run;`:
   // the module `main.rs` declares, not the library (#281 review,
