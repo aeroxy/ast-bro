@@ -62,32 +62,34 @@ pub fn build_graph(root: &Path) -> Result<DepGraph, DepError> {
   Ok(g)
 }
 
-/// Derive `forward` and `external` from `graph.imports` against `idx`, and
-/// recount the stats. The cold build and the incremental update both end
-/// here, so an unchanged file resolves the same way in both (#93). Leaves
-/// `stats.build_ms` to the caller.
-pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &ProjectAliases) {
-  // The Rust modules `#[path = "…"]` places, by declaring file and name,
-  // read from every file's imports: a path through such a module (`use
-  // crate::general::g;`) walks into the file the attribute names.
-  // Two `cfg` arms that place one name at two files (tokio's `mod imp;`
-  // for unix and for windows) place it nowhere the walk can know.
-  let mut rust_path_mods: std::collections::HashMap<(PathBuf, String), Option<PathBuf>> =
+/// The Rust modules `#[path = "…"]` places, by declaring file and name,
+/// read from every file's imports: a path through such a module (`use
+/// crate::general::g;`) walks into the file the attribute names. Two
+/// declarations of one name in a file that lead to two files (tokio's `cfg`
+/// arms of `mod imp;` for unix and for windows, or a `#[path]` arm beside a
+/// plain `mod imp;`) place it nowhere the walk can know, also when one of
+/// the files is missing. The dep walk and the receiver-type follower read
+/// the same map.
+pub(crate) fn rust_path_mods(
+  graph: &DepGraph,
+  idx: &SuffixIndex,
+) -> std::collections::HashMap<(PathBuf, String), PathBuf> {
+  let mut placed: std::collections::HashMap<(PathBuf, String), Option<PathBuf>> =
     std::collections::HashMap::new();
+  let mut plain: std::collections::HashSet<(PathBuf, String)> = std::collections::HashSet::new();
   for (file, imports) in &graph.imports {
     for ri in imports {
-      let (Some(rel), Some(name), Some(dir)) = (
-        ri.spec.strip_prefix(crate::deps::extract::MOD_PATH_ATTR),
-        ri.raw_path.clone(),
-        file.parent(),
-      ) else {
+      let (Some(name), Some(dir)) = (ri.raw_path.clone(), file.parent()) else {
+        continue;
+      };
+      let Some(rel) = ri.spec.strip_prefix(crate::deps::extract::MOD_PATH_ATTR) else {
+        if ri.kind == ImportKind::Mod && ri.spec == format!("self::{name}") {
+          plain.insert((file.clone(), name));
+        }
         continue;
       };
       let target = resolver::resolve::lexical_join(dir, rel);
-      if !idx.by_file.contains_key(&target) {
-        continue;
-      }
-      rust_path_mods
+      placed
         .entry((file.clone(), name))
         .and_modify(|t| {
           if t.as_ref() != Some(&target) {
@@ -97,10 +99,20 @@ pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &Pro
         .or_insert(Some(target));
     }
   }
-  let rust_path_mods: std::collections::HashMap<(PathBuf, String), PathBuf> = rust_path_mods
+  placed
     .into_iter()
+    .filter(|(k, _)| !plain.contains(k))
     .filter_map(|(k, t)| Some((k, t?)))
-    .collect();
+    .filter(|(_, t)| idx.by_file.contains_key(t))
+    .collect()
+}
+
+/// Derive `forward` and `external` from `graph.imports` against `idx`, and
+/// recount the stats. The cold build and the incremental update both end
+/// here, so an unchanged file resolves the same way in both (#93). Leaves
+/// `stats.build_ms` to the caller.
+pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &ProjectAliases) {
+  let rust_path_mods = rust_path_mods(graph, idx);
   let resolved: Vec<(PathBuf, Vec<DepEdge>, Vec<String>)> = graph
     .imports
     .par_iter()

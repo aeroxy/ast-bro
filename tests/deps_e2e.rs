@@ -3078,3 +3078,26 @@ fn rust_a_module_of_main_named_like_the_package_is_that_module() {
     "{edges}"
   );
 }
+
+#[test]
+fn rust_a_plain_mod_beside_a_path_arm_of_its_name_keeps_its_file() {
+  // `#[cfg(unix)] #[path = "unix.rs"] mod imp;` beside `#[cfg(windows)]
+  // mod imp;`: the plain arm is `src/imp.rs`, and a path through `imp` is
+  // not known to reach either file (CodeRabbit on the round-19 push).
+  let (_tmp, edges, _external) = rust_crate(&[
+    ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+    (
+      "src/lib.rs",
+      "#[cfg(unix)]\n#[path = \"unix.rs\"]\nmod imp;\n#[cfg(windows)]\nmod imp;\npub mod user;\n",
+    ),
+    ("src/unix.rs", "pub fn f() {}\n"),
+    ("src/imp.rs", "pub fn f() {}\n"),
+    ("src/user.rs", "use crate::imp::f;\npub fn go() { f(); }\n"),
+  ]);
+  assert!(has_edge(&edges, "src/lib.rs", "src/imp.rs"), "{edges}");
+  assert!(has_edge(&edges, "src/lib.rs", "src/unix.rs"), "{edges}");
+  assert!(
+    !has_use_edge(&edges, "src/user.rs", "src/unix.rs"),
+    "{edges}"
+  );
+}
