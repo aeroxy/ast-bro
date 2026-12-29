@@ -748,6 +748,7 @@ pub fn run_with_table(
           cands,
           callable_meta,
           resolved_alias,
+          |head, qn| raw.through_path && reexported_by_parent(deps, root, head, qn),
         )
       } else {
         cands
@@ -1343,6 +1344,7 @@ pub(crate) fn drop_free_functions(
   cands: Vec<Qn>,
   callable_meta: &HashMap<Qn, CallableMeta>,
   resolved_alias: impl Fn(&str) -> bool,
+  reexported: impl Fn(&str, &Qn) -> bool,
 ) -> Vec<Qn> {
   if matches!(
     lang,
@@ -1364,7 +1366,7 @@ pub(crate) fn drop_free_functions(
     .into_iter()
     .filter(|qn| {
       let is_free = callable_meta.get(qn).is_some_and(|m| m.kind == "function");
-      !is_free || names_module_of(head, qn)
+      !is_free || names_module_of(head, qn) || reexported(head, qn)
     })
     .collect()
 }
@@ -1396,6 +1398,42 @@ fn names_module_of(head: &str, qn: &Qn) -> bool {
     stem
   };
   module == head
+}
+
+/// Whether the Rust module `head` names re-exports `qn` from a child
+/// module's file (#151): `qn` is `src/util/helpers.rs::f`, and
+/// `src/util/mod.rs` or `src/util.rs` holds `use helpers::f;` or
+/// `use helpers::*;`, so the path `util::f()` reaches it. Only the
+/// caller decides whether the call is a path; `util.f()` is a call on a
+/// value. Read from the current dep graph, so the update sees an edit of
+/// the parent's `use`.
+pub(crate) fn reexported_by_parent(deps: &DepGraph, root: &Path, head: &str, qn: &Qn) -> bool {
+  let file = Path::new(qn.file());
+  let (Some(child), Some(dir)) = (file.file_stem().and_then(|s| s.to_str()), file.parent()) else {
+    return false;
+  };
+  if file.extension().is_none_or(|e| e != "rs")
+    || child == "mod"
+    || dir.file_name().is_none_or(|d| d != head)
+  {
+    return false;
+  }
+  let item = format!("{child}::{}", qn.name());
+  let parents = [dir.join("mod.rs"), dir.with_extension("rs")];
+  parents.iter().any(|parent| {
+    deps.imports.get(&root.join(parent)).is_some_and(|imports| {
+      imports.iter().any(|i| {
+        let path = i.raw_path.as_deref().unwrap_or_default();
+        let path = path.strip_prefix("self::").unwrap_or(path);
+        i.local_name.is_none()
+          && match i.kind {
+            ImportKind::Use => path == item,
+            ImportKind::Glob => path == child,
+            _ => false,
+          }
+      })
+    })
+  })
 }
 
 /// The scopes a scope receiver can name, keyed by the declaring language.

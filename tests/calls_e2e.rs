@@ -7154,6 +7154,58 @@ fn rust_a_re_exported_name_is_not_taken_from_an_unrelated_file() {
 }
 
 #[test]
+fn rust_a_call_through_a_module_reaches_the_function_it_re_exports() {
+  // `util::f()` names the module `util`, which re-exports `f` from its
+  // child `helpers` (#151). The same holds for `src/util.rs`. `util.f()`
+  // is a call on a value, which reaches no free function.
+  for util in ["src/util/mod.rs", "src/util.rs"] {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(&root.join("Cargo.toml"), "[package]\nname = \"x\"\n");
+    write(
+      &root.join("src/lib.rs"),
+      "mod util;\npub struct S;\npub fn go() { util::f(); }\npub fn on_value() { let util = S; util.f(); }\n",
+    );
+    write(&root.join(util), "mod helpers;\npub use helpers::f;\n");
+    write(&root.join("src/util/helpers.rs"), "pub fn f() {}\n");
+    assert_eq!(
+      callee_targets_cold_and_after_a_change(root, "go", "src/d.rs"),
+      vec![pair("src/util/helpers.rs::f", "Inferred")],
+      "{util}"
+    );
+    assert_eq!(
+      callee_targets_cold_and_after_a_change(root, "on_value", "src/d.rs"),
+      vec![pair("[unresolved] f", "Ambiguous")],
+      "{util}"
+    );
+  }
+}
+
+#[test]
+fn rust_a_call_through_a_module_takes_no_child_function_it_does_not_re_export() {
+  // `util` re-exports `f` from `src/other.rs`, and its child `helpers`
+  // holds a private `f` of its own: `util::f()` never reaches that one.
+  // Reaching `src/other.rs::f` is not covered.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("Cargo.toml"), "[package]\nname = \"x\"\n");
+  write(
+    &root.join("src/lib.rs"),
+    "mod util;\nmod other;\npub fn go() { util::f(); }\n",
+  );
+  write(
+    &root.join("src/util/mod.rs"),
+    "mod helpers;\npub use crate::other::f;\n",
+  );
+  write(&root.join("src/other.rs"), "pub fn f() {}\n");
+  write(&root.join("src/util/helpers.rs"), "fn f() {}\n");
+  assert_eq!(
+    callee_targets_cold_and_after_a_change(root, "go", "src/d.rs"),
+    vec![pair("[unresolved] f", "Ambiguous")]
+  );
+}
+
+#[test]
 fn typescript_an_import_binds_to_the_declaration_it_names() {
   // `real as alias` calls `real`. `"react"` is a package, not the Python
   // script that happens to be called `scripts/react.py` (#127). The default
