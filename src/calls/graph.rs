@@ -147,7 +147,7 @@ pub struct CallEdge {
   /// once `./a` is back the call is to its `real` again, although the
   /// caller is not extracted again. Same no-skip rule as `receiver`.
   #[serde(default)]
-  pub import: Option<crate::core::ImportBinding>,
+  pub import: Option<Box<crate::core::ImportBinding>>,
   /// Whether the call is on an object: a receiver that is not a scope
   /// keyword, not a path, and not a name the file imports. Such a call
   /// goes to a method, so passes B and C drop the free functions among its
@@ -167,7 +167,7 @@ pub struct CallEdge {
   /// the current dep graph when they drop the candidates (see
   /// `resolve::on_object`). Same no-skip rule as `receiver`.
   #[serde(default)]
-  pub receiver_import: Option<crate::core::ImportBinding>,
+  pub receiver_import: Option<Box<crate::core::ImportBinding>>,
   /// Where a Rust path the call goes through starts, once a `use` binding
   /// of its first segment is followed: `std` for `std::fs::read()`,
   /// `ignore` for `WalkBuilder::new()` after `use ignore::WalkBuilder;`.
@@ -189,7 +189,7 @@ pub struct CallEdge {
   /// caller, so the update looks the name up again. Same no-skip rule as
   /// `receiver`.
   #[serde(default)]
-  pub module_ref: Option<ModuleRef>,
+  pub module_ref: Option<Box<ModuleRef>>,
   /// `CallSite::receiver_type`: the type the syntax gives the receiver
   /// (`Vec` for `names.is_empty()` with `names: Vec<String>`). A call on a
   /// value or on `self` reaches a method of that type or of its ancestors
@@ -206,7 +206,7 @@ pub struct CallEdge {
   /// so the update decides it again from the binding
   /// (`receiver::type_origin`). Same no-skip rule as `receiver`.
   #[serde(default)]
-  pub receiver_type_import: Option<crate::core::ImportBinding>,
+  pub receiver_type_import: Option<Box<crate::core::ImportBinding>>,
   /// `CallSite::through_path`: the callee is a Rust path (`T::parse()`),
   /// not a method of a value, so the receiver rule leaves it alone even
   /// where `path_root` is unset (`calls::receiver`, #277). Same no-skip

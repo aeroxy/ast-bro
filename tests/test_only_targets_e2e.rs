@@ -111,3 +111,15 @@ fn a_module_turned_test_only_loses_its_production_callers_on_update() {
   let after = ok(r.run(&["callees", "run", "."]));
   assert!(after.contains("[unresolved] shared"), "{after}");
 }
+
+/// A test file and a source file of one name are judged apart, each by its
+/// whole path.
+#[test]
+fn a_test_file_does_not_mark_its_namesake() {
+  let r = Repo::new();
+  r.write("src/util.py", "def make_thing():\n    pass\n");
+  r.write("tests/util.py", "def make_thing():\n    pass\n");
+  r.write("main.py", "def go():\n    make_thing()\n");
+  let out = ok(r.run(&["callees", "go", "."])).replace('\\', "/");
+  assert!(out.contains("src/util.py::make_thing  (Exact)"), "{out}");
+}

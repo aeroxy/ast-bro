@@ -72,7 +72,11 @@ pub struct TypeTables<'a> {
   /// By the caller's language and a set of types, their [`ancestry`]. It
   /// depends only on the types, and many calls ask for the same ones, so
   /// it is walked once per set.
-  ancestries: Mutex<HashMap<TypeSet, Ancestry>>,
+  ancestries: Mutex<HashMap<TypeSet, Arc<Ancestry>>>,
+  /// By the caller's language, a type's key, and whether the walk is
+  /// uncapped: the types below it. Like the ancestry, it depends only on
+  /// the type.
+  subtypes: Mutex<HashMap<SubtypesKey, Arc<Subtypes>>>,
   /// How many walks [`ancestry`] ran, which the tests read.
   walks: AtomicUsize,
   /// Python and TypeScript: the project types with a base the tables
@@ -98,6 +102,21 @@ type Ancestry = (Vec<HashSet<String>>, usize, bool, bool);
 
 /// A set of types, with the caller's language it is read in.
 type TypeSet = (Option<Lang>, Vec<Qn>);
+
+/// The caller's language, a type's key, and whether the walk is uncapped.
+type SubtypesKey = (Option<Lang>, String, bool);
+
+/// The types below one, by key.
+struct Subtypes {
+  /// Those that name it, or a type below it, as a base.
+  named: HashSet<String>,
+  /// Whether the walk reached them all.
+  whole: bool,
+  /// Those that name one of them under an import's alias; see
+  /// [`renamed_subtypes`].
+  renamed: HashSet<String>,
+  renamed_whole: bool,
+}
 
 /// A shared set of type keys.
 type Keys = Arc<HashSet<String>>;
@@ -136,6 +155,7 @@ impl<'a> TypeTables<'a> {
       mro_cut: HashSet::new(),
       inherited: Mutex::default(),
       ancestries: Mutex::default(),
+      subtypes: Mutex::default(),
       walks: AtomicUsize::new(0),
       undecided: HashSet::new(),
       undecided_bases: HashSet::new(),
@@ -593,12 +613,14 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
       // (`__getattr__`, `Deref`).
       Kind::Project(type_qns) => {
         if type_qns.len() == 1 && !structural(&type_qns[0], tables) {
-          let (levels, decided, open, cut) = ancestry(lang, &type_qns, tables);
+          let found = ancestry(lang, &type_qns, tables);
+          let (levels, decided, open, cut) = &*found;
           // Past the walk's cap, an ancestor it does not see may have the
           // method, as past a base the tables cannot follow.
-          let open = open || cut;
-          let (subtypes, subtypes_whole) =
-            descendants(lang, &type_key(lang, type_qns[0].name()), tables);
+          let open = *open || *cut;
+          let own = type_key(lang, type_qns[0].name());
+          let below = subtypes_of(lang, &own, false, tables);
+          let (subtypes, renamed) = (&below.named, &below.renamed);
           let is_own = |qn: &Qn| {
             qn.0.rsplit_once("::").is_some_and(|(owner, _)| {
               owner == type_qns[0].0
@@ -623,12 +645,9 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
             .enumerate()
             .find(|(_, kept)| !kept.is_empty())
             .unwrap_or_default();
-          let own = type_key(lang, type_qns[0].name());
-          let (renamed, renamed_whole) = renamed_subtypes(lang, &own, &subtypes, tables);
           let beside = |qn: &Qn| {
-            owner_type(qn).is_some_and(|o| {
-              mro_beside(lang, &type_key(lang, o), &own, &levels, &subtypes, tables)
-            })
+            owner_type(qn)
+              .is_some_and(|o| mro_beside(lang, &type_key(lang, o), &own, levels, subtypes, tables))
           };
           // A method of a type whose base the tables cannot follow may
           // override this one: that type may be a subtype.
@@ -644,8 +663,8 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
           let family = lang.map(lang_family);
           let local = tables.local_any.contains(&(family, call.name.to_string()))
             || std::iter::once(&own)
-              .chain(&subtypes)
-              .chain(&renamed)
+              .chain(subtypes)
+              .chain(renamed)
               .any(|k| {
                 tables
                   .local_below
@@ -654,13 +673,13 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
               });
           let overridden = local
             || cands.iter().any(|qn| {
-              owned_by(qn, &subtypes) || owned_by(qn, &renamed) || beside(qn) || undecided(qn)
+              owned_by(qn, subtypes) || owned_by(qn, renamed) || beside(qn) || undecided(qn)
             });
           if kept.len() == 1
             && !overridden
-            && at < decided
-            && subtypes_whole
-            && renamed_whole
+            && at < *decided
+            && below.whole
+            && below.renamed_whole
             && !signature(kept[0], tables)
           {
             return Narrowed::Typed {
@@ -690,13 +709,9 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
         // methods of the project types that extend or implement it (a
         // `dyn Write` may be a project `Sink`).
         let impls = foreign_impls(lang, &key, tables);
-        let (levels, _, _, impls_cut) = ancestry(lang, &impls, tables);
-        let mut subtypes = all_descendants(lang, &key, tables);
-        // A subtype may name the type under its import's alias
-        // (`class Child(Parent)` after `from vendor import External as
-        // Parent`).
-        let (renamed, renamed_whole) = renamed_subtypes(lang, &key, &subtypes, tables);
-        subtypes.extend(renamed);
+        let found = ancestry(lang, &impls, tables);
+        let (levels, _, _, impls_cut) = &*found;
+        let below = subtypes_of(lang, &key, true, tables);
         // In Python and TypeScript such a subtype also inherits from its
         // other bases (`class Child(Mixin, External)`): an `External` value
         // may run `Mixin.foo`. A Rust `dyn Write` has only `Write`'s
@@ -704,11 +719,11 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
         let (inherited, inherited_cut) = if lang == Some(Lang::Rust) {
           (Arc::default(), false)
         } else {
-          inherited(lang, &key, &subtypes, tables)
+          inherited(lang, &key, &below, tables)
         };
         // A walk its cap cut short may have missed the type that holds a
         // candidate: the candidates stay as they were.
-        if impls_cut || !renamed_whole || inherited_cut {
+        if *impls_cut || !below.renamed_whole || inherited_cut {
           return Narrowed::Unchanged(cands);
         }
         let cands = cands
@@ -717,7 +732,8 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
             (!impls.is_empty() && impl_owner(qn).map(|o| type_key(lang, o)) == Some(key.clone()))
               || owner_type(qn).is_some_and(|o| {
                 let o = type_key(lang, o);
-                subtypes.contains(&o)
+                below.named.contains(&o)
+                  || below.renamed.contains(&o)
                   || inherited.contains(&o)
                   || levels.iter().skip(1).any(|l| l.contains(&o))
               })
@@ -1312,11 +1328,25 @@ fn descendants(lang: Option<Lang>, key: &str, tables: &TypeTables) -> (HashSet<S
   descendants_within(lang, key, tables, WALK_CAP)
 }
 
-/// [`descendants`] to the end of the class tree: each type is visited
-/// once, so a cycle ends too. An outside type's call keeps the methods of
-/// all its project subtypes, however deep.
-fn all_descendants(lang: Option<Lang>, key: &str, tables: &TypeTables) -> HashSet<String> {
-  descendants_within(lang, key, tables, usize::MAX).0
+/// The types below `key`, worked out once per type: many calls ask for the
+/// same one, as each `self.assertEqual()` of a test class does. `all` walks
+/// past [`WALK_CAP`], where a missed subtype would drop a candidate.
+fn subtypes_of(lang: Option<Lang>, key: &str, all: bool, tables: &TypeTables) -> Arc<Subtypes> {
+  let id = (lang, key.to_string(), all);
+  if let Some(found) = tables.subtypes.lock().unwrap().get(&id) {
+    return found.clone();
+  }
+  let cap = if all { usize::MAX } else { WALK_CAP };
+  let (named, whole) = descendants_within(lang, key, tables, cap);
+  let (renamed, renamed_whole) = renamed_subtypes(lang, key, &named, tables);
+  let found = Arc::new(Subtypes {
+    named,
+    whole,
+    renamed,
+    renamed_whole,
+  });
+  tables.subtypes.lock().unwrap().insert(id, found.clone());
+  found
 }
 
 /// [`descendants`], over at most `cap` levels.
@@ -1356,24 +1386,21 @@ fn descendants_within(
 /// ancestry of `subtypes`, the project subtypes of the outside type `key`,
 /// and whether the walk's cap cut it short. Built once per language and
 /// type, and then read from the table.
-fn inherited(
-  lang: Option<Lang>,
-  key: &str,
-  subtypes: &HashSet<String>,
-  tables: &TypeTables,
-) -> Inherited {
+fn inherited(lang: Option<Lang>, key: &str, below: &Subtypes, tables: &TypeTables) -> Inherited {
   let id = (lang, key.to_string());
   if let Some(found) = tables.inherited.lock().unwrap().get(&id) {
     return found.clone();
   }
-  let qns: Vec<Qn> = subtypes
-    .iter()
+  let qns: Vec<Qn> = below
+    .named
+    .union(&below.renamed)
     .flat_map(|k| tables.type_by_name.get(k).into_iter().flatten())
     .filter(|qn| can_reach(lang, qn))
     .cloned()
     .collect();
-  let (levels, _, _, cut) = ancestry(lang, &qns, tables);
-  let found: Inherited = (Arc::new(levels.into_iter().flatten().collect()), cut);
+  let walked = ancestry(lang, &qns, tables);
+  let (levels, _, _, cut) = &*walked;
+  let found: Inherited = (Arc::new(levels.iter().flatten().cloned().collect()), *cut);
   tables.inherited.lock().unwrap().insert(id, found.clone());
   found
 }
@@ -1482,14 +1509,14 @@ const WALK_CAP: usize = 16;
 /// walk still looks such a base up by its name, for what the levels keep
 /// apart from the decision, and says it passed one: an ancestor it does
 /// not know may have the method.
-fn ancestry(lang: Option<Lang>, types: &[Qn], tables: &TypeTables) -> Ancestry {
+fn ancestry(lang: Option<Lang>, types: &[Qn], tables: &TypeTables) -> Arc<Ancestry> {
   let id = (lang, types.to_vec());
   if let Some(found) = tables.ancestries.lock().unwrap().get(&id) {
     return found.clone();
   }
   tables.walks.fetch_add(1, Ordering::Relaxed);
   let (levels, decided, open, cut, _) = ancestry_walk(lang, types, tables);
-  let found = (levels, decided, open, cut);
+  let found = Arc::new((levels, decided, open, cut));
   tables.ancestries.lock().unwrap().insert(id, found.clone());
   found
 }
@@ -2013,8 +2040,9 @@ fn mro_bases(tables: &TypeTables) -> (HashMap<String, HashSet<String>>, HashSet<
             .filter(|b| can_reach(lang, b))
             .cloned()
             .collect();
-          let (levels, _, _, cut) = ancestry(lang, &found, tables);
-          (levels.into_iter().flatten().collect(), cut)
+          let walked = ancestry(lang, &found, tables);
+          let (levels, _, _, cut) = &*walked;
+          (levels.iter().flatten().cloned().collect(), *cut)
         });
         if above.1 {
           cut.insert(key.clone());
@@ -2356,7 +2384,13 @@ mod tests {
   }
 
   fn with_tables<R>(t: &Tables, f: impl FnOnce(&TypeTables) -> R) -> R {
-    let implementors = HashMap::new();
+    let mut implementors: HashMap<String, Vec<Qn>> = HashMap::new();
+    for (qn, meta) in &t.0 {
+      for base in &meta.bases {
+        let key = type_key(qn_lang(qn), base);
+        implementors.entry(key).or_default().push(qn.clone());
+      }
+    }
     let tables = TypeTables {
       types: &t.0,
       type_by_name: &t.1,
@@ -2368,6 +2402,7 @@ mod tests {
       mro_cut: HashSet::new(),
       inherited: Mutex::default(),
       ancestries: Mutex::default(),
+      subtypes: Mutex::default(),
       walks: AtomicUsize::new(0),
       undecided: HashSet::new(),
       undecided_bases: HashSet::new(),
@@ -2495,6 +2530,44 @@ mod tests {
   }
 
   #[test]
+  fn a_type_has_the_subtypes_of_its_own_language() {
+    let t = type_tables(&[
+      ("m.py::Base", &[]),
+      ("m.py::PySub", &["Base"]),
+      ("m.ts::Base", &[]),
+      ("m.ts::TsSub", &["Base"]),
+    ]);
+    with_tables(&t, |tables| {
+      for (lang, sub) in [(Lang::Python, "PySub"), (Lang::TypeScript, "TsSub")] {
+        let below = subtypes_of(Some(lang), "Base", false, tables);
+        let want = HashSet::from([type_key(Some(lang), sub)]);
+        assert_eq!(below.named, want, "{lang:?}");
+      }
+    });
+  }
+
+  #[test]
+  fn a_capped_walk_below_a_type_does_not_answer_for_an_uncapped_one() {
+    let names: Vec<(String, String)> = (1..=WALK_CAP + 2)
+      .map(|i| (format!("m.py::C{i}"), format!("C{}", i - 1)))
+      .collect();
+    let bases: Vec<[&str; 1]> = names.iter().map(|(_, b)| [b.as_str()]).collect();
+    let decls: Vec<(&str, &[&str])> = names
+      .iter()
+      .zip(&bases)
+      .map(|((qn, _), b)| (qn.as_str(), b.as_slice()))
+      .collect();
+    let t = type_tables(&decls);
+    let lang = Some(Lang::Python);
+    with_tables(&t, |tables| {
+      let capped = subtypes_of(lang, "C0", false, tables);
+      assert_eq!((capped.named.len(), capped.whole), (WALK_CAP, false));
+      let all = subtypes_of(lang, "C0", true, tables);
+      assert_eq!((all.named.len(), all.whole), (WALK_CAP + 2, true));
+    });
+  }
+
+  #[test]
   fn the_ancestry_walk_gives_the_levels_of_every_path() {
     // A diamond, a cycle, a base name two types share, a Python class
     // with two bases and a plain one, and the same in Rust.
@@ -2538,7 +2611,7 @@ mod tests {
           ancestry_per_path(lang, &start, tables),
         )
       });
-      assert_eq!(now, before, "{shape:?}");
+      assert_eq!(*now, before, "{shape:?}");
     }
   }
 }

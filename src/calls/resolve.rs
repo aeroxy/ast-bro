@@ -222,13 +222,13 @@ pub fn run_with_table(
       // decides the same way: from an external package (`get` from "axios"),
       // `api.get()` reaches no project function.
       raw.receiver_import = match raw.receiver.as_deref() {
-        _ if held.is_some() => held.clone(),
+        _ if held.is_some() => held.clone().map(Box::new),
         Some(recv)
           if !shadowed
             && !raw.object_receiver
             && receiver_is_object_for(lang, Some(recv), |_| false) =>
         {
-          head_lookup.get(receiver_head(recv)).cloned()
+          head_lookup.get(receiver_head(recv)).cloned().map(Box::new)
         }
         _ => None,
       };
@@ -244,7 +244,8 @@ pub fn run_with_table(
         .map(|b| match lang {
           Some(Lang::Rust) => use_through(b, |n| import_lookup.get(n)),
           _ => b,
-        });
+        })
+        .map(Box::new);
       // -------- Scope receiver -------- //
       // The receiver says where the callee lives: the scope it names,
       // in this file or another, decides the target. The name-based
@@ -304,10 +305,10 @@ pub fn run_with_table(
       if path_outside(raw.path_root.as_deref(), scopes) {
         // A later update can bring the path back into the project, and
         // then looks the name up in its module.
-        raw.module_ref = module_ref;
+        raw.module_ref = module_ref.map(Box::new);
         match resolve_outside(
           raw.receiver.as_deref(),
-          raw.receiver_import.as_ref(),
+          raw.receiver_import.as_deref(),
           &raw.bare_name,
           scopes,
           &symbol_table,
@@ -590,7 +591,7 @@ pub fn run_with_table(
         };
         if let Some(qn) = local_target {
           let edge = raw_to_edge(
-            raw.clone(),
+            raw,
             CallTarget::Resolved(qn),
             Confidence::Exact,
             rel_path(root, &fp.file),
@@ -625,7 +626,7 @@ pub fn run_with_table(
           marks.namespaces(),
           marks.external_modules(),
         );
-        raw.module_ref = Some(module);
+        raw.module_ref = Some(Box::new(module));
         if let Some(qn) = found {
           let edge = raw_to_edge(
             raw,
@@ -660,8 +661,7 @@ pub fn run_with_table(
             marks.external_modules(),
           ) {
             Imported::Declared(target) => {
-              let mut raw = raw.clone();
-              raw.import = Some(binding.clone());
+              raw.import = Some(Box::new(binding.clone()));
               let edge = raw_to_edge(
                 raw,
                 CallTarget::Resolved(target),
@@ -679,12 +679,12 @@ pub fn run_with_table(
             // incremental update knows it by once the edge is resolved.
             Imported::Undeclared(name) => {
               raw.bare_name = name;
-              raw.import = Some(binding.clone());
+              raw.import = Some(Box::new(binding.clone()));
             }
             // The module is not a project file now, but a later update
             // may add it, and only the binding finds it then: the caller
             // is not extracted again.
-            Imported::Outside => raw.import = Some(binding.clone()),
+            Imported::Outside => raw.import = Some(Box::new(binding.clone())),
           }
         }
       }
@@ -703,7 +703,7 @@ pub fn run_with_table(
       // check the anchor, so the edge goes to pass C's dep filter.
       // A held import is a call on an object whatever the object is
       // called (`cls.load()` in TypeScript).
-      let held_import = through_held_import(raw.import.as_ref(), raw.receiver_import.as_ref());
+      let held_import = through_held_import(raw.import.as_deref(), raw.receiver_import.as_deref());
       let has_receiver = !self_like || scope_shifting || held_import;
       // Only a function this file's language can call is a candidate:
       // a Python call never reaches a Ruby method, however unique its
@@ -738,7 +738,7 @@ pub fn run_with_table(
       );
       let cands = if on_object(
         raw.object_receiver,
-        raw.receiver_import.as_ref(),
+        raw.receiver_import.as_deref(),
         deps,
         &fp.file,
       ) {
@@ -765,7 +765,7 @@ pub fn run_with_table(
         type_origin: receiver::type_origin(
           lang,
           raw.receiver_type.as_deref(),
-          raw.receiver_type_import.as_ref(),
+          raw.receiver_type_import.as_deref(),
           deps,
           &fp.file,
           scopes,
@@ -789,7 +789,7 @@ pub fn run_with_table(
           exact: true,
         } => {
           let edge = raw_to_edge(
-            raw.clone(),
+            raw,
             CallTarget::Resolved(cands.remove(0)),
             Confidence::Exact,
             rel_path(root, &fp.file),
@@ -800,9 +800,10 @@ pub fn run_with_table(
         }
         Narrowed::Typed { cands, .. } if cands.is_empty() => {
           // The receiver's type ruled every project method out.
+          let target = CallTarget::Bare(raw.bare_name.clone());
           let mut edge = raw_to_edge(
-            raw.clone(),
-            CallTarget::Bare(raw.bare_name.clone()),
+            raw,
+            target,
             Confidence::Ambiguous,
             rel_path(root, &fp.file),
             Vec::new(),
@@ -816,7 +817,7 @@ pub fn run_with_table(
       };
       if cands.len() == 1 && !has_receiver {
         let edge = raw_to_edge(
-          raw.clone(),
+          raw,
           CallTarget::Resolved(cands[0].clone()),
           Confidence::Exact,
           rel_path(root, &fp.file),
@@ -826,14 +827,15 @@ pub fn run_with_table(
       } else if !cands.is_empty() {
         // Defer to pass C — either ambiguous (>1) or
         // receiver-bearing single match.
-        ambiguous_buffer.push((raw.clone(), fp.file.clone(), cands, hold));
+        ambiguous_buffer.push((raw, fp.file.clone(), cands, hold));
       } else {
         // 0 candidates: keep as Bare. Could be external, could
         // be dynamically dispatched. We don't try to distinguish
         // External here (would require deeper import tracking).
+        let target = CallTarget::Bare(raw.bare_name.clone());
         let edge = raw_to_edge(
-          raw.clone(),
-          CallTarget::Bare(raw.bare_name.clone()),
+          raw,
+          target,
           Confidence::Ambiguous,
           rel_path(root, &fp.file),
           Vec::new(),
@@ -851,11 +853,10 @@ pub fn run_with_table(
   }
 
   // ---------- Pass C: dep-graph disambiguation for ambiguous bares. ----------
-  let mut closures = ClosureCache::default();
+  let mut closures = ClosureCache::new(root, deps);
   for (raw, src_file, cands, hold) in ambiguous_buffer {
     let (target, confidence, candidates) = disambiguate(
       deps,
-      root,
       &src_file,
       &raw.source,
       raw.receiver.as_deref(),
@@ -1181,15 +1182,12 @@ pub(crate) fn admits_by_linkage(
   qn: &Qn,
   callable_meta: &HashMap<Qn, CallableMeta>,
 ) -> bool {
-  let c_caller = Lang::from_path(caller_file) == Some(Lang::C);
+  // The caller's language is read last: hardly any callable has a mark, and
+  // a name like `run` has thousands of candidates.
   callable_meta.get(qn).is_none_or(|m| {
-    if m.file == caller_file {
-      true
-    } else if c_caller && m.c_unreachable_external {
-      false
-    } else {
-      !m.file_local
-    }
+    !(m.file_local || m.c_unreachable_external)
+      || m.file == caller_file
+      || (!m.file_local && Lang::from_path(caller_file) != Some(Lang::C))
   })
 }
 
@@ -2605,16 +2603,123 @@ fn rust_path_ends_at_file(module: &str, name: &str, rel: &str) -> bool {
 
 /// Per-file forward-dep closures, memoized. A file's closure is the same for
 /// every ambiguous edge inside it, and the incremental updater re-asks for it
-/// across a whole sweep.
-#[derive(Default)]
-pub(crate) struct ClosureCache(HashMap<PathBuf, HashSet<PathBuf>>);
+/// across a whole sweep. Each call asks for every candidate it has, so a
+/// closure holds numbers, which a file gets when a walk first meets it.
+pub(crate) struct ClosureCache<'a> {
+  root: &'a Path,
+  deps: &'a DepGraph,
+  numbers: HashMap<PathBuf, u32>,
+  /// By number: the file, and the files it imports once a walk needs them.
+  files: Vec<(PathBuf, Option<Vec<u32>>)>,
+  /// The numbers by the path a candidate's qn starts with. A file whose path
+  /// below the root is not UTF-8 has none, as its qn names another path.
+  names: HashMap<String, u32>,
+  closures: HashMap<u32, HashSet<u32>>,
+}
 
-impl ClosureCache {
-  pub(crate) fn get(&mut self, deps: &DepGraph, from: &Path) -> &HashSet<PathBuf> {
-    self
-      .0
-      .entry(from.to_path_buf())
-      .or_insert_with(|| forward_closure_files(deps, from))
+/// The files the imports of one file lead to, itself included.
+pub(crate) struct Closure<'c> {
+  names: &'c HashMap<String, u32>,
+  files: &'c HashSet<u32>,
+}
+
+impl Closure<'_> {
+  /// Whether it holds the file a qn starts with (`Qn::file`).
+  pub(crate) fn contains(&self, file: &str) -> bool {
+    self.names.get(file).is_some_and(|n| self.files.contains(n))
+  }
+}
+
+impl<'a> ClosureCache<'a> {
+  pub(crate) fn new(root: &'a Path, deps: &'a DepGraph) -> Self {
+    ClosureCache {
+      root,
+      deps,
+      numbers: HashMap::new(),
+      files: Vec::new(),
+      names: HashMap::new(),
+      closures: HashMap::new(),
+    }
+  }
+
+  pub(crate) fn get(&mut self, from: &Path) -> Closure<'_> {
+    let from = self.walked(from);
+    Closure {
+      names: &self.names,
+      files: &self.closures[&from],
+    }
+  }
+
+  /// Whether the closure of `from` holds one of `files`.
+  pub(crate) fn reaches_any(&mut self, from: &Path, files: &HashSet<PathBuf>) -> bool {
+    let from = self.walked(from);
+    self.closures[&from]
+      .iter()
+      .any(|&n| files.contains(&self.files[n as usize].0))
+  }
+
+  /// The number of `from`, whose closure is known afterwards.
+  fn walked(&mut self, from: &Path) -> u32 {
+    let from = self.number(from);
+    if !self.closures.contains_key(&from) {
+      let closure = self.forward_closure_files(from);
+      self.closures.insert(from, closure);
+    }
+    from
+  }
+
+  fn number(&mut self, file: &Path) -> u32 {
+    if let Some(&known) = self.numbers.get(file) {
+      return known;
+    }
+    let n = self.files.len() as u32;
+    self.numbers.insert(file.to_path_buf(), n);
+    self.files.push((file.to_path_buf(), None));
+    let in_root = file.strip_prefix(self.root).unwrap_or(file);
+    if in_root.to_str().is_some() {
+      self.names.insert(file_rel(self.root, file), n);
+    }
+    n
+  }
+
+  /// The files `file` imports.
+  fn imports(&mut self, file: u32) -> &[u32] {
+    let at = file as usize;
+    if self.files[at].1.is_none() {
+      let deps = self.deps;
+      let edges = deps.forward.get(&self.files[at].0);
+      let targets = edges
+        .into_iter()
+        .flatten()
+        .map(|e| self.number(&e.target))
+        .collect();
+      self.files[at].1 = Some(targets);
+    }
+    self.files[at].1.as_deref().unwrap_or_default()
+  }
+
+  /// `from` and every file it reaches in at most 8 imports: the files of
+  /// `traverse::forward(deps, from, 8)`, read by reference. That walk clones
+  /// each file's edge list and builds a hit per file, and resolved barrel
+  /// imports put whole packages in a closure.
+  fn forward_closure_files(&mut self, from: u32) -> HashSet<u32> {
+    let mut seen: HashSet<u32> = HashSet::from([from]);
+    let mut frontier = vec![from];
+    for _ in 0..8 {
+      let mut next = Vec::new();
+      for file in frontier {
+        for &target in self.imports(file) {
+          if seen.insert(target) {
+            next.push(target);
+          }
+        }
+      }
+      if next.is_empty() {
+        break;
+      }
+      frontier = next;
+    }
+    seen
   }
 }
 
@@ -2636,7 +2741,6 @@ impl ClosureCache {
 #[allow(clippy::too_many_arguments)] // resolution context is genuinely wide
 pub(crate) fn disambiguate(
   deps: &DepGraph,
-  root: &Path,
   src_file: &Path,
   source: &Qn,
   receiver: Option<&str>,
@@ -2645,13 +2749,10 @@ pub(crate) fn disambiguate(
   hold: bool,
   closures: &mut ClosureCache,
 ) -> (CallTarget, Confidence, Vec<Qn>) {
-  let closure = closures.get(deps, src_file);
+  let closure = closures.get(src_file);
   let mut filtered: Vec<Qn> = cands
     .iter()
-    .filter(|qn| {
-      let cand_file = root.join(qn.file().replace('/', std::path::MAIN_SEPARATOR_STR));
-      closure.contains(&cand_file)
-    })
+    .filter(|qn| closure.contains(qn.file()))
     .cloned()
     .collect();
   // A Go file sees its own package's names in every one of its files
@@ -2690,30 +2791,6 @@ pub(crate) fn disambiguate(
       filtered,
     )
   }
-}
-
-/// `from` and every file it reaches in at most 8 imports: the files of
-/// `traverse::forward(deps, from, 8)`, read by reference. That walk clones
-/// each file's edge list and builds a hit per file, and resolved barrel
-/// imports put whole packages in a closure.
-fn forward_closure_files(deps: &DepGraph, from: &Path) -> HashSet<PathBuf> {
-  let mut seen: HashSet<PathBuf> = HashSet::from([from.to_path_buf()]);
-  let mut frontier: Vec<&Path> = vec![from];
-  for _ in 0..8 {
-    let mut next = Vec::new();
-    for file in frontier {
-      for e in deps.forward.get(file).into_iter().flatten() {
-        if seen.insert(e.target.clone()) {
-          next.push(e.target.as_path());
-        }
-      }
-    }
-    if next.is_empty() {
-      break;
-    }
-    frontier = next;
-  }
-  seen
 }
 
 fn rel_path(root: &Path, file: &Path) -> PathBuf {
@@ -2757,5 +2834,37 @@ mod tests {
       "resolve",
       "src/deps/resolver/resolve.rs"
     ));
+  }
+
+  /// A qn names a file by its path as text, which is not the path of a file
+  /// whose name is not UTF-8: it does not stand for that file, nor for
+  /// another with the same text.
+  #[cfg(unix)]
+  #[test]
+  fn a_closure_tells_apart_files_whose_names_are_not_utf_8() {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+    // The root's own name is no part of a qn, so it may be anything.
+    let root = Path::new(std::ffi::OsStr::from_bytes(b"/r\xfd"));
+    let file = |name: &[u8]| root.join(std::ffi::OsStr::from_bytes(name));
+    let edge = |target: PathBuf| crate::deps::DepEdge {
+      target,
+      kind: ImportKind::Bare,
+      line: 1,
+      local_name: None,
+      raw_path: None,
+    };
+    let mut deps = DepGraph::empty(root.to_path_buf());
+    deps
+      .forward
+      .insert(file(b"a\xfe.py"), vec![edge(file(b"x.py"))]);
+    deps
+      .forward
+      .insert(file(b"a\xff.py"), vec![edge(file(b"y.py"))]);
+    let mut closures = ClosureCache::new(root, &deps);
+    assert!(closures.get(&file(b"a\xfe.py")).contains("x.py"));
+    assert!(closures.get(&file(b"a\xff.py")).contains("y.py"));
+    assert!(!closures.get(&file(b"a\xff.py")).contains("x.py"));
+    assert!(!closures.get(&file(b"a\xff.py")).contains("a\u{fffd}.py"));
   }
 }

@@ -92,7 +92,16 @@ impl Lang {
     if ext == "C" {
       return Some(Self::Cpp);
     }
-    let lang = match ext.to_ascii_lowercase().as_str() {
+    // Called for every candidate of every call, so no allocation for an
+    // extension that is in lower case already.
+    let lower;
+    let ext = if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+      lower = ext.to_ascii_lowercase();
+      lower.as_str()
+    } else {
+      ext
+    };
+    let lang = match ext {
       "rs" => Self::Rust,
       "py" | "pyi" => Self::Python,
       "ts" | "mts" | "cts" | "d.ts" => Self::TypeScript,
@@ -539,5 +548,17 @@ mod tests {
   fn uppercase_c_extension_is_c_plus_plus() {
     assert!(matches!(Lang::from_path(Path::new("w.C")), Some(Lang::Cpp)));
     assert!(matches!(Lang::from_path(Path::new("w.c")), Some(Lang::C)));
+  }
+
+  #[test]
+  fn an_extension_counts_in_any_case() {
+    for (file, lang) in [
+      ("a.PY", Lang::Python),
+      ("a.Rs", Lang::Rust),
+      ("api.H", Lang::Cpp),
+      ("view.TSX", Lang::Tsx),
+    ] {
+      assert_eq!(Lang::from_path(Path::new(file)), Some(lang), "{file}");
+    }
   }
 }

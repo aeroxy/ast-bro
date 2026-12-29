@@ -21,6 +21,9 @@ pub(crate) struct TestMarks<'g> {
   external_modules: &'g HashSet<Qn>,
   /// Per Rust file, whether its parent module declares it as test code.
   test_modules: RefCell<HashMap<PathBuf, bool>>,
+  /// Whether a file is a test file by its path. The resolver asks for every
+  /// candidate of every call, so each path is judged once.
+  test_paths: RefCell<HashMap<PathBuf, bool>>,
 }
 
 impl<'g> TestMarks<'g> {
@@ -47,6 +50,7 @@ impl<'g> TestMarks<'g> {
       namespaces,
       external_modules,
       test_modules: RefCell::new(HashMap::new()),
+      test_paths: RefCell::new(HashMap::new()),
     }
   }
 
@@ -82,7 +86,16 @@ impl<'g> TestMarks<'g> {
   pub(crate) fn is_test_file(&self, file: &Path) -> bool {
     let root = self.root;
     let file = file.strip_prefix(root).unwrap_or(file);
-    crate::file_filter::is_test_file(&root.join(file), root) || self.is_test_module_file(file)
+    let known = self.test_paths.borrow().get(file).copied();
+    let by_path = known.unwrap_or_else(|| {
+      let answer = crate::file_filter::is_test_file(&root.join(file), root);
+      self
+        .test_paths
+        .borrow_mut()
+        .insert(file.to_path_buf(), answer);
+      answer
+    });
+    by_path || self.is_test_module_file(file)
   }
 
   /// Whether `file` is a Rust module that only test code loads: every

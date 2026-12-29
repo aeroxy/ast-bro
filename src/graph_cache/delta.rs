@@ -326,13 +326,24 @@ pub fn apply_delta_to_calls(
       .chain(&calls.type_aliases),
     calls.types.iter(),
   );
+  // Test marks as this update leaves them, for steps 8 and 9 too: a module a
+  // parent now loads under `#[cfg(test)]` makes its functions test code
+  // without any edit to them.
   let marks = crate::test_marks::TestMarks::of(
     root,
     &calls.tests,
     &calls.namespaces,
     &calls.external_modules,
   );
-  let tables = resolve_tables(calls, deps);
+  // The project's types for the receiver rule, which step 9 reads too.
+  let receiver_tables = crate::calls::receiver::TypeTables::new(
+    &calls.types,
+    &calls.type_by_name,
+    &calls.type_aliases,
+    &calls.local_classes,
+    &calls.implementors,
+    deps,
+  );
   let resolved = resolve::run_with_table(
     root,
     deps,
@@ -343,7 +354,7 @@ pub fn apply_delta_to_calls(
     &calls.callable_meta,
     &calls.package_names,
     &marks,
-    &tables,
+    &receiver_tables,
   );
   for (qn, edges) in resolved.forward {
     calls.forward.entry(qn).or_default().extend(edges);
@@ -376,17 +387,9 @@ pub fn apply_delta_to_calls(
   //    it is gone the call is to the name the file wrote (`alias`), not
   //    to another file's `real`. Its target can outlive the module, so the
   //    target alone cannot say when.
-  // Test marks as this update leaves them: a module a parent now loads under
-  // `#[cfg(test)]` makes its functions test code without any edit to them.
-  let mut closures = crate::calls::resolve::ClosureCache::default();
+  let mut closures = crate::calls::resolve::ClosureCache::new(root, deps);
   // Whether a caller file's closure holds a file in `imports.rerouted`.
   let mut reaches_rerouted: HashMap<PathBuf, bool> = HashMap::new();
-  let step8_marks = crate::test_marks::TestMarks::of(
-    root,
-    &calls.tests,
-    &calls.namespaces,
-    &calls.external_modules,
-  );
   for edges in calls.forward.values_mut() {
     for e in edges.iter_mut() {
       // Step 9 re-resolves every Elixir edge from its whole target,
@@ -447,10 +450,7 @@ pub fn apply_delta_to_calls(
             || (e.confidence == crate::calls::graph::Confidence::Inferred
               && !imports.rerouted.is_empty()
               && *reaches_rerouted.entry(e.file.clone()).or_insert_with(|| {
-                closures
-                  .get(deps, &root.join(&e.file))
-                  .iter()
-                  .any(|f| imports.rerouted.contains(f))
+                closures.reaches_any(&root.join(&e.file), &imports.rerouted)
               }))
             // A homonym of the target that this update adds: pass B bound
             // the call to the one function of its name, and a cold build
@@ -486,8 +486,8 @@ pub fn apply_delta_to_calls(
             // either file. Step 9 resolves it by the cold rules. An import
             // was handled above, and a same-file match is pass A's.
             || (Path::new(qn.file()) != e.file
-              && !step8_marks.is_test(&e.file, &e.source)
-              && step8_marks.is_test(Path::new(qn.file()), qn))
+              && !marks.is_test(&e.file, &e.source)
+              && marks.is_test(Path::new(qn.file()), qn))
             // A call whose receiver has a type: the type, its bases and its
             // methods can come and go with no edit to the caller, which
             // changes what a cold build sees (#277). Step 9 resolves it
@@ -515,7 +515,7 @@ pub fn apply_delta_to_calls(
             // build would not reach it, so step 9 resolves it again.
             || (resolve::on_object(
               e.object_receiver,
-              e.receiver_import.as_ref(),
+              e.receiver_import.as_deref(),
               deps,
         &root.join(&e.file),
             ) && e.receiver_scope == crate::core::ReceiverScope::None
@@ -549,20 +549,6 @@ pub fn apply_delta_to_calls(
   //    entry here instead (what this used to do) handed every bare edge in
   //    the project candidates the dep filter had ruled out, so one
   //    unrelated file edit changed answers everywhere.
-  let receiver_tables = crate::calls::receiver::TypeTables::new(
-    &calls.types,
-    &calls.type_by_name,
-    &calls.type_aliases,
-    &calls.local_classes,
-    &calls.implementors,
-    deps,
-  );
-  let marks = crate::test_marks::TestMarks::of(
-    root,
-    &calls.tests,
-    &calls.namespaces,
-    &calls.external_modules,
-  );
   for edges in calls.forward.values_mut() {
     for e in edges.iter_mut() {
       // A scope receiver resolves by the cold build's scope rule, on
@@ -594,7 +580,6 @@ pub fn apply_delta_to_calls(
           resolve::Scoped::Done(target, confidence) => (target, confidence, Vec::new()),
           resolve::Scoped::Ambiguous(cands) => resolve::disambiguate(
             deps,
-            root,
             &src_file,
             &e.source,
             e.receiver.as_deref(),
@@ -627,7 +612,7 @@ pub fn apply_delta_to_calls(
           let src_file = root.join(&e.file);
           (e.target, e.confidence, e.candidates) = match resolve::resolve_outside(
             e.receiver.as_deref(),
-            e.receiver_import.as_ref(),
+            e.receiver_import.as_deref(),
             &name,
             &scopes,
             &calls.symbol_table,
@@ -635,7 +620,6 @@ pub fn apply_delta_to_calls(
             resolve::Scoped::Done(target, confidence) => (target, confidence, Vec::new()),
             resolve::Scoped::Ambiguous(cands) => resolve::disambiguate(
               deps,
-              root,
               &src_file,
               &e.source,
               e.receiver.as_deref(),
@@ -655,7 +639,7 @@ pub fn apply_delta_to_calls(
             &e.target,
             e.confidence,
             e.receiver.as_deref(),
-            e.receiver_import.as_ref(),
+            e.receiver_import.as_deref(),
           )
         {
           e.target = CallTarget::Bare(name);
@@ -783,11 +767,13 @@ pub fn apply_delta_to_calls(
         cands,
       );
       // Pass B's object-receiver rule, from the flag the cold build set.
-      let held_import =
-        crate::calls::resolve::through_held_import(e.import.as_ref(), e.receiver_import.as_ref());
+      let held_import = crate::calls::resolve::through_held_import(
+        e.import.as_deref(),
+        e.receiver_import.as_deref(),
+      );
       let cands = if crate::calls::resolve::on_object(
         e.object_receiver,
-        e.receiver_import.as_ref(),
+        e.receiver_import.as_deref(),
         deps,
         &root.join(&e.file),
       ) {
@@ -818,7 +804,7 @@ pub fn apply_delta_to_calls(
         type_origin: crate::calls::receiver::type_origin(
           lang,
           e.receiver_type.as_deref(),
-          e.receiver_type_import.as_ref(),
+          e.receiver_type_import.as_deref(),
           deps,
           &root.join(&e.file),
           &scopes,
@@ -881,7 +867,6 @@ pub fn apply_delta_to_calls(
       let src_file = root.join(&e.file);
       let (target, confidence, candidates) = crate::calls::resolve::disambiguate(
         deps,
-        root,
         &src_file,
         &e.source,
         e.receiver.as_deref(),
@@ -899,21 +884,6 @@ pub fn apply_delta_to_calls(
   // 10. Reverse adjacency + stats are derived; rebuild fresh.
   calls.rebuild_reverse();
   recompute_call_stats(calls);
-}
-
-/// The project's types as `calls` holds them, for the receiver rule.
-fn resolve_tables<'a>(
-  calls: &'a CallGraph,
-  deps: &DepGraph,
-) -> crate::calls::receiver::TypeTables<'a> {
-  crate::calls::receiver::TypeTables::new(
-    &calls.types,
-    &calls.type_by_name,
-    &calls.type_aliases,
-    &calls.local_classes,
-    &calls.implementors,
-    deps,
-  )
 }
 
 /// The definitions in `qns` by name.

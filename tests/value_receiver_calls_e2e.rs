@@ -3573,3 +3573,73 @@ fn a_rust_type_through_a_path_module_is_the_placed_file_s() {
     "{out}"
   );
 }
+
+/// A qualified name is cut at the first `::`, so a caller in a file whose path
+/// holds one is told by its file: `d::1/main.py` still reaches what it
+/// imports, and `a::1.py` does not reach `a::2.py`.
+#[cfg(unix)]
+#[test]
+fn a_caller_in_a_path_with_colons_reaches_what_its_file_imports() {
+  let r = Repo::new();
+  let work = |class: &str| format!("class {class}:\n    def work(self):\n        pass\n");
+  r.write("helper.py", &work("A"));
+  r.write("other.py", &work("B"));
+  r.write("a::2.py", &work("C"));
+  let main = |name: &str| format!("def {name}(x):\n    x.work()\n");
+  r.write(
+    "d::1/main.py",
+    &format!("import helper\n{}", main("imports_it")),
+  );
+  r.write("a::1.py", &main("imports_none"));
+
+  let out = callees(&r, "imports_it");
+  assert!(out.contains("helper.py::A::work  (Inferred)"), "{out}");
+  let out = callees(&r, "imports_none");
+  assert!(out.contains("[unresolved] work  (Ambiguous)"), "{out}");
+
+  // `helper.py` alone changes what the caller reaches.
+  r.write("helper.py", &format!("import other\n{}", work("A")));
+  let out = callees(&r, "imports_it");
+  assert!(out.contains("[unresolved] work  (Ambiguous)"), "{out}");
+}
+
+#[test]
+fn a_mixin_beside_an_outside_base_under_an_alias_stays_a_callee() {
+  // `Child` names `External` as `Parent`, so an `External` may be a `Child`,
+  // which has `foo` from its other base.
+  let r = Repo::new();
+  r.write(
+    "sub.py",
+    "from vendor import External as Parent\n\nclass Mixin:\n    def foo(self):\n        pass\n\nclass Child(Mixin, Parent):\n    pass\n",
+  );
+  r.write(
+    "other.py",
+    "class Other:\n    def foo(self):\n        pass\n",
+  );
+  r.write(
+    "main.py",
+    "from vendor import External\nimport sub\n\ndef go(x: External):\n    x.foo()\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "sub.py::Mixin::foo"), Some("Inferred"), "{out}");
+}
+
+#[test]
+fn a_rust_type_under_an_alias_of_an_outside_trait_stays_a_callee() {
+  // `Disk` implements `Store` as `Backend`, so a `dyn Store` may be a `Disk`.
+  let r = Repo::new();
+  r.write(
+    "src/main.rs",
+    "mod sink;\nuse vendor::Store;\n\nfn go(s: &dyn Store) {\n    s.save();\n}\n",
+  );
+  r.write(
+    "src/sink.rs",
+    "use vendor::Store as Backend;\n\npub struct Disk;\n\nimpl Backend for Disk {\n    fn save(&self) {}\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(
+    edge(&out, "src/sink.rs::Disk::save"),
+    Some("Inferred"),
+    "{out}"
+  );
+}

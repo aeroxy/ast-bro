@@ -76,23 +76,23 @@ pub struct RawEdge {
   pub nesting: Vec<String>,
   /// The import binding pass A resolved the call through; see
   /// `CallEdge::import`.
-  pub import: Option<ImportBinding>,
+  pub import: Option<Box<ImportBinding>>,
   /// See `CallEdge::object_receiver`; the resolver sets it.
   pub object_receiver: bool,
   /// See `CallEdge::receiver_import`; the resolver sets it.
-  pub receiver_import: Option<ImportBinding>,
+  pub receiver_import: Option<Box<ImportBinding>>,
   /// `CallSite::path_root`, which the resolver replaces with the first
   /// segment of the module a `use` binding of it names; see
   /// `CallEdge::path_root`.
   pub path_root: Option<String>,
   /// See `CallEdge::module_ref`; the resolver sets it.
-  pub module_ref: Option<crate::calls::graph::ModuleRef>,
+  pub module_ref: Option<Box<crate::calls::graph::ModuleRef>>,
   /// `CallSite::receiver_type`; see `CallEdge::receiver_type`.
   pub receiver_type: Option<String>,
   /// `CallSite::through_path`.
   pub through_path: bool,
   /// See `CallEdge::receiver_type_import`; the resolver sets it.
-  pub receiver_type_import: Option<ImportBinding>,
+  pub receiver_type_import: Option<Box<ImportBinding>>,
   /// `CallSite::receiver_local`: the receiver is a value the caller binds,
   /// so it names no module.
   pub receiver_local: bool,
