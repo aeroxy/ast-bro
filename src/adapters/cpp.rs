@@ -252,12 +252,61 @@ fn parse_c_family<'a, D: Doc>(
     source: source.to_vec(),
     line_count: source.iter().filter(|&&b| b == b'\n').count() + 1,
     declarations: decls,
-    error_count: count_parse_errors(root.clone()),
+    error_count: _count_parse_errors(root.clone()),
     imports: Vec::new(),
     object_properties: Vec::new(),
     local_classes: Vec::new(),
     inner_imports: Vec::new(),
   }
+}
+
+/// Counts parse errors in a C/C++ tree, discounting the `MISSING #endif`
+/// artifact produced by the standard `#ifdef __cplusplus` / `extern "C" {`
+/// header guard (#306). Tree-sitter cannot nest `{ ... }` across two
+/// conditionals, so it parses `extern "C" { ... }` as one
+/// `linkage_specification` containing a stray `#endif` (`preproc_call`) and a
+/// nested conditional with a missing `#endif`.
+fn _count_parse_errors<D: Doc>(root: Node<D>) -> usize {
+  let total = count_parse_errors(root.clone());
+  if total == 0 {
+    return 0;
+  }
+  let mut discount = 0usize;
+  let mut stack = vec![root];
+  while let Some(n) = stack.pop() {
+    if n.kind() == "linkage_specification" {
+      if let Some(body) = n.field("body").filter(|b| b.kind() == "declaration_list") {
+        let (stray, missing) = _linkage_endif_mismatch(body);
+        discount += stray.min(missing);
+        continue;
+      }
+    }
+    for child in n.children() {
+      stack.push(child);
+    }
+  }
+  total.saturating_sub(discount)
+}
+
+fn _linkage_endif_mismatch<D: Doc>(body: Node<D>) -> (usize, usize) {
+  let mut stray = 0usize;
+  let mut missing = 0usize;
+  let mut stack = vec![body];
+  while let Some(n) = stack.pop() {
+    if n.is_missing() && n.kind() == "#endif" {
+      missing += 1;
+    } else if n.kind() == "preproc_call"
+      && n
+        .field("directive")
+        .is_some_and(|d| d.text().trim() == "#endif")
+    {
+      stray += 1;
+    }
+    for child in n.children() {
+      stack.push(child);
+    }
+  }
+  (stray, missing)
 }
 
 /// The `static` function prototypes a translation unit has declared so far,

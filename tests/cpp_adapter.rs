@@ -1167,3 +1167,46 @@ fn c_caller_skips_namespaced_cpp_function_unless_extern_c() {
     );
   }
 }
+
+#[test]
+fn extern_c_cplusplus_header_guard_produces_no_parse_error_warning() {
+  for guard in ["#ifdef __cplusplus", "#if defined(__cplusplus)"] {
+    let source = format!(
+      "#ifndef API_H\n#define API_H\n\n\
+       {guard}\nextern \"C\" {{\n#endif\n\n\
+       struct node {{ int v; }};\n\
+       static inline int first(const struct node *n) {{ return n->v; }}\n\n\
+       {guard}\n}}\n#endif\n\n\
+       #endif\n"
+    );
+    let dir = project(&[("api.h", &source)]);
+    let path = dir.path().join("api.h");
+    let path_str = path.to_str().expect("utf8");
+
+    let text = run(&["map", path_str]);
+    assert!(
+      !text.contains("WARNING:"),
+      "unexpected parse error warning for {guard}:\n{text}"
+    );
+    assert!(text.contains("struct node"), "{text}");
+    assert!(text.contains("first"), "{text}");
+
+    let raw_json = run(&["map", "--json", path_str]);
+    let json: serde_json::Value = serde_json::from_str(&raw_json).expect("json");
+    let file = &json["files"][0];
+    assert_eq!(file["error_count"], 0, "{guard}\n{raw_json}");
+    assert!(file["warning"].is_null(), "{guard}\n{raw_json}");
+  }
+
+  // A genuine syntax error alongside the guard still warns.
+  let broken = "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\
+                struct node { int v; };\n\
+                void broken( { { ;\n\
+                #ifdef __cplusplus\n}\n#endif\n";
+  let dir = project(&[("broken.h", broken)]);
+  let text = run(&["map", dir.path().join("broken.h").to_str().expect("utf8")]);
+  assert!(
+    text.contains("WARNING:"),
+    "real syntax error should still warn:\n{text}"
+  );
+}
