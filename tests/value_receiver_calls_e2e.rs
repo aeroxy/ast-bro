@@ -3479,6 +3479,24 @@ fn a_typescript_barrel_s_named_re_export_of_the_name_keeps_main_s_caller() {
 }
 
 #[test]
+fn a_typescript_barrel_s_renamed_re_export_keeps_the_star() {
+  // `export { Svc as Other }` gives the barrel no `Svc`, so `export *` does.
+  let r = Repo::new();
+  r.write("real.ts", "export class Svc {\n  run() {}\n}\n");
+  r.write("other.ts", "export class Svc {\n  run() {}\n}\n");
+  r.write(
+    "barrel.ts",
+    "export { Svc as Other } from \"./real\";\nexport * from \"./other\";\n",
+  );
+  r.write(
+    "main.ts",
+    "import { Svc } from \"./barrel\";\nexport function go(x: Svc) {\n  x.run();\n}\n",
+  );
+  let out = callees(&r, "go");
+  assert_eq!(edge(&out, "other.ts::Svc::run"), Some("Exact"), "{out}");
+}
+
+#[test]
 fn a_typescript_barrel_s_named_re_export_of_another_name_keeps_the_star() {
   // The guard: a named line for another name leaves `export *` the source
   // of `Svc`.

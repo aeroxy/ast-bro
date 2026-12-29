@@ -3770,6 +3770,14 @@ fn a_typescript_receiver_type_through_a_barrel_follows_the_barrel_s_edits() {
           "export { Svc } from '../b/svc';\nexport * from './svc';\n",
         )
       },
+      // An edit that leaves the barrel alone reads its lines from the cache.
+      &|r| {
+        write(
+          r,
+          "main.ts",
+          "// c\nimport { Svc } from './a';\nexport function go(x: Svc) {\n  x.run();\n}\n",
+        )
+      },
       &|r| write(r, "a/index.ts", "export * from './svc';\n"),
       &|r| std::fs::remove_file(r.join("b/svc.ts")).unwrap(),
       &|r| write(r, "a/svc.ts", "export class Other {\n  run() {}\n}\n"),

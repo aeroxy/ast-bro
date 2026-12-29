@@ -1044,14 +1044,12 @@ pub(crate) fn type_origin(
           .collect();
         // `export { Svc } from './real'` beside `export * from './other'`:
         // the named line wins, and it is not followed.
-        named_re_export |= deps.imports.get(&f).into_iter().flatten().any(|i| {
-          i.kind == ImportKind::NamedFrom
-            && i.statement.trim_start().starts_with("export")
-            && i
-              .statement
-              .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-              .any(|w| w == name)
-        });
+        named_re_export |= deps
+          .imports
+          .get(&f)
+          .into_iter()
+          .flatten()
+          .any(|i| i.exports.iter().any(|e| e == name));
         todo.extend(
           deps
             .forward
