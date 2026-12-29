@@ -1174,6 +1174,8 @@ fn extern_c_cplusplus_header_guard_produces_no_parse_error_warning() {
     "#ifdef __cplusplus",
     "#if defined(__cplusplus)",
     "#if __cplusplus",
+    "#if (defined(__cplusplus))",
+    "#if ((__cplusplus))",
   ] {
     let source = format!(
       "#ifndef API_H\n#define API_H\n\n\
@@ -1226,19 +1228,20 @@ fn parse_errors_of(source: &str) -> u64 {
 
 #[test]
 fn an_unmatched_endif_outside_the_cplusplus_guard_still_counts() {
-  for source in [
+  for (expected, source) in [
     // No guard at all: the stray `#endif` does not close the `#if`.
-    "extern \"C\" {\n#endif\n#if FEATURE\nint f(void);\n}\n",
+    (1, "extern \"C\" {\n#endif\n#if FEATURE\nint f(void);\n}\n"),
     // Both halves test another macro, or only one of them does.
-    "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint f(void);\n#ifdef FEATURE\n}\n#endif\n",
-    "#ifdef FEATURE\nextern \"C\" {\n#endif\nint f(void);\n#ifdef __cplusplus\n}\n#endif\n",
+    (1, "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint f(void);\n#ifdef FEATURE\n}\n#endif\n"),
+    (1, "#if !defined(__cplusplus)\nextern \"C\" {\n#endif\nint f(void);\n#if !defined(__cplusplus)\n}\n#endif\n"),
+    (1, "#ifdef FEATURE\nextern \"C\" {\n#endif\nint f(void);\n#ifdef __cplusplus\n}\n#endif\n"),
     // The stray `#endif` and the missing one are in different blocks.
-    "extern \"C\" {\n#endif\nint f(void);\n}\nextern \"C\" {\n#ifdef __cplusplus\nint g(void);\n}\n",
+    (1, "extern \"C\" {\n#endif\nint f(void);\n}\nextern \"C\" {\n#ifdef __cplusplus\nint g(void);\n}\n"),
     // The guard, and an error of the header's own.
-    "#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid broken( { { ;\n#ifdef __cplusplus\n}\n#endif\n",
-    "#ifdef __cplusplus\nextern \"C\" {\n#endif\n#ifdef X\nint f(void);\n#ifdef __cplusplus\n}\n#endif\n",
+    (2, "#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid broken( { { ;\n#ifdef __cplusplus\n}\n#endif\n"),
+    (2, "#ifdef __cplusplus\nextern \"C\" {\n#endif\n#ifdef X\nint f(void);\n#ifdef __cplusplus\n}\n#endif\n"),
   ] {
-    assert!(parse_errors_of(source) > 0, "{source}");
+    assert_eq!(parse_errors_of(source), expected, "{source}");
   }
   // One error is left out for the guard, and only that one.
   let no_comma = "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint a[] = {1 2};\n\

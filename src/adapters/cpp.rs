@@ -320,21 +320,25 @@ fn _is_split_extern_c_guard<D: Doc>(node: &Node<D>) -> bool {
 }
 
 /// Whether `node` is an `#ifdef __cplusplus`, `#if defined(__cplusplus)` or
-/// `#if __cplusplus`.
+/// `#if __cplusplus`, the condition in parentheses or not.
 fn _tests_cplusplus<D: Doc>(node: &Node<D>) -> bool {
-  match node.kind().as_ref() {
-    "preproc_if"
-      if node
-        .field("condition")
-        .is_some_and(|c| c.text() == "__cplusplus") =>
-    {
-      true
-    }
-    "preproc_ifdef" | "preproc_if" => {
-      _tested_macro(node).is_some_and(|(name, defined)| defined && name == "__cplusplus")
-    }
-    _ => false,
+  if node.kind() == "preproc_ifdef" {
+    return _tested_macro(node) == Some(("__cplusplus".to_string(), true));
   }
+  if node.kind() != "preproc_if" {
+    return false;
+  }
+  let mut condition = node.field("condition");
+  while let Some(c) = condition {
+    match c.kind().as_ref() {
+      "identifier" => return c.text() == "__cplusplus",
+      "parenthesized_expression" | "preproc_defined" => {
+        condition = c.children().find(|c| c.is_named() && c.kind() != "comment");
+      }
+      _ => return false,
+    }
+  }
+  false
 }
 
 /// The `static` function prototypes a translation unit has declared so far,
