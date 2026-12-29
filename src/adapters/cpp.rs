@@ -252,12 +252,93 @@ fn parse_c_family<'a, D: Doc>(
     source: source.to_vec(),
     line_count: source.iter().filter(|&&b| b == b'\n').count() + 1,
     declarations: decls,
-    error_count: count_parse_errors(root.clone()),
+    error_count: _count_parse_errors(root.clone()),
     imports: Vec::new(),
     object_properties: Vec::new(),
     local_classes: Vec::new(),
     inner_imports: Vec::new(),
   }
+}
+
+/// Counts the parse errors of a C/C++ tree, without the one that the usual
+/// `extern "C"` guard of a header leaves; see [`_is_split_extern_c_guard`].
+fn _count_parse_errors<D: Doc>(root: Node<D>) -> usize {
+  let total = count_parse_errors(root.clone());
+  if total == 0 {
+    return 0;
+  }
+  let mut guards = 0;
+  walk_preorder(&root, |node| {
+    if _tests_cplusplus(node) {
+      guards += node.children().filter(_is_split_extern_c_guard).count();
+    }
+    true
+  });
+  total.saturating_sub(guards)
+}
+
+/// Whether `node`, an item of an `#ifdef __cplusplus`, is an `extern "C"`
+/// block whose braces stand in two such conditionals (#306):
+///
+/// ```c
+/// #ifdef __cplusplus
+/// extern "C" {
+/// #endif
+/// int f(void);
+/// #ifdef __cplusplus
+/// }
+/// #endif
+/// ```
+///
+/// Tree-sitter cannot nest that. The block holds the first `#endif` as a
+/// stray directive, and ends in the second `#ifdef`, whose own `#endif` it
+/// reports as missing because the first `#ifdef` took it.
+fn _is_split_extern_c_guard<D: Doc>(node: &Node<D>) -> bool {
+  if node.kind() != "linkage_specification" {
+    return false;
+  }
+  let Some(body) = node.field("body") else {
+    return false;
+  };
+  let items: Vec<_> = body
+    .children()
+    .filter(|c| c.is_named() && c.kind() != "comment")
+    .collect();
+  let Some((last, before)) = items.split_last() else {
+    return false;
+  };
+  _tests_cplusplus(last)
+    && last
+      .children()
+      .any(|c| c.is_missing() && c.kind() == "#endif")
+    && before.iter().any(|c| {
+      c.kind() == "preproc_call"
+        && c
+          .field("directive")
+          .is_some_and(|d| d.text().trim() == "#endif")
+    })
+}
+
+/// Whether `node` is an `#ifdef __cplusplus`, `#if defined(__cplusplus)` or
+/// `#if __cplusplus`, the condition in parentheses or not.
+fn _tests_cplusplus<D: Doc>(node: &Node<D>) -> bool {
+  if node.kind() == "preproc_ifdef" {
+    return _tested_macro(node) == Some(("__cplusplus".to_string(), true));
+  }
+  if node.kind() != "preproc_if" {
+    return false;
+  }
+  let mut condition = node.field("condition");
+  while let Some(c) = condition {
+    match c.kind().as_ref() {
+      "identifier" => return c.text() == "__cplusplus",
+      "parenthesized_expression" | "preproc_defined" => {
+        condition = c.children().find(|c| c.is_named() && c.kind() != "comment");
+      }
+      _ => return false,
+    }
+  }
+  false
 }
 
 /// The `static` function prototypes a translation unit has declared so far,
