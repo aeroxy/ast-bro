@@ -525,6 +525,10 @@ pub fn apply_delta_to_calls(
                 vec![qn.clone()],
                 &calls.callable_meta,
                 |n| resolve::names_a_resolved_alias(deps, &root.join(&e.file), n),
+                |head, qn| {
+                  e.through_path
+                    && resolve::reexported_by_parent(deps, root, &root.join(&e.file), head, qn)
+                },
               )
               .is_empty())
         }
@@ -797,6 +801,16 @@ pub fn apply_delta_to_calls(
           cands,
           &calls.callable_meta,
           |n| crate::calls::resolve::names_a_resolved_alias(deps, &root.join(&e.file), n),
+          |head, qn| {
+            e.through_path
+              && crate::calls::resolve::reexported_by_parent(
+                deps,
+                root,
+                &root.join(&e.file),
+                head,
+                qn,
+              )
+          },
         )
       } else {
         cands

@@ -7154,6 +7154,147 @@ fn rust_a_re_exported_name_is_not_taken_from_an_unrelated_file() {
 }
 
 #[test]
+fn rust_a_call_through_a_module_reaches_the_function_it_re_exports() {
+  // `util::f()` names the module `util`, which re-exports `f` from its
+  // child `helpers` (#151), also as `f as f`, through a glob, beside an
+  // `f` nested in the child, beside `mod tests { use super::*; }`, and
+  // with `src/util.rs` for the module.
+  // `util.f()` is a call on a value, which reaches no free function.
+  let cases = [
+    (
+      "src/util/mod.rs",
+      "mod helpers;\npub use helpers::f;\n",
+      "pub fn f() {}\n",
+    ),
+    (
+      "src/util.rs",
+      "mod helpers;\npub use helpers::f;\n",
+      "pub fn f() {}\n",
+    ),
+    (
+      "src/util/mod.rs",
+      "mod helpers;\npub use helpers::f as f;\n",
+      "pub fn f() {}\n",
+    ),
+    (
+      "src/util/mod.rs",
+      "mod helpers;\npub use helpers::*;\n",
+      "pub fn f() {}\n",
+    ),
+    (
+      "src/util/mod.rs",
+      "mod helpers;\npub use helpers::f;\n",
+      "pub fn f() {}\nmod inner {\n    pub fn f() {}\n}\n",
+    ),
+    (
+      "src/util/mod.rs",
+      "mod helpers;\npub use helpers::f;\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
+      "pub fn f() {}\n",
+    ),
+  ];
+  for (util, module, child) in cases {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(&root.join("Cargo.toml"), "[package]\nname = \"x\"\n");
+    write(
+      &root.join("src/lib.rs"),
+      "mod util;\npub struct S;\npub fn go() { util::f(); }\npub fn on_value() { let util = S; util.f(); }\n",
+    );
+    write(&root.join(util), module);
+    write(&root.join("src/util/helpers.rs"), child);
+    assert_eq!(
+      callee_targets_cold_and_after_a_change(root, "go", "src/d.rs"),
+      vec![pair("src/util/helpers.rs::f", "Inferred")],
+      "{util}: {module}"
+    );
+    assert_eq!(
+      callee_targets_cold_and_after_a_change(root, "on_value", "src/e.rs"),
+      vec![pair("[unresolved] f", "Ambiguous")],
+      "{util}: {module}"
+    );
+  }
+}
+
+#[test]
+fn rust_a_call_through_a_module_takes_no_child_function_it_does_not_re_export() {
+  // `util::f()` never reaches `src/util/helpers.rs::f` when `util`
+  // re-exports another `f`, also beside a `use` of the child's `f` inside
+  // an inline module, or when `util` declares no `mod helpers;`, so that
+  // `helpers` is the crate root's module. A `use` through `super` or
+  // `self` inside an inline module alone gives `util` no `f` either.
+  // Reaching the other `f` is not covered.
+  let cases = [
+    ("mod helpers;\npub use crate::other::f;\n", "fn f() {}\n"),
+    (
+      "mod helpers;\npub use crate::other::f;\nmod inner {\n    use self::helpers::f;\n}\n",
+      "pub fn f() {}\n",
+    ),
+    (
+      "mod helpers;\npub use crate::other::f;\nmod inner {\n    use super::helpers;\n    use helpers::f;\n}\n",
+      "pub fn f() {}\n",
+    ),
+    ("pub use helpers::f;\n", "pub fn f() {}\n"),
+    (
+      "mod helpers;\nmod inner {\n    use super::helpers::f;\n}\n",
+      "pub fn f() {}\n",
+    ),
+    (
+      "mod helpers;\nmod inner {\n    use super::helpers;\n    use self::helpers::f;\n}\n",
+      "pub fn f() {}\n",
+    ),
+  ];
+  for (module, child) in cases {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(&root.join("Cargo.toml"), "[package]\nname = \"x\"\n");
+    write(
+      &root.join("src/lib.rs"),
+      "mod util;\nmod other;\nmod helpers;\npub fn go() { util::f(); }\n",
+    );
+    write(&root.join("src/util/mod.rs"), module);
+    write(&root.join("src/other.rs"), "pub fn f() {}\n");
+    write(&root.join("src/helpers.rs"), "pub fn f() {}\n");
+    write(&root.join("src/util/helpers.rs"), child);
+    assert!(
+      !callee_targets_cold_and_after_a_change(root, "go", "src/d.rs")
+        .iter()
+        .any(|(target, _)| target.starts_with("src/util/helpers.rs")),
+      "{module}"
+    );
+  }
+}
+
+#[test]
+fn rust_a_call_through_a_module_takes_no_function_of_another_module_of_its_name() {
+  // `util::f()` in `src/a/mod.rs` names `src/a/util/`, not `src/b/util/`,
+  // whose `helpers.rs::f` the caller's imports also reach.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write(&root.join("Cargo.toml"), "[package]\nname = \"x\"\n");
+  write(&root.join("src/lib.rs"), "mod a;\nmod b;\nmod other;\n");
+  write(
+    &root.join("src/a/mod.rs"),
+    "mod util;\nuse crate::b::util::helpers;\npub fn go() { util::f(); }\n",
+  );
+  write(
+    &root.join("src/a/util/mod.rs"),
+    "pub use crate::other::f;\n",
+  );
+  write(&root.join("src/other.rs"), "pub fn f() {}\n");
+  write(&root.join("src/b/mod.rs"), "pub mod util;\n");
+  write(
+    &root.join("src/b/util/mod.rs"),
+    "pub mod helpers;\npub use helpers::f;\n",
+  );
+  write(&root.join("src/b/util/helpers.rs"), "pub fn f() {}\n");
+  assert!(
+    !callee_targets_cold_and_after_a_change(root, "go", "src/d.rs")
+      .iter()
+      .any(|(target, _)| target.starts_with("src/b/"))
+  );
+}
+
+#[test]
 fn typescript_an_import_binds_to_the_declaration_it_names() {
   // `real as alias` calls `real`. `"react"` is a package, not the Python
   // script that happens to be called `scripts/react.py` (#127). The default

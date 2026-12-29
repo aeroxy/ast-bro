@@ -748,6 +748,7 @@ pub fn run_with_table(
           cands,
           callable_meta,
           resolved_alias,
+          |head, qn| raw.through_path && reexported_by_parent(deps, root, &fp.file, head, qn),
         )
       } else {
         cands
@@ -1343,6 +1344,7 @@ pub(crate) fn drop_free_functions(
   cands: Vec<Qn>,
   callable_meta: &HashMap<Qn, CallableMeta>,
   resolved_alias: impl Fn(&str) -> bool,
+  reexported: impl Fn(&str, &Qn) -> bool,
 ) -> Vec<Qn> {
   if matches!(
     lang,
@@ -1364,7 +1366,7 @@ pub(crate) fn drop_free_functions(
     .into_iter()
     .filter(|qn| {
       let is_free = callable_meta.get(qn).is_some_and(|m| m.kind == "function");
-      !is_free || names_module_of(head, qn)
+      !is_free || names_module_of(head, qn) || reexported(head, qn)
     })
     .collect()
 }
@@ -1396,6 +1398,95 @@ fn names_module_of(head: &str, qn: &Qn) -> bool {
     stem
   };
   module == head
+}
+
+/// Whether the Rust module `head` names re-exports `qn` from a child
+/// module's file (#151): `qn` is `src/util/helpers.rs::f`, at the top of
+/// that file, and `src/util/mod.rs` or `src/util.rs` declares
+/// `mod helpers;` and holds `use helpers::f;` or `use helpers::*;`, so the
+/// path `util::f()` reaches it. The caller's file must import that file
+/// under the name `head` (`mod util;`, `use crate::util;`), since another
+/// folder of the same name (`src/b/util/`) is another module. Every import
+/// of the parent's file that may bind the name must be that one: another
+/// `use … f`, a `… as f` or another glob may give `util::f` another
+/// function. A `use` through `self` or `super` inside an inline module
+/// (`mod tests { use super::*; }`) binds nothing in the module and is
+/// skipped; another `use` inside one reads like one at the top. Only the
+/// caller decides whether the call is a path; `util.f()` is a call on a
+/// value. Read from the current dep graph, so the update sees an edit of
+/// the parent's imports.
+pub(crate) fn reexported_by_parent(
+  deps: &DepGraph,
+  root: &Path,
+  caller: &Path,
+  head: &str,
+  qn: &Qn,
+) -> bool {
+  let file = Path::new(qn.file());
+  let (Some(child), Some(dir)) = (file.file_stem().and_then(|s| s.to_str()), file.parent()) else {
+    return false;
+  };
+  let name = qn.name();
+  if file.extension().is_none_or(|e| e != "rs")
+    || child == "mod"
+    || dir.file_name().is_none_or(|d| d != head)
+    || qn.as_str() != format!("{}::{name}", qn.file())
+  {
+    return false;
+  }
+  let item = format!("{child}::{name}");
+  let module = format!("self::{child}");
+  let parents = [dir.join("mod.rs"), dir.with_extension("rs")];
+  parents.iter().any(|parent| {
+    let parent = root.join(parent);
+    let named = deps.forward.get(caller).is_some_and(|edges| {
+      edges
+        .iter()
+        .any(|e| e.target == parent && e.local_name.as_deref().is_none_or(|n| n == head))
+    });
+    named
+      && deps.imports.get(&parent).is_some_and(|imports| {
+        // The spec keeps the inline modules around the import, which the
+        // path as written does not (`self::inner::helpers::f`).
+        let spec = |i: &crate::deps::extract::RawImport| {
+          i.spec.strip_prefix("self::").unwrap_or(&i.spec).to_string()
+        };
+        let declared = imports
+          .iter()
+          .any(|i| i.kind == ImportKind::Mod && i.spec == module);
+        // A `use` through `self` or `super` inside an inline module gets a
+        // spec that differs from its path (`super::*` in `mod tests` is
+        // `self`), and binds nothing in the module itself. One that
+        // starts at an inline module of the file (`a::b::f`) gets `self::`
+        // before its path and is at the top.
+        let inline = |i: &crate::deps::extract::RawImport| {
+          i.raw_path
+            .as_deref()
+            .is_some_and(|raw| i.spec != raw && i.spec != format!("self::{raw}"))
+        };
+        let binders: Vec<_> = imports
+          .iter()
+          .filter(|i| !inline(i))
+          .filter(|i| match i.kind {
+            ImportKind::Use => {
+              let spec = spec(i);
+              i.local_name
+                .as_deref()
+                .unwrap_or_else(|| spec.rsplit("::").next().unwrap_or_default())
+                == name
+            }
+            ImportKind::Glob => true,
+            _ => false,
+          })
+          .collect();
+        declared
+          && !binders.is_empty()
+          && binders.iter().all(|i| match i.kind {
+            ImportKind::Use => spec(i) == item,
+            _ => spec(i) == child,
+          })
+      })
+  })
 }
 
 /// The scopes a scope receiver can name, keyed by the declaring language.
