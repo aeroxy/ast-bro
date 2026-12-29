@@ -7157,7 +7157,8 @@ fn rust_a_re_exported_name_is_not_taken_from_an_unrelated_file() {
 fn rust_a_call_through_a_module_reaches_the_function_it_re_exports() {
   // `util::f()` names the module `util`, which re-exports `f` from its
   // child `helpers` (#151), also as `f as f`, through a glob, beside an
-  // `f` nested in the child, and with `src/util.rs` for the module.
+  // `f` nested in the child, beside `mod tests { use super::*; }`, and
+  // with `src/util.rs` for the module.
   // `util.f()` is a call on a value, which reaches no free function.
   let cases = [
     (
@@ -7184,6 +7185,11 @@ fn rust_a_call_through_a_module_reaches_the_function_it_re_exports() {
       "src/util/mod.rs",
       "mod helpers;\npub use helpers::f;\n",
       "pub fn f() {}\nmod inner {\n    pub fn f() {}\n}\n",
+    ),
+    (
+      "src/util/mod.rs",
+      "mod helpers;\npub use helpers::f;\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
+      "pub fn f() {}\n",
     ),
   ];
   for (util, module, child) in cases {
@@ -7214,8 +7220,9 @@ fn rust_a_call_through_a_module_takes_no_child_function_it_does_not_re_export() 
   // `util::f()` never reaches `src/util/helpers.rs::f` when `util`
   // re-exports another `f`, also beside a `use` of the child's `f` inside
   // an inline module, or when `util` declares no `mod helpers;`, so that
-  // `helpers` is the crate root's module. Reaching the other `f` is not
-  // covered.
+  // `helpers` is the crate root's module. A `use` through `super` or
+  // `self` inside an inline module alone gives `util` no `f` either.
+  // Reaching the other `f` is not covered.
   let cases = [
     ("mod helpers;\npub use crate::other::f;\n", "fn f() {}\n"),
     (
@@ -7227,6 +7234,14 @@ fn rust_a_call_through_a_module_takes_no_child_function_it_does_not_re_export() 
       "pub fn f() {}\n",
     ),
     ("pub use helpers::f;\n", "pub fn f() {}\n"),
+    (
+      "mod helpers;\nmod inner {\n    use super::helpers::f;\n}\n",
+      "pub fn f() {}\n",
+    ),
+    (
+      "mod helpers;\nmod inner {\n    use super::helpers;\n    use self::helpers::f;\n}\n",
+      "pub fn f() {}\n",
+    ),
   ];
   for (module, child) in cases {
     let tmp = tempfile::tempdir().unwrap();

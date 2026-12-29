@@ -1406,12 +1406,15 @@ fn names_module_of(head: &str, qn: &Qn) -> bool {
 /// `mod helpers;` and holds `use helpers::f;` or `use helpers::*;`, so the
 /// path `util::f()` reaches it. The caller's file must import that file
 /// under the name `head` (`mod util;`, `use crate::util;`), since another
-/// folder of the same name (`src/b/util/`) is another module. Every import of the parent's file that may
-/// bind the name must be that one: another `use … f`, a `… as f` or another
-/// glob may give `util::f` another function, and a `use` inside an inline
-/// module reads like one at the top. Only the caller decides whether the
-/// call is a path; `util.f()` is a call on a value. Read from the current
-/// dep graph, so the update sees an edit of the parent's imports.
+/// folder of the same name (`src/b/util/`) is another module. Every import
+/// of the parent's file that may bind the name must be that one: another
+/// `use … f`, a `… as f` or another glob may give `util::f` another
+/// function. A `use` through `self` or `super` inside an inline module
+/// (`mod tests { use super::*; }`) binds nothing in the module and is
+/// skipped; another `use` inside one reads like one at the top. Only the
+/// caller decides whether the call is a path; `util.f()` is a call on a
+/// value. Read from the current dep graph, so the update sees an edit of
+/// the parent's imports.
 pub(crate) fn reexported_by_parent(
   deps: &DepGraph,
   root: &Path,
@@ -1451,8 +1454,19 @@ pub(crate) fn reexported_by_parent(
         let declared = imports
           .iter()
           .any(|i| i.kind == ImportKind::Mod && i.spec == module);
+        // A `use` through `self` or `super` inside an inline module gets a
+        // spec that differs from its path (`super::*` in `mod tests` is
+        // `self`), and binds nothing in the module itself. One that
+        // starts at an inline module of the file (`a::b::f`) gets `self::`
+        // before its path and is at the top.
+        let inline = |i: &crate::deps::extract::RawImport| {
+          i.raw_path
+            .as_deref()
+            .is_some_and(|raw| i.spec != raw && i.spec != format!("self::{raw}"))
+        };
         let binders: Vec<_> = imports
           .iter()
+          .filter(|i| !inline(i))
           .filter(|i| match i.kind {
             ImportKind::Use => {
               let spec = spec(i);
