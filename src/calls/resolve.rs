@@ -748,7 +748,7 @@ pub fn run_with_table(
           cands,
           callable_meta,
           resolved_alias,
-          |head, qn| raw.through_path && reexported_by_parent(deps, root, head, qn),
+          |head, qn| raw.through_path && reexported_by_parent(deps, root, &fp.file, head, qn),
         )
       } else {
         cands
@@ -1401,38 +1401,77 @@ fn names_module_of(head: &str, qn: &Qn) -> bool {
 }
 
 /// Whether the Rust module `head` names re-exports `qn` from a child
-/// module's file (#151): `qn` is `src/util/helpers.rs::f`, and
-/// `src/util/mod.rs` or `src/util.rs` holds `use helpers::f;` or
-/// `use helpers::*;`, so the path `util::f()` reaches it. Only the
-/// caller decides whether the call is a path; `util.f()` is a call on a
-/// value. Read from the current dep graph, so the update sees an edit of
-/// the parent's `use`.
-pub(crate) fn reexported_by_parent(deps: &DepGraph, root: &Path, head: &str, qn: &Qn) -> bool {
+/// module's file (#151): `qn` is `src/util/helpers.rs::f`, at the top of
+/// that file, and `src/util/mod.rs` or `src/util.rs` declares
+/// `mod helpers;` and holds `use helpers::f;` or `use helpers::*;`, so the
+/// path `util::f()` reaches it. The caller's file must import that file
+/// under the name `head` (`mod util;`, `use crate::util;`), since another
+/// folder of the same name (`src/b/util/`) is another module. Every import of the parent's file that may
+/// bind the name must be that one: another `use … f`, a `… as f` or another
+/// glob may give `util::f` another function, and a `use` inside an inline
+/// module reads like one at the top. Only the caller decides whether the
+/// call is a path; `util.f()` is a call on a value. Read from the current
+/// dep graph, so the update sees an edit of the parent's imports.
+pub(crate) fn reexported_by_parent(
+  deps: &DepGraph,
+  root: &Path,
+  caller: &Path,
+  head: &str,
+  qn: &Qn,
+) -> bool {
   let file = Path::new(qn.file());
   let (Some(child), Some(dir)) = (file.file_stem().and_then(|s| s.to_str()), file.parent()) else {
     return false;
   };
+  let name = qn.name();
   if file.extension().is_none_or(|e| e != "rs")
     || child == "mod"
     || dir.file_name().is_none_or(|d| d != head)
+    || qn.as_str() != format!("{}::{name}", qn.file())
   {
     return false;
   }
-  let item = format!("{child}::{}", qn.name());
+  let item = format!("{child}::{name}");
+  let module = format!("self::{child}");
   let parents = [dir.join("mod.rs"), dir.with_extension("rs")];
   parents.iter().any(|parent| {
-    deps.imports.get(&root.join(parent)).is_some_and(|imports| {
-      imports.iter().any(|i| {
-        let path = i.raw_path.as_deref().unwrap_or_default();
-        let path = path.strip_prefix("self::").unwrap_or(path);
-        i.local_name.is_none()
-          && match i.kind {
-            ImportKind::Use => path == item,
-            ImportKind::Glob => path == child,
+    let parent = root.join(parent);
+    let named = deps.forward.get(caller).is_some_and(|edges| {
+      edges
+        .iter()
+        .any(|e| e.target == parent && e.local_name.as_deref().is_none_or(|n| n == head))
+    });
+    named
+      && deps.imports.get(&parent).is_some_and(|imports| {
+        // The spec keeps the inline modules around the import, which the
+        // path as written does not (`self::inner::helpers::f`).
+        let spec = |i: &crate::deps::extract::RawImport| {
+          i.spec.strip_prefix("self::").unwrap_or(&i.spec).to_string()
+        };
+        let declared = imports
+          .iter()
+          .any(|i| i.kind == ImportKind::Mod && i.spec == module);
+        let binders: Vec<_> = imports
+          .iter()
+          .filter(|i| match i.kind {
+            ImportKind::Use => {
+              let spec = spec(i);
+              i.local_name
+                .as_deref()
+                .unwrap_or_else(|| spec.rsplit("::").next().unwrap_or_default())
+                == name
+            }
+            ImportKind::Glob => true,
             _ => false,
-          }
+          })
+          .collect();
+        declared
+          && !binders.is_empty()
+          && binders.iter().all(|i| match i.kind {
+            ImportKind::Use => spec(i) == item,
+            _ => spec(i) == child,
+          })
       })
-    })
   })
 }
 
