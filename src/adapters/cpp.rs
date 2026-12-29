@@ -260,53 +260,81 @@ fn parse_c_family<'a, D: Doc>(
   }
 }
 
-/// Counts parse errors in a C/C++ tree, discounting the `MISSING #endif`
-/// artifact produced by the standard `#ifdef __cplusplus` / `extern "C" {`
-/// header guard (#306). Tree-sitter cannot nest `{ ... }` across two
-/// conditionals, so it parses `extern "C" { ... }` as one
-/// `linkage_specification` containing a stray `#endif` (`preproc_call`) and a
-/// nested conditional with a missing `#endif`.
+/// Counts the parse errors of a C/C++ tree, without the one that the usual
+/// `extern "C"` guard of a header leaves; see [`_is_split_extern_c_guard`].
 fn _count_parse_errors<D: Doc>(root: Node<D>) -> usize {
   let total = count_parse_errors(root.clone());
   if total == 0 {
     return 0;
   }
-  let mut discount = 0usize;
-  let mut stack = vec![root];
-  while let Some(n) = stack.pop() {
-    if n.kind() == "linkage_specification" {
-      if let Some(body) = n.field("body").filter(|b| b.kind() == "declaration_list") {
-        let (stray, missing) = _linkage_endif_mismatch(body);
-        discount += stray.min(missing);
-        continue;
-      }
+  let mut guards = 0;
+  walk_preorder(&root, |node| {
+    if _tests_cplusplus(node) {
+      guards += node.children().filter(_is_split_extern_c_guard).count();
     }
-    for child in n.children() {
-      stack.push(child);
-    }
-  }
-  total.saturating_sub(discount)
+    true
+  });
+  total.saturating_sub(guards)
 }
 
-fn _linkage_endif_mismatch<D: Doc>(body: Node<D>) -> (usize, usize) {
-  let mut stray = 0usize;
-  let mut missing = 0usize;
-  let mut stack = vec![body];
-  while let Some(n) = stack.pop() {
-    if n.is_missing() && n.kind() == "#endif" {
-      missing += 1;
-    } else if n.kind() == "preproc_call"
-      && n
-        .field("directive")
-        .is_some_and(|d| d.text().trim() == "#endif")
-    {
-      stray += 1;
-    }
-    for child in n.children() {
-      stack.push(child);
-    }
+/// Whether `node`, an item of an `#ifdef __cplusplus`, is an `extern "C"`
+/// block whose braces stand in two such conditionals (#306):
+///
+/// ```c
+/// #ifdef __cplusplus
+/// extern "C" {
+/// #endif
+/// int f(void);
+/// #ifdef __cplusplus
+/// }
+/// #endif
+/// ```
+///
+/// Tree-sitter cannot nest that. The block holds the first `#endif` as a
+/// stray directive, and ends in the second `#ifdef`, whose own `#endif` it
+/// reports as missing because the first `#ifdef` took it.
+fn _is_split_extern_c_guard<D: Doc>(node: &Node<D>) -> bool {
+  if node.kind() != "linkage_specification" {
+    return false;
   }
-  (stray, missing)
+  let Some(body) = node.field("body") else {
+    return false;
+  };
+  let items: Vec<_> = body
+    .children()
+    .filter(|c| c.is_named() && c.kind() != "comment")
+    .collect();
+  let Some((last, before)) = items.split_last() else {
+    return false;
+  };
+  _tests_cplusplus(last)
+    && last
+      .children()
+      .any(|c| c.is_missing() && c.kind() == "#endif")
+    && before.iter().any(|c| {
+      c.kind() == "preproc_call"
+        && c
+          .field("directive")
+          .is_some_and(|d| d.text().trim() == "#endif")
+    })
+}
+
+/// Whether `node` is an `#ifdef __cplusplus`, `#if defined(__cplusplus)` or
+/// `#if __cplusplus`.
+fn _tests_cplusplus<D: Doc>(node: &Node<D>) -> bool {
+  match node.kind().as_ref() {
+    "preproc_if"
+      if node
+        .field("condition")
+        .is_some_and(|c| c.text() == "__cplusplus") =>
+    {
+      true
+    }
+    "preproc_ifdef" | "preproc_if" => {
+      _tested_macro(node).is_some_and(|(name, defined)| defined && name == "__cplusplus")
+    }
+    _ => false,
+  }
 }
 
 /// The `static` function prototypes a translation unit has declared so far,

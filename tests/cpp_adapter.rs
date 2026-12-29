@@ -1170,7 +1170,11 @@ fn c_caller_skips_namespaced_cpp_function_unless_extern_c() {
 
 #[test]
 fn extern_c_cplusplus_header_guard_produces_no_parse_error_warning() {
-  for guard in ["#ifdef __cplusplus", "#if defined(__cplusplus)"] {
+  for guard in [
+    "#ifdef __cplusplus",
+    "#if defined(__cplusplus)",
+    "#if __cplusplus",
+  ] {
     let source = format!(
       "#ifndef API_H\n#define API_H\n\n\
        {guard}\nextern \"C\" {{\n#endif\n\n\
@@ -1198,15 +1202,46 @@ fn extern_c_cplusplus_header_guard_produces_no_parse_error_warning() {
     assert!(file["warning"].is_null(), "{guard}\n{raw_json}");
   }
 
-  // A genuine syntax error alongside the guard still warns.
-  let broken = "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\
-                struct node { int v; };\n\
-                void broken( { { ;\n\
-                #ifdef __cplusplus\n}\n#endif\n";
-  let dir = project(&[("broken.h", broken)]);
-  let text = run(&["map", dir.path().join("broken.h").to_str().expect("utf8")]);
-  assert!(
-    text.contains("WARNING:"),
-    "real syntax error should still warn:\n{text}"
-  );
+  // Comments and other conditionals in the block leave the guard a guard.
+  let busy = "#ifdef __cplusplus\nextern \"C\" { // open\n#endif /* __cplusplus */\n\
+              #ifdef FEATURE\nint f(void);\n#endif\n\
+              #ifdef __cplusplus\n/* close */\n} // extern \"C\"\n#endif\n";
+  assert_eq!(parse_errors_of(busy), 0, "{busy}");
+}
+
+/// The `error_count` that `map --json` gives a header holding `source`.
+fn parse_errors_of(source: &str) -> u64 {
+  let dir = project(&[("api.h", source)]);
+  let map = run(&[
+    "map",
+    "--json",
+    dir.path().join("api.h").to_str().expect("utf8"),
+  ]);
+  let json: serde_json::Value = serde_json::from_str(&map).expect("json");
+  let file = &json["files"][0];
+  let errors = file["error_count"].as_u64().expect("error_count");
+  assert_eq!(file["warning"].is_null(), errors == 0, "{map}");
+  errors
+}
+
+#[test]
+fn an_unmatched_endif_outside_the_cplusplus_guard_still_counts() {
+  for source in [
+    // No guard at all: the stray `#endif` does not close the `#if`.
+    "extern \"C\" {\n#endif\n#if FEATURE\nint f(void);\n}\n",
+    // Both halves test another macro, or only one of them does.
+    "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint f(void);\n#ifdef FEATURE\n}\n#endif\n",
+    "#ifdef FEATURE\nextern \"C\" {\n#endif\nint f(void);\n#ifdef __cplusplus\n}\n#endif\n",
+    // The stray `#endif` and the missing one are in different blocks.
+    "extern \"C\" {\n#endif\nint f(void);\n}\nextern \"C\" {\n#ifdef __cplusplus\nint g(void);\n}\n",
+    // The guard, and an error of the header's own.
+    "#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid broken( { { ;\n#ifdef __cplusplus\n}\n#endif\n",
+    "#ifdef __cplusplus\nextern \"C\" {\n#endif\n#ifdef X\nint f(void);\n#ifdef __cplusplus\n}\n#endif\n",
+  ] {
+    assert!(parse_errors_of(source) > 0, "{source}");
+  }
+  // One error is left out for the guard, and only that one.
+  let no_comma = "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint a[] = {1 2};\n\
+                  #ifdef __cplusplus\n}\n#endif\n";
+  assert_eq!(parse_errors_of(no_comma), 1);
 }
