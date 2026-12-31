@@ -3,7 +3,8 @@
 //! A dependency-light, I/O-free function that collapses the repetitive structure
 //! of logs (timestamps, component tags, repeated token and tag runs) into short
 //! tags, returning the legend as structured `(tag, value)` pairs so every value
-//! in the output can be read back as it stands in the input.
+//! in the output can be read back, from left to right, as it stands in the input.
+//! A tag that the input's own text could be read as is never assigned.
 //!
 //! Pipeline (all stages kept — the input is logs, where most content is real):
 //! ```text
@@ -32,8 +33,7 @@
 pub mod render;
 
 use regex::Regex;
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 const BASE62: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -62,26 +62,28 @@ const MACRO_OVERHEAD_CONST: i32 = 5;
 static RE_TAGS: LazyLock<Regex> =
   LazyLock::new(|| Regex::new(r"(#(?:T|[0-9a-zA-Z]+)#|![0-9a-zA-Z]+!)").unwrap());
 static RE_TS: LazyLock<Regex> =
-  LazyLock::new(|| Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:").unwrap());
+  LazyLock::new(|| Regex::new(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:").unwrap());
 static RE_COMP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[A-Za-z0-9_-]+\]").unwrap());
 static RE_KEYS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[A-Za-z0-9_]+={1,2}").unwrap());
-static RE_NO_TIME: LazyLock<Regex> =
-  LazyLock::new(|| Regex::new(r"^#T#\d{2}(?:\.\d+)?\s*").unwrap());
+/// The seconds that follow the timestamp's tag.
+static RE_SECONDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{2}(?:\.\d+)?").unwrap());
 
 /// Result of compressing a chunk of log/text.
 pub struct Squeezed {
   /// Compressed text (the deduplicated body — no legend prepended).
   pub body: String,
-  /// `(tag, original)` pairs in display / assignment order. Reversing these
-  /// from last to first re-expands the body. The legend is reversible; the
-  /// only lossy stage (line dedup) leaves no entry.
+  /// `(tag, original)` pairs in display / assignment order. Tags are read from
+  /// left to right, and an original holds only tags listed before it. One that
+  /// starts or ends with a space, or has quotes at both ends, is in quotes. The
+  /// legend is reversible; what line dedup drops, blank lines and whitespace at
+  /// the end of a line leave no entry.
   pub legend: Vec<(String, String)>,
 }
 
 /// Compress `input`. Pure, no I/O. Empty / whitespace-only input round-trips
 /// unchanged with an empty legend.
 pub fn squeeze(input: &str) -> Squeezed {
-  let mut c = Compressor::new();
+  let mut c = Compressor::new(input);
   let body = c.compress(input.to_string());
   Squeezed {
     body,
@@ -95,6 +97,17 @@ fn split_legend_entry(entry: String) -> (String, String) {
   match entry.find(" = ") {
     Some(idx) => (entry[..idx].to_string(), entry[idx + 3..].to_string()),
     None => (entry, String::new()),
+  }
+}
+
+/// A legend value as it is shown: in quotes if it starts or ends with a space,
+/// or has quotes at both ends.
+fn legend_value(value: &str) -> String {
+  let spaced = value.starts_with(' ') || value.ends_with(' ');
+  if spaced || (value.starts_with('\'') && value.ends_with('\'')) {
+    format!("'{}'", value)
+  } else {
+    value.to_string()
   }
 }
 
@@ -143,6 +156,35 @@ struct Compressor {
   meta_idx: usize,
   macro_idx: usize,
   legend: Vec<String>,
+  /// Tags that are never assigned: those the input's own text could be read
+  /// as, and `#T#`.
+  taken: HashSet<String>,
+  /// The timestamp's tag, if there is one: `#T#`, unless the input holds a
+  /// `#T` of its own.
+  time_tag: Option<String>,
+}
+
+/// The tags `text` could be read as: `##0##` holds `#0#`, and the `#5` of
+/// `worker #5` reads as `#5#` once the text after it starts with a tag. A
+/// template's tag is always followed by a colon, as in `&1:`.
+fn tag_lookalikes(text: &str) -> HashSet<String> {
+  let bytes = text.as_bytes();
+  let mut found = HashSet::new();
+  for (i, &b) in bytes.iter().enumerate() {
+    if !matches!(b, b'#' | b'!' | b'&') {
+      continue;
+    }
+    let end = advance_while(bytes, i + 1, |c| c.is_ascii_alphanumeric());
+    if end == i + 1 {
+      continue;
+    }
+    if b != b'&' {
+      found.insert(format!("{}{}", &text[i..end], b as char));
+    } else if bytes.get(end) == Some(&b':') {
+      found.insert(text[i..end].to_string());
+    }
+  }
+  found
 }
 
 trait BpeStrategy {
@@ -155,8 +197,11 @@ trait BpeStrategy {
   fn next_token(&self, comp: &mut Compressor) -> String;
 }
 
-struct NormalBpe;
-impl BpeStrategy for NormalBpe {
+/// `assigned` tells a tag from the log's own text.
+struct NormalBpe<'t> {
+  assigned: &'t HashSet<String>,
+}
+impl BpeStrategy for NormalBpe<'_> {
   fn tokenize<'a>(&self, text: &'a str) -> Vec<&'a str> {
     let (mut tokens, bytes, mut i) = (Vec::new(), text.as_bytes(), 0);
     while i < bytes.len() {
@@ -190,14 +235,8 @@ impl BpeStrategy for NormalBpe {
         continue;
       }
       if bytes[i] == b'#' {
-        let mut j = i + 1;
-        if j < bytes.len() && bytes[j] == b'T' {
-          j += 1;
-        } else {
-          j = advance_while(bytes, j, |b| b.is_ascii_alphanumeric());
-        }
-
-        if j < bytes.len() && bytes[j] == b'#' && j > i + 1 {
+        let j = advance_while(bytes, i + 1, |b| b.is_ascii_alphanumeric());
+        if j < bytes.len() && bytes[j] == b'#' && self.assigned.contains(&text[i..=j]) {
           parts.push(&text[last_end..i]);
           seps.push(&text[i..=j]);
           last_end = j + 1;
@@ -228,22 +267,17 @@ impl BpeStrategy for NormalBpe {
   }
 }
 
-struct MetaBpe;
-impl BpeStrategy for MetaBpe {
+struct MetaBpe<'t> {
+  assigned: &'t HashSet<String>,
+}
+impl BpeStrategy for MetaBpe<'_> {
   fn tokenize<'a>(&self, text: &'a str) -> Vec<&'a str> {
     let (mut tokens, bytes, mut i) = (Vec::new(), text.as_bytes(), 0);
     while i < bytes.len() {
       let b = bytes[i];
       if b == b'#' {
         let j = advance_while(bytes, i + 1, |c| c.is_ascii_alphanumeric());
-        if j < bytes.len() && bytes[j] == b'#' {
-          tokens.push(&text[i..=j]);
-          i = j + 1;
-          continue;
-        }
-      } else if b == b'!' {
-        let j = advance_while(bytes, i + 1, |c| c.is_ascii_alphanumeric());
-        if j < bytes.len() && bytes[j] == b'!' {
+        if j < bytes.len() && bytes[j] == b'#' && self.assigned.contains(&text[i..=j]) {
           tokens.push(&text[i..=j]);
           i = j + 1;
           continue;
@@ -296,31 +330,55 @@ impl BpeStrategy for MetaBpe {
 }
 
 impl Compressor {
-  fn new() -> Self {
+  fn new(input: &str) -> Self {
     Self {
       var_idx: 0,
       meta_idx: 1,
       macro_idx: 1,
       legend: Vec::new(),
+      taken: tag_lookalikes(input),
+      time_tag: None,
     }
   }
 
   fn get_var_token(&mut self) -> String {
-    let t = format!("#{}#", to_base62(self.var_idx));
-    self.var_idx += 1;
-    t
+    loop {
+      let t = format!("#{}#", to_base62(self.var_idx));
+      self.var_idx += 1;
+      if !self.taken.contains(&t) {
+        return t;
+      }
+    }
   }
 
   fn get_meta_token(&mut self) -> String {
-    let t = format!("!{}!", to_base62(self.meta_idx));
-    self.meta_idx += 1;
-    t
+    loop {
+      let t = format!("!{}!", to_base62(self.meta_idx));
+      self.meta_idx += 1;
+      if !self.taken.contains(&t) {
+        return t;
+      }
+    }
   }
 
   fn get_macro_token(&mut self) -> String {
-    let t = format!("&{}", to_base62(self.macro_idx));
-    self.macro_idx += 1;
-    t
+    loop {
+      let t = format!("&{}", to_base62(self.macro_idx));
+      self.macro_idx += 1;
+      if !self.taken.contains(&t) {
+        return t;
+      }
+    }
+  }
+
+  /// The tags in the legend so far.
+  fn assigned(&self) -> HashSet<String> {
+    self
+      .legend
+      .iter()
+      .filter_map(|entry| entry.split_once(" = "))
+      .map(|(tag, _)| tag.to_string())
+      .collect()
   }
 
   fn replace_frequent(&mut self, text: &mut String, re: &Regex) {
@@ -493,12 +551,9 @@ impl Compressor {
         *part = new_part;
       }
 
-      let display = if best_str.starts_with(' ') || best_str.ends_with(' ') {
-        format!("'{}'", best_str)
-      } else {
-        best_str
-      };
-      self.legend.push(format!("{} = {}", token, display));
+      self
+        .legend
+        .push(format!("{} = {}", token, legend_value(&best_str)));
     }
 
     parts
@@ -544,7 +599,9 @@ impl Compressor {
         let valid: Vec<_> = matches.iter().filter(|(i, _)| !templated[*i]).collect();
         if valid.len() > 1 {
           let macro_tag = self.get_macro_token();
-          self.legend.push(format!("{} = {}", macro_tag, template));
+          self
+            .legend
+            .push(format!("{} = {}", macro_tag, legend_value(&template)));
 
           for (i, var) in valid {
             lines[*i] = format!("{}:{}", macro_tag, var);
@@ -558,12 +615,21 @@ impl Compressor {
   fn run_macro_templating(&mut self, text: String) -> String {
     let mut lines: Vec<String> = text.lines().map(|l| l.trim_end().to_string()).collect();
     let mut templates: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+    let assigned = self.assigned();
 
     for (i, line) in lines.iter().enumerate() {
-      if line.trim().is_empty() {
+      // `@` marks the gap in a template, so a line with an `@` of its own
+      // can't be one.
+      if line.trim().is_empty() || line.contains('@') {
         continue;
       }
-      for mat in RE_TAGS.find_iter(line) {
+      let mut from = 0;
+      while let Some(mat) = RE_TAGS.find_at(line, from) {
+        if !assigned.contains(mat.as_str()) {
+          from = mat.start() + 1;
+          continue;
+        }
+        from = mat.end();
         let mut template = line.clone();
         template.replace_range(mat.start()..mat.end(), "@");
         if template.len() >= MACRO_MIN_TEMPLATE_LEN {
@@ -581,14 +647,20 @@ impl Compressor {
 
   fn deduplicate_lines(&self, text: &str) -> Vec<String> {
     let (mut final_lines, mut dup_count) = (Vec::new(), 0);
-    let mut last_line: Cow<'_, str> = Cow::Borrowed("");
+    let mut last_line = (false, "");
     for line in text.lines() {
       if line.trim().is_empty() {
         continue;
       }
 
-      let line_no_time = RE_NO_TIME.replace(line, "");
-      if line_no_time == last_line && !line_no_time.is_empty() {
+      let after_seconds = self
+        .time_tag
+        .as_deref()
+        .and_then(|tag| line.strip_prefix(tag))
+        .and_then(|rest| RE_SECONDS.find(rest).map(|m| &rest[m.end()..]));
+      // A line with a time only repeats one that has a time as well.
+      let this_line = (after_seconds.is_some(), after_seconds.unwrap_or(line));
+      if this_line == last_line && !this_line.1.is_empty() {
         dup_count += 1;
         continue;
       }
@@ -598,7 +670,7 @@ impl Compressor {
         dup_count = 0;
       }
       final_lines.push(line.to_string());
-      last_line = line_no_time;
+      last_line = this_line;
     }
     if dup_count > 0 {
       final_lines.push(format!("    ... x{}", dup_count + 1));
@@ -618,7 +690,7 @@ impl Compressor {
     // Most-frequent ISO8601 prefix -> #T#. Determinism: when two prefixes
     // tie on frequency, prefer the lexicographically smaller (a bare
     // `max_by_key` would keep an arbitrary one).
-    if let Some(best_ts) = RE_TS
+    let best_ts = RE_TS
       .find_iter(&text)
       .fold(HashMap::new(), |mut acc, m| {
         *acc.entry(m.as_str()).or_insert(0) += 1;
@@ -626,17 +698,41 @@ impl Compressor {
       })
       .into_iter()
       .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
-      .map(|(ts, _)| ts.to_string())
-    {
-      text = text.replace(&best_ts, "#T#");
-      self.legend.push(format!("#T# = {}", best_ts));
+      .map(|(ts, _)| ts.to_string());
+    let is_free = self.taken.insert("#T#".to_string());
+    if let Some(best_ts) = best_ts {
+      let tag = if is_free {
+        "#T#".to_string()
+      } else {
+        self.get_var_token()
+      };
+      text = RE_TS
+        .replace_all(&text, |caps: &regex::Captures| {
+          let ts = &caps[0];
+          if ts == best_ts { tag.as_str() } else { ts }.to_string()
+        })
+        .into_owned();
+      self.legend.push(format!("{} = {}", tag, best_ts));
+      self.time_tag = Some(tag);
     }
 
     self.replace_frequent(&mut text, &RE_COMP);
     self.replace_frequent(&mut text, &RE_KEYS);
 
-    text = self.run_bpe(text, BPE_MAX_ITERATIONS, NormalBpe);
-    text = self.run_bpe(text, BPE_MAX_ITERATIONS, MetaBpe);
+    text = self.run_bpe(
+      text,
+      BPE_MAX_ITERATIONS,
+      NormalBpe {
+        assigned: &self.assigned(),
+      },
+    );
+    text = self.run_bpe(
+      text,
+      BPE_MAX_ITERATIONS,
+      MetaBpe {
+        assigned: &self.assigned(),
+      },
+    );
     text = self.run_macro_templating(text);
 
     self.deduplicate_lines(&text).join("\n")
@@ -647,45 +743,48 @@ impl Compressor {
 mod tests {
   use super::*;
 
-  /// Re-expand a squeezed body using its legend, reversing every *reversible*
-  /// stage. Applied last-assigned-first (reverse legend order) so nested tags
-  /// unfold correctly (meta `!n!` -> exposes `#n#` -> expands). Macro `&n`
-  /// entries are template-based (`@` placeholder + `&n:val` reference); all
-  /// others are plain string substitutions.
+  /// Re-expand squeezed text using its legend, reading tags from left to right.
+  /// A tag's value holds only tags listed before it (meta `!n!` -> exposes `#n#`
+  /// -> expands). Macro `&n` entries are template-based (`@` placeholder +
+  /// `&n:val` reference, alone on a line); all others are plain substitutions.
   ///
   /// This reverses stages 1-5. It cannot recover what line dedup drops, so the
   /// round-trip samples below are constructed to avoid triggering it.
-  fn expand(body: &str, legend: &[(String, String)]) -> String {
-    let mut text = body.to_string();
-    for (tag, value) in legend.iter().rev() {
-      if tag.starts_with('&') {
-        // Macro: `&n:CAPTURE` -> `value` with `@` substituted by CAPTURE.
-        // The macro-templating stage (`process_templates`) replaces a
-        // whole line with `&n:<tag>`, so CAPTURE is exactly one `#…#` or
-        // `!…!` token. We match the macro tag plus its colon plus that
-        // one token.
-        let re = Regex::new(&format!(
-          r"{}:(#(?:T|[0-9a-zA-Z]+)#|![0-9a-zA-Z]+!)",
-          regex::escape(tag)
-        ))
-        .unwrap();
-        text = re
-          .replace_all(&text, |caps: &regex::Captures| {
-            value.replacen('@', &caps[1], 1)
-          })
-          .into_owned();
-      } else {
-        // Plain tag. The display value may be quoted if it had leading/
-        // trailing spaces (`'...'`); unwrap that for the real substitution.
-        let real = if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
-          &value[1..value.len() - 1]
-        } else {
-          value.as_str()
+  fn expand(text: &str, legend: &[(String, String)]) -> String {
+    let re = Regex::new(
+      r"(?m)^(&[0-9a-zA-Z]+):(#[0-9a-zA-Z]+#|![0-9a-zA-Z]+!)$|#[0-9a-zA-Z]+#|![0-9a-zA-Z]+!",
+    )
+    .unwrap();
+    let (mut out, mut pos) = (String::new(), 0);
+    while let Some(caps) = re.captures_at(text, pos) {
+      let found = caps.get(0).unwrap();
+      let tag = caps.get(1).unwrap_or(found).as_str();
+      out.push_str(&text[pos..found.start()]);
+      if let Some(n) = legend.iter().position(|(t, _)| t == tag) {
+        let shown = &legend[n].1;
+        assert_eq!(shown, shown.trim_matches(' '), "{tag} needs quotes");
+        // Quotes at both ends are not part of the value.
+        let value = shown
+          .strip_prefix('\'')
+          .and_then(|v| v.strip_suffix('\''))
+          .unwrap_or(shown);
+        let value = match caps.get(2) {
+          Some(capture) => {
+            let capture = capture.as_str();
+            assert!(legend.iter().any(|(t, _)| t == capture), "{capture}");
+            value.replacen('@', capture, 1)
+          }
+          None => value.to_string(),
         };
-        text = text.replace(tag, real);
+        out.push_str(&expand(&value, &legend[..n]));
+        pos = found.end();
+      } else {
+        pos = found.start() + 1;
+        out.push_str(&text[found.start()..pos]);
       }
     }
-    text
+    out.push_str(&text[pos..]);
+    out
   }
 
   #[test]
@@ -754,12 +853,119 @@ mod tests {
 2027-01-01T09:00:00.000398 [bench] parse took 0.000398 s id=0x00001a2f run=00012345
 2027-01-01T09:00:00.398 [bench] parse took 0.398 s id=0x1a2f run=12345
 2027-01-01T09:00:01.0004 [bench] parse took 1.0004 s id=0x00000000 run=0000abcd
-2027-01-01T09:00:01.4 [bench] parse took 1.4 s id=0x0 run=abcd";
+2027-01-01T09:00:01.4 [bench] parse took 1.4 s id=0x0 run=abcd
+2027-01-01T09:01:02.0 [bench] parse took 0.0000 s id=0x0001 run=0000";
 
     let s = squeeze(input);
 
     assert!(!s.legend.is_empty(), "a repetitive log must be tagged");
     assert_eq!(expand(&s.body, &s.legend), input);
+  }
+
+  /// `lines` among others that give `squeeze` plenty to tag must read back.
+  fn assert_reads_back(lines: &[String]) {
+    let mut log: Vec<String> = (0..20)
+      .map(|i| format!("[health] pool check n={i} succeeded on primary [db]"))
+      .collect();
+    log.extend_from_slice(lines);
+    let input = log.join("\n");
+    let s = squeeze(&input);
+    assert!(!s.legend.is_empty(), "a repetitive log must be tagged");
+    assert_eq!(expand(&s.body, &s.legend), input, "legend: {:?}", s.legend);
+  }
+
+  #[test]
+  fn text_that_looks_like_a_tag_reads_back() {
+    let lines = [
+      "steps=1514018661124##0##3428##1##7",
+      "#0# start",
+      "[health] start",
+      "see PR #1[db] now",
+      "oh no !1! and !2[db]",
+      "&1:#1#",
+      "#T#12 done",
+      "#T#34 done",
+      "mail alice@a.io [health]",
+      "mail alice@a.io [db]",
+    ];
+    assert_reads_back(&lines.map(String::from));
+
+    // A line that looks like one made from a template.
+    let mut lines: Vec<String> = (0..8).map(|i| format!("x [c{}] y", i % 4)).collect();
+    lines.push("&1:[c1]".to_string());
+    assert_reads_back(&lines);
+
+    // A legend value in quotes of its own, and templates in quotes or indented.
+    let lines: Vec<String> = (0..6)
+      .map(|i| format!("query='SELECT 'id={i} status=ok"))
+      .collect();
+    assert_reads_back(&lines);
+    let lines: Vec<String> = (0..8).map(|i| format!("'[c{}] ok'", i % 4)).collect();
+    assert_reads_back(&lines);
+    let lines: Vec<String> = (0..8).map(|i| format!("    [c{}] ok", i % 4)).collect();
+    assert_reads_back(&lines);
+
+    // The log's own `#` or `#7` ends right where a tag starts.
+    let lines: Vec<String> = (0..4).map(|i| format!("x #{i}[db] y")).collect();
+    assert_reads_back(&lines);
+    let lines: Vec<String> = (0..8).map(|i| format!("PR #7[db] took 000{i} s")).collect();
+    assert_reads_back(&lines);
+    let lines: Vec<String> = (10..30)
+      .map(|i| format!("{}#{i}[db]took={}", i * 3, i * 7))
+      .collect();
+    assert_reads_back(&lines);
+    let lines: Vec<String> = (10..30)
+      .map(|i| format!("{}#[{}]took= ms", i * 3, ["db", "health"][i % 2]))
+      .collect();
+    assert_reads_back(&lines);
+  }
+
+  #[test]
+  fn no_tag_but_the_timestamp_is_named_t() {
+    // The 56th tag would be `#T#` as well.
+    let mut lines: Vec<String> = (0..120)
+      .map(|i| format!("2027-01-01T09:00:{:02} [comp{}] go {i}", i % 60, i % 60))
+      .collect();
+    // Not a timestamp: as `#0#T#00` it would read as `#0#`.
+    lines.push("at #02027-01-01T09:00:00".to_string());
+    assert_reads_back(&lines);
+
+    // Nor are the digits after it a time.
+    let lines: Vec<String> = (0..120)
+      .map(|i| format!("[comp{}]{}x", i / 2, 12 + i % 2 * 22))
+      .collect();
+    assert_reads_back(&lines);
+  }
+
+  #[test]
+  fn a_long_tag_that_starts_with_t_is_kept_whole() {
+    let lines: Vec<String> = (0..20)
+      .map(|i| format!("[c{}] pool check n={i} succeeded", i % 4))
+      .collect();
+    let input = lines.join("\n");
+    let mut c = Compressor::new(&input);
+    c.var_idx = 55 * RADIX; // `#T0#`
+    let body = c.compress(input.clone());
+    let legend: Vec<_> = c.legend.into_iter().map(split_legend_entry).collect();
+    assert_eq!(legend[0].0, "#T0#");
+    assert_eq!(expand(&body, &legend), input);
+  }
+
+  #[test]
+  fn only_lines_that_differ_in_their_seconds_are_merged() {
+    let beat = |time: &str| format!("{time}[app] heartbeat_status_ok");
+    let at = |s: usize, gap: &str| beat(&format!("2027-01-01T09:00:{s:02}{gap}"));
+    assert_reads_back(&[beat(""), at(1, ""), at(2, "  "), at(3, " "), beat("")]);
+
+    // A `#T` in the log rules out `#T#`, not the timestamp's tag.
+    let mut lines: Vec<String> = (10..20).map(|s| format!("{} n={s}", at(s, " "))).collect();
+    lines.push("literal #T# marker".to_string());
+    assert_reads_back(&lines);
+    for first in ["", "closes #T-42\n"] {
+      let lines: Vec<String> = (0..12).map(|s| at(s, " ")).collect();
+      let body = squeeze(&format!("{first}{}", lines.join("\n"))).body;
+      assert_eq!(body.lines().last(), Some("    ... x12"), "{body}");
+    }
   }
 
   #[test]
@@ -779,7 +985,7 @@ mod tests {
 [WinFocus] changed
 [WinFocusMonitor] changed";
     let mut text = input.to_string();
-    let mut c = Compressor::new();
+    let mut c = Compressor::new(input);
 
     c.replace_frequent(&mut text, &RE_COMP);
 
