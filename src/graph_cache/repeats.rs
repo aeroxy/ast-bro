@@ -155,15 +155,18 @@ impl Serialize for Candidates {
       (None, _) => As::Plain,
       (Some(_), None) => As::Again(1),
       (Some(w), Some(list)) => {
-        let next = w.lists.len() as u32 + 2;
-        let known = w.lists_at.get(&list.as_ptr()).or_else(|| w.lists.get(list));
-        let (n, how) = match known {
-          Some(&n) => (n, As::Again(n)),
-          None => (next, As::First),
-        };
-        w.lists_at.insert(list.as_ptr(), n);
-        w.lists.entry(list.clone()).or_insert(n);
-        how
+        if let Some(&n) = w.lists_at.get(&list.as_ptr()) {
+          As::Again(n)
+        } else {
+          let next = w.lists.len() as u32 + 2;
+          let n = *w.lists.entry(list.clone()).or_insert(next);
+          w.lists_at.insert(list.as_ptr(), n);
+          if n == next {
+            As::First
+          } else {
+            As::Again(n)
+          }
+        }
       }
     });
     let list: &[Qn] = self;
