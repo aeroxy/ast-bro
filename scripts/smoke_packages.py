@@ -317,7 +317,9 @@ else:
         dist = temp / "dist"
         run([sys.executable, "-m", "build", "--wheel", "--outdir", str(dist), "cli-python"], env)
         install_dir = temp / "python install"
-        venv.EnvBuilder(with_pip=True).create(install_dir)
+        # Symlinks, like `python -m venv` on Unix: a copy of uv's Python aborts, unable to find
+        # its libpython.
+        venv.EnvBuilder(symlinks=os.name != "nt", with_pip=True).create(install_dir)
         bin_dir = install_dir / ("Scripts" if os.name == "nt" else "bin")
         python = bin_dir / ("python.exe" if os.name == "nt" else "python")
         run(

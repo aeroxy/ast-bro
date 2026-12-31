@@ -1,4 +1,4 @@
-.PHONY: build release release-windows check run test clean bump-patch bump-minor bump-major update-formula publish-npm publish-pypi setup-pypi
+.PHONY: build release release-windows smoke-macos check run test clean bump-patch bump-minor bump-major update-formula publish-npm publish-pypi setup-pypi
 
 ifeq ($(OS),Windows_NT)
 PYTHON ?= python
@@ -19,6 +19,13 @@ release:
 release-windows:
 	cargo build --release --locked --bins --target x86_64-pc-windows-msvc
 	$(PYTHON) scripts/package_release.py --target x86_64-pc-windows-msvc
+
+## Smoke test the draft release's macOS archive on this Mac, for when CI got no macOS runner
+## (requires gh and uv)
+smoke-macos:
+	gh release download "$$(cd scripts && $(PYTHON) -c 'import package_release as p; print(p.release_version())')" \
+		--repo aeroxy/ast-bro --pattern ast-bro-macos-arm64.zip --dir target/draft --clobber
+	uv run --with build --with httpx python scripts/smoke_packages.py --archive target/draft/ast-bro-macos-arm64.zip
 
 ## Type-check without producing a binary
 check:
