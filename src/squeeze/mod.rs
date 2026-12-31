@@ -2,21 +2,20 @@
 //!
 //! A dependency-light, I/O-free function that collapses the repetitive structure
 //! of logs (timestamps, component tags, repeated token and tag runs) into short
-//! tags, returning the legend as structured `(tag, value)` pairs so the output
-//! round-trips back to the original.
+//! tags, returning the legend as structured `(tag, value)` pairs so every value
+//! in the output can be read back as it stands in the input.
 //!
 //! Pipeline (all stages kept — the input is logs, where most content is real):
 //! ```text
-//!   1. Leading-zero trim          0x0001 -> 0x1               (lossy, no legend)
-//!   2. Timestamp dictionary       most-frequent ISO8601 -> #T#
-//!   3. Component / key extraction frequent [Tag] / key= -> #0#
-//!   4. Base62 tag names           #10# packs as #a# to keep tags narrow
-//!   5a. BPE (normal)              repeated token runs       -> #n#
-//!   5b. BPE (meta)                repeated runs *of tags*   -> !n!
-//!   6. Macro templating           lines differing by 1 tag  -> &n + &n:val
-//!   dedup                         identical lines collapse  -> ... xN (lossy)
+//!   1. Timestamp dictionary       most-frequent ISO8601 -> #T#
+//!   2. Component / key extraction frequent [Tag] / key= -> #0#
+//!   3. Base62 tag names           #10# packs as #a# to keep tags narrow
+//!   4a. BPE (normal)              repeated token runs       -> #n#
+//!   4b. BPE (meta)                repeated runs *of tags*   -> !n!
+//!   5. Macro templating           lines differing by 1 tag  -> &n + &n:val
+//!   dedup                         lines alike but for their seconds -> ... xN (lossy)
 //! ```
-//! (An earlier design had a 7th "tag-sequence macro" stage, but its matcher
+//! (An earlier design had a "tag-sequence macro" stage as well, but its matcher
 //! needs a `\1` backreference the `regex` crate rejects, so it never fired and
 //! was dropped rather than carried as dead code.)
 //!
@@ -62,12 +61,6 @@ const MACRO_OVERHEAD_CONST: i32 = 5;
 // Pre-compiled static regexes for one-off passes.
 static RE_TAGS: LazyLock<Regex> =
   LazyLock::new(|| Regex::new(r"(#(?:T|[0-9a-zA-Z]+)#|![0-9a-zA-Z]+!)").unwrap());
-static RE_ZEROS_1: LazyLock<Regex> =
-  LazyLock::new(|| Regex::new(r"\b0{3,}([1-9A-Fa-f][0-9A-Fa-f]*\b)").unwrap());
-static RE_ZEROS_2: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b0{3,}(0\b)").unwrap());
-static RE_ZEROS_3: LazyLock<Regex> =
-  LazyLock::new(|| Regex::new(r"(\b0x)0{3,}([1-9A-Fa-f][0-9A-Fa-f]*\b)").unwrap());
-static RE_ZEROS_4: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\b0x)0{3,}(0\b)").unwrap());
 static RE_TS: LazyLock<Regex> =
   LazyLock::new(|| Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:").unwrap());
 static RE_COMP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[A-Za-z0-9_-]+\]").unwrap());
@@ -81,7 +74,7 @@ pub struct Squeezed {
   pub body: String,
   /// `(tag, original)` pairs in display / assignment order. Reversing these
   /// from last to first re-expands the body. The legend is reversible; the
-  /// only lossy stages (leading-zero trim, line dedup) leave no entry.
+  /// only lossy stage (line dedup) leaves no entry.
   pub legend: Vec<(String, String)>,
 }
 
@@ -622,11 +615,6 @@ impl Compressor {
       return text;
     }
 
-    text = RE_ZEROS_1.replace_all(&text, "$1").into_owned();
-    text = RE_ZEROS_2.replace_all(&text, "$1").into_owned();
-    text = RE_ZEROS_3.replace_all(&text, "${1}${2}").into_owned();
-    text = RE_ZEROS_4.replace_all(&text, "${1}${2}").into_owned();
-
     // Most-frequent ISO8601 prefix -> #T#. Determinism: when two prefixes
     // tie on frequency, prefer the lexicographically smaller (a bare
     // `max_by_key` would keep an arbitrary one).
@@ -665,9 +653,8 @@ mod tests {
   /// entries are template-based (`@` placeholder + `&n:val` reference); all
   /// others are plain string substitutions.
   ///
-  /// This reverses stages 2-6. It cannot recover the two intentionally lossy
-  /// stages (leading-zero trim, line dedup), so the round-trip samples below
-  /// are constructed to avoid triggering those.
+  /// This reverses stages 1-5. It cannot recover what line dedup drops, so the
+  /// round-trip samples below are constructed to avoid triggering it.
   fn expand(body: &str, legend: &[(String, String)]) -> String {
     let mut text = body.to_string();
     for (tag, value) in legend.iter().rev() {
@@ -726,10 +713,10 @@ mod tests {
 
   #[test]
   fn repetitive_log_shrinks_and_round_trips() {
-    // Repetitive ISO8601-timestamped component logs. No leading-zero
-    // sequences, no exact duplicate lines (each carries a distinct hwnd),
-    // no trailing whitespace, no blank lines — so only the *reversible*
-    // stages fire and the round-trip is exact.
+    // Repetitive ISO8601-timestamped component logs. No exact duplicate
+    // lines (each carries a distinct hwnd), no trailing whitespace, no blank
+    // lines — so only the *reversible* stages fire and the round-trip is
+    // exact.
     let input = "\
 2026-05-30T11:54:19.557 [WinFocusMonitor] focus changed hwnd=11 title=alpha
 2026-05-30T11:54:19.602 [WinFocusMonitor] focus changed hwnd=12 title=bravo
@@ -758,6 +745,21 @@ mod tests {
       restored, input,
       "legend round-trip must reconstruct the input exactly"
     );
+  }
+
+  #[test]
+  fn zeros_in_values_are_kept() {
+    let input = "\
+2027-01-01T09:00:00.000412 [bench] parse took 0.000412 s id=0x00001a2f run=00012345
+2027-01-01T09:00:00.000398 [bench] parse took 0.000398 s id=0x00001a2f run=00012345
+2027-01-01T09:00:00.398 [bench] parse took 0.398 s id=0x1a2f run=12345
+2027-01-01T09:00:01.0004 [bench] parse took 1.0004 s id=0x00000000 run=0000abcd
+2027-01-01T09:00:01.4 [bench] parse took 1.4 s id=0x0 run=abcd";
+
+    let s = squeeze(input);
+
+    assert!(!s.legend.is_empty(), "a repetitive log must be tagged");
+    assert_eq!(expand(&s.body, &s.legend), input);
   }
 
   #[test]
