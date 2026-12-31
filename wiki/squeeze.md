@@ -12,18 +12,20 @@ For **code**, the "compression" is already structural and lives elsewhere — re
 
 The engine runs an ordered set of stages, each replacing a recurring substring or pattern with a short tag and recording the mapping in a legend:
 
-1. **Timestamp dictionary** — the most-frequent ISO8601 prefix → `#T#`.
+1. **Timestamp dictionary** — the most-frequent ISO8601 prefix → `#T#` (another tag when the log holds a `#T` of its own).
 2. **Component / key extraction** — frequent `[Tag]` / `key=` → `#0#`, `#1#`, …
 3. **Base62 tag names** — `#10#` → `#a#` to shrink tag width.
 4. **BPE** — repeated token sequences → `#n#` (normal) and repeated sequences *of tags* → `!n!` (meta).
 5. **Macro templating** — lines differing by a single tag → `&1=…`, referenced as `&1:C`.
-6. **Dedup** — consecutive lines that are identical, or differ only in the seconds after `#T#` → the first line and `... xN`.
+6. **Dedup** — consecutive lines that are identical, or differ only in the seconds after the timestamp's tag → the first line and `... xN`.
 
-Tag assignment is **deterministic** (sort by savings, then first-seen), so output is stable and testable.
+Tag assignment is **deterministic** (ties are broken by the text, never by hash order), so output is stable and testable.
 
 ## Reversible by design
 
 The **legend** is printed (comment-prefixed) *before* the body so a consumer reads the dictionary first. Because every replacement is recorded, a downstream model can read every value back as it stands in the log.
+
+Tags are read from left to right, and a legend value in quotes is read without them. A log can hold text that looks like a tag, such as `##0##` or `PR #5`. Tags it could be mistaken for (`#0#`, `#5#`) are never assigned, and neither is `#T#` for anything but the timestamp. A line that still shows an `@` after tagging is not turned into a template, where `@` marks the gap.
 
 Three things are dropped and not recorded: the times of lines that dedup merges, except the first one's; blank lines; and whitespace at the end of a line. Up to 4.14.2, a first stage also cut runs of zeros, which turned `0.000412` into `0.412` (#322).
 

@@ -149,9 +149,9 @@ enum Commands {
   ///
   /// For **logs and text**, not code — for code use `map` / `digest` / `show`.
   /// Shrinks repeated tags, timestamps and token sequences; prints a legend to
-  /// read them back. Lines in a row that differ only in their seconds become one
-  /// line and `... xN`. Falls back to the raw input when squeezing would make it
-  /// larger.
+  /// read them back. Lines in a row that are identical, or differ only in their
+  /// seconds, may become one line and `... xN`. Falls back to the raw input when
+  /// squeezing would make it larger.
   Squeeze {
     /// Path to the log/text file to read.
     path: PathBuf,
