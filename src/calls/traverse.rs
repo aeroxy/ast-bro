@@ -5,7 +5,7 @@
 
 use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Qn};
 use crate::UNLIMITED;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone)]
 pub struct CallHit {
@@ -172,15 +172,14 @@ pub fn callers_info<F: Fn(&CallEdge) -> bool>(
   limit: usize,
   predicate: F,
 ) -> TraversalInfo {
-  let edges_at = |qn: &Qn| graph.reverse.get(qn).cloned().unwrap_or_default();
   bfs(
     start,
     max_depth,
     limit,
     |qn| {
-      edges_at(qn)
-        .into_iter()
-        .map(|e| (Some(e.source.clone()), e))
+      graph
+        .callers_of(qn)
+        .map(|e| (Some(e.source.clone()), e.clone()))
         .collect()
     },
     predicate,
@@ -238,17 +237,17 @@ pub fn callers_multi<F: Fn(&CallEdge) -> bool>(
       continue;
     }
     for cur in batch {
-      for e in graph.reverse.get(&cur).cloned().unwrap_or_default() {
+      for e in graph.callers_of(&cur) {
         let next = e.source.clone();
         let first_visit = seen.insert(next.clone());
         // `reported` dedups output separately from traversal, so a
         // node first reached via a predicate-rejected edge can still
         // be reported when a later qualifying edge points at it.
-        if predicate(&e) && !reported.contains(&next) {
+        if predicate(e) && !reported.contains(&next) {
           reported.insert(next.clone());
           out.push(CallHit {
             depth: depth + 1,
-            edge: e,
+            edge: e.clone(),
           });
         }
         if first_visit {
@@ -262,12 +261,9 @@ pub fn callers_multi<F: Fn(&CallEdge) -> bool>(
   // since a filtered node can still lead to a qualifying one deeper. A
   // seed at the cap was never walked but is already in the answer.
   seen.extend(seeds.iter().map(|(qn, _)| qn.clone()));
-  let frontier_truncated = at_cutoff.iter().any(|qn| {
-    graph
-      .reverse
-      .get(qn)
-      .is_some_and(|edges| edges.iter().any(|e| !seen.contains(&e.source)))
-  });
+  let frontier_truncated = at_cutoff
+    .iter()
+    .any(|qn| graph.callers_of(qn).any(|e| !seen.contains(&e.source)));
   TraversalInfo {
     hits: out,
     frontier_truncated,
@@ -347,6 +343,8 @@ pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> 
     .iter()
     .map(crate::calls::elixir::module_of)
     .collect();
+  // Edges share their candidate lists, so each is searched once.
+  let mut searched: HashMap<*const Qn, bool> = HashMap::new();
   let mut out: Vec<CallEdge> = Vec::new();
   for edges in graph.forward.values() {
     for e in edges {
@@ -372,14 +370,15 @@ pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> 
               && crate::calls::resolve::admits_by_method_rule(
                 lang,
                 e.receiver.as_deref(),
-                t,
-                &graph.callable_meta,
+                graph.callable_meta.get(t),
               )
-              && crate::calls::resolve::admits_by_linkage(&e.file, t, &graph.callable_meta)
+              && crate::calls::resolve::admits_by_linkage(&e.file, graph.callable_meta.get(t))
           })
         }
       } else {
-        e.candidates.iter().any(|c| target_set.contains(c))
+        *searched
+          .entry(e.candidates.as_ptr())
+          .or_insert_with(|| e.candidates.iter().any(|c| target_set.contains(c)))
       };
       if hit && receiver_admits(graph, e, &scopes, &modules) {
         out.push(e.clone());
@@ -394,7 +393,7 @@ pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> 
       ambiguity_breadth(graph, e),
       e.file.clone(),
       e.line,
-      e.source.0.clone(),
+      e.source.clone(),
     )
   });
   // One row per source location, independent of the breadth ordering:
@@ -402,8 +401,8 @@ pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> 
   // the sort above (breadth groups first), so an adjacency dedup could
   // miss them. The seen-set retain keeps the first — lowest-breadth,
   // i.e. strongest — occurrence.
-  let mut seen: HashSet<(std::path::PathBuf, u32, String)> = HashSet::new();
-  out.retain(|e| seen.insert((e.file.clone(), e.line, e.source.0.clone())));
+  let mut seen: HashSet<(std::path::PathBuf, u32, Qn)> = HashSet::new();
+  out.retain(|e| seen.insert((e.file.clone(), e.line, e.source.clone())));
   out
 }
 

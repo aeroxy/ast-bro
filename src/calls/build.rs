@@ -117,7 +117,6 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   graph.package_names = package_names;
   graph.type_by_name = type_by_name;
   graph.implementors = implementors;
-  graph.rebuild_reverse();
 
   // Stats roll-up.
   let mut stats = crate::calls::graph::GraphStats {

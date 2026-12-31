@@ -54,7 +54,8 @@ build_call_graph(root, deps):
 
   symbol_table = build_symbol_table(passes) # name → Vec<Qn> (terminal segment)
 
-  for each raw edge:
+  par_iter(files), for each raw edge:       # no call reads what another
+                                            #   resolved to
     scope receiver:                         # `Foo::Bar.baz()`: only that
                                             #   scope's `baz`, else external
     pass A — same-file:                     # bare name → qn via local
@@ -136,6 +137,8 @@ src/calls/
 │                   build ↔ resolve cycle — `ast-bro cycles src/calls/`
 │                   was flagging it)
 ├── build.rs        per-file extraction + FilePass aggregation
+├── candidates.rs   what the resolver asks of a candidate, worked out once per
+│                   function (Symbols), per file (Reach) and per list (Lists)
 ├── elixir.rs       Elixir calls without a module receiver, by module
 ├── go.rs           Go composite literals and calls without a receiver, resolved by package
 ├── resolve.rs      three-pass resolver:
@@ -252,10 +255,10 @@ The edge keeps the module (`CallEdge::module_ref`) whether the lookup found the 
 
 ### Pass C — dep-graph disambiguation
 
-For each ambiguous edge with N candidates, load the dep half of the unified graph, compute the caller file's transitive forward-dep closure (`resolve::ClosureCache`, the files of `src/deps/traverse.rs::forward`), and filter the candidates to those whose file is in that closure. When the closure keeps none, a Go caller keeps the candidates its own package declares, the directory and package name (`calls::go::in_package_of`): Go sees a package's names in every one of its files without an import, as the closure holds the caller's own file, so `s.listen()` in `server.go` reaches `listen` in `server_ops.go` (#183). Only then, so a call the imports already answer (`lib.X.Read()` beside a `Read` of the caller's package) keeps its answer, and never for a receiver that names one of the file's imports, by its alias or by the package name its path ends in (`http.Get()` for `net/http`, `chi.NewRouter()` for `github.com/go-chi/chi/v5`, `yaml` for `gopkg.in/yaml.v3`; `calls::go::names_an_import`): that call is the imported package's, outside the project or not. The receiver's type is not known, as for every receiver call pass C answers: a call on a value of an outside type (`conn.Close()` on a `net.Conn`) binds to the package's `Close` when it declares just one, as it already did to one in the caller's own file.
+For each ambiguous edge with N candidates, load the dep half of the unified graph, compute the caller file's transitive forward-dep closure (`candidates::Reach`, the files of `src/deps/traverse.rs::forward`, a bit per file, held only while its file is resolved), and filter the candidates to those whose file is in that closure. When the closure keeps none, a Go caller keeps the candidates its own package declares, the directory and package name (`calls::go::in_package_of`): Go sees a package's names in every one of its files without an import, as the closure holds the caller's own file, so `s.listen()` in `server.go` reaches `listen` in `server_ops.go` (#183). Only then, so a call the imports already answer (`lib.X.Read()` beside a `Read` of the caller's package) keeps its answer, and never for a receiver that names one of the file's imports, by its alias or by the package name its path ends in (`http.Get()` for `net/http`, `chi.NewRouter()` for `github.com/go-chi/chi/v5`, `yaml` for `gopkg.in/yaml.v3`; `calls::go::names_an_import`): that call is the imported package's, outside the project or not. The receiver's type is not known, as for every receiver call pass C answers: a call on a value of an outside type (`conn.Close()` on a `net.Conn`) binds to the package's `Close` when it declares just one, as it already did to one in the caller's own file.
 
 - Exactly 1 survives → promote to `Resolved` with `Inferred`, except for a builtin method name on a value of unknown type, and a call on a value of a project type that has no method of the name and no Rust `Deref`, which stay `Ambiguous` (`Narrowed::Hold`, [receiver types](#receiver-types)).
-- More than 1 → keep all in `CallEdge::candidates` and tag `Ambiguous`. The renderer surfaces the count and one canonical choice; ambiguous edges are shown by default (`--hide-ambiguous` drops them).
+- More than 1 → keep all in `CallEdge::candidates` and tag `Ambiguous`. Edges with the same candidates share one list (`candidates::Lists`): spelled out per edge, 356 thousand calls in VS Code held 8.6 million names (#198). The renderer surfaces the count and one canonical choice; ambiguous edges are shown by default (`--hide-ambiguous` drops them).
 
 This mirrors `code-review-graph`'s `resolve_bare_call_targets` but uses the richer ast-bro dep graph instead of just IMPORTS_FROM edges.
 
@@ -367,9 +370,11 @@ Languages still emitting empty `Declaration::calls`: **none.** JavaScript is ser
 
 ## Unified graph cache
 
-The call graph does **not** get its own cache file. It rides inside a unified `UnifiedGraph { deps, calls: Option<CallGraph> }` at `.ast-bro/deps/graph.bin`. The schema constant is `JSON_SCHEMA_GRAPH_INDEX = "ast-bro.graph-index.v18"`. (The directory keeps its `deps/` name even though it now holds the call graph too — renaming would force every existing user to rebuild from a new path for no benefit.)
+The call graph does **not** get its own cache file. It rides inside a unified `UnifiedGraph { deps, calls: Option<CallGraph> }` at `.ast-bro/deps/graph.bin`. The schema constant is `JSON_SCHEMA_GRAPH_INDEX = "ast-bro.graph-index.v19"`. (The directory keeps its `deps/` name even though it now holds the call graph too — renaming would force every existing user to rebuild from a new path for no benefit.)
 
 The encoded cache is followed by an xxh3-64 of its bytes (`search::cache::seal`), and a load whose bytes do not match it rebuilds, as one that does not decode does. A truncated or zeroed file never decoded, but one wrong byte inside a name did, and that file was served as the graph. Editing the damaged file did not clear it either: unchanged callers kept the damaged name (#202). The search index's four binaries carry the same trailer.
+
+A qn and a candidate list are written in full once and as a number after that (`graph_cache::repeats`), and a load shares what it read. What `forward` implies is not written: `CallGraph::callers_of` inverts it on first use. VS Code's cache went from 1,155 to 208 MB.
 
 ### Disk layout
 

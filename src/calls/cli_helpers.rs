@@ -166,7 +166,11 @@ fn resolve_in(
   // inside a dotted one: `Shop.Money` names `Shop.Money` in full, and only
   // ends `Inspect.Shop.Money`.
   let mut matches: Vec<(ResolvedTarget, bool)> = Vec::new();
-  for target in candidates(calls, members) {
+  // Most qns end in another name, which is cheaper to see than their parts.
+  let undotted = |s: &str| s.trim_end_matches('.').len();
+  let last = parts.last().map_or("", |p| &p[..undotted(p)]);
+  let ends = |q: &Qn| q.as_str()[..undotted(q.as_str())].ends_with(last);
+  for target in candidates(calls, members, ends) {
     if let Some(filter) = file_filter {
       if !file_matches(&target.qn, filter) {
         continue;
@@ -197,8 +201,13 @@ fn resolve_in(
 /// `context`, `trace` and `--depth` still reach those through the
 /// function side.) A function and a type may share a qn (PHP `function
 /// Foo` beside `class Foo`), and then both are listed.
-fn candidates(calls: &CallGraph, members: bool) -> impl Iterator<Item = ResolvedTarget> + '_ {
-  let callables = collect_callable_qns(calls)
+/// `keep` turns away the others before anything else is asked of them.
+fn candidates<'a>(
+  calls: &'a CallGraph,
+  members: bool,
+  keep: impl Fn(&Qn) -> bool + Copy + 'a,
+) -> impl Iterator<Item = ResolvedTarget> + 'a {
+  let callables = collect_callable_qns(calls, keep)
     .into_iter()
     .filter(move |q| {
       !(calls.types.contains_key(q)
@@ -210,10 +219,14 @@ fn candidates(calls: &CallGraph, members: bool) -> impl Iterator<Item = Resolved
       qn,
       kind: SymbolKind::Callable,
     });
-  let types = calls.types.keys().map(|qn| ResolvedTarget {
-    qn: qn.clone(),
-    kind: SymbolKind::Type,
-  });
+  let types = calls
+    .types
+    .keys()
+    .filter(move |q| keep(q))
+    .map(|qn| ResolvedTarget {
+      qn: qn.clone(),
+      kind: SymbolKind::Type,
+    });
   callables.chain(types)
 }
 
@@ -228,7 +241,9 @@ pub fn near_misses(
   members: bool,
   keep: impl Fn(&ResolvedTarget) -> bool,
 ) -> crate::near_miss::Suggestions {
-  let pool: Vec<ResolvedTarget> = candidates(calls, members).filter(|t| keep(t)).collect();
+  let pool: Vec<ResolvedTarget> = candidates(calls, members, |_| true)
+    .filter(|t| keep(t))
+    .collect();
   let (file_filter, symbol) = split_file_filter(target);
   let Some(filter) = file_filter else {
     return near_in(pool.iter(), target);
@@ -255,7 +270,7 @@ pub fn near_misses(
       .filter(|t| crate::near_miss::is_near(last, t.qn.name()))
       .filter_map(|t| {
         let (_, rest) = t.qn.0.split_once("::")?;
-        Some((rest, t.qn.0.as_str()))
+        Some((rest, t.qn.as_str()))
       })
       .collect();
     return crate::near_miss::rank_whole(symbol, pairs);
@@ -278,7 +293,7 @@ fn near_in<'a>(
     let last = symbol.rsplit("::").next().unwrap_or(symbol);
     let whole: Vec<[&str; 1]> = pool
       .filter(|t| crate::near_miss::is_near(last, t.qn.name()))
-      .map(|t| [t.qn.0.as_str()])
+      .map(|t| [t.qn.as_str()])
       .collect();
     return crate::near_miss::suggest_parts(&[symbol], whole);
   }
@@ -335,21 +350,16 @@ fn file_matches(qn: &Qn, filter: &str) -> bool {
       == Some(&b'/')
 }
 
-fn collect_callable_qns(calls: &CallGraph) -> Vec<Qn> {
-  let mut s: BTreeSet<Qn> = BTreeSet::new();
-  for k in calls.forward.keys() {
-    s.insert(k.clone());
-  }
-  for k in calls.reverse.keys() {
-    s.insert(k.clone());
-  }
-  s.into_iter().collect()
+fn collect_callable_qns(calls: &CallGraph, keep: impl Fn(&Qn) -> bool) -> Vec<Qn> {
+  let qns = calls.forward.keys().chain(calls.called());
+  let kept: BTreeSet<&Qn> = qns.filter(|q| keep(q)).collect();
+  kept.into_iter().cloned().collect()
 }
 
 /// `None` when `qn` does not end with the query, else whether the query
 /// starts at the start of a qn segment.
 fn qn_matches(qn: &Qn, raw: &str, parts: &[&str]) -> Option<bool> {
-  if qn.0 == raw {
+  if qn.as_str() == raw {
     return Some(true);
   }
   let segments = qn_segments(qn);

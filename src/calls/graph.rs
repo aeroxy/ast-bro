@@ -10,17 +10,18 @@ use crate::deps::resolver::Lang;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 /// Project-unique identifier for a callable. Format:
 ///   `<repo-relative-posix-path>::<NestedScope>::<name>`
 /// e.g. `src/auth/login.rs::AuthService::authenticate`.
 /// Module-scope free functions: `src/util.py::helper`.
-#[derive(Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-pub struct Qn(pub String);
+#[derive(Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Qn(pub Arc<str>);
 
 impl Qn {
-  pub fn new<S: Into<String>>(s: S) -> Self {
+  pub fn new<S: Into<Arc<str>>>(s: S) -> Self {
     Self(s.into())
   }
   pub fn as_str(&self) -> &str {
@@ -67,6 +68,47 @@ impl Confidence {
       Self::Inferred => "Inferred",
       Self::Ambiguous => "Ambiguous",
     }
+  }
+}
+
+/// The functions an unresolved call may reach. Calls of one name often
+/// share a list, so cloning one copies no names.
+#[derive(Clone, Default)]
+pub struct Candidates(Option<Arc<[Qn]>>);
+
+impl Candidates {
+  /// The list itself, `None` when there are none.
+  pub(crate) fn shared(&self) -> Option<&Arc<[Qn]>> {
+    self.0.as_ref()
+  }
+  pub fn clear(&mut self) {
+    self.0 = None;
+  }
+}
+
+impl std::ops::Deref for Candidates {
+  type Target = [Qn];
+  fn deref(&self) -> &[Qn] {
+    self.0.as_deref().unwrap_or_default()
+  }
+}
+
+impl FromIterator<Qn> for Candidates {
+  fn from_iter<I: IntoIterator<Item = Qn>>(qns: I) -> Self {
+    let list: Arc<[Qn]> = qns.into_iter().collect();
+    Self((!list.is_empty()).then_some(list))
+  }
+}
+
+impl From<Vec<Qn>> for Candidates {
+  fn from(qns: Vec<Qn>) -> Self {
+    qns.into_iter().collect()
+  }
+}
+
+impl std::fmt::Debug for Candidates {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    (**self).fmt(f)
   }
 }
 
@@ -123,7 +165,7 @@ pub struct CallEdge {
   /// All candidates considered when `Confidence::Ambiguous`. Empty
   /// otherwise. Same no-skip rule as `receiver`.
   #[serde(default)]
-  pub candidates: Vec<Qn>,
+  pub candidates: Candidates,
   /// Whether the receiver names a scope (`CallSite::receiver_scope`), so
   /// the incremental update re-resolves the edge by the cold build's rule.
   /// Same no-skip rule as `receiver`.
@@ -417,9 +459,12 @@ pub struct CallGraph {
   /// All edges keyed by source qn. Empty `Vec` means "function exists but
   /// has no calls" — preserved so `callees` of a leaf returns gracefully.
   pub forward: HashMap<Qn, Vec<CallEdge>>,
-  /// Inverted adjacency: target qn → list of edges pointing to it.
-  /// Built once at the end of `build` so `callers` lookups are O(1).
-  pub reverse: HashMap<Qn, Vec<CallEdge>>,
+  /// Inverted adjacency: target qn → the edges pointing to it, each as its
+  /// source and its place among the source's edges. Derived from `forward`,
+  /// so it is built on first use and not cached on disk; read it through
+  /// [`CallGraph::callers_of`].
+  #[serde(skip)]
+  reverse: OnceLock<HashMap<Qn, Vec<(Qn, usize)>>>,
   /// Bare-name → list of qns map. The global symbol table from pass B,
   /// kept around for re-resolution after future per-file invalidation
   /// (not used in v1's full-rebuild model).
@@ -492,7 +537,7 @@ impl CallGraph {
     Self {
       schema: JSON_SCHEMA_GRAPH_INDEX.to_string(),
       forward: HashMap::new(),
-      reverse: HashMap::new(),
+      reverse: OnceLock::new(),
       symbol_table: HashMap::new(),
       callable_meta: HashMap::new(),
       types: HashMap::new(),
@@ -517,21 +562,38 @@ impl CallGraph {
     Some(impls.iter().filter(|qn| same_type_space(qn, type_qn)))
   }
 
-  /// Single-pass invert of `forward` into `reverse`. Called once after the
-  /// resolution passes complete.
-  pub fn rebuild_reverse(&mut self) {
-    let mut rev: HashMap<Qn, Vec<CallEdge>> = HashMap::new();
-    for edges in self.forward.values() {
-      for e in edges {
-        if let CallTarget::Resolved(qn) = &e.target {
-          rev.entry(qn.clone()).or_default().push(e.clone());
+  /// The edges that resolve to `target`, by caller and line.
+  pub fn callers_of(&self, target: &Qn) -> impl Iterator<Item = &CallEdge> {
+    let at = self.reverse().get(target).into_iter().flatten();
+    at.map(|(source, i)| &self.forward[source][*i])
+  }
+
+  /// Every qn an edge resolves to.
+  pub fn called(&self) -> impl Iterator<Item = &Qn> {
+    self.reverse().keys()
+  }
+
+  fn reverse(&self) -> &HashMap<Qn, Vec<(Qn, usize)>> {
+    self.reverse.get_or_init(|| {
+      let mut rev: HashMap<Qn, Vec<(Qn, usize)>> = HashMap::new();
+      for (source, edges) in &self.forward {
+        for (i, e) in edges.iter().enumerate() {
+          if let CallTarget::Resolved(qn) = &e.target {
+            rev.entry(qn.clone()).or_default().push((source.clone(), i));
+          }
         }
       }
-    }
-    for v in rev.values_mut() {
-      v.sort_by(|a, b| a.source.0.cmp(&b.source.0).then(a.line.cmp(&b.line)));
-    }
-    self.reverse = rev;
+      let line = |(source, i): &(Qn, usize)| self.forward[source][*i].line;
+      for v in rev.values_mut() {
+        v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| line(a).cmp(&line(b))));
+      }
+      rev
+    })
+  }
+
+  /// Drop what was derived from `forward`, after a change to it.
+  pub fn forward_changed(&mut self) {
+    self.reverse = OnceLock::new();
   }
 }
 

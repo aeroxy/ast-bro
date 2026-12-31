@@ -6,7 +6,7 @@
 //! `build::FilePass`, forming an avoidable file-level cycle.
 
 use crate::calls::graph::{
-  CallEdge, CallKindCompat, CallTarget, CallableMeta, Confidence, Qn, TypeMeta,
+  CallEdge, CallKindCompat, CallTarget, CallableMeta, Candidates, Confidence, Qn, TypeMeta,
 };
 use crate::core::{ImportBinding, ObjectProperty, ReceiverScope};
 use std::path::{Path, PathBuf};
@@ -124,7 +124,7 @@ pub(crate) fn raw_to_edge(
   target: CallTarget,
   confidence: Confidence,
   file: PathBuf,
-  candidates: Vec<Qn>,
+  candidates: Candidates,
 ) -> CallEdge {
   CallEdge {
     source: raw.source,

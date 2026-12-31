@@ -1,6 +1,5 @@
 use super::base::{
-  children_through_conditionals, collapse_ws, count_parse_errors, field_text, walk_back,
-  LanguageAdapter,
+  children_through_conditionals, collapse_ws, field_text, walk_back, LanguageAdapter,
 };
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
@@ -22,7 +21,7 @@ impl LanguageAdapter for CSharpAdapter {
       source: source.to_vec(),
       line_count: source.iter().filter(|&&b| b == b'\n').count() + 1,
       declarations: decls,
-      error_count: count_parse_errors(root.clone()),
+      error_count: 0,
       imports: Vec::new(),
       object_properties: Vec::new(),
       local_classes: Vec::new(),

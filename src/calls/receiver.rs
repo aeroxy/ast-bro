@@ -21,6 +21,7 @@
 //! agree. The decision reads the types of other files, so the update
 //! decides every edge with a receiver type again (`graph_cache::delta`).
 
+use crate::calls::candidates::Cand;
 use crate::calls::graph::{type_key, Qn, TypeMeta};
 use crate::calls::resolve::{
   can_reach, lang_family, names_an_external_import, path_outside, path_root_through, path_unsure,
@@ -235,16 +236,19 @@ fn renamed_bases(
 }
 
 /// What a call's receiver decides about its candidates.
-pub(crate) enum Narrowed {
+pub(crate) enum Narrowed<'a> {
   /// No rule applies: the candidates as they were.
-  Unchanged(Vec<Qn>),
+  Unchanged(Vec<&'a Cand<'a>>),
   /// The receiver's type decided: the methods of that type or of its
   /// nearest ancestor that has one. `exact` when the type's name names one
   /// project type and one method is left, which makes the call `Exact`.
-  Typed { cands: Vec<Qn>, exact: bool },
+  Typed {
+    cands: Vec<&'a Cand<'a>>,
+    exact: bool,
+  },
   /// A builtin method name on a value of unknown type: pass C must not
   /// make one survivor `Inferred`.
-  Hold(Vec<Qn>),
+  Hold(Vec<&'a Cand<'a>>),
 }
 
 /// The facts of a call that [`narrow`] reads.
@@ -529,7 +533,10 @@ fn follow_in(
     .collect();
   // Only a top-level declaration is the name the path reads; one in an
   // inline module (`mod inner { pub struct T; }`) is `inner::T`.
-  if decls.iter().any(|qn| qn.0 == format!("{rel}::{name}")) {
+  if decls
+    .iter()
+    .any(|qn| qn.as_str() == format!("{rel}::{name}"))
+  {
     return Followed::File(PathBuf::from(rel));
   }
   let nested = !decls.is_empty();
@@ -573,7 +580,11 @@ fn follow_in(
 }
 
 /// Narrow the candidates of `call` by its receiver; see the module docs.
-pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrowed {
+pub(crate) fn narrow<'a>(
+  call: &Call,
+  mut cands: Vec<&'a Cand<'a>>,
+  tables: &TypeTables,
+) -> Narrowed<'a> {
   // A call left with no candidates is still decided by its type, so
   // `callers` reads whether the type ruled the name out
   // (`CallEdge::ruled_out_by_type`).
@@ -590,10 +601,10 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
       // candidates.
       Kind::Project(type_qns) if lang == Some(Lang::JavaScript) => {
         if call.on_value && type_qns.len() == 1 {
-          let own: Vec<Qn> = cands
+          let own: Vec<&Cand> = cands
             .iter()
-            .filter(|qn| owner_type(qn).is_some_and(|o| o == type_qns[0].name()))
-            .cloned()
+            .filter(|c| c.owner().is_some_and(|o| o == type_qns[0].name()))
+            .copied()
             .collect();
           if own.len() == 1 {
             return Narrowed::Typed {
@@ -623,39 +634,40 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
           let (subtypes, renamed) = (&below.named, &below.renamed);
           let is_own = |qn: &Qn| {
             qn.0.rsplit_once("::").is_some_and(|(owner, _)| {
-              owner == type_qns[0].0
+              owner == type_qns[0].as_str()
                 || owner
                   .rsplit("::")
                   .next()
                   .is_some_and(|o| o.starts_with("impl_"))
             })
           };
-          let owned_by = |qn: &Qn, keys: &HashSet<String>| {
-            owner_type(qn).is_some_and(|o| keys.contains(&type_key(lang, o)))
-          };
-          let (at, kept): (usize, Vec<&Qn>) = levels
+          let owned_by =
+            |c: &Cand, keys: &HashSet<String>| c.owner_key().is_some_and(|o| keys.contains(o));
+          let (at, kept): (usize, Vec<&Cand>) = levels
             .iter()
             .enumerate()
             .map(|(i, level)| {
               cands
                 .iter()
-                .filter(|qn| owned_by(qn, level) && (i > 0 || is_own(qn)))
+                .copied()
+                .filter(|c| owned_by(c, level) && (i > 0 || is_own(c.qn)))
                 .collect::<Vec<_>>()
             })
             .enumerate()
             .find(|(_, kept)| !kept.is_empty())
             .unwrap_or_default();
-          let beside = |qn: &Qn| {
-            owner_type(qn)
-              .is_some_and(|o| mro_beside(lang, &type_key(lang, o), &own, levels, subtypes, tables))
+          let beside = |c: &Cand| {
+            c.owner_key()
+              .is_some_and(|o| mro_beside(lang, o, &own, levels, subtypes, tables))
           };
           // A method of a type whose base the tables cannot follow may
           // override this one: that type may be a subtype.
-          let undecided = |qn: &Qn| {
-            qn.0
+          let undecided = |c: &Cand| {
+            c.qn
+              .0
               .rsplit_once("::")
-              .is_some_and(|(owner, _)| tables.undecided.contains(&Qn::new(owner.to_string())))
-              && !levels.iter().any(|level| owned_by(qn, level))
+              .is_some_and(|(owner, _)| tables.undecided.contains(&Qn::new(owner)))
+              && !levels.iter().any(|level| owned_by(c, level))
           };
           // So may a method of a class declared inside a function, when
           // its base is this type or a subtype, or one the tables cannot
@@ -672,18 +684,18 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
                   .is_some_and(|names| names.contains(call.name))
               });
           let overridden = local
-            || cands.iter().any(|qn| {
-              owned_by(qn, subtypes) || owned_by(qn, renamed) || beside(qn) || undecided(qn)
-            });
+            || cands
+              .iter()
+              .any(|c| owned_by(c, subtypes) || owned_by(c, renamed) || beside(c) || undecided(c));
           if kept.len() == 1
             && !overridden
             && at < *decided
             && below.whole
             && below.renamed_whole
-            && !signature(kept[0], tables)
+            && !signature(kept[0].qn, tables)
           {
             return Narrowed::Typed {
-              cands: vec![kept[0].clone()],
+              cands: vec![kept[0]],
               exact: true,
             };
           }
@@ -726,19 +738,15 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
         if *impls_cut || !below.renamed_whole || inherited_cut {
           return Narrowed::Unchanged(cands);
         }
-        let cands = cands
-          .into_iter()
-          .filter(|qn| {
-            (!impls.is_empty() && impl_owner(qn).map(|o| type_key(lang, o)) == Some(key.clone()))
-              || owner_type(qn).is_some_and(|o| {
-                let o = type_key(lang, o);
-                below.named.contains(&o)
-                  || below.renamed.contains(&o)
-                  || inherited.contains(&o)
-                  || levels.iter().skip(1).any(|l| l.contains(&o))
-              })
-          })
-          .collect();
+        cands.retain(|c| {
+          (!impls.is_empty() && impl_owner(c.qn).is_some_and(|o| type_key(lang, o) == key))
+            || c.owner_key().is_some_and(|o| {
+              below.named.contains(o)
+                || below.renamed.contains(o)
+                || inherited.contains(o)
+                || levels.iter().skip(1).any(|l| l.contains(o))
+            })
+        });
         return Narrowed::Typed {
           cands,
           exact: false,
@@ -752,7 +760,7 @@ pub(crate) fn narrow(call: &Call, cands: Vec<Qn>, tables: &TypeTables) -> Narrow
     // A receiver that names the candidate's own type is a call through it
     // (`Boxx.get()`), not on a value of unknown type.
     let head = call.receiver.map(receiver_head).unwrap_or_default();
-    if !cands.iter().any(|qn| owner_type(qn) == Some(head)) {
+    if !cands.iter().any(|c| c.owner() == Some(head)) {
       return Narrowed::Hold(cands);
     }
   }

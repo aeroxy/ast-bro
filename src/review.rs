@@ -259,7 +259,7 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
   let touched: HashSet<String> = cs
     .rows()
     .filter(|(_, r)| r.status != Status::Removed)
-    .map(|(f, r)| qn(f.path(), &r.scope).0)
+    .map(|(f, r)| qn(f.path(), &r.scope).to_string())
     .collect();
   let added: Vec<String> = cs
     .rows()
@@ -345,11 +345,7 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
           .map(&site)
           .collect()
       } else {
-        calls
-          .reverse
-          .get(&target)
-          .map(|es| es.iter().map(&site).collect())
-          .unwrap_or_default()
+        calls.callers_of(&target).map(&site).collect()
       };
       sites.sort_by(|a, b| (a.changed, &a.file, a.line).cmp(&(b.changed, &b.file, b.line)));
       sites.dedup_by(|a, b| a.file == b.file && a.line == b.line && a.caller == b.caller);

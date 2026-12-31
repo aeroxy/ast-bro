@@ -16,6 +16,7 @@
 
 pub mod cache;
 pub mod delta;
+mod repeats;
 pub mod shared;
 
 #[cfg(test)]

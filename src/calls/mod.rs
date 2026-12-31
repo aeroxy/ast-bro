@@ -22,6 +22,7 @@
 //! persists the promoted graph for subsequent sessions.
 
 pub mod build;
+pub(crate) mod candidates;
 pub mod cli;
 pub mod cli_helpers;
 pub mod elixir;

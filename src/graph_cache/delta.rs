@@ -20,6 +20,7 @@
 //! means reusing the cold build's own rules — `resolve::disambiguate` for
 //! pass C — rather than approximating them here.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::graph_cache::cache::{existence_record, mtime_nanos, rel_posix, tracks_contents};
@@ -28,10 +29,14 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use crate::calls::build::extract_file;
-use crate::calls::graph::{add_callable, type_key, type_key_of, CallGraph, CallTarget};
+use crate::calls::candidates::{Lists, Reach, Symbols};
+use crate::calls::graph::{
+  add_callable, type_key, type_key_of, CallEdge, CallGraph, CallTarget, Candidates, Qn,
+};
 use crate::calls::pass::{file_rel, FilePass};
 use crate::calls::receiver::Narrowed;
 use crate::calls::resolve;
+use crate::core::ImportBinding;
 use crate::deps::extract::{extract, RawImport};
 use crate::deps::manifest::{detect_aliases, ProjectAliases};
 use crate::deps::resolver::{build_suffix_index, SuffixIndex};
@@ -177,7 +182,7 @@ pub fn apply_delta_to_calls(
 
   // The C++ members among them, which no C file can call: one that becomes a
   // free function of the same qn is a new candidate for a C call.
-  let members_before: HashSet<crate::calls::graph::Qn> = calls
+  let members_before: HashSet<Qn> = calls
     .callable_meta
     .iter()
     .filter(|(qn, meta)| {
@@ -267,10 +272,9 @@ pub fn apply_delta_to_calls(
     calls.namespaces.extend(fp.namespaces.iter().cloned());
     calls.type_aliases.extend(fp.type_aliases.iter().cloned());
     if !fp.local_classes.is_empty() {
-      calls.local_classes.insert(
-        crate::calls::graph::Qn::new(file_rel(root, &fp.file)),
-        fp.local_classes.clone(),
-      );
+      calls
+        .local_classes
+        .insert(Qn::new(file_rel(root, &fp.file)), fp.local_classes.clone());
     }
     calls.package_names.extend(fp.package_names.iter().cloned());
     calls.tests.extend(fp.tests.iter().cloned());
@@ -310,7 +314,6 @@ pub fn apply_delta_to_calls(
   //    target (still in callable_meta after step 3) keep their original
   //    confidence — that's the whole point of skipping step 2's eager
   //    demote.
-  let table = calls.symbol_table.clone();
   // The callables a cold build reads scopes from: its passes' definitions,
   // without the initializer members (#181).
   let scopes = resolve::scope_paths(
@@ -344,11 +347,17 @@ pub fn apply_delta_to_calls(
     &calls.implementors,
     deps,
   );
+  let reach = Reach::new(root, deps);
+  let symbols = Symbols::new(&calls.symbol_table, &calls.callable_meta, &marks, &reach);
+  let lists = Lists::default();
   let resolved = resolve::run_with_table(
     root,
     deps,
     new_passes,
-    table,
+    &calls.symbol_table,
+    &symbols,
+    &reach,
+    &lists,
     &scopes,
     &calls.type_by_name,
     &calls.callable_meta,
@@ -356,7 +365,7 @@ pub fn apply_delta_to_calls(
     &marks,
     &receiver_tables,
   );
-  for (qn, edges) in resolved.forward {
+  for (qn, edges) in resolved {
     calls.forward.entry(qn).or_default().extend(edges);
   }
 
@@ -367,7 +376,7 @@ pub fn apply_delta_to_calls(
   //    targets its type's qn, so types count as well as callables: with
   //    callables alone, every construction of a Rust struct or a TS class
   //    looked like a deleted target after any change (#128).
-  let known_targets: HashSet<crate::calls::graph::Qn> = calls
+  let known_targets: HashSet<Qn> = calls
     .callable_meta
     .keys()
     .chain(calls.types.keys())
@@ -375,7 +384,7 @@ pub fn apply_delta_to_calls(
     .collect();
   // The qns that are only an initializer member now (#181), which no call
   // binds to; a type that shares one stays a construction's target.
-  let member_only: HashSet<crate::calls::graph::Qn> = calls
+  let member_only: HashSet<Qn> = calls
     .callable_meta
     .keys()
     .filter(|qn| crate::calls::cli_helpers::is_member(calls, qn) && !calls.types.contains_key(qn))
@@ -387,11 +396,13 @@ pub fn apply_delta_to_calls(
   //    it is gone the call is to the name the file wrote (`alias`), not
   //    to another file's `real`. Its target can outlive the module, so the
   //    target alone cannot say when.
-  let mut closures = crate::calls::resolve::ClosureCache::new(root, deps);
-  // Whether a caller file's closure holds a file in `imports.rerouted`.
-  let mut reaches_rerouted: HashMap<PathBuf, bool> = HashMap::new();
-  for edges in calls.forward.values_mut() {
-    for e in edges.iter_mut() {
+  let mut files = by_file(&mut calls.forward);
+  files.par_iter_mut().for_each(|(file, edges)| {
+    let closure = OnceCell::new();
+    // Whether the file's closure holds a file in `imports.rerouted`.
+    let reaches_rerouted = OnceCell::new();
+    let mut imported: HashMap<ImportBinding, resolve::Imported> = HashMap::new();
+    for e in edges {
       // Step 9 re-resolves every Elixir edge from its whole target,
       // which a struct literal's module needs.
       if crate::deps::resolver::Lang::from_path(&e.file)
@@ -401,20 +412,22 @@ pub fn apply_delta_to_calls(
       }
       if let Some(binding) = &e.import {
         let from_file = root.join(&e.file);
-        let resolved = resolve::resolve_via_imports(
-          binding,
-          &from_file,
-          crate::deps::resolver::Lang::from_path(&from_file),
-          &imports.aliases,
-          &imports.idx,
-          root,
-          &calls.symbol_table,
-          &calls.type_by_name,
-          &calls.callable_meta,
-          &calls.external_modules,
-        );
+        let resolved = imported.entry((**binding).clone()).or_insert_with(|| {
+          resolve::resolve_via_imports(
+            binding,
+            &from_file,
+            crate::deps::resolver::Lang::from_path(&from_file),
+            &imports.aliases,
+            &imports.idx,
+            root,
+            &calls.symbol_table,
+            &calls.type_by_name,
+            &calls.callable_meta,
+            &calls.external_modules,
+          )
+        });
         e.candidates.clear();
-        (e.target, e.confidence) = match resolved {
+        (e.target, e.confidence) = match resolved.clone() {
           resolve::Imported::Declared(target) => (
             CallTarget::Resolved(target),
             crate::calls::graph::Confidence::Exact,
@@ -449,8 +462,9 @@ pub fn apply_delta_to_calls(
             // target in the caller's own file counts: pass A's are Exact.
             || (e.confidence == crate::calls::graph::Confidence::Inferred
               && !imports.rerouted.is_empty()
-              && *reaches_rerouted.entry(e.file.clone()).or_insert_with(|| {
-                closures.reaches_any(&root.join(&e.file), &imports.rerouted)
+              && *reaches_rerouted.get_or_init(|| {
+                let closure = closure.get_or_init(|| reach.closure(&root.join(&*file)));
+                reach.holds_any(closure, &imports.rerouted)
               }))
             // A homonym of the target that this update adds: pass B bound
             // the call to the one function of its name, and a cold build
@@ -470,7 +484,7 @@ pub fn apply_delta_to_calls(
             // call (#172): a C++ function made `static`, or moved into an
             // unnamed namespace, with no edit to the caller. Step 9
             // resolves it by the cold rules.
-            || !resolve::admits_by_linkage(&e.file, qn, &calls.callable_meta)
+            || !resolve::admits_by_linkage(&e.file, calls.callable_meta.get(qn))
             // A call to what the method rule now drops: a C++ free function
             // a C file calls, made a class member of the same qn with no
             // edit to the caller. Step 9 resolves it by the cold rules.
@@ -478,8 +492,7 @@ pub fn apply_delta_to_calls(
               && !resolve::admits_by_method_rule(
                 crate::deps::resolver::Lang::from_path(&e.file),
                 e.receiver.as_deref(),
-                qn,
-                &calls.callable_meta,
+                calls.callable_meta.get(qn),
               ))
             // A production call matched by name to what is now test code
             // (#177): its module may have become test-only with no edit to
@@ -519,14 +532,11 @@ pub fn apply_delta_to_calls(
               deps,
         &root.join(&e.file),
             ) && e.receiver_scope == crate::core::ReceiverScope::None
-              && resolve::drop_free_functions(
+              && !resolve::admits_on_object(
                 crate::deps::resolver::Lang::from_path(&e.file),
                 e.receiver.as_deref(),
-                vec![qn.clone()],
-                &calls.callable_meta,
                 |n| resolve::names_a_resolved_alias(deps, &root.join(&e.file), n),
-              )
-              .is_empty())
+              )(qn, calls.callable_meta.get(qn)))
         }
         _ => false,
       };
@@ -537,7 +547,7 @@ pub fn apply_delta_to_calls(
         e.candidates.clear();
       }
     }
-  }
+  });
 
   // 9. Bare-name re-resolution: the same rules the cold build applies, so
   //    a partial update and a cold build of the same content agree.
@@ -549,8 +559,11 @@ pub fn apply_delta_to_calls(
   //    entry here instead (what this used to do) handed every bare edge in
   //    the project candidates the dep filter had ruled out, so one
   //    unrelated file edit changed answers everywhere.
-  for edges in calls.forward.values_mut() {
-    for e in edges.iter_mut() {
+  files.par_iter_mut().for_each(|(file, edges)| {
+    let closure = OnceCell::new();
+    let closure = || closure.get_or_init(|| reach.closure(&root.join(&*file)));
+    let file_is_test = OnceCell::new();
+    for e in edges {
       // A scope receiver resolves by the cold build's scope rule, on
       // every edge: a delta can define its scope, or a nearer one.
       if e.receiver_scope != crate::core::ReceiverScope::None {
@@ -573,20 +586,20 @@ pub fn apply_delta_to_calls(
           &name,
           e.arity,
           &e.nesting,
-          &calls.symbol_table,
-          &calls.callable_meta,
+          &symbols,
           &scopes,
         ) {
-          resolve::Scoped::Done(target, confidence) => (target, confidence, Vec::new()),
+          resolve::Scoped::Done(target, confidence) => (target, confidence, Candidates::default()),
           resolve::Scoped::Ambiguous(cands) => resolve::disambiguate(
             deps,
             &src_file,
             &e.source,
             e.receiver.as_deref(),
             &name,
-            &cands,
+            cands,
             false,
-            &mut closures,
+            closure(),
+            &lists,
           ),
         };
         continue;
@@ -615,18 +628,21 @@ pub fn apply_delta_to_calls(
             e.receiver_import.as_deref(),
             &name,
             &scopes,
-            &calls.symbol_table,
+            &symbols,
           ) {
-            resolve::Scoped::Done(target, confidence) => (target, confidence, Vec::new()),
+            resolve::Scoped::Done(target, confidence) => {
+              (target, confidence, Candidates::default())
+            }
             resolve::Scoped::Ambiguous(cands) => resolve::disambiguate(
               deps,
               &src_file,
               &e.source,
               e.receiver.as_deref(),
               &name,
-              &cands,
+              cands,
               false,
-              &mut closures,
+              closure(),
+              &lists,
             ),
           };
           continue;
@@ -695,7 +711,7 @@ pub fn apply_delta_to_calls(
       let lang = crate::deps::resolver::Lang::from_path(&e.file);
       if crate::calls::go::is_literal(lang, e.kind) {
         let name = e.target.name_or_raw();
-        (e.target, e.confidence, e.candidates) = crate::calls::go::resolve_literal(
+        let (target, confidence, candidates) = crate::calls::go::resolve_literal(
           root,
           deps,
           &root.join(&e.file),
@@ -705,6 +721,7 @@ pub fn apply_delta_to_calls(
           &calls.type_by_name,
           &calls.callable_meta,
         );
+        (e.target, e.confidence, e.candidates) = (target, confidence, candidates.into());
         continue;
       }
       // A Go call without a receiver re-resolves by package, as a delta
@@ -712,7 +729,7 @@ pub fn apply_delta_to_calls(
       // `calls::go`.
       if crate::calls::go::is_bare_call(lang, e.receiver.as_deref(), e.kind) {
         let name = e.target.name_or_raw();
-        (e.target, e.confidence, e.candidates) = crate::calls::go::resolve_bare(
+        let (target, confidence, candidates) = crate::calls::go::resolve_bare(
           root,
           deps,
           &root.join(&e.file),
@@ -722,6 +739,7 @@ pub fn apply_delta_to_calls(
           &calls.callable_meta,
           &marks,
         );
+        (e.target, e.confidence, e.candidates) = (target, confidence, candidates.into());
         continue;
       }
       let CallTarget::Bare(name) = &e.target else {
@@ -732,10 +750,7 @@ pub fn apply_delta_to_calls(
       // Pass B's language rule: only a function the caller's language
       // can call is a candidate (issue #96).
       let lang = crate::deps::resolver::Lang::from_path(&e.file);
-      let cands = crate::calls::resolve::reachable_from(
-        lang,
-        calls.symbol_table.get(name).map_or(&[][..], Vec::as_slice),
-      );
+      let cands = crate::calls::resolve::reachable_from(lang, symbols.named(name));
       // A Go name in lower case is its own package's alone.
       let cands = crate::calls::go::drop_unexported(
         lang,
@@ -747,14 +762,9 @@ pub fn apply_delta_to_calls(
         cands,
       );
       // Pass B's method rule for a call without a receiver.
-      let cands = crate::calls::resolve::drop_methods(
-        lang,
-        e.receiver.as_deref(),
-        cands,
-        &calls.callable_meta,
-      );
+      let cands = crate::calls::resolve::drop_methods(lang, e.receiver.as_deref(), cands);
       // Pass B's linkage rule for a C++ function only its file can call.
-      let cands = crate::calls::resolve::drop_file_local(&e.file, cands, &calls.callable_meta);
+      let cands = crate::calls::resolve::drop_file_local(&e.file, cands);
       // Pass B's builtin rule for a Python call.
       let src_abs = root.join(&e.file);
       let cands = crate::calls::resolve::drop_builtin_namesakes(
@@ -781,13 +791,14 @@ pub fn apply_delta_to_calls(
           lang,
           crate::calls::resolve::module_receiver(e.receiver.as_deref(), held_import),
           cands,
-          &calls.callable_meta,
           |n| crate::calls::resolve::names_a_resolved_alias(deps, &root.join(&e.file), n),
         )
       } else {
         cands
       };
-      let cands = crate::calls::resolve::drop_test_only(&marks, &e.file, &e.source, cands);
+      let cands = crate::calls::resolve::drop_test_only(cands, || {
+        marks.is_marked(&e.source) || *file_is_test.get_or_init(|| marks.is_test_file(&e.file))
+      });
       // The cold build's receiver rule; see `calls::receiver`.
       let recv = e.receiver.as_deref();
       let caller_file = crate::calls::pass::file_rel(root, &root.join(&e.file));
@@ -831,7 +842,7 @@ pub fn apply_delta_to_calls(
           continue;
         }
         Narrowed::Typed { cands, exact: true } => {
-          e.target = CallTarget::Resolved(cands[0].clone());
+          e.target = CallTarget::Resolved(cands[0].qn.clone());
           e.confidence = crate::calls::graph::Confidence::Exact;
           e.candidates.clear();
           continue;
@@ -859,7 +870,7 @@ pub fn apply_delta_to_calls(
         // (`resolve.rs`, single global match, no receiver) — parity
         // is the whole point of this step, and confidence is part of
         // the answer `callers --json` reports.
-        e.target = CallTarget::Resolved(cands[0].clone());
+        e.target = CallTarget::Resolved(cands[0].qn.clone());
         e.confidence = crate::calls::graph::Confidence::Exact;
         e.candidates.clear();
         continue;
@@ -871,26 +882,40 @@ pub fn apply_delta_to_calls(
         &e.source,
         e.receiver.as_deref(),
         name,
-        &cands,
+        cands,
         hold,
-        &mut closures,
+        closure(),
+        &lists,
       );
       e.target = target;
       e.confidence = confidence;
       e.candidates = candidates;
     }
-  }
+  });
 
   // 10. Reverse adjacency + stats are derived; rebuild fresh.
-  calls.rebuild_reverse();
+  calls.forward_changed();
   recompute_call_stats(calls);
 }
 
+/// The edges by the file that makes the calls, each file's apart, so files
+/// can be decided in parallel and share what depends on the file alone.
+fn by_file(forward: &mut HashMap<Qn, Vec<CallEdge>>) -> Vec<(PathBuf, Vec<&mut CallEdge>)> {
+  let mut files: HashMap<PathBuf, Vec<&mut CallEdge>> = HashMap::new();
+  for e in forward.values_mut().flatten() {
+    match files.get_mut(&e.file) {
+      Some(edges) => edges.push(e),
+      None => {
+        files.insert(e.file.clone(), vec![e]);
+      }
+    }
+  }
+  files.into_iter().collect()
+}
+
 /// The definitions in `qns` by name.
-fn names_of<'a>(
-  qns: impl IntoIterator<Item = &'a crate::calls::graph::Qn>,
-) -> HashMap<String, HashSet<crate::calls::graph::Qn>> {
-  let mut out: HashMap<String, HashSet<crate::calls::graph::Qn>> = HashMap::new();
+fn names_of<'a>(qns: impl IntoIterator<Item = &'a Qn>) -> HashMap<String, HashSet<Qn>> {
+  let mut out: HashMap<String, HashSet<Qn>> = HashMap::new();
   for qn in qns {
     out
       .entry(qn.name().to_string())
@@ -906,8 +931,8 @@ fn names_of<'a>(
 /// another in the same update leaves the count as it was, and the new one
 /// is still a new candidate.
 fn gained_names(
-  before: &HashMap<String, HashSet<crate::calls::graph::Qn>>,
-  after: HashMap<String, HashSet<crate::calls::graph::Qn>>,
+  before: &HashMap<String, HashSet<Qn>>,
+  after: HashMap<String, HashSet<Qn>>,
 ) -> HashSet<String> {
   after
     .into_iter()

@@ -366,11 +366,11 @@ mod tests {
     );
     let g = get_or_init(&root).expect("revalidate after edit");
     let calls = g.calls.as_ref().expect("calls half kept");
-    let f = crate::calls::graph::Qn("m.py::f".to_string());
+    let f = crate::calls::graph::Qn::new("m.py::f");
     let targets: Vec<String> = crate::calls::traverse::callees_one_hop(calls, &f)
       .iter()
       .map(|e| match &e.target {
-        crate::calls::graph::CallTarget::Resolved(q) => q.0.clone(),
+        crate::calls::graph::CallTarget::Resolved(q) => q.to_string(),
         other => format!("{other:?}"),
       })
       .collect();

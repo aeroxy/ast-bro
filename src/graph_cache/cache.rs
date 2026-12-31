@@ -12,10 +12,12 @@ use crate::deps::manifest::alias_sources;
 use crate::deps::resolver::build::{deps_walk, is_deps_input};
 use crate::file_filter::should_skip_path;
 use crate::graph_cache::delta::{apply_delta_to_calls, apply_delta_to_deps, refresh_records};
+use crate::graph_cache::repeats::{reading, writing};
 use crate::graph_cache::UnifiedGraph;
 use crate::search::cache::{delta_from_files, hash_file, Delta, FileRecord};
 use bincode::serde::{decode_from_slice, encode_to_vec};
 use fs2::FileExt;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -28,16 +30,25 @@ pub const CACHE_SCHEMA: &str = JSON_SCHEMA_GRAPH_INDEX;
 /// On-disk wrapper combining the unified graph + the file fingerprints used
 /// for freshness detection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CacheFile {
+pub struct CacheFile<G = UnifiedGraph, F = Vec<FileRecord>> {
   pub schema: String,
   /// The version of the binary that extracted `graph`. Another version's
   /// adapters may extract differently, so its cache is rebuilt even when
   /// `schema` matches (#81). `schema` changes only with the layout.
   pub version: String,
-  pub graph: UnifiedGraph,
+  pub graph: G,
   /// Mtime/size/hash records for delta detection. Reuses the search
   /// index's `FileRecord` to avoid a parallel implementation.
-  pub files: Vec<FileRecord>,
+  pub files: F,
+}
+
+/// The bytes of `graph.bin` without their seal.
+fn encode(cf: &impl Serialize) -> Result<Vec<u8>, bincode::error::EncodeError> {
+  writing(|| encode_to_vec(cf, bincode::config::standard()))
+}
+
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, bincode::error::DecodeError> {
+  reading(|| decode_from_slice(bytes, bincode::config::standard())).map(|(cf, _)| cf)
 }
 
 pub fn cache_dir(root: &Path) -> PathBuf {
@@ -225,8 +236,8 @@ pub fn load_with_delta(root: &Path) -> LoadOutcome {
   let Some(payload) = crate::search::cache::unseal(&bytes) else {
     return LoadOutcome::Missing { stamp: Some(stamp) };
   };
-  let cf: CacheFile = match decode_from_slice(payload, bincode::config::standard()) {
-    Ok((cf, _)) => cf,
+  let cf: CacheFile = match decode(payload) {
+    Ok(cf) => cf,
     Err(_) => return LoadOutcome::Missing { stamp: Some(stamp) },
   };
   if cf.schema != CACHE_SCHEMA || cf.version != env!("CARGO_PKG_VERSION") {
@@ -470,12 +481,10 @@ fn write_checked(
   let cf = CacheFile {
     schema: CACHE_SCHEMA.to_string(),
     version: env!("CARGO_PKG_VERSION").to_string(),
-    graph: graph.clone(),
-    files: files.to_vec(),
+    graph,
+    files,
   };
-  let bytes = crate::search::cache::seal(
-    encode_to_vec(&cf, bincode::config::standard()).map_err(std::io::Error::other)?,
-  );
+  let bytes = crate::search::cache::seal(encode(&cf).map_err(std::io::Error::other)?);
 
   let tmp = final_path.with_extension("bin.tmp");
   // Stamped through the written file's handle, before the rename, which
@@ -593,23 +602,21 @@ pub fn compute_graph_delta(root: &Path, cached: &[FileRecord]) -> Delta {
 /// existence alone counts gets a placeholder record: its contents are never
 /// compared, so it is not hashed.
 pub fn collect_file_records(root: &Path) -> std::io::Result<Vec<FileRecord>> {
-  let mut out = Vec::new();
-  for (path, meta) in graph_inputs(root) {
+  let record = |(path, meta): (PathBuf, Option<fs::Metadata>)| {
     let rel = rel_posix(root, &path);
     let Some(meta) = meta else {
-      out.push(existence_record(rel));
-      continue;
+      return existence_record(rel);
     };
-    out.push(FileRecord {
+    FileRecord {
       path: rel,
       mtime_ns: mtime_nanos(&meta),
       size: meta.len(),
       content_hash: hash_file(&path).unwrap_or(0),
       chunk_start: 0,
       chunk_end: 0,
-    });
-  }
-  Ok(out)
+    }
+  };
+  Ok(graph_inputs(root).into_par_iter().map(record).collect())
 }
 
 /// The record of a file whose existence alone counts.
@@ -732,10 +739,9 @@ mod tests {
   fn a_cache_from_another_version_is_rebuilt() {
     let tmp = cached_repo();
     let bytes = fs::read(cache_path(tmp.path())).unwrap();
-    let (mut cf, _): (CacheFile, _) =
-      decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    let mut cf: CacheFile = decode(&bytes).unwrap();
     cf.version = "0.0.0".to_string();
-    let bytes = encode_to_vec(&cf, bincode::config::standard()).unwrap();
+    let bytes = encode(&cf).unwrap();
     fs::write(cache_path(tmp.path()), crate::search::cache::seal(bytes)).unwrap();
     assert!(matches!(
       load_with_delta(tmp.path()),
@@ -755,13 +761,13 @@ mod tests {
     }
     let tmp = cached_repo();
     let bytes = fs::read(cache_path(tmp.path())).unwrap();
-    let (cf, _): (CacheFile, _) = decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    let cf: CacheFile = decode(&bytes).unwrap();
     let old = Unversioned {
       schema: cf.schema,
       graph: cf.graph,
       files: cf.files,
     };
-    let bytes = encode_to_vec(&old, bincode::config::standard()).unwrap();
+    let bytes = encode(&old).unwrap();
     fs::write(cache_path(tmp.path()), crate::search::cache::seal(bytes)).unwrap();
     assert!(matches!(
       load_with_delta(tmp.path()),
@@ -782,7 +788,7 @@ mod tests {
       .unwrap();
     bytes[at] = b'S';
     // The damaged payload still decodes: only the checksum tells.
-    assert!(decode_from_slice::<CacheFile, _>(&bytes, bincode::config::standard()).is_ok());
+    assert!(decode::<CacheFile>(&bytes).is_ok());
     fs::write(cache_path(tmp.path()), &bytes).unwrap();
     assert!(matches!(
       load_with_delta(tmp.path()),
@@ -809,8 +815,7 @@ mod tests {
     }
     let tmp = cached_repo();
     let bytes = fs::read(cache_path(tmp.path())).unwrap();
-    let (head, _): (SchemaOnly, _) =
-      decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    let head: SchemaOnly = decode(&bytes).unwrap();
     assert_ne!(head.schema, "ast-bro.graph-index.v8");
   }
 
@@ -839,8 +844,7 @@ mod tests {
     shared::forget(root);
 
     let bytes = fs::read(cache_path(root)).expect("read promoted cache");
-    let (cf, _): (CacheFile, _) =
-      decode_from_slice(&bytes, bincode::config::standard()).expect("decode promoted");
+    let cf: CacheFile = decode(&bytes).expect("decode promoted");
     let calls = cf.graph.calls.expect("promoted cache carries calls");
     assert!(
       calls
@@ -878,8 +882,7 @@ mod tests {
     assert!(cold.calls.is_none(), "fresh build should not promote");
 
     let bytes = fs::read(cache_path(root)).expect("read cold cache");
-    let (cf, _): (CacheFile, _) =
-      decode_from_slice(&bytes, bincode::config::standard()).expect("decode cold");
+    let cf: CacheFile = decode(&bytes).expect("decode cold");
     assert!(
       cf.graph.calls.is_none(),
       "on-disk cold cache should be calls: None"
@@ -892,8 +895,7 @@ mod tests {
     .expect("promote_calls");
 
     let bytes = fs::read(cache_path(root)).expect("read promoted cache");
-    let (cf, _): (CacheFile, _) =
-      decode_from_slice(&bytes, bincode::config::standard()).expect("decode promoted");
+    let cf: CacheFile = decode(&bytes).expect("decode promoted");
     let calls = cf
       .graph
       .calls
@@ -930,12 +932,11 @@ mod tests {
 
     let a = root.join("a.py");
     let bytes = fs::read(cache_path(&root)).unwrap();
-    let (mut cf, _): (CacheFile, _) =
-      decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    let mut cf: CacheFile = decode(&bytes).unwrap();
     let imports = cf.graph.deps.imports.get_mut(&a).expect("a.py cached");
     assert_eq!(imports.len(), 1);
     imports[0].spec = "c".to_string();
-    let bytes = encode_to_vec(&cf, bincode::config::standard()).unwrap();
+    let bytes = encode(&cf).unwrap();
     fs::write(cache_path(&root), crate::search::cache::seal(bytes)).unwrap();
 
     // A change elsewhere, so the load takes the incremental path.

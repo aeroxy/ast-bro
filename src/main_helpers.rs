@@ -168,6 +168,11 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
     SupportLang::Elixir => ElixirAdapter.parse(path, source.as_bytes(), root),
     _ => return None,
   };
+  result.error_count = crate::adapters::base::count_parse_errors(ast.root().get_inner_node());
+  if result.error_count > 0 && matches!(lang, SupportLang::C | SupportLang::Cpp) {
+    let guards = crate::adapters::cpp::guard_errors(&ast.root());
+    result.error_count = result.error_count.saturating_sub(guards);
+  }
   // One central pass enriches every adapter's output with `native_kind`,
   // `modifiers`, and `deprecated` derived from the language's source
   // conventions. Adapters stay focused on tree traversal.

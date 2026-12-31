@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
+use super::base::{collapse_ws, field_text, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
@@ -19,7 +19,7 @@ impl LanguageAdapter for PhpAdapter {
       source: source.to_vec(),
       line_count: source.iter().filter(|&&b| b == b'\n').count() + 1,
       declarations: decls,
-      error_count: count_parse_errors(root.clone()),
+      error_count: 0,
       imports: Vec::new(),
       object_properties: Vec::new(),
       local_classes: Vec::new(),

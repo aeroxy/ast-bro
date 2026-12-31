@@ -1,6 +1,5 @@
 use super::base::{
-  children_through_conditionals, collapse_ws, count_parse_errors, field_text, walk_preorder,
-  LanguageAdapter,
+  children_through_conditionals, collapse_ws, field_text, walk_preorder, LanguageAdapter,
 };
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
@@ -252,7 +251,7 @@ fn parse_c_family<'a, D: Doc>(
     source: source.to_vec(),
     line_count: source.iter().filter(|&&b| b == b'\n').count() + 1,
     declarations: decls,
-    error_count: _count_parse_errors(root.clone()),
+    error_count: 0,
     imports: Vec::new(),
     object_properties: Vec::new(),
     local_classes: Vec::new(),
@@ -260,21 +259,17 @@ fn parse_c_family<'a, D: Doc>(
   }
 }
 
-/// Counts the parse errors of a C/C++ tree, without the one that the usual
+/// How many of the parse errors of a C/C++ tree are the one that the usual
 /// `extern "C"` guard of a header leaves; see [`_is_split_extern_c_guard`].
-fn _count_parse_errors<D: Doc>(root: Node<D>) -> usize {
-  let total = count_parse_errors(root.clone());
-  if total == 0 {
-    return 0;
-  }
+pub(crate) fn guard_errors<D: Doc>(root: &Node<D>) -> usize {
   let mut guards = 0;
-  walk_preorder(&root, |node| {
+  walk_preorder(root, |node| {
     if _tests_cplusplus(node) {
       guards += node.children().filter(_is_split_extern_c_guard).count();
     }
     true
   });
-  total.saturating_sub(guards)
+  guards
 }
 
 /// Whether `node`, an item of an `#ifdef __cplusplus`, is an `extern "C"`

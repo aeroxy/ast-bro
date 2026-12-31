@@ -78,7 +78,7 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
 /// extraction change reaches every file with the next release. Two builds
 /// of one version share a cache; `--rebuild` covers that during review.
-pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v18";
+pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v19";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy, Default)]
 pub enum DeclarationKind {
@@ -499,7 +499,7 @@ fn _call_kind_is_default(k: &CallKind) -> bool {
 /// One `import` / `use` / `using` binding from a source file. Populated by
 /// adapters; consumed by the call-graph resolver in pass A and useful as
 /// extra signal for downstream consumers.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct ImportBinding {
   /// Local name visible in this file: `Foo`, `bar`, `pd` (in
   /// `import pandas as pd`).
