@@ -18,6 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::thread::LocalKey;
 
 #[derive(Default)]
 struct Written {
@@ -39,23 +40,32 @@ thread_local! {
   static READ: RefCell<Option<Read>> = const { RefCell::new(None) };
 }
 
+type Table<T> = &'static LocalKey<RefCell<Option<T>>>;
+
+/// Puts back what a table held before. On a panic too: the MCP server
+/// catches one and goes on, and the same thread then writes its answers.
+struct Restore<T: 'static>(Table<T>, Option<T>);
+
+impl<T> Drop for Restore<T> {
+  fn drop(&mut self) {
+    self.0.set(self.1.take());
+  }
+}
+
 /// Run `encode` with repeats written as numbers.
 pub(super) fn writing<T>(encode: impl FnOnce() -> T) -> T {
-  WRITTEN.set(Some(Written::default()));
-  let out = encode();
-  WRITTEN.set(None);
-  out
+  let _restore = Restore(&WRITTEN, WRITTEN.replace(Some(Written::default())));
+  encode()
 }
 
 /// Run `decode` on what [`writing`] wrote.
 pub(super) fn reading<T>(decode: impl FnOnce() -> T) -> T {
-  READ.set(Some(Read {
+  let read = Read {
     qns: Vec::new(),
     lists: vec![Candidates::default()],
-  }));
-  let out = decode();
-  READ.set(None);
-  out
+  };
+  let _restore = Restore(&READ, READ.replace(Some(read)));
+  decode()
 }
 
 /// How a value goes to the cache.
@@ -226,15 +236,29 @@ mod tests {
     assert!(Arc::ptr_eq(&back[0].0 .0, &back[4].0 .0));
   }
 
-  /// A damaged cache is an error, never a wrong name.
+  /// The number of nothing, and a new value with nothing after it.
   #[test]
-  fn a_number_nothing_was_written_under_is_an_error() {
+  fn a_cache_that_does_not_add_up_is_an_error() {
     let config = bincode::config::standard();
-    let bytes = bincode::serde::encode_to_vec(7u32, config).unwrap();
-    assert!(reading(|| bincode::serde::decode_from_slice::<Qn, _>(&bytes, config)).is_err());
-    assert!(
-      reading(|| bincode::serde::decode_from_slice::<Candidates, _>(&bytes, config)).is_err()
-    );
+    for tag in [7u32, 0] {
+      let bytes = bincode::serde::encode_to_vec(tag, config).unwrap();
+      assert!(reading(|| bincode::serde::decode_from_slice::<Qn, _>(&bytes, config)).is_err());
+      assert!(
+        reading(|| bincode::serde::decode_from_slice::<Candidates, _>(&bytes, config)).is_err()
+      );
+    }
+  }
+
+  /// A panic inside either leaves the thread with plain values again.
+  #[test]
+  fn plain_again_after_a_panic() {
+    let qn = Qn::new("a.rs::f");
+    let plain = r#""a.rs::f""#;
+    let panics = |f: fn()| assert!(std::panic::catch_unwind(f).is_err());
+    panics(|| writing(|| panic!("while writing")));
+    assert_eq!(serde_json::to_string(&qn).unwrap(), plain);
+    panics(|| reading(|| panic!("while reading")));
+    assert_eq!(serde_json::from_str::<Qn>(plain).unwrap(), qn);
   }
 
   /// Outside the cache both are the plain values JSON output shows.

@@ -387,9 +387,12 @@ pub fn apply_delta_to_calls(
   let member_only: HashSet<Qn> = calls
     .callable_meta
     .keys()
-    .filter(|qn| crate::calls::cli_helpers::is_member(calls, qn) && !calls.types.contains_key(qn))
+    .filter(|qn| crate::calls::cli_helpers::is_member(calls, qn) && !calls.types.contains_key(*qn))
     .cloned()
     .collect();
+  // The test files among the targets', which every call below asks about.
+  let mut test_files: HashSet<&str> = known_targets.iter().map(Qn::file).collect();
+  test_files.retain(|file| marks.is_test_file(Path::new(file)));
   //    An edge pass A looked up through an import resolves that import
   //    again, stale or not, as a cold build does: the module may since
   //    declare the name, no longer declare it, be gone, or be back. While
@@ -401,6 +404,7 @@ pub fn apply_delta_to_calls(
     let closure = OnceCell::new();
     // Whether the file's closure holds a file in `imports.rerouted`.
     let reaches_rerouted = OnceCell::new();
+    let file_is_test = OnceCell::new();
     let mut imported: HashMap<ImportBinding, resolve::Imported> = HashMap::new();
     for e in edges {
       // Step 9 re-resolves every Elixir edge from its whole target,
@@ -499,8 +503,9 @@ pub fn apply_delta_to_calls(
             // either file. Step 9 resolves it by the cold rules. An import
             // was handled above, and a same-file match is pass A's.
             || (Path::new(qn.file()) != e.file
-              && !marks.is_test(&e.file, &e.source)
-              && marks.is_test(Path::new(qn.file()), qn))
+              && !(marks.is_marked(&e.source)
+                || *file_is_test.get_or_init(|| marks.is_test_file(&e.file)))
+              && (marks.is_marked(qn) || test_files.contains(qn.file())))
             // A call whose receiver has a type: the type, its bases and its
             // methods can come and go with no edit to the caller, which
             // changes what a cold build sees (#277). Step 9 resolves it
@@ -735,8 +740,7 @@ pub fn apply_delta_to_calls(
           &root.join(&e.file),
           &e.source,
           &name,
-          &calls.symbol_table,
-          &calls.callable_meta,
+          &symbols,
           &marks,
         );
         (e.target, e.confidence, e.candidates) = (target, confidence, candidates.into());
@@ -893,7 +897,8 @@ pub fn apply_delta_to_calls(
     }
   });
 
-  // 10. Reverse adjacency + stats are derived; rebuild fresh.
+  // 10. The reverse index and the stats are derived: drop the one, which the
+  //     next lookup builds, and count the other again.
   calls.forward_changed();
   recompute_call_stats(calls);
 }

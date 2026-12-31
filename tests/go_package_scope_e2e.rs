@@ -127,3 +127,22 @@ fn an_unexported_method_is_its_own_package_s() {
     "{callees}"
   );
 }
+
+/// A test file's `min` in the caller's own package: the production call is
+/// the builtin, as `go build` leaves the test file out. A test calls it.
+#[test]
+fn a_production_call_does_not_reach_its_package_s_test_file() {
+  let r = repo();
+  r.write(
+    "app/a_test.go",
+    "package app\n\nimport \"testing\"\n\nfunc min(a, b int) int { return a }\n\n\
+     func TestMin(t *testing.T) { min(1, 2) }\n",
+  );
+  let callees = ok(&r, &["callees", "Run", "."]);
+  assert!(!callees.contains("app/a_test.go"), "{callees}");
+  let callees = ok(&r, &["callees", "TestMin", "."]);
+  assert!(
+    callees.contains("app/a_test.go::app::min  (Exact)"),
+    "{callees}"
+  );
+}

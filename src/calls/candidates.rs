@@ -29,7 +29,8 @@ pub(crate) struct Cand<'a> {
   owner: Option<(&'a str, String)>,
   /// Its place among all functions, for [`Lists`].
   id: u32,
-  /// Its file's number in [`Reach`]; `None` for a file no import leads to.
+  /// Its file's number in [`Reach`]; `None` where the file's path is not
+  /// UTF-8, so that no qn names it.
   file: Option<u32>,
 }
 

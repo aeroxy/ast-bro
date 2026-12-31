@@ -16,7 +16,7 @@
 //! its own package, so `Helper()` bound to an imported package's `Helper`
 //! and a builtin `min(1, 2)` to another package's `min` (#171).
 
-use crate::calls::candidates::Cand;
+use crate::calls::candidates::{Cand, Symbols};
 use crate::calls::graph::{CallKindCompat, CallTarget, CallableMeta, Confidence, Qn};
 use crate::deps::resolver::Lang;
 use crate::deps::{DepEdge, DepGraph};
@@ -144,28 +144,22 @@ pub(crate) fn resolve_bare(
   file: &Path,
   source: &Qn,
   name: &str,
-  symbol_table: &HashMap<String, Vec<Qn>>,
-  callable_meta: &HashMap<Qn, CallableMeta>,
+  symbols: &Symbols,
   marks: &TestMarks,
 ) -> (CallTarget, Confidence, Vec<Qn>) {
   let scope = Scope::new(root, deps, file, source);
   let exported = is_exported(name);
-  let mut found: Vec<Qn> = symbol_table
-    .get(name)
-    .map_or(&[][..], Vec::as_slice)
+  let found = symbols
+    .named(name)
     .iter()
-    .filter(|qn| {
-      crate::calls::resolve::qn_lang(qn) == Some(Lang::Go)
-        && callable_meta
-          .get(*qn)
-          .is_some_and(|meta| meta.kind == "function")
-        && scope.finds_bare(qn, exported)
+    .filter(|c| {
+      c.lang == Some(Lang::Go)
+        && c.meta.is_some_and(|meta| meta.kind == "function")
+        && scope.finds_bare(c.qn, exported)
     })
-    .cloned()
     .collect();
-  if !marks.is_test(file, source) {
-    found.retain(|qn| !marks.is_test(Path::new(qn.file()), qn));
-  }
+  let found = crate::calls::resolve::drop_test_only(found, || marks.is_test(file, source));
+  let mut found: Vec<Qn> = found.into_iter().map(|c| c.qn.clone()).collect();
   found.sort();
   found.dedup();
   match found.len() {

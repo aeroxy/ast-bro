@@ -666,7 +666,7 @@ pub(crate) fn narrow<'a>(
             c.qn
               .0
               .rsplit_once("::")
-              .is_some_and(|(owner, _)| tables.undecided.contains(&Qn::new(owner)))
+              .is_some_and(|(owner, _)| tables.undecided.contains(owner))
               && !levels.iter().any(|level| owned_by(c, level))
           };
           // So may a method of a class declared inside a function, when
@@ -1298,7 +1298,7 @@ fn structural(qn: &Qn, tables: &TypeTables) -> bool {
 fn signature(qn: &Qn, tables: &TypeTables) -> bool {
   qn.0
     .rsplit_once("::")
-    .and_then(|(owner, _)| tables.types.get(&Qn::new(owner)))
+    .and_then(|(owner, _)| tables.types.get(owner))
     .is_some_and(|m| m.kind == "interface")
 }
 
