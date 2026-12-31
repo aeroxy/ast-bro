@@ -9,6 +9,7 @@ on:
       - 'src/**'
       - 'skills/**'
       - '.github/workflows/release.yml'
+      - '.github/macos-stubs/**'
       - 'Cargo.*'
       - '.cargo/**'
       - '.gitattributes'
@@ -34,19 +35,23 @@ env:
 
 jobs:
   package:
-    name: Package and install (${{ matrix.platform }})
+    name: Package (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          # Cross-built, because a macOS runner is often not available.
+          - os: ubuntu-latest
             target: aarch64-apple-darwin
             platform: macos-arm64
+            build: zigbuild
+            zig: '0.15.2'
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
+            build: build
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -62,6 +67,9 @@ jobs:
           rustup default stable
           rustup target add '${{ matrix.target }}'
           echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - name: Install Zig
+        if: matrix.zig
+        run: python -m pip install cargo-zigbuild==0.25.1 'ziglang==${{ matrix.zig }}'
       - name: Cache cargo registry and release builds
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -70,11 +78,17 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: release-cargo-${{ runner.os }}-${{ matrix.target }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml') }}
+          key: release-cargo-${{ runner.os }}${{ matrix.zig }}-${{ matrix.target }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml') }}
           restore-keys: |
-            release-cargo-${{ runner.os }}-${{ matrix.target }}-${{ steps.toolchain.outputs.version }}-
+            release-cargo-${{ runner.os }}${{ matrix.zig }}-${{ matrix.target }}-${{ steps.toolchain.outputs.version }}-
+      # Zig carries the macOS libc headers and libSystem. The two frameworks the binary
+      # also links are stubs listing only the symbols it uses, so no part of Apple's SDK
+      # is needed; a symbol missing from them fails the link by name.
       - name: Build release executables
-        run: cargo build --locked --release --bins --target '${{ matrix.target }}'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -L framework=${{ github.workspace }}/.github/macos-stubs
+        run: cargo ${{ matrix.build }} --locked --release --bins --target '${{ matrix.target }}'
       - name: Package release archive
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -97,10 +111,35 @@ jobs:
           python -m unittest discover -s cli-python/tests
           python -m unittest discover -s scripts/tests
       - name: Install and run the packed npm and Python packages
+        if: runner.os == 'Windows'
         run: python scripts/smoke_packages.py --archive 'target/release/ast-bro-${{ matrix.platform }}.zip'
 
+  # Nothing waits for this job, so a missing macOS runner cannot hold up a release.
+  # `make smoke-macos` runs the same test on a Mac.
+  smoke-macos:
+    name: Install on macOS (optional)
+    needs: package
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-macos-arm64
+          path: release-artifacts
+      - name: Install and run the packed npm and Python packages
+        run: |
+          python -m pip install build httpx
+          python scripts/smoke_packages.py --archive release-artifacts/ast-bro-macos-arm64.zip
+
   release:
-    name: Attach tested archives to a draft release
+    name: Attach archives to a draft release
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: package
     runs-on: ubuntu-latest
