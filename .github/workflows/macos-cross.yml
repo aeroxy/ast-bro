@@ -1,0 +1,60 @@
+name: Cross-build macOS
+
+# A trial: build the macOS archive on Linux, where runners are not scarce.
+# It cannot run what it builds; the archive still has to be tested on a Mac.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/macos-cross.yml'
+      - '.github/macos-stubs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  cross:
+    name: Cross-build (macos-arm64 on Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install Rust and Zig
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin
+          pip install cargo-zigbuild==0.25.1 ziglang==0.15.2
+      # Zig carries the macOS libc headers and libSystem. The two frameworks the
+      # binary also links are stubs listing only the symbols it uses, so no part
+      # of Apple's SDK is needed; a new symbol fails the link by name.
+      - name: Build release executables
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -L framework=${{ github.workspace }}/.github/macos-stubs
+        run: cargo zigbuild --locked --release --bins --target aarch64-apple-darwin
+      - name: Package release archive
+        run: python scripts/package_release.py --target aarch64-apple-darwin
+      - name: Upload archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cross-macos-arm64
+          path: target/release/ast-bro-macos-arm64.zip
+          if-no-files-found: error

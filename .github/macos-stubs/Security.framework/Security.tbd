@@ -1,0 +1,11 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-macos ]
+install-name:    '/System/Library/Frameworks/Security.framework/Versions/A/Security'
+exports:
+  - targets:         [ arm64-macos ]
+    symbols:         [ _SecCertificateCopyData,
+                       _SecCopyErrorMessageString,
+                       _SecTrustSettingsCopyCertificates,
+                       _SecTrustSettingsCopyTrustSettings ]
+...
