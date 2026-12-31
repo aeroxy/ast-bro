@@ -1,6 +1,6 @@
 # Squeeze (log/text compression)
 
-`sb squeeze` compresses repetitive **log/text** content with a *reversible* legend and emits the squeezed form directly. The engine is a self-contained, multi-stage token compressor (`src/squeeze/`) wrapped in this repo's CLI/MCP conventions. (An earlier design had a 7th "tag-sequence macro" stage, but its matcher relies on a `\1` backreference the `regex` crate rejects, so it never fired and was dropped.)
+`sb squeeze` compresses repetitive **log/text** content with a *reversible* legend and emits the squeezed form directly. The engine is a self-contained, multi-stage token compressor (`src/squeeze/`) wrapped in this repo's CLI/MCP conventions. (An earlier design had a "tag-sequence macro" stage as well, but its matcher relies on a `\1` backreference the `regex` crate rejects, so it never fired and was dropped.)
 
 ## When to use it (and when not to)
 
@@ -12,19 +12,20 @@ For **code**, the "compression" is already structural and lives elsewhere — re
 
 The engine runs an ordered set of stages, each replacing a recurring substring or pattern with a short tag and recording the mapping in a legend:
 
-1. **Leading-zero trim** — `0x0001` → `0x1`.
-2. **Timestamp dictionary** — the most-frequent ISO8601 prefix → `#T#`.
-3. **Component / key extraction** — frequent `[Tag]` / `key=` → `#0#`, `#1#`, …
-4. **Base62 tag names** — `#10#` → `#a#` to shrink tag width.
-5. **BPE** — repeated token sequences → `#n#` (normal) and repeated sequences *of tags* → `!n!` (meta).
-6. **Macro templating** — lines differing by a single tag → `&1=…`, referenced as `&1:C`.
-7. **Dedup** — identical consecutive lines → `… xN`.
+1. **Timestamp dictionary** — the most-frequent ISO8601 prefix → `#T#`.
+2. **Component / key extraction** — frequent `[Tag]` / `key=` → `#0#`, `#1#`, …
+3. **Base62 tag names** — `#10#` → `#a#` to shrink tag width.
+4. **BPE** — repeated token sequences → `#n#` (normal) and repeated sequences *of tags* → `!n!` (meta).
+5. **Macro templating** — lines differing by a single tag → `&1=…`, referenced as `&1:C`.
+6. **Dedup** — consecutive lines that are identical, or differ only in the seconds after `#T#` → the first line and `... xN`.
 
 Tag assignment is **deterministic** (sort by savings, then first-seen), so output is stable and testable.
 
 ## Reversible by design
 
-The **legend** is printed (comment-prefixed) *before* the body so a consumer reads the dictionary first. Because every replacement is recorded, the squeezed output round-trips back to the original text — a downstream model gets the exact content, just smaller.
+The **legend** is printed (comment-prefixed) *before* the body so a consumer reads the dictionary first. Because every replacement is recorded, a downstream model can read every value back as it stands in the log.
+
+Three things are dropped and not recorded: the times of lines that dedup merges, except the first one's; blank lines; and whitespace at the end of a line. Up to 4.14.2, a first stage also cut runs of zeros, which turned `0.000412` into `0.412` (#322).
 
 ## Size proxy: chars/bytes, not tokens
 

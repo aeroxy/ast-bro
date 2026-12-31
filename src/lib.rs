@@ -148,9 +148,10 @@ enum Commands {
   /// Compress repetitive log/text into a smaller, reversible form with a legend.
   ///
   /// For **logs and text**, not code — for code use `map` / `digest` / `show`.
-  /// Shrinks repeated lines, tags, timestamps and token sequences; prints a legend
-  /// so the original is recoverable. Falls back to the raw input when squeezing
-  /// would make it larger.
+  /// Shrinks repeated tags, timestamps and token sequences; prints a legend to
+  /// read them back. Lines in a row that differ only in their seconds become one
+  /// line and `... xN`. Falls back to the raw input when squeezing would make it
+  /// larger.
   Squeeze {
     /// Path to the log/text file to read.
     path: PathBuf,

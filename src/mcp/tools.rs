@@ -372,7 +372,7 @@ pub fn list() -> Value {
           },
           {
               "name": "squeeze",
-              "description": "Compress repetitive log/text with a reversible legend (logs, not code).",
+              "description": "Compress repetitive log/text with a reversible legend (logs, not code). Lines in a row that differ only in their seconds become one line and `... xN`.",
               "inputSchema": {
                   "type": "object",
                   "properties": {
