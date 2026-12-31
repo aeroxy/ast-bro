@@ -128,8 +128,17 @@ fn calls_answer(root: &Path, rebuild: bool, via: UpdatePath) -> Value {
     }
     graph
   };
-  let mut v = serde_json::to_value(graph.calls.as_ref().unwrap()).unwrap();
+  let calls = graph.calls.as_ref().unwrap();
+  let mut v = serde_json::to_value(calls).unwrap();
   let obj = v.as_object_mut().unwrap();
+  // Derived, not stored: what `callers` reads after a patch must be the
+  // patched graph's.
+  let callers = |q| serde_json::to_value(calls.callers_of(q).collect::<Vec<_>>()).unwrap();
+  let reverse = calls
+    .called()
+    .map(|q| (q.to_string(), callers(q)))
+    .collect();
+  obj.insert("reverse".into(), Value::Object(reverse));
   obj.remove("root");
   obj.remove("built_at");
   obj["stats"].as_object_mut().unwrap().remove("build_ms");

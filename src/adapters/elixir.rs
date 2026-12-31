@@ -47,7 +47,7 @@
 //! Each function carries the calls in its body, receivers expanded to full
 //! module names.
 
-use super::base::{collapse_ws, count_parse_errors, LanguageAdapter};
+use super::base::{collapse_ws, LanguageAdapter};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, ImportOnly, Imported,
   ParseResult, ReceiverScope,
@@ -84,7 +84,7 @@ impl LanguageAdapter for ElixirAdapter {
       source: source.to_vec(),
       line_count: source.iter().filter(|&&b| b == b'\n').count() + 1,
       declarations: body.decls,
-      error_count: count_parse_errors(root.clone()),
+      error_count: 0,
       imports,
       object_properties: Vec::new(),
       local_classes: Vec::new(),

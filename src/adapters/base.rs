@@ -9,15 +9,17 @@ pub trait LanguageAdapter {
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult;
 }
 
-pub fn count_parse_errors<D: Doc>(root: Node<D>) -> usize {
+/// The parse errors of a tree. Only the parts that hold one are visited,
+/// which in most files is none. A lone skipped token is an `ERROR` node that
+/// `has_error` is false for, so the node itself is asked first.
+pub fn count_parse_errors(root: tree_sitter::Node) -> usize {
   let mut total = 0;
+  let mut cursor = root.walk();
   let mut stack = vec![root];
   while let Some(n) = stack.pop() {
-    if n.kind() == "ERROR" || n.is_missing() {
-      total += 1;
-    }
-    for child in n.children() {
-      stack.push(child);
+    total += usize::from(n.is_error() || n.is_missing());
+    if n.has_error() {
+      stack.extend(n.children(&mut cursor));
     }
   }
   total
@@ -28,10 +30,11 @@ pub fn count_parse_errors<D: Doc>(root: Node<D>) -> usize {
 /// than recursing: the call-site walks used one call frame per syntax level,
 /// and a few thousand nested calls or chained `+` in one expression
 /// overflowed a walker thread's 2 MiB stack and aborted the process (#161).
+/// Asking a node for its children allocates, so a leaf is not asked.
 pub fn walk_preorder<'r, D: Doc>(root: &Node<'r, D>, mut visit: impl FnMut(&Node<'r, D>) -> bool) {
   let mut stack = vec![root.clone()];
   while let Some(node) = stack.pop() {
-    if visit(&node) {
+    if visit(&node) && !node.is_leaf() {
       let first = stack.len();
       stack.extend(node.children());
       stack[first..].reverse();
@@ -190,7 +193,7 @@ pub fn walk_preorder_built<'r, D: Doc>(
   while let Some(node) = stack.pop() {
     if is_switched_off(&node) {
       stack.extend(node.field("alternative"));
-    } else if visit(&node) {
+    } else if visit(&node) && !node.is_leaf() {
       let first = stack.len();
       stack.extend(node.children());
       stack[first..].reverse();
@@ -429,4 +432,20 @@ pub fn field_text<'a, D: Doc>(node: &Node<'a, D>, field_name: &str) -> Option<St
 
 pub fn collapse_ws(text: &str) -> String {
   text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+  /// A lone skipped token is an error node in a part without the error flag.
+  #[test]
+  fn parse_errors_count_a_lone_skipped_token() {
+    use ast_grep_language::SupportLang;
+    let count = |lang, src: &str| {
+      let ast = crate::parse::ast_grep(lang, src).unwrap();
+      super::count_parse_errors(ast.root().get_inner_node())
+    };
+    assert_eq!(count(SupportLang::Python, "x = 1\n"), 0);
+    assert_eq!(count(SupportLang::Python, "\u{20ac} = 2\n"), 2);
+    assert_eq!(count(SupportLang::TypeScript, "function f( {\n"), 1);
+  }
 }

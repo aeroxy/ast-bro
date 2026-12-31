@@ -16,6 +16,7 @@
 //! its own package, so `Helper()` bound to an imported package's `Helper`
 //! and a builtin `min(1, 2)` to another package's `min` (#171).
 
+use crate::calls::candidates::Cand;
 use crate::calls::graph::{CallKindCompat, CallTarget, CallableMeta, Confidence, Qn};
 use crate::deps::resolver::Lang;
 use crate::deps::{DepEdge, DepGraph};
@@ -149,7 +150,7 @@ pub(crate) fn resolve_bare(
 ) -> (CallTarget, Confidence, Vec<Qn>) {
   let scope = Scope::new(root, deps, file, source);
   let exported = is_exported(name);
-  let found: Vec<Qn> = symbol_table
+  let mut found: Vec<Qn> = symbol_table
     .get(name)
     .map_or(&[][..], Vec::as_slice)
     .iter()
@@ -162,7 +163,9 @@ pub(crate) fn resolve_bare(
     })
     .cloned()
     .collect();
-  let mut found = crate::calls::resolve::drop_test_only(marks, file, source, found);
+  if !marks.is_test(file, source) {
+    found.retain(|qn| !marks.is_test(Path::new(qn.file()), qn));
+  }
   found.sort();
   found.dedup();
   match found.len() {
@@ -188,20 +191,21 @@ pub(crate) fn resolve_bare(
 /// absolute path `file`: a name that starts in lower case is unexported, so
 /// only its own package reaches it. `util.min()` or `v.flush()` on another
 /// package's value is no call of that package's `min` or `flush`.
-pub(crate) fn drop_unexported(
+pub(crate) fn drop_unexported<'a>(
   lang: Option<Lang>,
   root: &Path,
   deps: &DepGraph,
   file: &Path,
   source: &Qn,
   name: &str,
-  cands: Vec<Qn>,
-) -> Vec<Qn> {
+  mut cands: Vec<&'a Cand<'a>>,
+) -> Vec<&'a Cand<'a>> {
   if lang != Some(Lang::Go) || is_exported(name) || cands.is_empty() {
     return cands;
   }
   let scope = Scope::new(root, deps, file, source);
-  cands.into_iter().filter(|qn| scope.own(qn)).collect()
+  cands.retain(|c| scope.own(c.qn));
+  cands
 }
 
 /// Whether Go exports `name`: it starts with an upper-case letter.

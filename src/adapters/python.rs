@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, count_parse_errors, field_text, LanguageAdapter};
+use super::base::{collapse_ws, field_text, LanguageAdapter};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, LocalClass, ParseResult,
   ReceiverScope,
@@ -28,7 +28,7 @@ impl LanguageAdapter for PythonAdapter {
       source: source.to_vec(),
       line_count: source.iter().filter(|&&b| b == b'\n').count() + 1,
       declarations: decls,
-      error_count: count_parse_errors(root.clone()),
+      error_count: 0,
       imports,
       object_properties: Vec::new(),
       local_classes,

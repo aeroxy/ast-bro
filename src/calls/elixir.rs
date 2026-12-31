@@ -84,7 +84,8 @@ pub(crate) fn reresolve(e: &mut CallEdge, tables: Tables) -> bool {
     imports: &e.imports,
     arity: e.arity,
   };
-  (e.target, e.confidence, e.candidates) = call.target(tables);
+  let (target, confidence, candidates) = call.target(tables);
+  (e.target, e.confidence, e.candidates) = (target, confidence, candidates.into());
   true
 }
 

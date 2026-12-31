@@ -564,7 +564,7 @@ mod tests {
       file: PathBuf::from("f"),
       confidence: Confidence::Exact,
       receiver: None,
-      candidates: Vec::new(),
+      candidates: Default::default(),
       receiver_scope: crate::core::ReceiverScope::None,
       imports: Vec::new(),
       arity: None,

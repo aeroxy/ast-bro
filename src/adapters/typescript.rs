@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, count_parse_errors, field_text, walk_back, LanguageAdapter};
+use super::base::{collapse_ws, field_text, walk_back, LanguageAdapter};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, LocalClass, ObjectProperty,
   ParseResult, ReceiverScope,
@@ -32,7 +32,7 @@ impl LanguageAdapter for TypeScriptAdapter {
       source: source.to_vec(),
       line_count: source.iter().filter(|&&b| b == b'\n').count() + 1,
       declarations: decls,
-      error_count: count_parse_errors(root.clone()),
+      error_count: 0,
       imports,
       object_properties,
       local_classes,
@@ -57,12 +57,15 @@ fn _local_classes<'a, D: Doc>(root: &Node<'a, D>) -> Vec<LocalClass> {
   ];
   let mut bound: HashMap<(usize, usize), HashSet<String>> = HashMap::new();
   let mut out = Vec::new();
-  crate::adapters::base::walk_preorder(root, |c| {
+  if !root.text().contains("extends") {
+    return out;
+  }
+  for c in root.dfs() {
     if !matches!(
       c.kind().as_ref(),
       "class_declaration" | "class" | "abstract_class_declaration"
     ) {
-      return true;
+      continue;
     }
     let mut functions = Vec::new();
     let mut up = c.parent();
@@ -73,7 +76,7 @@ fn _local_classes<'a, D: Doc>(root: &Node<'a, D>) -> Vec<LocalClass> {
       up = p.parent();
     }
     if functions.is_empty() {
-      return true;
+      continue;
     }
     // TypeScript writes `extends_clause` in the heritage, JavaScript the
     // base alone; `implements` names no base.
@@ -92,7 +95,7 @@ fn _local_classes<'a, D: Doc>(root: &Node<'a, D>) -> Vec<LocalClass> {
       }
     }
     if bases.is_empty() {
-      return true;
+      continue;
     }
     let bases = bases
       .into_iter()
@@ -132,8 +135,7 @@ fn _local_classes<'a, D: Doc>(root: &Node<'a, D>) -> Vec<LocalClass> {
       methods,
       base_imports: Vec::new(),
     });
-    true
-  });
+  }
   out
 }
 
