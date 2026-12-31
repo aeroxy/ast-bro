@@ -14,7 +14,7 @@ from pathlib import Path
 
 import httpx
 
-VERSION = "4.14.2"
+VERSION = "4.14.3"
 GITHUB_REPO = "aeroxy/ast-bro"
 BINARY_NAME = "ast-bro"
 
