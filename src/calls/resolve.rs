@@ -392,8 +392,7 @@ pub fn run_with_table(
           &fp.file,
           &raw.source,
           &raw.bare_name,
-          symbol_table,
-          callable_meta,
+          symbols,
           marks,
         );
         let edge = raw_to_edge(

@@ -72,7 +72,8 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// (#277), and `CallEdge::module_ref`,
 /// `ImportBinding::whole_module` and `CallGraph::package_names`, so an
 /// update looks a call up again in the module its receiver names (#203,
-/// #228).
+/// #228). v19 writes each qn and each candidate list once and leaves out the
+/// reverse index (`graph_cache::repeats`, #198).
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an

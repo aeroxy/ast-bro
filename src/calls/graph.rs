@@ -43,6 +43,13 @@ impl Qn {
   }
 }
 
+/// So a set or map of qns can be asked by text.
+impl std::borrow::Borrow<str> for Qn {
+  fn borrow(&self) -> &str {
+    &self.0
+  }
+}
+
 impl std::fmt::Display for Qn {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.write_str(&self.0)
@@ -451,6 +458,17 @@ pub struct TypeMeta {
   pub base_imports: Vec<(String, String)>,
 }
 
+/// [`CallGraph::reverse`]. A copy starts without it: a graph is copied to be
+/// changed.
+#[derive(Debug, Default)]
+struct Reverse(OnceLock<HashMap<Qn, Vec<(Qn, usize)>>>);
+
+impl Clone for Reverse {
+  fn clone(&self) -> Self {
+    Self::default()
+  }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallGraph {
   /// Schema-version stamp; rides on top of `JSON_SCHEMA_GRAPH_INDEX` so a
@@ -464,7 +482,7 @@ pub struct CallGraph {
   /// so it is built on first use and not cached on disk; read it through
   /// [`CallGraph::callers_of`].
   #[serde(skip)]
-  reverse: OnceLock<HashMap<Qn, Vec<(Qn, usize)>>>,
+  reverse: Reverse,
   /// Bare-name → list of qns map. The global symbol table from pass B,
   /// kept around for re-resolution after future per-file invalidation
   /// (not used in v1's full-rebuild model).
@@ -537,7 +555,7 @@ impl CallGraph {
     Self {
       schema: JSON_SCHEMA_GRAPH_INDEX.to_string(),
       forward: HashMap::new(),
-      reverse: OnceLock::new(),
+      reverse: Reverse::default(),
       symbol_table: HashMap::new(),
       callable_meta: HashMap::new(),
       types: HashMap::new(),
@@ -574,7 +592,7 @@ impl CallGraph {
   }
 
   fn reverse(&self) -> &HashMap<Qn, Vec<(Qn, usize)>> {
-    self.reverse.get_or_init(|| {
+    self.reverse.0.get_or_init(|| {
       let mut rev: HashMap<Qn, Vec<(Qn, usize)>> = HashMap::new();
       for (source, edges) in &self.forward {
         for (i, e) in edges.iter().enumerate() {
@@ -593,7 +611,7 @@ impl CallGraph {
 
   /// Drop what was derived from `forward`, after a change to it.
   pub fn forward_changed(&mut self) {
-    self.reverse = OnceLock::new();
+    self.reverse = Reverse::default();
   }
 }
 
