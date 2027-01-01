@@ -48,3 +48,40 @@ fn latin1_and_utf16_sources_are_outlined_and_called() {
   let callers = ok(r.run(&["callers", "b", "."]));
   assert!(callers.contains("ok.py::ok"), "{callers}");
 }
+
+/// `map` found the shebang in the decoded text, `show` looked for it in the
+/// raw bytes (#301).
+#[test]
+fn an_extensionless_script_is_shown_in_every_encoding() {
+  let r = Repo::new();
+  let script = "#!/usr/bin/env python3\ndef greet():\n    return 1\n";
+  let wide = |mark: &[u8], unit: fn(char) -> Vec<u8>| -> Vec<u8> {
+    let text = script.chars().flat_map(unit);
+    mark.iter().copied().chain(text).collect()
+  };
+  for (name, bytes) in [
+    ("utf8", script.as_bytes().to_vec()),
+    (
+      "utf16le",
+      wide(&[0xFF, 0xFE], |c| (c as u16).to_le_bytes().to_vec()),
+    ),
+    (
+      "utf16be",
+      wide(&[0xFE, 0xFF], |c| (c as u16).to_be_bytes().to_vec()),
+    ),
+    (
+      "utf32le",
+      wide(&[0xFF, 0xFE, 0, 0], |c| (c as u32).to_le_bytes().to_vec()),
+    ),
+  ] {
+    std::fs::write(r.path().join(name), bytes).unwrap();
+    for args in [vec!["map", name], vec!["show", name, "greet"]] {
+      let out = ok(r.run(&args));
+      assert!(out.contains("def greet()"), "{args:?}: {out}");
+    }
+  }
+  // A line that runs past the head of the file is no shebang.
+  let long = script.replacen("python3", &format!("python3 {}", "x".repeat(400)), 1);
+  std::fs::write(r.path().join("long"), long).unwrap();
+  assert!(!r.run(&["show", "long", "greet"]).status.success());
+}

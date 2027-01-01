@@ -28,7 +28,7 @@ pub fn decide(event: &ToolCallEvent, opts: &DecideOpts, channel: Channel) -> Dec
   if event.has_offset_or_limit && !channel.is_additive() {
     return Decision::PassThrough;
   }
-  if !crate::main_helpers::can_parse_for_hook(path) {
+  if !crate::main_helpers::can_parse_for_hook(path) || !is_text(path) {
     return Decision::PassThrough;
   }
   if !opts.always && !channel.is_additive() {
@@ -43,23 +43,23 @@ pub fn decide(event: &ToolCallEvent, opts: &DecideOpts, channel: Channel) -> Dec
   }
 }
 
-fn line_count_at_least(path: &Path, threshold: usize) -> std::io::Result<bool> {
+/// Whether the head of a file is text, which holds no NUL. A video called `a.ts`
+/// does, and its map is junk.
+fn is_text(path: &Path) -> bool {
   use std::io::{BufRead, BufReader};
   // A FIFO given as the path would block an ordinary open (#163).
-  let f = crate::file_filter::open_regular(path)?;
-  if (f.metadata()?.len() as usize) < threshold {
-    return Ok(false);
-  }
-  let r = BufReader::new(f);
-  let mut count = 0usize;
-  for line in r.lines() {
-    line?;
-    count += 1;
-    if count >= threshold {
-      return Ok(true);
-    }
-  }
-  Ok(false)
+  let Ok(file) = crate::file_filter::open_regular(path) else {
+    return false;
+  };
+  let mut file = BufReader::new(file);
+  let head = file.fill_buf().map(<[u8]>::to_vec);
+  head.is_ok_and(|h| !crate::file_filter::decode_source(h).contains('\0'))
+}
+
+fn line_count_at_least(path: &Path, threshold: usize) -> std::io::Result<bool> {
+  let last = threshold.saturating_sub(1);
+  let text = crate::file_filter::read_source(path)?;
+  Ok(text.lines().nth(last).is_some())
 }
 
 /// Detail the hook sheds, in order, to bring a map under its channel's [`Budget`].
