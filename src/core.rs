@@ -2251,9 +2251,9 @@ pub(crate) fn normalize_type_name(name: &str) -> String {
   // Inside the arguments, a `>` that ends an arrow (`fn() -> u32`, `Int =>
   // Int`) closes nothing, and neither does a comparison in parentheses, which
   // is how C++ writes one there (`Base<(N > 3)>`), nor anything in a quoted
-  // literal (`Box<'('>`). A `'` opens a character literal only where one
-  // follows (`'x'`, `'\''`); otherwise it is a Rust lifetime (`Ref<'a>`),
-  // which closes nothing.
+  // literal (`Box<'('>`, TypeScript's ``Box<`a>b`>``). A `'` opens a character
+  // literal only where one follows (`'x'`, `'\''`); otherwise it is a Rust
+  // lifetime (`Ref<'a>`), which closes nothing.
   let chars: Vec<char> = name.trim().chars().collect();
   let mut depth = 0usize;
   let mut parens = 0usize;
@@ -2263,7 +2263,7 @@ pub(crate) fn normalize_type_name(name: &str) -> String {
     let c = chars[i];
     let literal = depth > 0
       && match c {
-        '"' => true,
+        '"' | '`' => true,
         '\'' => chars.get(i + 1) == Some(&'\\') || chars.get(i + 2) == Some(&'\''),
         _ => false,
       };
@@ -2692,6 +2692,7 @@ mod normalize_type_name_tests {
       ("Outer<String>.Inner", "Inner"),
       ("Box<int>::type", "type"),
       ("typing.List[int]", "List"),
+      ("Box<`a>b`>", "Box"),
       ("Outer[Int]#Inner", "Inner"),
       ("\\Ns\\Root", "Root"),
       ("namespace\\Other", "Other"),
