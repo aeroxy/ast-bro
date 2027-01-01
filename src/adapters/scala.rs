@@ -42,10 +42,11 @@ fn _walk_top<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declarati
     let c = &children[i];
     if c.kind() == "package_clause" && c.field("body").is_none() {
       braceless_pkgs.push(c.clone());
-      i += 1;
-    } else {
+    } else if !matches!(c.kind().as_ref(), "comment" | "block_comment") {
+      // A license header stands above the `package` line of many files.
       break;
     }
+    i += 1;
   }
 
   let mut package_ns = None;
