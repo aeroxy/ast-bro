@@ -396,6 +396,15 @@ pub enum CallResult {
   Error(String),
 }
 
+/// The project root of a path argument; the error names the file the path may
+/// have meant, as the CLI's hint does (#300).
+pub(crate) fn root_for(path: &std::path::Path) -> Result<PathBuf, String> {
+  crate::project_root::find_root_for(path).map_err(|e| {
+    let repair = crate::path_repair::for_missing(path);
+    repair.map_or(e.clone(), |repair| format!("{e}\n{repair}"))
+  })
+}
+
 pub fn call(name: &str, args: Value) -> CallResult {
   match name {
     "map" => run_map(args),
@@ -491,7 +500,7 @@ fn run_callers(mut args: Value) -> CallResult {
     Ok(a) => a,
     Err(e) => return CallResult::Error(format!("bad args: {}", e)),
   };
-  let root = match crate::project_root::find_root_for(&a.path) {
+  let root = match root_for(&a.path) {
     Ok(r) => r,
     Err(e) => return CallResult::Error(e),
   };
@@ -514,7 +523,7 @@ fn run_callees(mut args: Value) -> CallResult {
     Ok(a) => a,
     Err(e) => return CallResult::Error(format!("bad args: {}", e)),
   };
-  let root = match crate::project_root::find_root_for(&a.path) {
+  let root = match root_for(&a.path) {
     Ok(r) => r,
     Err(e) => return CallResult::Error(e),
   };
@@ -548,7 +557,7 @@ fn run_trace(args: Value) -> CallResult {
     Ok(a) => a,
     Err(e) => return CallResult::Error(format!("bad args: {}", e)),
   };
-  let root = match crate::project_root::find_root_for(&a.path) {
+  let root = match root_for(&a.path) {
     Ok(r) => r,
     Err(e) => return CallResult::Error(e),
   };
@@ -1320,7 +1329,7 @@ fn run_deps(mut args: Value) -> CallResult {
     Ok(v) => v,
     Err(e) => return CallResult::Error(format!("invalid arguments: {}", e)),
   };
-  let root = match crate::project_root::find_root_for(&a.file) {
+  let root = match root_for(&a.file) {
     Ok(r) => r,
     Err(e) => return CallResult::Error(e),
   };
@@ -1372,7 +1381,7 @@ fn run_reverse_deps(args: Value) -> CallResult {
     Ok(v) => v,
     Err(e) => return CallResult::Error(format!("invalid arguments: {}", e)),
   };
-  let root = match crate::project_root::find_root_for(&a.file) {
+  let root = match root_for(&a.file) {
     Ok(r) => r,
     Err(e) => return CallResult::Error(e),
   };

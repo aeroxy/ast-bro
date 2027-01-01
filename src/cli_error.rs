@@ -133,6 +133,16 @@ impl CliError {
   }
 }
 
+/// The rejection of a path that leads to no project, with the file it may have
+/// meant (#300).
+pub fn no_project(command: &str, path: &Path, detail: String) -> CliError {
+  let e = CliError::new(command, ErrorKind::PathNotFound, detail);
+  match crate::path_repair::for_missing(path) {
+    Some(repair) => e.hint(repair),
+    None => e,
+  }
+}
+
 /// What finds a symbol when nothing has the name: a listing, as no suffix
 /// narrows an empty list (#68). `path` is what the call was about; a file is
 /// named.

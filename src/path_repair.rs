@@ -97,6 +97,14 @@ pub fn hint_for_one(missing: &str) -> Option<String> {
   Some(elsewhere(Path::new(missing))?.line())
 }
 
+/// [`hint_for_one`] for a path that may exist after all, and then needs none.
+pub fn for_missing(path: &Path) -> Option<String> {
+  let missing = !path.exists();
+  missing
+    .then(|| hint_for_one(&path.to_string_lossy()))
+    .flatten()
+}
+
 /// Where a missing path's file was found instead.
 struct Found {
   paths: Vec<String>,
