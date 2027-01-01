@@ -1219,7 +1219,14 @@ fn walk_and_parse_with(
         if entry.file_type().is_some_and(|ft| ft.is_file())
           && !file_filter::should_skip_path(entry.path(), &root)
         {
-          let read = match read_file(entry.path()) {
+          // The other workers would wait forever for one that panics.
+          let read = || read_file(entry.path());
+          let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
+          let read = read.unwrap_or_else(|_| {
+            crate::parse::note_left_out(entry.path(), "reading it hit a bug in ast-bro");
+            Read::Nothing
+          });
+          let read = match read {
             Read::Parsed(parsed) => Ok(parsed),
             Read::Skipped => Err(entry.path().to_path_buf()),
             Read::Nothing => return ignore::WalkState::Continue,
@@ -3283,6 +3290,27 @@ mod tests {
     assert_eq!(preset_max_members(Some(8), true), Some(8));
     assert_eq!(preset_max_members(Some(8), false), Some(8));
     assert_eq!(preset_max_members(None, false), None);
+  }
+
+  /// The walk reads files in parallel, and a worker that panics must not leave
+  /// the others waiting for it (#353).
+  #[test]
+  fn a_panic_over_one_file_leaves_out_that_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..20 {
+      std::fs::write(dir.path().join(format!("f{i}.py")), "x = 1\n").unwrap();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let root = dir.path().to_path_buf();
+    std::thread::spawn(move || {
+      let (files, _) = walk_and_parse_with(&[root], None, |path| {
+        assert!(!path.ends_with("f7.py"), "a bug");
+        parse_file(path).map_or(Read::Nothing, Read::Parsed)
+      });
+      tx.send(files.len())
+    });
+    let parsed = rx.recv_timeout(std::time::Duration::from_secs(60));
+    assert_eq!(parsed, Ok(19));
   }
 
   use clap::CommandFactory;

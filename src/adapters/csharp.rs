@@ -356,7 +356,11 @@ fn _property_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
       t = format!("=> {}", t.trim_start_matches("=>").trim_start());
     }
     if t.len() > 80 {
-      t = format!("{}...", &t[..77]);
+      let mut cut = 77;
+      while !t.is_char_boundary(cut) {
+        cut -= 1;
+      }
+      t = format!("{}...", &t[..cut]);
     }
     return format!("{} {}", head, t);
   }
