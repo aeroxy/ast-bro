@@ -75,9 +75,10 @@ fn _node_to_decls<'a, D: Doc>(
   adapter: PhpAdapter,
 ) -> Vec<Declaration> {
   let decl = match node.kind().as_ref() {
-    "class_declaration" | "interface_declaration" | "trait_declaration" => {
+    "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration" => {
       _class_to_decl(node, src, adapter)
     }
+    "enum_case" => _enum_case_to_decl(node),
     "function_definition" => _function_to_decl(node, src),
     "method_declaration" => _method_to_decl(node, src),
     "namespace_definition" => _namespace_to_decl(node, src, adapter),
@@ -100,6 +101,8 @@ fn _class_to_decl<'a, D: Doc>(
     "interface"
   } else if kind == "trait_declaration" {
     "trait"
+  } else if kind == "enum_declaration" {
+    "enum"
   } else {
     "class"
   };
@@ -121,6 +124,10 @@ fn _class_to_decl<'a, D: Doc>(
 
   let mut sig = format!("{} {}", kind_str, name);
   let mut bases = Vec::new();
+  // `enum Suit: string`
+  if let Some(backing) = node.children().find(|c| c.kind() == "primitive_type") {
+    sig.push_str(&format!(": {}", backing.text()));
+  }
 
   if !extends.is_empty() {
     sig.push_str(" extends ");
@@ -136,7 +143,10 @@ fn _class_to_decl<'a, D: Doc>(
 
   let range = node.range();
   Some(Declaration {
-    kind: DeclarationKind::Class,
+    kind: match kind_str {
+      "enum" => DeclarationKind::Enum,
+      _ => DeclarationKind::Class,
+    },
     name: name.clone(),
     signature: sig,
     bases,
@@ -352,6 +362,17 @@ fn _const_to_decls<'a, D: Doc>(node: &Node<'a, D>) -> Vec<Declaration> {
     first.doc_start_byte = start;
   }
   decls
+}
+
+/// `case Hearts = "H";`
+fn _enum_case_to_decl<'a, D: Doc>(node: &Node<'a, D>) -> Option<Declaration> {
+  let start = node.children().find(|c| c.kind() == "case")?.range().start;
+  let text = node.text();
+  let text = collapse_ws(&text[start - node.range().start..]);
+  let signature = text.trim_end_matches(';').trim().to_string();
+  let kind = (DeclarationKind::EnumMember, "case");
+  let name = field_text(node, "name")?;
+  Some(_plain_decl(node, kind, name, signature))
 }
 
 /// A declaration with nothing but a name and a signature.
