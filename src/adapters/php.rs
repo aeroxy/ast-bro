@@ -371,35 +371,34 @@ fn _property_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Decl
 }
 
 fn _class_extends<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
-  let mut extends = Vec::new();
-  let base_clause = node.field("extends");
-  if let Some(bc) = base_clause {
-    for child in bc.children() {
-      if child.is_named() {
-        let text = collapse_ws(&child.text()).trim().to_string();
-        if !text.is_empty() {
-          extends.push(text);
-        }
-      }
-    }
-  }
-  extends
+  _clause_type_names(node, "base_clause")
 }
 
+/// Supertypes named by `implements`.
 fn _class_implements<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
-  let mut implements = Vec::new();
-  let impl_clause = node.field("implements");
-  if let Some(ic) = impl_clause {
-    for child in ic.children() {
-      if child.is_named() {
-        let text = collapse_ws(&child.text()).trim().to_string();
-        if !text.is_empty() {
-          implements.push(text);
-        }
+  _clause_type_names(node, "class_interface_clause")
+}
+
+/// The type names inside a `base_clause` or `class_interface_clause` child.
+///
+/// Both clauses are ordinary child nodes rather than named fields. Keywords
+/// and commas are anonymous, so taking every named child other than `comment`
+/// keeps all type-name forms (including `qualified_name` and `relative_name`)
+/// without an allowlist that drops unfamiliar forms silently.
+fn _clause_type_names<'a, D: Doc>(node: &Node<'a, D>, clause: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  for c in node.children().filter(|c| c.kind() == clause) {
+    for name in c.children() {
+      if !name.is_named() || name.kind() == "comment" {
+        continue;
+      }
+      let text = collapse_ws(&name.text()).trim().to_string();
+      if !text.is_empty() {
+        out.push(text);
       }
     }
   }
-  implements
+  out
 }
 
 fn _function_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {

@@ -2152,10 +2152,10 @@ fn _impl_match(path: &std::path::Path, d: &Declaration, via: Vec<String>) -> Imp
 
 /// The bare name a type reference names, which is what `implements` and the
 /// call graph match a base by: generic arguments dropped wherever they appear,
-/// then the last `.`, `::` or `#` segment. `Outer<String>.Inner` is `Inner`,
-/// `Box<int>::type` is `type` and `Map<K, List<V>>` is `Map` (#212). Cutting
-/// at the first `<` instead kept the outer type and lost the segment that
-/// names the base, so the base matched the wrong type.
+/// then the last `.`, `::`, `\` or `#` segment. `Outer<String>.Inner` is `Inner`,
+/// `Box<int>::type` is `type`, `\Ns\Root` is `Root` and `Map<K, List<V>>` is
+/// `Map` (#212). Cutting at the first `<` instead kept the outer type and lost
+/// the segment that names the base, so the base matched the wrong type.
 pub(crate) fn normalize_type_name(name: &str) -> String {
   let mut flat = String::with_capacity(name.len());
   // Inside the arguments, a `>` that ends an arrow (`fn() -> u32`, `Int =>
@@ -2203,6 +2203,7 @@ pub(crate) fn normalize_type_name(name: &str) -> String {
   let start = [
     flat.rfind('.').map(|i| i + 1),
     flat.rfind("::").map(|i| i + 2),
+    flat.rfind('\\').map(|i| i + 1),
     flat.rfind('#').map(|i| i + 1),
   ]
   .into_iter()
@@ -2602,6 +2603,8 @@ mod normalize_type_name_tests {
       ("Box<int>::type", "type"),
       ("typing.List[int]", "List"),
       ("Outer[Int]#Inner", "Inner"),
+      ("\\Ns\\Root", "Root"),
+      ("namespace\\Other", "Other"),
       ("  ns::Shape  ", "Shape"),
       // An arrow's `>` closes no argument list, nor does a comparison in
       // parentheses.

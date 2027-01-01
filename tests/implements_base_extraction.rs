@@ -1,0 +1,273 @@
+//! Adapter supertype extraction regressions for TypeScript generics, C# enum
+//! storage types, and PHP/Ruby heritage clauses.
+
+mod common;
+
+use common::{stderr, stdout, Repo};
+use serde_json::{json, Value};
+use std::process::Output;
+
+fn output_json(out: &Output) -> Value {
+  assert!(
+    out.status.success(),
+    "exit {:?}\nstderr: {}",
+    out.status.code(),
+    stderr(out)
+  );
+  serde_json::from_str(&stdout(out)).expect("valid json")
+}
+
+fn match_names(out: &Output) -> Vec<String> {
+  let mut names: Vec<_> = output_json(out)["matches"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|entry| entry["name"].as_str().unwrap().to_owned())
+    .collect();
+  names.sort();
+  names
+}
+
+fn superclass_change(before: &str, after: &str) -> Value {
+  let repo = Repo::new();
+  let source =
+    |argument: &str| format!("class Box<T> {{}}\nclass Child extends Box<{argument}> {{}}\n");
+  repo.write("app.ts", &source(before));
+  repo.commit("before");
+  repo.write("app.ts", &source(after));
+  let out = repo.run(&["diff", "--json"]);
+  output_json(&out)["files"][0]["changes"][0]["parts"].clone()
+}
+
+#[test]
+fn diff_marks_a_changed_superclass_type_argument() {
+  assert_eq!(
+    superclass_change("string", "number"),
+    json!(["sig", "bases"])
+  );
+}
+
+#[test]
+fn diff_marks_a_changed_nested_superclass_type_argument() {
+  assert_eq!(
+    superclass_change("ReadonlyArray<string>", "ReadonlyArray<number>"),
+    json!(["sig", "bases"])
+  );
+}
+
+#[test]
+fn map_records_each_complete_typescript_base_once() {
+  let repo = Repo::new();
+  repo.write(
+    "app.ts",
+    "declare namespace ns { class Box<T> {} }\n\
+     interface Gate<T> {}\n\
+     class Box<T> {}\n\
+     class Simple extends Box<number> {}\n\
+     class Nested extends Box<ReadonlyArray<number>> {}\n\
+     class Qualified extends ns./* owner */ Box /* argument */ <number> implements /* interface */ Gate<number> {}\n\
+     class Parenthesized extends (Box)<number> {}\n\
+     class Empty extends null {}\n",
+  );
+
+  let out = repo.run(&["map", "app.ts", "--json"]);
+  let doc = output_json(&out);
+  let rows: Vec<_> = doc["files"][0]["declarations"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter(|row| {
+      matches!(
+        row["name"].as_str(),
+        Some("Simple" | "Nested" | "Qualified" | "Parenthesized" | "Empty")
+      )
+    })
+    .map(|row| (&row["name"], row.get("bases")))
+    .collect();
+  assert_eq!(
+    rows,
+    [
+      (&json!("Simple"), Some(&json!(["Box<number>"]))),
+      (
+        &json!("Nested"),
+        Some(&json!(["Box<ReadonlyArray<number>>"]))
+      ),
+      (
+        &json!("Qualified"),
+        Some(&json!(["ns.Box<number>", "Gate<number>"]))
+      ),
+      (&json!("Parenthesized"), Some(&json!(["Box<number>"]))),
+      (&json!("Empty"), None),
+    ]
+  );
+}
+
+#[test]
+fn generic_typescript_subclasses_match_the_unparameterized_query() {
+  let repo = Repo::new();
+  repo.write(
+    "app.ts",
+    "class Box<T> {}\n\
+     class Simple extends Box<number> {}\n\
+     class Nested extends Box<ReadonlyArray<number>> {}\n",
+  );
+
+  let out = repo.run(&["implements", "Box", "app.ts", "--json"]);
+  assert_eq!(match_names(&out), ["Nested", "Simple"]);
+}
+
+#[test]
+fn csharp_enum_storage_type_is_not_an_implementation_in_call_graph() {
+  let repo = Repo::new();
+  repo.write(
+    "Types.cs",
+    "namespace P {\n\
+       public class Byte {}\n\
+       public enum Small : Byte { A }\n\
+       public class RealSub : Byte {}\n\
+     }\n",
+  );
+
+  let out = repo.run(&["callers", "Byte", ".", "--rebuild"]);
+  assert!(out.status.success(), "stderr: {}", stderr(&out));
+  let text = stdout(&out);
+  assert!(text.contains("RealSub"), "expected RealSub:\n{text}");
+  assert!(
+    !text.contains("Small"),
+    "enum storage type must not appear as an implementation:\n{text}"
+  );
+}
+
+#[test]
+fn csharp_enum_storage_type_stays_in_the_signature() {
+  let repo = Repo::new();
+  repo.write("Enums.cs", "enum Small : byte { A }");
+
+  let out = repo.run(&["map", "Enums.cs", "--json"]);
+  let doc = output_json(&out);
+  let decl = &doc["files"][0]["declarations"][0];
+  assert_eq!(
+    (&decl["signature"], decl.get("bases")),
+    (&json!("enum Small : byte"), None)
+  );
+}
+
+#[test]
+fn php_clauses_record_extends_and_implements_and_skip_comments() {
+  let repo = Repo::new();
+  repo.write(
+    "types.php",
+    "<?php\n\
+     interface Root {}\n\
+     interface Other {}\n\
+     interface Sub extends /* note */ Root, Other {}\n\
+     class Leaf implements /* note */ Root {}\n\
+     class Hard extends /* base */ Leaf implements Other {}\n",
+  );
+
+  let out = repo.run(&["map", "types.php", "--json"]);
+  let doc = output_json(&out);
+  let rows: Vec<_> = doc["files"][0]["declarations"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter(|row| matches!(row["name"].as_str(), Some("Sub" | "Leaf" | "Hard")))
+    .map(|row| (&row["name"], &row["bases"]))
+    .collect();
+  assert_eq!(
+    rows,
+    [
+      (&json!("Sub"), &json!(["Root", "Other"])),
+      (&json!("Leaf"), &json!(["Root"])),
+      (&json!("Hard"), &json!(["Leaf", "Other"])),
+    ]
+  );
+}
+
+#[test]
+fn php_and_ruby_bases_reach_the_call_graph() {
+  let repo = Repo::new();
+  repo.write(
+    "shapes.php",
+    "<?php\ninterface PhpRoot {}\nclass PhpChild implements PhpRoot {}\n",
+  );
+  repo.write(
+    "shapes.rb",
+    "class RubyRoot\nend\nclass RubyChild < RubyRoot\nend\n",
+  );
+
+  let php_callers = repo.run(&["callers", "PhpRoot", ".", "--rebuild"]);
+  assert!(
+    php_callers.status.success(),
+    "stderr: {}",
+    stderr(&php_callers)
+  );
+  assert!(
+    stdout(&php_callers).contains("PhpChild"),
+    "expected PhpChild in callers PhpRoot:\n{}",
+    stdout(&php_callers)
+  );
+
+  let php_callees = repo.run(&["callees", "PhpChild", "."]);
+  assert!(
+    php_callees.status.success(),
+    "stderr: {}",
+    stderr(&php_callees)
+  );
+  assert!(
+    stdout(&php_callees).contains("PhpRoot"),
+    "expected PhpRoot in callees PhpChild:\n{}",
+    stdout(&php_callees)
+  );
+
+  let ruby_callers = repo.run(&["callers", "RubyRoot", "."]);
+  assert!(
+    ruby_callers.status.success(),
+    "stderr: {}",
+    stderr(&ruby_callers)
+  );
+  assert!(
+    stdout(&ruby_callers).contains("RubyChild"),
+    "expected RubyChild in callers RubyRoot:\n{}",
+    stdout(&ruby_callers)
+  );
+
+  let ruby_callees = repo.run(&["callees", "RubyChild", "."]);
+  assert!(
+    ruby_callees.status.success(),
+    "stderr: {}",
+    stderr(&ruby_callees)
+  );
+  assert!(
+    stdout(&ruby_callees).contains("RubyRoot"),
+    "expected RubyRoot in callees RubyChild:\n{}",
+    stdout(&ruby_callees)
+  );
+}
+
+#[test]
+fn typescript_generic_superclass_resolves_inherited_receiver_call_exact() {
+  let repo = Repo::new();
+  repo.write("base.ts", "export class Box<T> {\n  save() {}\n}\n");
+  repo.write(
+    "child.ts",
+    "import { Box } from './base';\n\
+     export class Child extends Box<string> {}\n\
+     export function run(c: Child) {\n\
+       c.save();\n\
+     }\n",
+  );
+
+  let out = repo.run(&["callees", "run", ".", "--json", "--rebuild"]);
+  let doc = output_json(&out);
+  let matches = doc["matches"].as_array().expect("matches array");
+  let save = matches
+    .iter()
+    .find(|c| {
+      c["target"]
+        .as_str()
+        .is_some_and(|target| target.ends_with("::Box::save"))
+    })
+    .unwrap_or_else(|| panic!("missing save callee: {doc}"));
+  assert_eq!(save["confidence"], "Exact", "{doc}");
+}
