@@ -963,7 +963,7 @@ pub mod mcp {
       Ok(v) => v,
       Err(e) => return crate::mcp::tools::CallResult::Error(format!("bad args: {e}")),
     };
-    let root = match crate::project_root::find_root_for(&a.path) {
+    let root = match crate::mcp::tools::root_for(&a.path) {
       Ok(r) => r,
       Err(e) => return crate::mcp::tools::CallResult::Error(e),
     };

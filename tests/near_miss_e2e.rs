@@ -367,3 +367,33 @@ fn a_name_nothing_is_like_points_at_a_listing() {
   let err = rejected(&r, &["callers", "zzz_nope", "--", "-my dir/m.py"]);
   assert!(err.contains("`ast-bro map './-my dir/m.py'`"), "{err}");
 }
+
+#[test]
+fn a_mistyped_file_of_a_graph_query_is_repaired() {
+  // `deps` and the queries of a symbol said only that the file is missing
+  // (#300).
+  let r = project();
+  let repair = "found the same file name at: src/main_helpers.rs";
+  let file = "main_helpers.rs";
+  for args in [
+    vec!["deps", file],
+    vec!["reverse-deps", file],
+    vec!["callers", "run_impact", file],
+  ] {
+    let err = rejected(&r, &args);
+    assert!(err.contains(repair), "{args:?}: {err}");
+  }
+  let doc = envelope(&r, &["deps", file, "--json"]);
+  assert_eq!(doc["hint"], repair, "{doc}");
+  for (tool, args) in [
+    ("deps", serde_json::json!({"file": file})),
+    ("reverse_deps", serde_json::json!({"file": file})),
+    (
+      "callers",
+      serde_json::json!({"target": "run_impact", "path": file}),
+    ),
+  ] {
+    let (is_error, text) = tool_text(&mcp_call(&r, tool, args));
+    assert!(is_error && text.contains(repair), "{tool}: {text}");
+  }
+}
