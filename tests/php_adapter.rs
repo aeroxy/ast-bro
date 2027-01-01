@@ -8,6 +8,8 @@
 //!      prefix that tree-sitter-php already includes in the name token.
 //!   4. Top-level functions co-exist with class bodies.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -242,4 +244,85 @@ fn php_surface_names_resolve_in_callers() {
       "callers {query} missed caller:\n{callers}"
     );
   }
+}
+
+fn ok(r: &common::Repo, args: &[&str]) -> String {
+  let out = r.run(args);
+  assert!(out.status.success(), "{args:?}: {}", common::stderr(&out));
+  common::stdout(&out)
+}
+
+#[test]
+fn a_constant_has_its_name() {
+  let r = common::Repo::new();
+  r.write(
+    "e.php",
+    "<?php\nconst LIMIT = 5;\nclass E {\n    const MIN = 1, LOW = 0;\n    #[Api] // since 2.0\n    public const int MAX = 9;\n\
+     \x20   final protected const X = 2;\n    private const OWN = 4;\n\
+     \x20   public /* any */ const ANY = self::OWN;\n}\ninterface I { const Y = 3; }\n",
+  );
+  let map = ok(&r, &["map", "e.php"]);
+  for line in [
+    "const LIMIT  L2",
+    "    const MIN  L4",
+    "    const LOW  L4",
+    "    public const int MAX  L5-6",
+    "    final protected const X  L7",
+    "    private const OWN  L8",
+    "    public const ANY  L9",
+    "    const Y  L11",
+  ] {
+    assert!(map.contains(line), "{line}: {map}");
+  }
+  let show = ok(&r, &["show", "e.php", "MIN", "MAX"]);
+  assert!(show.contains("\nMIN = 1\n"), "{show}");
+  let whole = "#[Api] // since 2.0\n    public const int MAX = 9;";
+  assert!(show.contains(whole), "{show}");
+  let public = ok(&r, &["map", "e.php", "--no-private"]);
+  assert!(
+    public.contains("MAX") && !public.contains("OWN"),
+    "{public}"
+  );
+}
+
+/// Each name of a list is a declaration of its own, so a change of one is none of
+/// the others.
+#[test]
+fn a_changed_constant_is_the_only_one_in_a_diff() {
+  let r = common::Repo::new();
+  r.write(
+    "e.php",
+    "<?php\nclass E {\n    const MIN = 1,\n        MAX = 9;\n}\n",
+  );
+  r.commit("one");
+  r.write(
+    "e.php",
+    "<?php\nclass E {\n    const MIN = 1,\n        MAX = 10;\n}\n",
+  );
+  let diff = ok(&r, &["diff"]);
+  assert!(diff.contains("E.MAX"), "{diff}");
+  assert!(!diff.contains("E.MIN"), "{diff}");
+  // Nor is one beside it that comes or goes.
+  r.write(
+    "e.php",
+    "<?php\nclass E {\n    const LOW = 0, MIN = 1,\n        MAX = 9, TOP = 10;\n}\n",
+  );
+  let diff = ok(&r, &["diff"]);
+  assert!(diff.contains("E.LOW") && diff.contains("E.TOP"), "{diff}");
+  assert!(!diff.contains("E.MIN") && !diff.contains("E.MAX"), "{diff}");
+  // What they share is theirs, and not the class's.
+  r.write(
+    "e.php",
+    "<?php\nclass E {\n    private const MIN = 1,\n        MAX = 9;\n}\n",
+  );
+  let diff = ok(&r, &["diff"]);
+  assert!(diff.contains("E.MIN") && diff.contains("E.MAX"), "{diff}");
+  assert!(!diff.contains("class E"), "{diff}");
+  // An attribute is listed with the class.
+  r.write(
+    "e.php",
+    "<?php\nclass E {\n    #[Old]\n    const MIN = 1,\n        MAX = 9;\n}\n",
+  );
+  let diff = ok(&r, &["diff"]);
+  assert!(diff.contains("class E"), "{diff}");
 }

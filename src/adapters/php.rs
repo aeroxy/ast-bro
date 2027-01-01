@@ -50,25 +50,17 @@ fn _walk_program<'a, D: Doc>(
     let statement_namespace = adapter == PhpAdapter::Scoped
       && child.kind() == "namespace_definition"
       && child.field("body").is_none();
-    let Some(decl) = _node_to_decl(&child, src, adapter) else {
-      // `return [...];` below the last declaration is the namespace's too.
-      if let Some(ns) = &mut open {
-        ns.end_line = child.end_pos().line() + 1;
-        ns.end_byte = child.range().end;
-      }
-      continue;
-    };
+    let decls = _node_to_decls(&child, src, adapter);
     if statement_namespace {
-      if let Some(previous) = open.take() {
-        out.push(previous);
-      }
-      open = Some(decl);
+      out.extend(open.take());
+      open = decls.into_iter().next();
     } else if let Some(ns) = &mut open {
-      ns.end_line = decl.end_line;
-      ns.end_byte = decl.end_byte;
-      ns.children.push(decl);
+      // `return [...];` below the last declaration is the namespace's too.
+      ns.end_line = child.end_pos().line() + 1;
+      ns.end_byte = child.range().end;
+      ns.children.extend(decls);
     } else {
-      out.push(decl);
+      out.extend(decls);
     }
   }
   if let Some(ns) = open {
@@ -76,28 +68,24 @@ fn _walk_program<'a, D: Doc>(
   }
 }
 
-fn _node_to_decl<'a, D: Doc>(
+/// The declarations of the statement `node`: several for `const A = 1, B = 2;`.
+fn _node_to_decls<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
   adapter: PhpAdapter,
-) -> Option<Declaration> {
-  let kind = node.kind();
-
-  if kind == "class_declaration" || kind == "interface_declaration" || kind == "trait_declaration" {
-    return _class_to_decl(node, src, adapter);
-  } else if kind == "function_definition" {
-    return _function_to_decl(node, src);
-  } else if kind == "method_declaration" {
-    return _method_to_decl(node, src);
-  } else if kind == "namespace_definition" {
-    return _namespace_to_decl(node, src, adapter);
-  } else if kind == "const_declaration" || kind == "class_const_declaration" {
-    return _const_to_decl(node, src);
-  } else if kind == "property_declaration" {
-    return _property_to_decl(node, src);
-  }
-
-  None
+) -> Vec<Declaration> {
+  let decl = match node.kind().as_ref() {
+    "class_declaration" | "interface_declaration" | "trait_declaration" => {
+      _class_to_decl(node, src, adapter)
+    }
+    "function_definition" => _function_to_decl(node, src),
+    "method_declaration" => _method_to_decl(node, src),
+    "namespace_definition" => _namespace_to_decl(node, src, adapter),
+    "const_declaration" => return _const_to_decls(node),
+    "property_declaration" => _property_to_decl(node, src),
+    _ => None,
+  };
+  decl.into_iter().collect()
 }
 
 fn _class_to_decl<'a, D: Doc>(
@@ -127,9 +115,7 @@ fn _class_to_decl<'a, D: Doc>(
       if !child.is_named() {
         continue;
       }
-      if let Some(decl) = _node_to_decl(&child, src, adapter) {
-        children.push(decl);
-      }
+      children.extend(_node_to_decls(&child, src, adapter));
     }
   }
 
@@ -300,9 +286,7 @@ fn _namespace_to_decl<'a, D: Doc>(
       if !child.is_named() {
         continue;
       }
-      if let Some(decl) = _node_to_decl(&child, src, adapter) {
-        children.push(decl);
-      }
+      children.extend(_node_to_decls(&child, src, adapter));
     }
   }
 
@@ -335,19 +319,53 @@ fn _namespace_to_decl<'a, D: Doc>(
   })
 }
 
-fn _const_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declaration> {
-  let name = node
-    .field("left")
-    .or_else(|| node.field("name"))
-    .map(|n| collapse_ws(&n.text()).trim().to_string())
-    .unwrap_or_else(|| "?".to_string());
+/// A declaration for each constant of `const MIN = 1, MAX = 9;`. One of several is
+/// only its own part of the statement, so a change to another is none to it.
+fn _const_to_decls<'a, D: Doc>(node: &Node<'a, D>) -> Vec<Declaration> {
+  let (visibility, modifiers) = _php_modifiers(node);
+  let elements = node.children().filter(|c| c.kind() == "const_element");
+  let elements: Vec<_> = elements.collect();
+  let is_only = elements.len() == 1;
+  // `public const int`
+  let head = node.children().take_while(|c| c.kind() != "const_element");
+  let head = head.filter(|c| !matches!(c.kind().as_ref(), "attribute_list" | "comment" | "ERROR"));
+  let head: Vec<_> = head.collect();
+  let start = head.first().map(|c| c.range().start);
+  let head: Vec<_> = head.iter().map(|c| collapse_ws(&c.text())).collect();
+  let head = head.join(" ");
+  let to_decl = |element: &Node<'a, D>| {
+    // The grammar gives `const TRUE = OTHER;` no name, and the value has one.
+    let mut parts = element.children().take_while(|c| c.kind() != "=");
+    let name = parts.find(|c| c.kind() == "name")?.text();
+    let signature = format!("{head} {name}");
+    let whole = if is_only { node } else { element };
+    let kind = (DeclarationKind::Field, "const");
+    let mut decl = _plain_decl(whole, kind, name.to_string(), signature);
+    decl.visibility = visibility.clone();
+    decl.modifiers = modifiers.clone();
+    Some(decl)
+  };
+  let mut decls: Vec<_> = elements.iter().filter_map(to_decl).collect();
+  // What several share, `public const`, is no text of the class around them.
+  let first = decls.first_mut().filter(|_| !is_only);
+  if let (Some(first), Some(start)) = (first, start) {
+    first.doc_start_byte = start;
+  }
+  decls
+}
 
-  let sig = format!("const {}", name);
+/// A declaration with nothing but a name and a signature.
+fn _plain_decl<D: Doc>(
+  node: &Node<D>,
+  (kind, native_kind): (DeclarationKind, &str),
+  name: String,
+  signature: String,
+) -> Declaration {
   let range = node.range();
-  Some(Declaration {
-    kind: DeclarationKind::Field,
+  Declaration {
+    kind,
     name,
-    signature: sig,
+    signature,
     bases: Vec::new(),
     attrs: Vec::new(),
     docs: Vec::new(),
@@ -359,12 +377,12 @@ fn _const_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declara
     start_byte: range.start,
     end_byte: range.end,
     doc_start_byte: range.start,
-    native_kind: Some("const".to_string()),
+    native_kind: Some(native_kind.to_string()),
     modifiers: Vec::new(),
     deprecated: false,
     children: Vec::new(),
     calls: Vec::new(),
-  })
+  }
 }
 
 fn _property_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declaration> {
