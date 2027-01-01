@@ -93,5 +93,6 @@ fn every_roots_repository_has_its_worktrees_left_out() {
 
   let show = stdout(&r.run(&["show", ".", other.path().to_str().unwrap(), "foo"]));
   assert_eq!(show.matches("foo (function)").count(), 2, "{show}");
-  assert!(!show.contains("wt/lib"), "{show}");
+  // The random name of the repository's own folder can end in `wt` (#312).
+  assert!(!show.contains("/wt/lib"), "{show}");
 }
