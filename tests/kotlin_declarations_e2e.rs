@@ -68,3 +68,17 @@ fn a_property_with_an_accessor_is_a_property_and_one_without_a_field() {
   assert_eq!(kind("count").as_deref(), Some("field"), "{widget}");
   assert_eq!(kind("id").as_deref(), Some("field"), "{widget}");
 }
+
+#[test]
+fn an_enum_class_is_an_enum() {
+  let r = Repo::new();
+  r.write(
+    "E.kt",
+    "interface HasLabel\nenum class Suit : HasLabel { A, B }\nclass Tag\n",
+  );
+  let doc = map(&r, &["map", "E.kt", "--json", "--compact"]);
+  let doc: serde_json::Value = serde_json::from_str(&doc).unwrap();
+  let decls = doc["files"][0]["declarations"].as_array().unwrap();
+  let kinds: Vec<_> = decls.iter().map(|d| d["kind"].as_str().unwrap()).collect();
+  assert_eq!(kinds, ["interface", "enum", "class"]);
+}

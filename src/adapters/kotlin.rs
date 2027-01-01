@@ -265,6 +265,9 @@ fn _class_decl_kind<'a, D: Doc>(node: &Node<'a, D>) -> DeclarationKind {
     if c.kind() == "interface" {
       return DeclarationKind::Interface;
     }
+    if c.kind() == "enum" {
+      return DeclarationKind::Enum;
+    }
     if c.kind() == "class" {
       break;
     }
@@ -273,9 +276,6 @@ fn _class_decl_kind<'a, D: Doc>(node: &Node<'a, D>) -> DeclarationKind {
     for m in mods.children() {
       if m.kind() == "class_modifier" {
         let token = m.text().trim().to_string();
-        if token == "enum" {
-          return DeclarationKind::Enum;
-        }
         if token == "data" {
           return DeclarationKind::Record;
         }
