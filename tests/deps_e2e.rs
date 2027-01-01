@@ -897,6 +897,114 @@ fn reverse_deps_header_shapes_are_all_pinned() {
     .contains("(2 total within --depth 1; showing 1 — raise --limit to see the rest)"));
 }
 
+/// The path of an edge kept a `..` that an import ends in or has behind a
+/// `./`, and nothing found the file by its own path then (#341).
+#[test]
+fn a_dot_dot_anywhere_in_an_import_is_folded() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = &tmp.path().join("project");
+  std::fs::create_dir_all(root.join(".git")).unwrap();
+  // Outside the project.
+  write_in(tmp.path(), "index.ts", "export const no = 1;\n");
+  write_in(tmp.path(), "__init__.py", "");
+  write_in(tmp.path(), "project.ts", "export const no = 1;\n");
+  write_in(tmp.path(), "project.py", "");
+  write_in(root, "out.ts", "import { no } from '..';\n");
+  write_in(root, "out.py", "from .. import *\n");
+  write_in(root, "again.ts", "import { no } from '../project';\n");
+  write_in(root, "__init__.py", "X = 1\n");
+  write_in(root, "in.py", "from . import X\n");
+  write_in(root, "src/index.ts", "import { one } from './a/one';\n");
+  // Beside the folders, and never what `..` means.
+  write_in(root, "src.ts", "export const no = 1;\n");
+  write_in(root, "src/a.ts", "export const no = 1;\n");
+  write_in(root, "src/a/index.ts", "export const a = 1;\n");
+  write_in(root, "src/a/one.ts", "import { one } from '..';\n");
+  write_in(root, "src/a/two.ts", "import { one } from './../index';\n");
+  write_in(root, "src/a/b/deep.ts", "import { one } from '../..';\n");
+  write_in(root, "src/a/b/up.ts", "import { a } from '../';\n");
+  write_in(root, "src/a/b/twice.ts", "import { a } from '..//index';\n");
+  write_in(root, "src/a/b/below.ts", "import { a } from './/up';\n");
+  write_in(root, "src/a/here.js", "const a = require('.');\n");
+  write_in(root, "pkg/__init__.py", "");
+  write_in(root, "pkg/sub/mod.py", "from .. import *\n");
+  write_in(root, "pkg/sub/deep/mod.py", "from ... import *\n");
+  write_in(root, "pkg/sub/deep/none.py", "from .. import *\n");
+  write_in(root, "pkg/same.py", "from . import *\n");
+  write_in(root, "pkg.py", "");
+  write_in(root, "stubs/__init__.pyi", "");
+  write_in(
+    root,
+    "stubs/use.py",
+    "from . import *\nfrom .low import f\n",
+  );
+  write_in(root, "stubs/low/__init__.pyi", "");
+  write_in(root, "lib/h.php", "<?php\n");
+  write_in(root, "web/a.php", "<?php\nrequire './../lib/h.php';\n");
+  write_in(root, "web/a.rb", "require_relative './../lib/r'\n");
+  write_in(root, "lib/r.rb", "");
+  write_in(root, "web/a.cpp", "#include \"./../lib/c.h\"\n");
+  write_in(root, "lib/c.h", "");
+  write_in(root, "web/b.cpp", "#include \"/opt/c.h\"\n");
+  write_in(root, "web/opt/c.h", "");
+
+  let (_, edges, external) = graph_answer(root, true);
+  let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+  let pairs = |rows: &serde_json::Value, to: &str| -> Vec<(String, String)> {
+    let rows = rows.as_array().unwrap().iter();
+    rows.map(|e| (text(&e["from"]), text(&e[to]))).collect()
+  };
+  let edges = pairs(&edges, "to");
+  let want = [
+    ("in.py", "__init__.py"),
+    ("pkg/same.py", "pkg/__init__.py"),
+    ("pkg/sub/deep/mod.py", "pkg/__init__.py"),
+    ("pkg/sub/mod.py", "pkg/__init__.py"),
+    ("src/a/b/below.ts", "src/a/b/up.ts"),
+    ("src/a/b/deep.ts", "src/index.ts"),
+    ("src/a/b/twice.ts", "src/a/index.ts"),
+    ("src/a/b/up.ts", "src/a/index.ts"),
+    ("src/a/here.js", "src/a/index.ts"),
+    ("src/a/one.ts", "src/index.ts"),
+    ("src/a/two.ts", "src/index.ts"),
+    ("src/index.ts", "src/a/one.ts"),
+    ("stubs/use.py", "stubs/__init__.pyi"),
+    ("stubs/use.py", "stubs/low/__init__.pyi"),
+    ("web/a.cpp", "lib/c.h"),
+    ("web/a.php", "lib/h.php"),
+    ("web/a.rb", "lib/r.rb"),
+  ];
+  let want = want.map(|(from, to)| (from.to_string(), to.to_string()));
+  assert_eq!(edges, want);
+  let want = [
+    ("again.ts", "../project"),
+    ("out.py", ".."),
+    ("out.ts", ".."),
+    ("pkg/sub/deep/none.py", ".."),
+    ("web/b.cpp", "/opt/c.h"),
+  ];
+  let want = want.map(|(from, spec)| (from.to_string(), spec.to_string()));
+  assert_eq!(pairs(&external, "spec"), want);
+
+  let (_, out, _) = run_in(root, &["reverse-deps", "src/index.ts"]);
+  assert!(out.contains("(3 total)"), "{out}");
+  let (code, out, _) = run_in(root, &["cycles", "."]);
+  assert_eq!(code, 3, "{out}");
+}
+
+#[test]
+#[cfg(unix)]
+fn an_absolute_include_can_lead_into_the_project() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = &tmp.path().canonicalize().unwrap();
+  std::fs::create_dir_all(root.join(".git")).unwrap();
+  let include = format!("#include \"{}/lib/c.h\"\n", root.display());
+  write_in(root, "web/a.c", &include);
+  write_in(root, "lib/c.h", "");
+  let (_, edges, _) = graph_answer(root, true);
+  assert!(has_edge(&edges, "web/a.c", "lib/c.h"), "{edges}");
+}
+
 // ---- Incremental update parity (issue #93) ----
 //
 // An incremental update must give the answer a cold build gives. Each test

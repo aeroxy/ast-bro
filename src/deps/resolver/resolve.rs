@@ -120,14 +120,9 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
 
   // Python relative imports come in as a key like `./x/y` or
   // `../pkg/util` — `extract` already accounts for the leading dots.
-  if spec.starts_with("./") || spec.starts_with("../") {
-    return resolve_relative_path(spec, ctx, idx);
-  }
-
-  // TS/JS relative: `./foo` / `../foo`.
-  if (matches!(ctx.lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript))
-    && (spec.starts_with('.'))
-  {
+  // `import ".."` and Python's `from .. import *` have no slash.
+  let dots = matches!(spec, "." | "..");
+  if dots || spec.starts_with("./") || spec.starts_with("../") {
     return resolve_relative_path(spec, ctx, idx);
   }
 
@@ -430,8 +425,7 @@ pub(crate) fn lexical_join(dir: &Path, rel: &str) -> PathBuf {
 /// `a.b` and takes `resolve` alone: `tools/a.py` is not it.
 pub fn resolve_from_import(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<PathBuf> {
   resolve(spec, ctx, idx).or_else(|| {
-    let relative = spec.starts_with("./") || spec.starts_with("../");
-    if ctx.lang != Lang::Python || relative {
+    if ctx.lang != Lang::Python || spec.starts_with('.') {
       return None;
     }
     let (parent, _) = spec.rsplit_once(['/', '.'])?;
@@ -441,30 +435,50 @@ pub fn resolve_from_import(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) 
 
 /// Walk a relative `./x/y` style path against `from_file`'s directory.
 fn resolve_relative_path(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<PathBuf> {
-  let parent = ctx.from_file.parent()?;
-  let mut cur = parent.to_path_buf();
-  let mut remaining = spec;
-  while let Some(rest) = remaining.strip_prefix("../") {
-    cur = cur.parent()?.to_path_buf();
-    remaining = rest;
+  // `#include "/opt/x.h"` comes as `.//opt/x.h`, as in PHP and Ruby. In TS
+  // that is a file below the importer's folder.
+  let absolute = spec.strip_prefix("./").filter(|_| !is_ts(ctx.lang));
+  let absolute = absolute.filter(|path| Path::new(path).has_root());
+  let target = lexical_join(ctx.from_file.parent()?, absolute.unwrap_or(spec));
+  let is_ours = |p: &Path| p.starts_with(&idx.root) && p.is_file();
+  // `import ".."` asks for the `index.ts` of that folder, and not for a
+  // `src.ts` beside it.
+  if matches!(spec.rsplit('/').next(), Some("" | "." | "..")) {
+    return folder_index(&target, ctx.lang, is_ours);
   }
-  while let Some(rest) = remaining.strip_prefix("./") {
-    remaining = rest;
-  }
-  let target = cur.join(remaining);
-  if let Some(p) = probe_path(&target, ctx, Path::is_file) {
+  if let Some(p) = probe_path(&target, ctx, is_ours) {
     return Some(p);
   }
   // Last-ditch: ask the suffix index using the relative key.
-  let rel = match target.strip_prefix(&idx.root) {
-    Ok(r) => r
-      .components()
-      .map(|c| c.as_os_str().to_string_lossy().into_owned())
-      .collect::<Vec<_>>()
-      .join("/"),
-    Err(_) => target.display().to_string(),
-  };
+  let rel = target.strip_prefix(&idx.root).ok()?;
+  let rel = rel
+    .components()
+    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+    .collect::<Vec<_>>()
+    .join("/");
   pick_closest(idx.lookup(&rel), ctx)
+}
+
+fn is_ts(lang: Lang) -> bool {
+  matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
+}
+
+/// What an import of TS or JS can leave out at the end, in the order tried.
+const TS_EXTENSIONS: [&str; 10] = [
+  ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".json",
+];
+
+/// The file an import of the folder `dir` means.
+fn folder_index(dir: &Path, lang: Lang, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+  let index = |e: &&str| dir.join(format!("index{e}"));
+  match lang {
+    Lang::Python => {
+      let inits = ["__init__.py", "__init__.pyi"].iter();
+      inits.map(|name| dir.join(name)).find(|p| exists(p))
+    }
+    _ if is_ts(lang) => TS_EXTENSIONS.iter().map(index).find(|p| exists(p)),
+    _ => None,
+  }
 }
 
 /// The file `target` names: the path itself, with the language's
@@ -484,23 +498,14 @@ fn probe_path(
     return Some(target.to_path_buf());
   }
   // Try common extensions for TS/JS.
-  if matches!(ctx.lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript) {
-    let ext_order: &[&str] = &[
-      ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".json",
-    ];
-    for e in ext_order {
+  if is_ts(ctx.lang) {
+    for e in TS_EXTENSIONS {
       let p = with_ext(target, e);
       if exists(&p) {
         return Some(p);
       }
     }
-    // Index file fallback.
-    for e in ext_order {
-      let p = target.join(format!("index{}", e));
-      if exists(&p) {
-        return Some(p);
-      }
-    }
+    return folder_index(target, ctx.lang, exists);
   }
   if ctx.lang == Lang::Python {
     for e in [".py", ".pyi"] {
@@ -509,8 +514,7 @@ fn probe_path(
         return Some(p);
       }
     }
-    let init = target.join("__init__.py");
-    if exists(&init) {
+    if let Some(init) = folder_index(target, ctx.lang, &exists) {
       return Some(init);
     }
     // The imported name may not be its own file — drop the trailing
@@ -523,10 +527,7 @@ fn probe_path(
           return Some(p);
         }
       }
-      let init_parent = parent.join("__init__.py");
-      if exists(&init_parent) {
-        return Some(init_parent);
-      }
+      return folder_index(parent, ctx.lang, exists);
     }
   }
   None
