@@ -288,11 +288,15 @@ fn a_read_outside_the_workspace_reaches_the_permission_prompt() {
   ));
   let gemini = |cwd: &TempDir| {
     serde_json::json!({
-      "cwd": cwd.path(), "tool_name": "read_file", "tool_input": {"absolute_path": p}
+      "cwd": cwd.path(), "tool_name": "read_file", "tool_input": {"file_path": p}
     })
   };
   assert!(!substituted("gemini", gemini(&work), None));
   assert!(substituted("gemini", gemini(&other), None));
+  // A relative path starts at `cwd`, and not where the hook runs.
+  let mut relative = gemini(&other);
+  relative["tool_input"]["file_path"] = "big.rs".into();
+  assert!(substituted("gemini", relative, None));
 }
 
 /// A UTF-16 script without an extension: both its shebang and its lines are
@@ -358,7 +362,7 @@ fn gemini_substitutes_for_big_file() {
   let dir = TempDir::new().unwrap();
   let p = big_file(&dir);
   let stdin = serde_json::json!({
-      "tool_name": "read_file", "tool_input": {"absolute_path": p}
+      "tool_name": "read_file", "tool_input": {"file_path": p}
   })
   .to_string();
   let (stdout, _, code) = run_hook("gemini", &stdin, &["--min-lines", "200"]);
