@@ -1481,3 +1481,67 @@ fn mcp_context_kind_picks_either_half_of_a_shared_qualified_name() {
   assert!(is_error, "{resp}");
   assert!(text.contains("callable"), "{text}");
 }
+
+#[test]
+fn php_statement_namespaces_preserve_the_map_v1_outline() {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::write(
+    tmp.path().join("account.php"),
+    r"<?php namespace App\Billing; class Account {}",
+  )
+  .unwrap();
+  for tool in ["map", "digest"] {
+    let resp = call_tool(
+      tmp.path(),
+      tool,
+      serde_json::json!({"paths": ["account.php"], "json": true}),
+    );
+    let (_, is_error, text) = result_of(&resp);
+    assert!(!is_error, "{resp}");
+    let doc: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(doc["schema"], "ast-bro.map.v1");
+    assert_eq!(
+      doc["files"][0]["declarations"][0]["signature"],
+      r"namespace App\Billing"
+    );
+    assert_eq!(doc["files"][0]["declarations"][0].get("children"), None);
+    assert_eq!(
+      doc["files"][0]["declarations"][1]["signature"],
+      "class Account"
+    );
+  }
+}
+
+#[test]
+fn mcp_show_accepts_native_namespace_spellings() {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::write(
+    tmp.path().join("types.cpp"),
+    "namespace A::B { struct Root {}; } namespace Other::A::B { struct Root {}; }\n",
+  )
+  .unwrap();
+  std::fs::write(
+    tmp.path().join("types.php"),
+    "<?php\nnamespace App\\Base;\nclass Root {}\n",
+  )
+  .unwrap();
+
+  for (path, sym, want) in [
+    ("types.cpp", "::A::B::Root", "A.B.Root"),
+    ("types.php", r"\App\Base\Root", "App.Base.Root"),
+  ] {
+    let resp = call_tool(
+      tmp.path(),
+      "show",
+      serde_json::json!({"path": path, "symbols": [sym], "json": true}),
+    );
+    let (_, is_error, text) = result_of(&resp);
+    assert!(!is_error, "{sym}: {resp}");
+    let doc: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(doc["total"], 1, "{sym}: {doc}");
+    assert_eq!(
+      doc["files"][0]["matches"][0]["qualified_name"], want,
+      "{sym}: {doc}"
+    );
+  }
+}

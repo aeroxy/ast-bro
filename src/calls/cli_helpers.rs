@@ -160,7 +160,14 @@ fn resolve_in(
   symbol: &str,
   members: bool,
 ) -> Vec<ResolvedTarget> {
-  let parts: Vec<&str> = symbol.split('.').collect();
+  // Keep free-text names that hold spaces (such as ExUnit `test parses a\b
+  // paths`) intact when splitting on `\`, matching `qn_segments`.
+  let parts: Vec<&str> = if symbol.contains(' ') {
+    symbol.split('.').collect()
+  } else {
+    let trimmed = symbol.strip_prefix('\\').unwrap_or(symbol);
+    trimmed.split(['.', '\\']).collect()
+  };
 
   // Each match with whether it starts at a declaration's name rather than
   // inside a dotted one: `Shop.Money` names `Shop.Money` in full, and only
@@ -376,10 +383,10 @@ fn qn_matches(qn: &Qn, raw: &str, parts: &[&str]) -> Option<bool> {
 
 /// The segments a query's dotted parts are matched against: the file, then
 /// one segment per name, each with whether it starts a qn segment. A dotted
-/// name (`namespace Shop.Billing`) is one qn segment but one query part per
-/// dot, as `show` reads it. The file stays whole, and so do a name that is
-/// nothing but dots and a free-text label with a space (ExUnit's `test
-/// reads map.field`).
+/// or PHP-namespaced name (`namespace Shop.Billing`, `namespace App\Billing`)
+/// is one qn segment but one query part per separator, as `show` reads it.
+/// The file stays whole, and so do a name that is nothing but separators and
+/// a free-text label with a space (ExUnit's `test reads map.field`).
 fn qn_segments(qn: &Qn) -> Vec<(&str, bool)> {
   let mut split = qn.0.split("::");
   let file = split.next();
@@ -387,7 +394,7 @@ fn qn_segments(qn: &Qn) -> Vec<(&str, bool)> {
     .into_iter()
     .map(|f| (f, true))
     .chain(split.flat_map(|s| {
-      let pieces: Vec<&str> = s.split('.').filter(|p| !p.is_empty()).collect();
+      let pieces: Vec<&str> = s.split(['.', '\\']).filter(|p| !p.is_empty()).collect();
       if pieces.is_empty() || s.contains(' ') {
         vec![(s, true)]
       } else {
@@ -431,6 +438,24 @@ mod tests {
     assert_eq!(
       split_file_filter("src/foo.rs:Foo.bar"),
       (Some("src/foo.rs"), "Foo.bar")
+    );
+  }
+
+  #[test]
+  fn spaced_name_with_backslash_matches_whole_and_php_namespace_splits() {
+    let exunit = Qn::new("test/p_test.exs::PT::test parses a\\b paths");
+    assert_eq!(
+      qn_matches(
+        &exunit,
+        "test parses a\\b paths",
+        &["test parses a\\b paths"]
+      ),
+      Some(true)
+    );
+    let php = Qn::new("repo.php::App\\Base::Repo::save");
+    assert_eq!(
+      qn_matches(&php, "App.Base.Repo.save", &["App", "Base", "Repo", "save"]),
+      Some(true)
     );
   }
 }

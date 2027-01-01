@@ -767,3 +767,96 @@ fn log_without_a_path_searches_the_whole_repository() {
     "{s}"
   );
 }
+
+fn php_symbol_history() -> (Repo, String) {
+  let repo = Repo::new();
+  repo.write(
+    "account.php",
+    include_str!("fixtures/php_adapter/sample.php"),
+  );
+  let sha = repo.commit("add PHP account");
+  (repo, sha)
+}
+
+fn assert_php_log(repo: &Repo, query: &str, qualified: &str, sha: &str) {
+  let log = repo.run(&["log", query, "account.php", "--json"]);
+  assert_eq!(log.status.code(), Some(0), "{query}: {}", stderr(&log));
+  let document: serde_json::Value = serde_json::from_str(&stdout(&log)).unwrap();
+  assert_eq!(document["symbol"], qualified, "{document}");
+  assert_eq!(document["events"][0]["what"], "added", "{document}");
+  assert_eq!(document["events"][0]["commit"], sha, "{document}");
+}
+
+#[test]
+fn a_php_class_in_a_multi_segment_namespace_has_history() {
+  let (repo, sha) = php_symbol_history();
+  assert_php_log(&repo, "Account", "App.Billing.Account", &sha);
+}
+
+#[test]
+fn a_php_method_in_a_multi_segment_namespace_has_history() {
+  let (repo, sha) = php_symbol_history();
+  assert_php_log(&repo, "Account.bump", "App.Billing.Account.bump", &sha);
+}
+
+fn assert_php_show_round_trip(query: &str, expected: &str) {
+  let (repo, sha) = php_symbol_history();
+  let shown = repo.run(&["show", "account.php", query, "--json"]);
+  assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
+  let show: serde_json::Value = serde_json::from_str(&stdout(&shown)).unwrap();
+  let matched = &show["files"][0]["matches"][0];
+  let qualified = matched["qualified_name"].as_str().unwrap();
+  assert_eq!(qualified, expected);
+
+  let blamed = repo.run(&["blame", "account.php", "--json"]);
+  assert_eq!(blamed.status.code(), Some(0), "{}", stderr(&blamed));
+  let blame: serde_json::Value = serde_json::from_str(&stdout(&blamed)).unwrap();
+  let declaration = blame["declarations"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|row| row["kind"] == matched["kind"] && row["lines"][0] == matched["start_line"])
+    .unwrap();
+  assert_eq!(declaration["qualified_name"], qualified, "{blame}");
+  assert_php_log(&repo, qualified, expected, &sha);
+}
+
+#[test]
+fn a_php_class_name_from_show_round_trips_to_log_and_blame() {
+  assert_php_show_round_trip("Account", "App.Billing.Account");
+}
+
+#[test]
+fn a_php_method_name_from_show_round_trips_to_log_and_blame() {
+  assert_php_show_round_trip("Account.bump", "App.Billing.Account.bump");
+}
+
+#[test]
+fn a_php_method_in_a_braced_namespace_has_history() {
+  let repo = Repo::new();
+  repo.write(
+    "account.php",
+    r"<?php namespace App\Billing { class Account { function bump() {} } }",
+  );
+  let sha = repo.commit("add PHP account");
+  assert_php_log(&repo, "Account.bump", "App.Billing.Account.bump", &sha);
+}
+
+#[test]
+fn a_php_global_name_selects_a_symbol_at_a_revision() {
+  let (repo, _) = php_symbol_history();
+  let shown = repo.run(&[
+    "show",
+    "--rev",
+    "HEAD",
+    "account.php",
+    r"\App\Billing\Account",
+    "--json",
+  ]);
+  assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
+  let show: serde_json::Value = serde_json::from_str(&stdout(&shown)).unwrap();
+  assert_eq!(
+    show["files"][0]["matches"][0]["qualified_name"], "App.Billing.Account",
+    "{show}"
+  );
+}

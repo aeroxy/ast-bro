@@ -1138,6 +1138,13 @@ pub(crate) fn walk_and_parse(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<P
   walk_and_parse_where(paths, glob_str, None).0
 }
 
+pub(crate) fn walk_map_files(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<ParseResult> {
+  walk_and_parse_with(paths, glob_str, |path| {
+    main_helpers::parse_map_file(path).map_or(Read::Nothing, Read::Parsed)
+  })
+  .0
+}
+
 /// A test a file's text must pass before it is parsed: `false` when the text
 /// alone shows the file holds nothing the caller wants (#298).
 pub(crate) type TextTest<'a> = &'a (dyn Fn(&Path, &str) -> bool + Sync);
@@ -1188,6 +1195,14 @@ pub(crate) fn walk_and_parse_where(
   glob_str: Option<&str>,
   test: Option<TextTest<'_>>,
 ) -> (Vec<ParseResult>, Vec<PathBuf>) {
+  walk_and_parse_with(paths, glob_str, |path| parse_file_where(path, test))
+}
+
+fn walk_and_parse_with(
+  paths: &[PathBuf],
+  glob_str: Option<&str>,
+  read_file: impl Fn(&Path) -> Read + Sync,
+) -> (Vec<ParseResult>, Vec<PathBuf>) {
   let (tx, rx) = std::sync::mpsc::channel();
   let Some((builder, existing)) = build_filtered_walker(paths, glob_str) else {
     return (Vec::new(), Vec::new());
@@ -1198,12 +1213,13 @@ pub(crate) fn walk_and_parse_where(
   walker.run(|| {
     let tx = tx.clone();
     let root = root.clone();
+    let read_file = &read_file;
     Box::new(move |result| {
       if let Ok(entry) = result {
         if entry.file_type().is_some_and(|ft| ft.is_file())
           && !file_filter::should_skip_path(entry.path(), &root)
         {
-          let read = match parse_file_where(entry.path(), test) {
+          let read = match read_file(entry.path()) {
             Read::Parsed(parsed) => Ok(parsed),
             Read::Skipped => Err(entry.path().to_path_buf()),
             Read::Nothing => return ignore::WalkState::Continue,
@@ -1842,7 +1858,7 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
   let (paths, results, single_dir) = match &a.rev {
     None => {
       let paths = require_paths(command, &a.paths, a.json);
-      let results = walk_and_parse(&paths, a.glob.as_deref());
+      let results = walk_map_files(&paths, a.glob.as_deref());
       let single_dir = paths.len() == 1 && paths[0].is_dir();
       (paths, results, single_dir)
     }
@@ -1851,7 +1867,7 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
         Ok(found) => found,
         Err(e) => e.exit(a.json),
       };
-      let mut results = walk_and_parse(&resolved.mirrored, a.glob.as_deref());
+      let mut results = walk_map_files(&resolved.mirrored, a.glob.as_deref());
       tree.remap(&mut results);
       results.sort_by(|x, y| x.path.cmp(&y.path));
       let single_dir = resolved.typed.len() == 1 && resolved.kinds[0] == crate::rev::At::Dir;
@@ -2089,10 +2105,6 @@ fn run_show(
       .extra("targets", serde_json::json!(targets.len())),
     );
   }
-  // A mistyped path in the symbol slot must be diagnosed as a path,
-  // not answered as an absent symbol. At a revision, "mistyped" means
-  // absent there, or a glob that matched nothing there (one that matched
-  // would be a target).
   // Multi-target mode: anything other than one explicit file. Its
   // answer carries a coverage header, because a caller who did not
   // name the file cannot otherwise tell an absent symbol from a
@@ -2106,21 +2118,43 @@ fn run_show(
     t.remap(&mut results);
     results.sort_by(|a, b| a.path.cmp(&b.path));
   }
-  // A "path" the targets declare as a name is a symbol after all: a
-  // Markdown heading carries slashes routinely, and `map` lists it (#55).
-  // The first path-like argument they do not declare is the mistyped one.
-  let misread = match &tree {
-    None => crate::show::misread_path(&symbols, &results),
-    Some(_) => symbols
-      .iter()
-      .enumerate()
-      .find(|(j, s)| {
-        matches!(kinds[targets.len() + j], At::Missing | At::Glob)
-          && crate::show::looks_like_path(Path::new(s.as_str()))
-          && !crate::show::declares_name(&results, s)
-      })
-      .map(|(_, s)| s.as_str()),
-  };
+  let outcome = crate::show::resolve(results, skipped, &symbols, limit, multi);
+  // Check paths after lookup so a namespace or heading can contain a
+  // directory separator. Missing paths keep their path diagnostic.
+  let misread = outcome
+    .per_symbol
+    .iter()
+    .enumerate()
+    .find_map(|(i, count)| {
+      let name = count.symbol.as_str();
+      let path = Path::new(name);
+      if count.has_exact_match || !crate::show::looks_like_path(path) {
+        return None;
+      }
+      let missing = match &tree {
+        None => !path.exists(),
+        Some(_) => matches!(kinds[targets.len() + i], At::Missing | At::Glob),
+      };
+      if !missing {
+        return None;
+      }
+      // On Windows `\` is a path separator, so a mistyped PHP namespace
+      // (`App\Billing\Invoce`) looks like a missing path. When it carries
+      // no forward slash or source extension and matches a near miss in the
+      // searched targets, diagnose it as a mistyped symbol instead.
+      let has_source_ext =
+        path.extension().is_some() && crate::main_helpers::can_parse_for_hook(path);
+      if name.contains('\\')
+        && !name.contains('/')
+        && !has_source_ext
+        && crate::show::suggestions(&targets, &[name.to_string()])
+          .iter()
+          .any(|(_, s)| !s.is_empty() && s.declared_as.is_none())
+      {
+        return None;
+      }
+      Some(name)
+    });
   if let Some(bad) = misread {
     let mut hint = "This argument reads as a path, not a symbol, so it was not searched for.\n\
                      Fix the path, or drop it if you meant a symbol."
@@ -2151,7 +2185,7 @@ fn run_show(
     );
   }
 
-  if results.is_empty() && skipped == 0 {
+  if outcome.files_scanned == 0 {
     return Err(
       CliError::new(
         "show",
@@ -2165,7 +2199,6 @@ fn run_show(
     );
   }
 
-  let outcome = crate::show::resolve(results, skipped, &symbols, limit, multi);
   // What each unmatched name could have been (#297), from every
   // declaration in scope.
   let near = crate::show::suggestions(&targets, &outcome.unmatched);

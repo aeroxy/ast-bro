@@ -111,8 +111,7 @@ pub fn is_markdown_path(path: &Path) -> bool {
 }
 
 pub fn parse_file_for_hook(path: &Path) -> Option<ParseResult> {
-  let source = crate::file_filter::read_source(path).ok()?;
-  parse_source(path, source)
+  parse_file_for(path, ParseFor::Navigation)
 }
 
 /// Parse `source` the way the file at `path` would be parsed: `path` picks
@@ -120,6 +119,25 @@ pub fn parse_file_for_hook(path: &Path) -> Option<ParseResult> {
 /// `source`) and names the result. The file need not exist, which is how
 /// `diff`, `log` and `blame` parse a file as it was at a revision.
 pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
+  parse_source_for(path, source, ParseFor::Navigation)
+}
+
+pub(crate) fn parse_map_file(path: &Path) -> Option<ParseResult> {
+  parse_file_for(path, ParseFor::MapV1)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParseFor {
+  Navigation,
+  MapV1,
+}
+
+fn parse_file_for(path: &Path, purpose: ParseFor) -> Option<ParseResult> {
+  let source = crate::file_filter::read_source(path).ok()?;
+  parse_source_for(path, source, purpose)
+}
+
+fn parse_source_for(path: &Path, source: String, purpose: ParseFor) -> Option<ParseResult> {
   // `is_sql_path` and `is_markdown_path` ignore case, as can_parse_for_hook
   // does, so uppercase extensions (README.MD, schema.SQL) are accepted in
   // both places.
@@ -164,7 +182,11 @@ pub fn parse_source(path: &Path, source: String) -> Option<ParseResult> {
     SupportLang::C => CAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Cpp => CppAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Ruby => RubyAdapter.parse(path, source.as_bytes(), root),
-    SupportLang::Php => PhpAdapter.parse(path, source.as_bytes(), root),
+    SupportLang::Php => match purpose {
+      ParseFor::MapV1 => PhpAdapter::MapV1,
+      ParseFor::Navigation => PhpAdapter::Scoped,
+    }
+    .parse(path, source.as_bytes(), root),
     SupportLang::Elixir => ElixirAdapter.parse(path, source.as_bytes(), root),
     _ => return None,
   };
