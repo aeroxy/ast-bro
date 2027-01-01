@@ -138,6 +138,7 @@ pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &Pro
       let mut edges = Vec::new();
       let mut external = Vec::new();
       for ri in imports {
+        ctx.is_require = ri.require;
         let target = match ri.kind {
           ImportKind::From => resolve_from_import(&ri.spec, &ctx, idx),
           ImportKind::Mod => resolve_mod(&ri.spec, &ctx, idx),

@@ -2062,7 +2062,8 @@ pub(crate) fn resolve_via_imports(
   let Some(lang) = lang else {
     return Imported::Outside;
   };
-  let ctx = resolve_ctx(from_file, lang, aliases, root);
+  let mut ctx = resolve_ctx(from_file, lang, aliases, root);
+  ctx.is_require = binding.require;
   let module = binding_module(binding, lang);
   // The name the module declares: `real` in `real as alias`. A binding of
   // a whole module or a default export has none, and goes by its local name.
@@ -2450,6 +2451,7 @@ pub(crate) fn module_call(
         let function = callable_meta.get(&qn).is_some_and(|m| m.kind == "function");
         (function || is_type(&qn)).then_some(qn)
       };
+      ctx.is_require = binding.require;
       let file = match binding.imported.as_deref() {
         _ if binding.whole_module => resolve_spec(&spec, &ctx, idx)?,
         Some(member) if lang == Lang::Python => {

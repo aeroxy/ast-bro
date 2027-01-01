@@ -29,9 +29,17 @@ pub struct ResolveCtx<'a> {
   /// TS `tsconfig.json` `compilerOptions.baseUrl`, relative to the root: a
   /// bare specifier no `paths` entry maps resolves under it.
   pub base_url: Option<&'a str>,
+  /// Root TS `compilerOptions.paths` used as fallback when the importer's
+  /// nearest enclosing nested `tsconfig.json` does not match `spec`.
+  pub root_path_aliases: &'a [crate::deps::manifest::PathAlias],
+  /// Root TS `compilerOptions.baseUrl` used as fallback when the importer's
+  /// nearest enclosing nested `tsconfig.json` does not match `spec`.
+  pub root_base_url: Option<&'a str>,
   /// TS/JS workspace packages discovered from root `package.json` `"workspaces"`
   /// or `pnpm-workspace.yaml`.
   pub workspace_packages: &'a [crate::deps::manifest::WorkspacePackage],
+  /// TS/JS: `true` for CommonJS `require('...')`, `false` for ESM `import`.
+  pub is_require: bool,
   /// PHP PSR-4 prefix → directory pairs from `composer.json`. Prefixes are
   /// already in slash form (`App/`) — see `manifest::parse_composer_psr4`.
   /// Sorted longest-first so the resolver picks the most specific match.
@@ -60,7 +68,10 @@ impl<'a> ResolveCtx<'a> {
       lang,
       path_aliases: &[],
       base_url: None,
+      root_path_aliases: &[],
+      root_base_url: None,
       workspace_packages: &[],
+      is_require: false,
       php_psr4: &[],
       rust_crate_name: None,
       rust_mods: None,
@@ -69,20 +80,25 @@ impl<'a> ResolveCtx<'a> {
   }
 
   /// Build a `ResolveCtx` from `ProjectAliases`, selecting the nearest
-  /// enclosing `tsconfig.json` / `jsconfig.json` for `from_file`.
+  /// enclosing `tsconfig.json` / `jsconfig.json` for `from_file`, with the
+  /// root config retained as fallback.
   pub fn from_aliases(
     from_file: &'a Path,
     lang: Lang,
     aliases: &'a crate::deps::manifest::ProjectAliases,
     root: &Path,
   ) -> Self {
-    let (path_aliases, base_url) = aliases.ts_for(from_file, root);
+    let ((path_aliases, base_url), (root_path_aliases, root_base_url)) =
+      aliases.ts_for_with_fallback(from_file, root);
     Self {
       from_file,
       lang,
       path_aliases,
       base_url,
+      root_path_aliases,
+      root_base_url,
       workspace_packages: &aliases.workspace_packages,
+      is_require: false,
       php_psr4: &aliases.php_psr4,
       rust_crate_name: aliases.rust_crate_name.as_deref(),
       rust_mods: None,
@@ -136,29 +152,42 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
       }
       probe_path(&idx.root.join(target), ctx, |p| idx.by_file.contains_key(p))
     };
-    // One key, picked as `tsc` picks it, and its targets in order (#141).
-    if let Some((alias, star)) = crate::deps::manifest::best_path_alias(ctx.path_aliases, spec) {
-      for (before, after) in &alias.targets {
-        // A target's `*` takes the matched part. A key without a `*` has
-        // none to give, and `tsc` reads such a target's `*` literally.
-        let target = match after {
-          Some(_) if alias.suffix.is_none() => continue,
-          Some(after) => format!("{before}{star}{after}"),
-          None => before.clone(),
-        };
-        // Joined once whole: `configs/../src/x` is `src/x`, and a target
-        // that leaves the root names no project file.
-        if let Some(p) = join_in_root(&alias.base, &target).and_then(under_root) {
+    let try_ts_settings = |path_aliases: &[crate::deps::manifest::PathAlias],
+                           base_url: Option<&str>|
+     -> Option<PathBuf> {
+      // One key, picked as `tsc` picks it, and its targets in order (#141).
+      if let Some((alias, star)) = crate::deps::manifest::best_path_alias(path_aliases, spec) {
+        for (before, after) in &alias.targets {
+          // A target's `*` takes the matched part. A key without a `*` has
+          // none to give, and `tsc` reads such a target's `*` literally.
+          let target = match after {
+            Some(_) if alias.suffix.is_none() => continue,
+            Some(after) => format!("{before}{star}{after}"),
+            None => before.clone(),
+          };
+          // Joined once whole: `configs/../src/x` is `src/x`, and a target
+          // that leaves the root names no project file.
+          if let Some(p) = join_in_root(&alias.base, &target).and_then(&under_root) {
+            return Some(p);
+          }
+        }
+      }
+      if let Some(base) = base_url {
+        if let Some(p) = join_in_root(base, spec).and_then(&under_root) {
           return Some(p);
         }
       }
+      None
+    };
+    if let Some(p) = try_ts_settings(ctx.path_aliases, ctx.base_url) {
+      return Some(p);
     }
-    if let Some(base) = ctx.base_url {
-      if let Some(p) = join_in_root(base, spec).and_then(&under_root) {
+    if !ctx.root_path_aliases.is_empty() || ctx.root_base_url.is_some() {
+      if let Some(p) = try_ts_settings(ctx.root_path_aliases, ctx.root_base_url) {
         return Some(p);
       }
     }
-    return resolve_workspace_package(spec, ctx, idx, &under_root);
+    return resolve_workspace_package(spec, ctx, idx);
   }
 
   // Go `import "mymod/pkg/foo"` — strip the module prefix. The module may
@@ -512,15 +541,129 @@ fn probe_path(
 /// lookups where the probe builds and hashes up to 21 absolute paths, for
 /// every call through the import. An Elixir file is in `by_file` but not
 /// in `by_suffix`; no TS import names one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExportResolution {
+  Found(PathBuf),
+  Blocked,
+  NotFound,
+}
+
+/// Evaluate a preserved `ExportTarget` tree in manifest declaration order:
+/// - `ExportPass::Runtime`: active runtime conditions (`source`, `typescript`,
+///   `import`/`module` or `require`, `node`, `default`). A matching `null`
+///   branch returns `Blocked` immediately so later conditions cannot bypass it.
+/// - `ExportPass::Other`: custom/browser conditions (never crossing `import`/
+///   `module` <-> `require`, and skipping `types`/`typings`).
+/// - `ExportPass::Types`: declaration-only `types`/`typings` fallback,
+///   including ones nested inside active condition branches.
+#[derive(Clone, Copy)]
+enum ExportPass {
+  /// Only active runtime conditions (`source`, `typescript`, `import`/`module`
+  /// or `require`, `node`, `default`).
+  Runtime,
+  /// Custom/browser conditions (never crossing `import`/`module` <-> `require`
+  /// and skipping `types`/`typings`).
+  Other,
+  /// Declaration-only `types`/`typings` fallback (including nested inside an
+  /// active condition branch).
+  Types,
+}
+
+fn eval_export_target(
+  node: &crate::deps::manifest::ExportTarget,
+  active_conditions: &[&str],
+  is_require: bool,
+  pass: ExportPass,
+  expand: &impl Fn(&str) -> String,
+  try_target: &impl Fn(&str) -> Option<PathBuf>,
+) -> ExportResolution {
+  use crate::deps::manifest::ExportTarget;
+
+  let is_opposite = |c: &str| {
+    if is_require {
+      matches!(c, "import" | "module")
+    } else {
+      c == "require"
+    }
+  };
+  let is_types = |c: &str| matches!(c, "types" | "typings");
+
+  match node {
+    ExportTarget::Null => ExportResolution::Blocked,
+    ExportTarget::Path(raw) => match try_target(&expand(raw)) {
+      Some(p) => ExportResolution::Found(p),
+      None => ExportResolution::NotFound,
+    },
+    ExportTarget::Array(items) => {
+      let mut saw_non_blocked = false;
+      for item in items {
+        match eval_export_target(
+          item,
+          active_conditions,
+          is_require,
+          pass,
+          expand,
+          try_target,
+        ) {
+          ExportResolution::Found(p) => return ExportResolution::Found(p),
+          ExportResolution::Blocked => {}
+          ExportResolution::NotFound => saw_non_blocked = true,
+        }
+      }
+      if !items.is_empty() && !saw_non_blocked {
+        ExportResolution::Blocked
+      } else {
+        ExportResolution::NotFound
+      }
+    }
+    ExportTarget::Conditions(entries) => {
+      for (cond, child) in entries {
+        let c = cond.as_str();
+        let next_pass = match pass {
+          ExportPass::Runtime if active_conditions.contains(&c) => ExportPass::Runtime,
+          ExportPass::Other
+            if !active_conditions.contains(&c) && !is_opposite(c) && !is_types(c) =>
+          {
+            // Once inside a custom condition branch, evaluate nested runtime conditions.
+            ExportPass::Runtime
+          }
+          ExportPass::Types if is_types(c) => ExportPass::Runtime,
+          ExportPass::Types if active_conditions.contains(&c) => ExportPass::Types,
+          _ => continue,
+        };
+        let res = eval_export_target(
+          child,
+          active_conditions,
+          is_require,
+          next_pass,
+          expand,
+          try_target,
+        );
+        match res {
+          ExportResolution::Found(p) => return ExportResolution::Found(p),
+          ExportResolution::Blocked => {
+            // When scanning for a declaration fallback inside an active branch,
+            // a runtime `null` was already honored in Pass 1 (Pass 2 never runs
+            // after Pass 1 returns `Blocked`); a `null` on a matched `types`
+            // branch still blocks.
+            return ExportResolution::Blocked;
+          }
+          ExportResolution::NotFound => {}
+        }
+      }
+      ExportResolution::NotFound
+    }
+  }
+}
+
 /// Resolve a TS/JS bare specifier against monorepo workspace packages
 /// discovered from `package.json` `"workspaces"` / `pnpm-workspace.yaml` (#302).
 fn resolve_workspace_package(
   spec: &str,
   ctx: &ResolveCtx<'_>,
   idx: &SuffixIndex,
-  under_root: &impl Fn(String) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-  use crate::deps::manifest::{best_package_export, join_in_root};
+  use crate::deps::manifest::{best_package_export, join_in_dir, join_in_root};
 
   if ctx.workspace_packages.is_empty() {
     return None;
@@ -555,20 +698,97 @@ fn resolve_workspace_package(
       .then_with(|| a.0.dir.cmp(&b.0.dir))
   });
 
-  // Try `target` under `pkg_dir`; when a compiled output path under `dist/` or
-  // `build/` is gitignored and therefore not indexed, fall back to `src/`.
-  let try_pkg_target = |pkg_dir: &str, target: &str| -> Option<PathBuf> {
-    if let Some(p) = join_in_root(pkg_dir, target).and_then(under_root) {
-      return Some(p);
+  let exists = |p: &Path| idx.by_file.contains_key(p);
+  // Probe a workspace path preferring executable implementations over `.d.ts`:
+  // 1. TypeScript source counterpart (`.ts`/`.tsx`/`.mts`/`.cts`) for JS specifiers
+  //    regardless of importer language,
+  // 2. the exact indexed target (e.g. `index.js` instead of sibling `index.d.ts`),
+  // 3. `probe_path` fallback (extension probing, `index.*`, or `.d.ts`).
+  let probe_pkg_rel = |rel: String| -> Option<PathBuf> {
+    if !may_name_an_indexed_file(idx, &rel) {
+      return None;
     }
-    let clean = target.trim_start_matches("./");
-    let rest = clean
-      .strip_prefix("dist/")
-      .or_else(|| clean.strip_prefix("build/"))?;
-    let src_target = format!("src/{rest}");
-    join_in_root(pkg_dir, &src_target).and_then(under_root)
+    let abs = idx.root.join(&rel);
+    if let Some(name) = abs.file_name().and_then(|n| n.to_str()) {
+      let runtime_subs: Option<(&str, &[&str])> = if let Some(stem) = name.strip_suffix(".js") {
+        Some((stem, &[".ts", ".tsx"]))
+      } else if let Some(stem) = name.strip_suffix(".jsx") {
+        Some((stem, &[".tsx"]))
+      } else if let Some(stem) = name.strip_suffix(".mjs") {
+        Some((stem, &[".mts"]))
+      } else {
+        name.strip_suffix(".cjs").map(|stem| (stem, &[".cts"][..]))
+      };
+      if let Some((stem, exts)) = runtime_subs {
+        if let Some(src) = exts
+          .iter()
+          .map(|e| abs.with_file_name(format!("{stem}{e}")))
+          .find(|c| exists(c))
+        {
+          return Some(src);
+        }
+      }
+    }
+    if exists(&abs) {
+      return Some(abs);
+    }
+    probe_path(&abs, ctx, exists)
+  };
+  let try_src_rel = |pkg_dir: &str, src_rel: &str| -> Option<PathBuf> {
+    // Map declaration output paths (`.d.ts`/`.d.mts`/`.d.cts`) to runtime TS sources first.
+    let dts_subs: Option<(&str, &[&str])> = if let Some(stem) = src_rel.strip_suffix(".d.ts") {
+      Some((stem, &[".ts", ".tsx"]))
+    } else if let Some(stem) = src_rel.strip_suffix(".d.mts") {
+      Some((stem, &[".mts"]))
+    } else {
+      src_rel
+        .strip_suffix(".d.cts")
+        .map(|stem| (stem, &[".cts"][..]))
+    };
+    if let Some((stem, exts)) = dts_subs {
+      for ext in exts {
+        if let Some(joined) = join_in_dir(pkg_dir, &format!("{stem}{ext}")) {
+          if let Some(p) = probe_pkg_rel(joined) {
+            return Some(p);
+          }
+        }
+      }
+    }
+    join_in_dir(pkg_dir, src_rel).and_then(&probe_pkg_rel)
   };
 
+  // Try `target` strictly inside `pkg_dir`; when a compiled output path under
+  // `dist/` or `build/` is gitignored and therefore not indexed, fall back to `src/`.
+  let try_pkg_target = |pkg_dir: &str, target: &str| -> Option<PathBuf> {
+    // Guard against `..` escaping `pkg_dir` (even while staying inside the repo).
+    let rel_in_pkg = join_in_root("", target)?;
+    if let Some(p) = join_in_dir(pkg_dir, &rel_in_pkg).and_then(&probe_pkg_rel) {
+      return Some(p);
+    }
+    if let Some(rest) = rel_in_pkg
+      .strip_prefix("dist/")
+      .or_else(|| rel_in_pkg.strip_prefix("build/"))
+    {
+      let src_rel = format!("src/{rest}");
+      if let Some(p) = try_src_rel(pkg_dir, &src_rel) {
+        return Some(p);
+      }
+    }
+    None
+  };
+
+  let active_conditions: &[&str] = if ctx.is_require {
+    &["source", "typescript", "require", "node", "default"]
+  } else {
+    &[
+      "source",
+      "typescript",
+      "import",
+      "module",
+      "node",
+      "default",
+    ]
+  };
   for (pkg, subpath) in matches {
     if let Some(exports) = &pkg.exports {
       let export_key = match subpath {
@@ -576,18 +796,26 @@ fn resolve_workspace_package(
         Some(sub) => format!("./{sub}"),
       };
       if let Some((entry, star)) = best_package_export(exports, &export_key) {
-        if entry.targets.is_empty() {
-          // Explicitly blocked (`null`) in `"exports"`.
-          return None;
-        }
-        for (before, after) in &entry.targets {
-          let target = match after {
-            Some(_) if entry.suffix.is_none() => continue,
-            Some(after) => format!("{before}{star}{after}"),
-            None => before.clone(),
-          };
-          if let Some(p) = try_pkg_target(&pkg.dir, &target) {
-            return Some(p);
+        let expand = |raw: &str| {
+          if entry.suffix.is_some() {
+            raw.replace('*', star)
+          } else {
+            raw.to_string()
+          }
+        };
+        let try_target = |t: &str| try_pkg_target(&pkg.dir, t);
+        for pass in [ExportPass::Runtime, ExportPass::Other, ExportPass::Types] {
+          match eval_export_target(
+            &entry.target,
+            active_conditions,
+            ctx.is_require,
+            pass,
+            &expand,
+            &try_target,
+          ) {
+            ExportResolution::Found(p) => return Some(p),
+            ExportResolution::Blocked => return None,
+            ExportResolution::NotFound => {}
           }
         }
       }
@@ -597,7 +825,14 @@ fn resolve_workspace_package(
 
     match subpath {
       None => {
-        for entry in &pkg.root_entries {
+        // Runtime implementation entries first (respecting `require` vs `import`),
+        // then `index` / `src/index`, and declaration-only `types` last.
+        let runtime: [Option<&str>; 2] = if ctx.is_require {
+          [pkg.main.as_deref(), pkg.module.as_deref()]
+        } else {
+          [pkg.module.as_deref(), pkg.main.as_deref()]
+        };
+        for entry in runtime.into_iter().flatten() {
           if let Some(p) = try_pkg_target(&pkg.dir, entry) {
             return Some(p);
           }
@@ -607,6 +842,11 @@ fn resolve_workspace_package(
         }
         if let Some(p) = try_pkg_target(&pkg.dir, "src/index") {
           return Some(p);
+        }
+        if let Some(types) = pkg.types.as_deref() {
+          if let Some(p) = try_pkg_target(&pkg.dir, types) {
+            return Some(p);
+          }
         }
       }
       Some(sub) => {

@@ -525,6 +525,10 @@ pub struct ImportBinding {
   /// where the syntax does not say (`from pkg import a`, Rust `use a::b`).
   #[serde(default)]
   pub whole_module: bool,
+  /// TypeScript/JavaScript: `true` for CommonJS `require('...')` bindings so
+  /// package `"exports"` evaluation selects `"require"` rather than `"import"`.
+  #[serde(default)]
+  pub require: bool,
 }
 
 impl Declaration {

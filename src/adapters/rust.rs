@@ -1676,6 +1676,7 @@ fn _walk_imports<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Impor
           imported: Some(name),
           line: child.start_pos().line() as u32 + 1,
           whole_module: false,
+          require: false,
         });
       }
     }
@@ -1717,6 +1718,7 @@ fn _expand_use_tree<'a, D: Doc>(
         module: prefix.join("::"),
         line,
         whole_module: true,
+        require: false,
       });
     }
     "identifier" | "self" | "super" | "crate" => {
@@ -1729,6 +1731,7 @@ fn _expand_use_tree<'a, D: Doc>(
         module: full.join("::"),
         line,
         whole_module: false,
+        require: false,
       });
     }
     "scoped_identifier" => {
@@ -1746,6 +1749,7 @@ fn _expand_use_tree<'a, D: Doc>(
           module: full.join("::"),
           line,
           whole_module: false,
+          require: false,
         });
       }
     }
@@ -1775,6 +1779,7 @@ fn _expand_use_tree<'a, D: Doc>(
         imported,
         line,
         whole_module,
+        require: false,
       });
     }
     "use_list" => {
