@@ -548,6 +548,47 @@ fn a_php_namespace_with_a_backslash_is_a_symbol() {
   assert!(stdout.contains("class Root"), "{stdout}");
 }
 
+/// The span ends where the next namespace or the file does, not at the last
+/// declaration.
+#[test]
+fn a_php_statement_namespace_holds_what_follows_its_last_declaration() {
+  let dir = tempfile::tempdir().unwrap();
+  let file = dir.path().join("config.php");
+  let source = "<?php\nnamespace App;\nclass Account {}\nreturn [\n  1,\n];\n";
+  std::fs::write(&file, source).unwrap();
+
+  let (code, stdout, stderr) = run(&["show", file.to_str().unwrap(), "App"]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(stdout.contains("return [\n  1,\n];"), "{stdout}");
+}
+
+/// A label is text, so a separator in it is none.
+#[test]
+fn an_exunit_label_keeps_its_spelling() {
+  let dir = tempfile::tempdir().unwrap();
+  let file = dir.path().join("fetch_test.exs");
+  let source = r#"defmodule FetchTest do
+  use ExUnit.Case
+  describe "fetch(key \\ nil)" do
+    test "works" do
+      :ok
+    end
+  end
+end
+"#;
+  std::fs::write(&file, source).unwrap();
+  let label = r"FetchTest.describe fetch(key \\ nil)";
+
+  let (code, stdout, stderr) = run(&["surface", dir.path().to_str().unwrap()]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(stdout.contains(label), "{stdout}");
+
+  let query = r"describe fetch(key \\ nil)";
+  let (code, stdout, stderr) = run(&["show", file.to_str().unwrap(), query]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(stdout.contains(label), "{stdout}");
+}
+
 fn cpp_conversion_fixture() -> tempfile::TempDir {
   let dir = tempfile::tempdir().unwrap();
   std::fs::write(
