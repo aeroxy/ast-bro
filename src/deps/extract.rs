@@ -1312,9 +1312,9 @@ fn consume_ruby_call<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
       require: false,
     });
   } else {
-    // `require 'gem'`, `load`, `autoload` — these target $LOAD_PATH or
-    // gems, which live outside the repo. Emit a non-resolvable spec so
-    // they show up in the external list with the original path.
+    // `require 'gem'`, `load`, `autoload` — without a `./` these target
+    // $LOAD_PATH or gems, which live outside the repo. They show up in the
+    // external list with the original path.
     out.push(RawImport {
       spec: path.clone(),
       kind: ImportKind::Bare,

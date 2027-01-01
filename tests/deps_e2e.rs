@@ -993,6 +993,52 @@ fn a_dot_dot_anywhere_in_an_import_is_folded() {
 }
 
 #[test]
+fn a_relative_import_names_no_file_elsewhere() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  std::fs::create_dir_all(root.join(".git")).unwrap();
+  write_in(root, "src/a.ts", "import { api } from '../lib/api';\n");
+  write_in(root, "other/lib/api.ts", "export const api = 1;\n");
+  // Ruby leaves out the extension, and starts at the folder it runs in.
+  write_in(
+    root,
+    "main.rb",
+    "require './app'\nrequire './gone'\nload './Rakefile'\nrequire './'\nrequire './test/'\n",
+  );
+  write_in(root, "Rakefile", "");
+  write_in(root, ".rb", "");
+  write_in(root, "test/.rb", "");
+  // Nor does it look above the root.
+  let name = root.file_name().unwrap().to_string_lossy();
+  write_in(root, "outside.rb", &format!("require './{name}/app'\n"));
+  write_in(root, "test/app.rb", "require './app'\n");
+  write_in(root, "app.rb", "");
+  write_in(root, "other/gone.rb", "");
+  write_in(
+    root,
+    "test/unit/app_test.rb",
+    "require './app'\nrequire_relative './app'\n",
+  );
+  let (_, edges, external) = graph_answer(root, true);
+  assert_eq!(edges.as_array().unwrap().len(), 4, "{edges}");
+  assert!(has_edge(&edges, "main.rb", "Rakefile"), "{edges}");
+  // The nearest one that is not the file itself.
+  for (importer, target) in [
+    ("main.rb", "app.rb"),
+    ("test/app.rb", "app.rb"),
+    ("test/unit/app_test.rb", "test/app.rb"),
+  ] {
+    assert!(has_edge(&edges, importer, target), "{edges}");
+  }
+  for spec in ["../lib/api", "./gone", "./app"] {
+    assert!(
+      external.to_string().contains(&format!("{spec}\"")),
+      "{spec}: {external}"
+    );
+  }
+}
+
+#[test]
 #[cfg(unix)]
 fn an_absolute_include_can_lead_into_the_project() {
   let tmp = tempfile::tempdir().unwrap();
@@ -1389,7 +1435,8 @@ fn python_an_absolute_from_import_resolves_to_the_module_file() {
 #[test]
 fn a_bare_typescript_import_under_a_root_base_url_is_still_a_package() {
   // `"baseUrl": "."` makes `react` the root's `react.ts` if there is one,
-  // not any file whose path ends in `react`.
+  // not any file whose path ends in `react`. `.config/preview` starts there
+  // too: only `./` and `../` start at the importer.
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path();
   write_in(
@@ -1399,10 +1446,11 @@ fn a_bare_typescript_import_under_a_root_base_url_is_still_a_package() {
   );
   write_in(root, "scripts/react.py", "def useState():\n    pass\n");
   write_in(root, "src/util.ts", "export const u = 1;\n");
+  write_in(root, ".config/preview.ts", "export const p = 1;\n");
   write_in(
     root,
     "src/c.ts",
-    "import { useState } from \"react\";\nimport { u } from \"src/util\";\n",
+    "import { useState } from \"react\";\nimport { u } from \"src/util\";\nimport { p } from \".config/preview\";\n",
   );
   let edges = incremental_matches_cold(root, |root| write_in(root, "src/d.ts", "\n"));
   assert!(
@@ -1410,7 +1458,9 @@ fn a_bare_typescript_import_under_a_root_base_url_is_still_a_package() {
     "{}",
     edges
   );
-  assert!(has_edge(&edges, "src/c.ts", "src/util.ts"), "{}", edges);
+  for target in ["src/util.ts", ".config/preview.ts"] {
+    assert!(has_edge(&edges, "src/c.ts", target), "{}", edges);
+  }
 }
 
 #[test]

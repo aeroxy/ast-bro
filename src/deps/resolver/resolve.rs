@@ -1,13 +1,12 @@
 //! Resolve a single import string against the suffix index.
 //!
-//! Two pre-processing steps before the suffix lookup:
+//! Two kinds of import need no suffix lookup:
 //!
-//! - **Relative imports** (`.x`, `./x`, `../x`) — resolved against the
-//!   importer's directory using path arithmetic, then handed off to the
-//!   suffix lookup.
+//! - **Relative imports** (`.`, `..`, `./x`, `../x`) name a path from the
+//!   importer's directory.
 //! - **Manifest aliases** (Go `mymod/` prefix, TS `tsconfig.json`
-//!   `compilerOptions.paths`, Rust `crate::` prefix) — stripped to a
-//!   slash-joined module path.
+//!   `compilerOptions.paths`, Rust `crate::` prefix) name one from a
+//!   directory that the manifest gives.
 
 use std::path::{Path, PathBuf};
 
@@ -324,8 +323,8 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
     return None;
   }
 
-  // Ruby: only `require_relative` resolves. Bare `require 'gem'` and
-  // `load`/`autoload` paths target $LOAD_PATH or installed gems.
+  // Ruby: a path with `./` or `../` is resolved above. Any other of a
+  // `require`, `load` or `autoload` targets $LOAD_PATH or an installed gem.
   if ctx.lang == Lang::Ruby {
     return None;
   }
@@ -446,17 +445,19 @@ fn resolve_relative_path(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) ->
   if matches!(spec.rsplit('/').next(), Some("" | "." | "..")) {
     return folder_index(&target, ctx.lang, is_ours);
   }
-  if let Some(p) = probe_path(&target, ctx, is_ours) {
-    return Some(p);
+  // Ruby reads `require './app'` from the folder it runs in, which is that of the
+  // file or one above it. `extract` puts the extension behind a
+  // `require_relative`, which starts at the file.
+  if ctx.lang == Lang::Ruby && !spec.ends_with(".rb") {
+    let named = format!("{spec}.rb");
+    let folders = ctx.from_file.ancestors().skip(1);
+    let mut folders = folders.take_while(|dir| dir.starts_with(&idx.root));
+    let other = |p: &PathBuf| is_ours(p) && p != ctx.from_file;
+    let found = folders.find_map(|dir| Some(lexical_join(dir, &named)).filter(other));
+    // `load './Rakefile'` names the file itself.
+    return found.or_else(|| probe_path(&target, ctx, is_ours));
   }
-  // Last-ditch: ask the suffix index using the relative key.
-  let rel = target.strip_prefix(&idx.root).ok()?;
-  let rel = rel
-    .components()
-    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-    .collect::<Vec<_>>()
-    .join("/");
-  pick_closest(idx.lookup(&rel), ctx)
+  probe_path(&target, ctx, is_ours)
 }
 
 fn is_ts(lang: Lang) -> bool {
