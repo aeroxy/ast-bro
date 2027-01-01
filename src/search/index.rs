@@ -27,7 +27,7 @@
 //! the fallback when `apply_delta` fails, and compaction triggers one once
 //! tombstones exceed `AST_BRO_COMPACTION_RATIO` of all chunk slots.
 
-use crate::file_filter::{add_filters, should_skip_path};
+use crate::file_filter::add_filters;
 use crate::project_root::{compare_corpus, relative_posix, resolve_home, CorpusRel, Marker};
 use crate::search::bm25::Bm25Index;
 use crate::search::cache::{compute_delta, hash_file, FileRecord, MAX_INDEX_FILE_BYTES};
@@ -1422,9 +1422,6 @@ fn walk_and_chunk(
       continue;
     }
     if is_indexable(p).is_none() {
-      continue;
-    }
-    if should_skip_path(p, walk_root) {
       continue;
     }
     // Skip oversized files — must match the guard in `compute_delta` so

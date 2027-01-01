@@ -13,6 +13,7 @@
 //! Both are applied uniformly across `outline`, `digest`, `show`,
 //! `implements`, and the new `search` / `find-related` / `index` commands.
 
+use crate::project_root::find_root_for;
 use ignore::WalkBuilder;
 use std::collections::HashMap;
 use std::fs;
@@ -45,12 +46,9 @@ pub const HARDCODED_IGNORE_DIRS: &[&str] = &[
   ".nuxt",
   ".turbo",
   ".parcel-cache",
-  // Build outputs
+  // Build outputs; see also `OUTPUT_DIRS`
   "dist",
-  "build",
-  "out",
   ".eggs",
-  "target",
   // Other
   ".cache",
   ".gradle",
@@ -67,15 +65,34 @@ pub const HARDCODED_IGNORE_DIRS: &[&str] = &[
 /// from its `.gitignore`.
 const MIX_OUTPUT_DIRS: &[&str] = &["deps", "_build"];
 
-/// Wire `.ast-bro-ignore` into a `WalkBuilder`, and keep the walk out of
-/// linked worktrees of the repository it starts in ([`LinkedWorktrees`]).
+/// Directories that mostly hold build output, and now and then the source of a
+/// package that has such a name: `com.google.devtools.build`, Next.js's
+/// `packages/next/src/build` (#354). Skipped unless [`is_source_dir`] says so.
+const OUTPUT_DIRS: &[&str] = &["build", "out", "target"];
+
+/// The files that a build writes its output beside.
+const BUILD_FILES: &[&str] = &[
+  "Cargo.toml",
+  "package.json",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "build.sbt",
+  "pyproject.toml",
+  "setup.py",
+  "CMakeLists.txt",
+  "Makefile",
+];
+
+/// Wire `.ast-bro-ignore` into a `WalkBuilder`, and keep the walk out of the
+/// directories that are skipped for their name and of linked worktrees of the
+/// repository it starts in ([`LinkedWorktrees::skips`]).
 ///
 /// Call this on every walker that should observe ast-bro's per-repo
-/// excludes. It's separate from `should_skip_path` because the `ignore` crate
-/// can prune ignored directories before recursing into them — much faster
-/// than visiting every entry and post-filtering. A walker that sets its own
-/// `filter_entry` replaces the one set here, so it must ask
-/// [`LinkedWorktrees::contains`] itself, as `deps_walk` does.
+/// excludes. The `ignore` crate prunes what is left out before recursing into it —
+/// much faster than visiting every entry and post-filtering. A walker that sets its
+/// own `filter_entry` replaces the one set here, so it must ask
+/// [`LinkedWorktrees::skips`] itself, as the walk over several roots does.
 ///
 /// Also accepts `.ast-outline-ignore` for backward compatibility. If only the
 /// old file exists, it is auto-renamed to `.ast-bro-ignore` with a stderr
@@ -144,11 +161,11 @@ impl LinkedWorktrees {
   }
 
   /// Whether a walk should leave out `entry`: a directory below the walk's root
-  /// that is one of these worktrees.
+  /// that is one of these worktrees, or is skipped for its name.
   pub fn skips(&self, entry: &ignore::DirEntry) -> bool {
     entry.depth() > 0
       && entry.file_type().is_some_and(|t| t.is_dir())
-      && self.contains(entry.path())
+      && (is_skipped_dir(entry.path()) || self.contains(entry.path()))
   }
 
   /// Whether `dir` is a linked worktree of one of these repositories. It costs
@@ -261,30 +278,62 @@ pub fn file_identity(path: &Path) -> PathBuf {
   path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Return `true` if any component of `path` (relative to `repo_root`) matches
-/// the hardcoded denylist, or is one of `MIX_OUTPUT_DIRS` beside a `mix.exs`.
-/// Used as a post-filter — the `ignore` crate handles
-/// `.gitignore` and `.ast-bro-ignore` for us, but the denylist is our
-/// belt-and-suspenders.
+/// Whether a walk stays out of `dir` for its name: one of
+/// [`HARDCODED_IGNORE_DIRS`], one of `MIX_OUTPUT_DIRS` beside a `mix.exs`, or one
+/// of `OUTPUT_DIRS` that holds no source.
 ///
-/// Components are compared case-sensitively; directory names like
-/// `node_modules` are conventionally lower-case on every platform.
-pub fn should_skip_path(path: &Path, repo_root: &Path) -> bool {
-  let Ok(rel) = path.strip_prefix(repo_root) else {
+/// Names are compared case-sensitively; directory names like `node_modules` are
+/// conventionally lower-case on every platform.
+fn is_skipped_dir(dir: &Path) -> bool {
+  let (Some(name), Some(parent)) = (dir.file_name(), dir.parent()) else {
     return false;
   };
-  let mut dir = repo_root.to_path_buf();
-  for c in rel.components() {
-    let s = c.as_os_str().to_string_lossy();
-    if HARDCODED_IGNORE_DIRS.iter().any(|d| *d == s) {
-      return true;
-    }
-    if MIX_OUTPUT_DIRS.iter().any(|d| *d == s) && dir.join("mix.exs").is_file() {
-      return true;
-    }
-    dir.push(c);
+  let is_in = |names: &[&str]| names.iter().any(|n| name == *n);
+  is_in(HARDCODED_IGNORE_DIRS)
+    || is_in(MIX_OUTPUT_DIRS) && parent.join("mix.exs").is_file()
+    || is_in(OUTPUT_DIRS) && !is_source_dir(dir, parent)
+}
+
+/// Whether a walk from `root` leaves out `path` for the name of a directory above it.
+/// The walks ask as they enter one. This is for a file that came from elsewhere, such
+/// as a config that another one extends.
+pub fn is_left_out(path: &Path, root: &Path) -> bool {
+  let above = path.ancestors().skip(1).take_while(|d| *d != root);
+  above.into_iter().any(is_skipped_dir)
+}
+
+/// Whether `dir`, in `parent`, is a source package that has the name of build
+/// output: below a `src` directory of its project, or with a build file of its
+/// own. Output stands beside the file that builds it, and can have a `Makefile`.
+fn is_source_dir(dir: &Path, parent: &Path) -> bool {
+  let has = |d: &Path, f: &str| d.join(f).is_file();
+  // `Shop.csproj` for `csproj`, `Shop.xcodeproj` too for `proj`
+  let has_project = |d: &Path, kinds: &[&str]| {
+    let is_project = |e: fs::DirEntry| {
+      let name = e.file_name();
+      let extension = Path::new(&name).extension().map(|e| e.to_string_lossy());
+      extension.is_some_and(|e| kinds.iter().any(|k| e.ends_with(k)))
+    };
+    fs::read_dir(d).is_ok_and(|all| all.flatten().any(is_project))
+  };
+  if BUILD_FILES.iter().any(|f| has(parent, f)) || has_project(parent, &["proj"]) {
+    return false;
   }
-  false
+  // CMake writes a `Makefile`, a `.vcxproj` or an `.xcodeproj` into its output. Beside
+  // a directory, a `go.mod` says nothing: Go writes no output there.
+  let mut own = BUILD_FILES.iter().filter(|f| **f != "Makefile");
+  let dotnet = ["csproj", "fsproj", "vbproj"];
+  if own.any(|f| has(dir, f)) || has(dir, "go.mod") || has_project(dir, &dotnet) {
+    return true;
+  }
+  // Up to the project's root, as that can itself lie in a `src`: `~/src/tool`.
+  let (Ok(root), Ok(parent)) = (find_root_for(parent), parent.canonicalize()) else {
+    return false;
+  };
+  let mut within = parent.ancestors().take_while(|d| d.starts_with(&root));
+  // The root counts too: Go's own sources have their `go.mod` in `src`. A repository
+  // that is called `src` does not.
+  within.any(|d| d.ends_with("src") && !d.join(".git").exists())
 }
 
 /// Path components that denote a test directory (case-insensitive).
@@ -742,65 +791,109 @@ mod tests {
   }
 
   #[test]
-  fn skip_node_modules_anywhere() {
-    let root = PathBuf::from("/r");
-    assert!(should_skip_path(
-      &root.join("node_modules/lodash/index.js"),
-      &root
-    ));
-    assert!(should_skip_path(
-      &root.join("packages/foo/node_modules/lib.js"),
-      &root,
-    ));
+  fn skip_dirs_by_name() {
+    for dir in [
+      "/r/node_modules",
+      "/r/foo/node_modules",
+      "/r/target",
+      "/r/.ast-bro",
+    ] {
+      assert!(is_skipped_dir(Path::new(dir)), "{dir}");
+    }
+    for dir in ["/r/src", "/r/docs"] {
+      assert!(!is_skipped_dir(Path::new(dir)), "{dir}");
+    }
+  }
+
+  /// A source package can have the name of build output (#354).
+  #[test]
+  fn skip_output_dirs_only_where_they_hold_no_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |path: &str| {
+      let path = root.join(path);
+      fs::create_dir_all(path.parent().unwrap()).unwrap();
+      fs::write(path, "").unwrap();
+    };
+    for file in [
+      // Below a `src`, or with a build file.
+      "spring/pom.xml",
+      "spring/src/main/java/aop/target/Source.java",
+      "spring/src/main/java/aop/proj/Point.java",
+      "go/src/go.mod",
+      "go/src/go/build/build.go",
+      "plain/src/build/main.py",
+      "angular/build/package.json",
+      "shop/build/_build.csproj",
+      "tools/build/go.mod",
+      // Beside a build file.
+      "spring/target/Source.java",
+      "src/site/package.json",
+      "src/site/out/index.js",
+      "src/shop/Shop.csproj",
+      "src/shop/build/Gen.cs",
+      // No sign of source: a `Makefile` can be output too.
+      "tool/build/Makefile",
+      "src/www/dist/jquery.js",
+      // A project that lies in a `src` is not all source.
+      "src/repo/.git/HEAD",
+      "src/repo/build/gen.c",
+      "src/sbt/build.sbt",
+      "src/sbt/project/target/Gen.scala",
+      "src/cmake/src/CMakeLists.txt",
+      "src/cmake/build/ALL_BUILD.vcxproj",
+      "src/cmake/build/gen.cpp",
+    ] {
+      write(file);
+    }
+    for source in [
+      "spring/src/main/java/aop/target",
+      "go/src/go/build",
+      "plain/src/build",
+      "angular/build",
+      "shop/build",
+      "tools/build",
+    ] {
+      assert!(!is_skipped_dir(&root.join(source)), "{source}");
+    }
+    for output in [
+      "spring/target",
+      "src/site/out",
+      "src/shop/build",
+      "tool/build",
+      "src/www/dist",
+      "src/repo/build",
+      "src/sbt/project/target",
+      "src/cmake/build",
+    ] {
+      assert!(is_skipped_dir(&root.join(output)), "{output}");
+    }
   }
 
   #[test]
-  fn skip_target_dir() {
-    let root = PathBuf::from("/r");
-    assert!(should_skip_path(
-      &root.join("target/debug/build/x.rs"),
-      &root
-    ));
-  }
-
-  #[test]
-  fn skip_self_managed_index() {
-    let root = PathBuf::from("/r");
-    assert!(should_skip_path(
-      &root.join(".ast-bro/index/meta.json"),
-      &root
-    ));
+  fn a_walk_skips_by_name_below_each_of_its_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for file in ["a/x.py", "b/y.py", "b/target/z.py", "node_modules/c/w.js"] {
+      let path = root.join(file);
+      fs::create_dir_all(path.parent().unwrap()).unwrap();
+      fs::write(path, "").unwrap();
+    }
+    let roots = ["a", "b", "node_modules/c"].map(|r| root.join(r));
+    let found = crate::walk_paths(&roots, None);
+    let want = ["a/x.py", "b/y.py", "node_modules/c/w.js"].map(|f| root.join(f));
+    assert_eq!(found, want);
   }
 
   #[test]
   fn skip_mix_output_dirs_only_beside_mix_exs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    std::fs::write(root.join("mix.exs"), "").unwrap();
-    assert!(should_skip_path(
-      &root.join("deps/jason/lib/jason.ex"),
-      root
-    ));
-    assert!(should_skip_path(&root.join("_build/dev/lib/x.ex"), root));
+    fs::write(root.join("mix.exs"), "").unwrap();
+    assert!(is_skipped_dir(&root.join("deps")));
+    assert!(is_skipped_dir(&root.join("_build")));
     // No `mix.exs` beside it: `src/deps` is source code.
-    assert!(!should_skip_path(&root.join("src/deps/graph.rs"), root));
-  }
-
-  #[test]
-  fn allow_normal_paths() {
-    let root = PathBuf::from("/r");
-    assert!(!should_skip_path(&root.join("src/main.rs"), &root));
-    assert!(!should_skip_path(&root.join("docs/README.md"), &root));
-  }
-
-  #[test]
-  fn allow_paths_outside_root() {
-    let root = PathBuf::from("/r");
-    // strip_prefix fails → not skipped (let caller decide).
-    assert!(!should_skip_path(
-      &PathBuf::from("/elsewhere/node_modules/x"),
-      &root
-    ));
+    assert!(!is_skipped_dir(&root.join("src/deps")));
   }
 
   #[test]

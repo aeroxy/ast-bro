@@ -27,16 +27,21 @@ Some repos forget to gitignore `node_modules/` (or are monorepos where it slippe
 __pycache__ .venv venv .tox
 .mypy_cache .pytest_cache .ruff_cache
 node_modules .next .nuxt .turbo .parcel-cache
-dist build out .eggs target
+dist .eggs
 .cache .gradle .idea .vscode
 .ast-bro
 ```
 
-The list is in [`src/file_filter.rs`](../src/file_filter.rs) — `HARDCODED_IGNORE_DIRS`. Beside it, `MIX_OUTPUT_DIRS` (`deps`, `_build`) is skipped only in a directory that holds a `mix.exs`: a Mix project without `.git` gets no help from its `.gitignore`, and `deps` alone is too common a name for source code (this repository has `src/deps/`). New entries should be:
+The list is in [`src/file_filter.rs`](../src/file_filter.rs) — `HARDCODED_IGNORE_DIRS`. New entries should be:
 
 - virtually never containing searchable user code
 - huge enough to slow indexing meaningfully
 - a stable, conventional name
+
+Some names are skipped only where they are output:
+
+- **`build`, `out`, `target`** (`OUTPUT_DIRS`, #354). Source packages have such names too: most of Bazel's Java is in `com.google.devtools.build`, and Next.js has `packages/next/src/build`. Output stands beside the file that builds it (`BUILD_FILES`: `Cargo.toml`, `package.json`, `pom.xml`, …, or a `.csproj` and the like). So a directory with none beside it is source if it is below a `src/` of its project, or if it has one of `BUILD_FILES`, a `go.mod` or a `.csproj`, `.fsproj` or `.vbproj` of its own (`packages/angular/build/package.json`). A `Makefile` or a `.vcxproj` in it does not count, as CMake writes one there. The project is what `project_root::find_root_for` says: it starts at the nearest `.git`, or else at the nearest manifest (`Cargo.toml`, `go.mod`, `package.json`, …). Where there is neither, only a `src/` right above the directory counts.
+- **`deps`, `_build`** (`MIX_OUTPUT_DIRS`). Skipped only beside a `mix.exs`: a Mix project without `.git` gets no help from its `.gitignore`, and `deps` alone is too common a name for source code (this repository has `src/deps/`).
 
 **Linked worktrees** of the repository are not entered either (#187). A worktree (`git worktree add .claude/worktrees/wt1`) is a second checkout of the same code, and git leaves its directory untracked rather than ignored. Walking it counted every call site and definition twice.
 
@@ -49,7 +54,7 @@ Other code is still walked:
 - a clone with its own `.git` directory;
 - a worktree of an unrelated repository.
 
-A walk that starts inside a worktree walks it. `add_filters` installs the check for every walker, and `deps_walk`, which sets its own entry filter, asks it too. It costs a `stat` per directory.
+A walk that starts inside a worktree walks it. `add_filters` installs the check for every walker, with the one for the names above (`LinkedWorktrees::skips`), and a walk over several roots, which sets its own entry filter, asks it too. It costs a `stat` per directory.
 
 ### 3. `.ast-bro-ignore`
 
@@ -89,7 +94,7 @@ These don't apply to map-family commands.
 
 ### The dependency-graph walk
 
-`deps` / `reverse-deps` / `cycles` / `graph` (and the call graph built on them) walk with `deps_walk` + `is_deps_input` in [`src/deps/resolver/build.rs`](../src/deps/resolver/build.rs). Layers 1–3 apply, with three differences: hidden files are included, there is no size cap, and the allowlist is the deps languages plus every `go.mod`. The walk does not enter a directory on the hardcoded denylist at all, rather than skipping its files one by one.
+`deps` / `reverse-deps` / `cycles` / `graph` (and the call graph built on them) walk with `deps_walk` + `is_deps_input` in [`src/deps/resolver/build.rs`](../src/deps/resolver/build.rs). Layers 1–3 apply, with three differences: hidden files are included, there is no size cap, and the allowlist is the deps languages plus every `go.mod`.
 
 The graph cache's freshness check (`compute_graph_delta`) uses the same walk. It tracks the contents of the deps inputs and of every file `detect_aliases` reads (`manifest::alias_sources`: the root `Cargo.toml`, `tsconfig.json`, `jsconfig.json`, `composer.json`, `package.json` and `pnpm-workspace.yaml`, plus every walked nested `tsconfig.json`/`jsconfig.json`, every config any of them extends, and every matched workspace member `package.json`), and of every walked `Cargo.toml`, whose package name a Rust call path can start with (`resolve::rust_crate_names`, #145), and of every `Cargo.toml` above a walked Rust file up to the root, ignored or not, and only the existence of every other walked file, which a relative import may name (#123). It does not reuse the search corpus walk above: that one skips hidden and oversized files, and an edit to one of them alone kept the cached graph.
 
@@ -170,7 +175,7 @@ If `rg --files` shows a file but `ast-bro digest` doesn't:
 
 1. Check the extension — is it in the allowlist for the command you're running?
 2. Check for `.ast-bro-ignore` files at any level.
-3. Check the hardcoded denylist (some directory in the path is in `HARDCODED_IGNORE_DIRS`).
+3. Check the hardcoded denylist (some directory in the path is in `HARDCODED_IGNORE_DIRS`, or is an `OUTPUT_DIRS` one that does not look like source).
 4. Check whether a directory in the path is a linked worktree of the repository (its `.git` is a file naming `.git/worktrees/<name>`).
 
 If `ast-bro` shows a file but you want it excluded:

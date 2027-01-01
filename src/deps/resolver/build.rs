@@ -18,10 +18,10 @@ use std::path::{Path, PathBuf};
 use crate::deps::manifest::{
   parse_cargo_target_paths, parse_go_module, JSCONFIG_JSON, PACKAGE_JSON, TSCONFIG_JSON,
 };
-use crate::file_filter::{add_filters, should_skip_path, LinkedWorktrees, HARDCODED_IGNORE_DIRS};
+use crate::file_filter::add_filters;
 
 /// The walk every deps input comes from: hidden files included, ignore
-/// files honoured, and neither the hardcoded ignore directories (`.git`,
+/// files honoured, and neither a directory skipped for its name (`.git`,
 /// `node_modules`, ...) nor a linked worktree of the repository entered. The
 /// index build and the graph cache's freshness check both use it, so the
 /// cache tracks exactly the files the graph reads (#123). Keep only the
@@ -30,21 +30,13 @@ pub fn deps_walk(root: &Path) -> ignore::Walk {
   let mut builder = WalkBuilder::new(root);
   builder.hidden(false);
   add_filters(&mut builder, root);
-  // Replaces the filter `add_filters` set, so it asks about worktrees too.
-  let worktrees = LinkedWorktrees::of(&[root]);
-  builder.filter_entry(move |entry| {
-    let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-    let name = entry.file_name().to_string_lossy();
-    let denied = entry.depth() > 0 && is_dir && HARDCODED_IGNORE_DIRS.contains(&name.as_ref());
-    !denied && !worktrees.skips(entry)
-  });
   builder.build()
 }
 
 /// Whether the deps graph reads this walked file: a `go.mod`, or a source
 /// file in one of the deps languages.
-pub fn is_deps_input(path: &Path, root: &Path) -> bool {
-  !should_skip_path(path, root) && (is_go_mod(path) || Lang::from_path(path).is_some())
+pub fn is_deps_input(path: &Path) -> bool {
+  is_go_mod(path) || Lang::from_path(path).is_some()
 }
 
 fn is_go_mod(path: &Path) -> bool {
@@ -199,35 +191,29 @@ pub fn build_suffix_index(root: &Path) -> SuffixIndex {
     }
     match path.file_name().and_then(|n| n.to_str()) {
       Some("Cargo.toml") => {
-        if !should_skip_path(path, root) {
-          let dir = path.parent().unwrap_or(root);
-          for (target, is_lib) in parse_cargo_target_paths(path) {
-            // `.` and `..` folded, as the index keys the file
-            // (`src/../src/api.rs` is `src/api.rs`).
-            let file = super::resolve::lexical_join(dir, &target);
-            if is_lib {
-              idx.rust_libs.insert(dir.to_path_buf(), file.clone());
-            }
-            idx.rust_targets.insert(file);
+        let dir = path.parent().unwrap_or(root);
+        for (target, is_lib) in parse_cargo_target_paths(path) {
+          // `.` and `..` folded, as the index keys the file
+          // (`src/../src/api.rs` is `src/api.rs`).
+          let file = super::resolve::lexical_join(dir, &target);
+          if is_lib {
+            idx.rust_libs.insert(dir.to_path_buf(), file.clone());
           }
+          idx.rust_targets.insert(file);
         }
         continue;
       }
       Some(TSCONFIG_JSON | JSCONFIG_JSON) => {
-        if !should_skip_path(path, root) {
-          idx.ts_configs.push(path.to_path_buf());
-        }
+        idx.ts_configs.push(path.to_path_buf());
         continue;
       }
       Some(PACKAGE_JSON) => {
-        if !should_skip_path(path, root) {
-          idx.package_jsons.push(path.to_path_buf());
-        }
+        idx.package_jsons.push(path.to_path_buf());
         continue;
       }
       _ => {}
     }
-    if !is_deps_input(path, root) {
+    if !is_deps_input(path) {
       continue;
     }
     if is_go_mod(path) {

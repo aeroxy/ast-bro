@@ -44,7 +44,7 @@ use crate::deps::manifest::{
 use crate::deps::resolver::build::is_deps_input;
 use crate::deps::resolver::{build_suffix_index, SuffixIndex};
 use crate::deps::{resolve_all, DepEdge, DepError, DepGraph};
-use crate::file_filter::should_skip_path;
+use crate::file_filter::is_left_out;
 use crate::search::cache::{hash_file, Delta, FileRecord};
 
 /// Parse the added and modified files again, keep the cached imports of
@@ -989,7 +989,7 @@ pub fn refresh_records(prev: Vec<FileRecord>, root: &Path, delta: &Delta) -> Vec
     .added
     .iter()
     .chain(delta.modified.iter())
-    .any(|p| !is_deps_input(p, root) && p.file_name().is_none_or(|n| n != "Cargo.toml"));
+    .any(|p| !is_deps_input(p) && p.file_name().is_none_or(|n| n != "Cargo.toml"));
   let sources: Vec<PathBuf> = if needs_sources {
     let mut walked_tsconfigs = Vec::new();
     let mut walked_pkg_jsons = Vec::new();
@@ -998,13 +998,13 @@ pub fn refresh_records(prev: Vec<FileRecord>, root: &Path, delta: &Delta) -> Vec
       match name {
         TSCONFIG_JSON | JSCONFIG_JSON => {
           let abs = join_rel_posix(root, &r.path);
-          if !should_skip_path(&abs, root) {
+          if !is_left_out(&abs, root) {
             walked_tsconfigs.push(abs);
           }
         }
         PACKAGE_JSON => {
           let abs = join_rel_posix(root, &r.path);
-          if !should_skip_path(&abs, root) {
+          if !is_left_out(&abs, root) {
             walked_pkg_jsons.push(abs);
           }
         }
@@ -1012,7 +1012,7 @@ pub fn refresh_records(prev: Vec<FileRecord>, root: &Path, delta: &Delta) -> Vec
       }
     }
     for path in delta.added.iter().chain(delta.modified.iter()) {
-      if should_skip_path(path, root) {
+      if is_left_out(path, root) {
         continue;
       }
       match path.file_name().and_then(|n| n.to_str()) {
@@ -1030,7 +1030,7 @@ pub fn refresh_records(prev: Vec<FileRecord>, root: &Path, delta: &Delta) -> Vec
     let rel = rel_posix(root, path);
     // A file whose existence alone counts is not hashed; its contents are
     // never compared.
-    if !tracks_contents(path, root, &sources) {
+    if !tracks_contents(path, &sources) {
       out.push(existence_record(rel));
       continue;
     }

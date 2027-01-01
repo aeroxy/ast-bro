@@ -992,12 +992,9 @@ fn parse_file_line(s: &str) -> Option<(String, u32)> {
   Some((file.to_string(), line.parse().ok()?))
 }
 
-/// Filter out non-existent paths, build a WalkBuilder with filters and glob overrides,
-/// and return (builder, existing_paths). Returns None if no paths exist.
-fn build_filtered_walker(
-  paths: &[PathBuf],
-  glob_str: Option<&str>,
-) -> Option<(WalkBuilder, Vec<PathBuf>)> {
+/// Filter out non-existent paths and build a WalkBuilder with filters and glob
+/// overrides. Returns None if no paths exist.
+fn build_filtered_walker(paths: &[PathBuf], glob_str: Option<&str>) -> Option<WalkBuilder> {
   if paths.is_empty() {
     return None;
   }
@@ -1038,25 +1035,21 @@ fn build_filtered_walker(
     }
   }
 
-  Some((builder, existing))
+  Some(builder)
 }
 
 pub(crate) fn walk_paths(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<PathBuf> {
   let (tx, rx) = std::sync::mpsc::channel();
-  let Some((builder, existing)) = build_filtered_walker(paths, glob_str) else {
+  let Some(builder) = build_filtered_walker(paths, glob_str) else {
     return Vec::new();
   };
   let walker = builder.build_parallel();
-  let root = existing[0].clone();
 
   walker.run(|| {
     let tx = tx.clone();
-    let root = root.clone();
     Box::new(move |result| {
       if let Ok(entry) = result {
-        if entry.file_type().is_some_and(|ft| ft.is_file())
-          && !file_filter::should_skip_path(entry.path(), &root)
-        {
+        if entry.file_type().is_some_and(|ft| ft.is_file()) {
           let _ = tx.send(entry.path().to_path_buf());
         }
       }
@@ -1206,21 +1199,17 @@ fn walk_and_parse_with(
   read_file: impl Fn(&Path) -> Read + Sync,
 ) -> (Vec<ParseResult>, Vec<PathBuf>) {
   let (tx, rx) = std::sync::mpsc::channel();
-  let Some((builder, existing)) = build_filtered_walker(paths, glob_str) else {
+  let Some(builder) = build_filtered_walker(paths, glob_str) else {
     return (Vec::new(), Vec::new());
   };
   let walker = builder.build_parallel();
-  let root = existing[0].clone();
 
   walker.run(|| {
     let tx = tx.clone();
-    let root = root.clone();
     let read_file = &read_file;
     Box::new(move |result| {
       if let Ok(entry) = result {
-        if entry.file_type().is_some_and(|ft| ft.is_file())
-          && !file_filter::should_skip_path(entry.path(), &root)
-        {
+        if entry.file_type().is_some_and(|ft| ft.is_file()) {
           // The other workers would wait forever for one that panics.
           let read = || read_file(entry.path());
           let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));

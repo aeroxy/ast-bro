@@ -10,7 +10,6 @@ use crate::core::JSON_SCHEMA_GRAPH_INDEX;
 use crate::deps::build_graph;
 use crate::deps::manifest::{alias_sources, JSCONFIG_JSON, PACKAGE_JSON, TSCONFIG_JSON};
 use crate::deps::resolver::build::{deps_walk, is_deps_input};
-use crate::file_filter::should_skip_path;
 use crate::graph_cache::delta::{apply_delta_to_calls, apply_delta_to_deps, refresh_records};
 use crate::graph_cache::repeats::{reading, writing};
 use crate::graph_cache::UnifiedGraph;
@@ -538,7 +537,7 @@ fn graph_inputs(root: &Path) -> Vec<(PathBuf, Option<fs::Metadata>)> {
   let mut manifests_walked = HashSet::new();
   let mut rust_dirs: HashSet<PathBuf> = HashSet::new();
   for entry in deps_walk(root).flatten() {
-    if !entry.file_type().is_some_and(|t| t.is_file()) || should_skip_path(entry.path(), root) {
+    if !entry.file_type().is_some_and(|t| t.is_file()) {
       continue;
     }
     let path = entry.path();
@@ -559,7 +558,7 @@ fn graph_inputs(root: &Path) -> Vec<(PathBuf, Option<fs::Metadata>)> {
       }
       _ => {}
     }
-    if !is_deps_input(path, root) && path.file_name().is_none_or(|n| n != "Cargo.toml") {
+    if !is_deps_input(path) && path.file_name().is_none_or(|n| n != "Cargo.toml") {
       out.push((entry.into_path(), None));
       continue;
     }
@@ -612,8 +611,8 @@ fn graph_inputs(root: &Path) -> Vec<(PathBuf, Option<fs::Metadata>)> {
 /// `crates/core` named `foo-core`). Every `Cargo.toml` counts, not only
 /// the ones beside a `src/lib.rs`, so a file keeps one kind of record when
 /// a library root comes or goes; manifests are few and small.
-pub(crate) fn tracks_contents(path: &Path, root: &Path, sources: &[PathBuf]) -> bool {
-  is_deps_input(path, root)
+pub(crate) fn tracks_contents(path: &Path, sources: &[PathBuf]) -> bool {
+  is_deps_input(path)
     || sources.iter().any(|s| s == path)
     || path.file_name().is_some_and(|n| n == "Cargo.toml")
 }
