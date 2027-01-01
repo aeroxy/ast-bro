@@ -327,3 +327,43 @@ fn mcp_carries_the_same_suggestions() {
     "{text}"
   );
 }
+
+#[test]
+fn a_name_nothing_is_like_points_at_a_listing() {
+  // No suffix narrows an empty list (#68).
+  let r = project();
+  let (that, any) = (
+    "`ast-bro map src/player.rs` lists what that file declares",
+    "`ast-bro map <file>` lists what a file declares",
+  );
+  for cmd in ["callers", "callees", "impact", "context", "trace"] {
+    let (args, target) = match cmd {
+      "trace" => (
+        vec![cmd, "take_damage", "zzz_nope"],
+        serde_json::json!({"from": "take_damage", "to": "zzz_nope"}),
+      ),
+      _ => (
+        vec![cmd, "zzz_nope"],
+        serde_json::json!({"target": "zzz_nope"}),
+      ),
+    };
+    let err = rejected(&r, &args);
+    assert!(err.contains(any), "{cmd}: {err}");
+    let err = rejected(&r, &[args.as_slice(), &["src/player.rs"]].concat());
+    assert!(err.contains(that), "{cmd}: {err}");
+    assert!(!err.contains("suffix"), "{cmd}: {err}");
+
+    let (is_error, text) = tool_text(&mcp_call(&r, cmd, target));
+    assert!(
+      is_error && text.contains("`map` lists what a file declares"),
+      "{cmd}: {text}"
+    );
+  }
+  // The hint can be pasted.
+  r.write("my dir/m.py", "def a():\n    pass\n");
+  let err = rejected(&r, &["callers", "zzz_nope", "my dir/m.py"]);
+  assert!(err.contains("`ast-bro map 'my dir/m.py'`"), "{err}");
+  r.write("-my dir/m.py", "def a():\n    pass\n");
+  let err = rejected(&r, &["callers", "zzz_nope", "--", "-my dir/m.py"]);
+  assert!(err.contains("`ast-bro map './-my dir/m.py'`"), "{err}");
+}

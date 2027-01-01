@@ -23,16 +23,16 @@ fn load_calls_graph(
   }
 }
 
+/// The tools that find a symbol when nothing has the name (#68).
+const WHERE_TO_LOOK: &str = "`map` lists what a file declares, `search` finds code by what it does";
+
 /// A target that matches nothing is a rejected call, not "0 callers": MCP's
-/// one error channel is `isError`, worded as `impact` and `context` word it
-/// (#97).
+/// one error channel is `isError`, worded alike by every tool that takes a
+/// symbol (#97).
 /// The near misses go on a line of their own (#297), as the CLI's hint
 /// puts them.
-fn no_symbol(target: &str, near: &crate::near_miss::Suggestions) -> String {
-  let mut msg = format!(
-    "# note: no symbol matches '{}' (try a more specific suffix like 'Type.method').",
-    target
-  );
+pub fn no_symbol(target: &str, near: &crate::near_miss::Suggestions) -> String {
+  let mut msg = format!("# note: no symbol matches '{target}' ({WHERE_TO_LOOK}).");
   if let Some(line) = near.line() {
     msg.push('\n');
     msg.push_str(&line);
@@ -147,10 +147,7 @@ pub fn run_trace_text(
     // answer — the CLI exits 2 (#36), and MCP's one error channel is
     // `isError`, same as `map`/`digest` missing-input handling.
     crate::calls::trace::TraceOutcome::Unresolved(missing) => {
-      let mut msg = format!(
-        "no callable symbol matches '{}' (try a more specific suffix like 'Type.method')",
-        missing
-      );
+      let mut msg = format!("no callable symbol matches '{missing}' ({WHERE_TO_LOOK})");
       let near = crate::calls::cli_helpers::near_misses(calls, &missing, true, |t| {
         t.kind == crate::calls::cli_helpers::SymbolKind::Callable
       });
