@@ -29,33 +29,94 @@ impl LanguageAdapter for KotlinAdapter {
 }
 
 fn _walk_top<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
-  let mut package_ns: Option<Declaration> = None;
+  let children: Vec<_> = node.children().collect();
+  let header = children.iter().position(|c| c.kind() == "package_header");
+  let below = children.iter().skip(header.map_or(0, |at| at + 1));
+  let decls = _declarations(below, src, None);
+  let Some(header) = header else {
+    out.extend(decls);
+    return;
+  };
+  let mut ns = _package_to_decl(&children[header], src);
+  if let Some(last) = decls.last() {
+    ns.end_line = last.end_line;
+    ns.end_byte = last.end_byte;
+  }
+  ns.children = decls;
+  out.push(ns);
+}
 
-  for child in node.children() {
-    if !child.is_named() {
+/// The declarations among `nodes`, those of a file, or of a type of the kind
+/// `parent_kind`.
+fn _declarations<'n, 'a: 'n, D: Doc + 'n>(
+  nodes: impl Iterator<Item = &'n Node<'a, D>>,
+  src: &[u8],
+  parent_kind: Option<&str>,
+) -> Vec<Declaration> {
+  let mut out: Vec<Declaration> = Vec::new();
+  // Whether an accessor that comes next can be the last declaration's: nothing but
+  // an annotation or a `where` stands behind that property.
+  let mut open = false;
+  for node in nodes.filter(|n| n.is_named() && !n.kind().ends_with("comment")) {
+    let kind = node.kind();
+    if _is_accessor(&kind) {
+      // No statement stands in a type's body.
+      let is_its = |d: &&mut Declaration| {
+        parent_kind.is_some() || !_may_be_call(node) || _is_under(d, node, src)
+      };
+      let property = out.last_mut().filter(|_| open).filter(is_its);
+      open = property.is_some();
+      if let Some(property) = property {
+        _add_accessor(property, node, src);
+      }
       continue;
     }
-    let kind = child.kind();
-
-    if kind == "package_header" {
-      let ns = _package_to_decl(&child, src);
-      out.push(ns);
-      package_ns = Some(out.last().unwrap().clone());
-    } else if _is_top_decl(kind.as_ref()) {
-      if let Some(decl) = _decl_from_node(&child, src, None) {
-        if let Some(ns) = &mut package_ns {
-          ns.end_line = decl.end_line;
-          ns.end_byte = decl.end_byte;
-          ns.children.push(decl);
-        } else {
-          out.push(decl);
-        }
-      }
-    }
+    let is_decl = parent_kind.is_some() || _is_top_decl(&kind);
+    let decl = is_decl.then(|| _decl_from_node(node, src, parent_kind));
+    let decl = decl.flatten();
+    let is_part = || {
+      let text = node.text();
+      text.starts_with('@') || text.split_whitespace().next() == Some("where")
+    };
+    open = match decl {
+      Some(_) => kind == "property_declaration",
+      None => open && is_part(),
+    };
+    out.extend(decl);
   }
+  out
+}
 
-  if let Some(ns) = package_ns {
-    out[0] = ns;
+/// Whether the accessor `node` can be a script's call `set(x) { … }`, which the grammar
+/// reads as one. `get() = 1` is none.
+fn _may_be_call<D: Doc>(node: &Node<D>) -> bool {
+  let is_block = |c: Node<D>| c.kind() == "function_body" && c.text().starts_with('{');
+  node.children().any(is_block)
+}
+
+/// Whether the accessor `node` stands right below the property `d`, or further down
+/// and indented. The grammar has one on a line of its own behind its property, and
+/// not in it (#286).
+fn _is_under<'a, D: Doc>(d: &Declaration, node: &Node<'a, D>, src: &[u8]) -> bool {
+  let indent = |at: usize| {
+    let line = src[..at].iter().rposition(|&b| b == b'\n');
+    let line = &src[line.map_or(0, |n| n + 1)..];
+    line.iter().take_while(|b| b.is_ascii_whitespace()).count()
+  };
+  let line = node.start_pos().line() + 1;
+  line <= d.end_line + 1 || indent(node.range().start) > indent(d.start_byte)
+}
+
+fn _is_accessor(kind: &str) -> bool {
+  matches!(kind, "getter" | "setter")
+}
+
+fn _add_accessor<'a, D: Doc>(property: &mut Declaration, node: &Node<'a, D>, src: &[u8]) {
+  property.kind = DeclarationKind::Property;
+  property.end_line = node.end_pos().line() + 1;
+  property.end_byte = node.range().end;
+  for part in node.children() {
+    _walk_calls_in_body(&part, src, &mut property.calls);
   }
 }
 
@@ -299,18 +360,9 @@ fn _collect_type_children<'a, D: Doc>(
   src: &[u8],
   kind: &str,
 ) -> Vec<Declaration> {
-  let mut out = Vec::new();
-  if let Some(body) = _type_body(node) {
-    for c in body.children() {
-      if !c.is_named() {
-        continue;
-      }
-      if let Some(decl) = _decl_from_node(&c, src, Some(kind)) {
-        out.push(decl);
-      }
-    }
-  }
-  out
+  let body = _type_body(node);
+  let children: Vec<_> = body.iter().flat_map(|b| b.children()).collect();
+  _declarations(children.iter(), src, Some(kind))
 }
 
 fn _primary_ctor_fields<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
@@ -464,14 +516,7 @@ fn _property_to_decl<'a, D: Doc>(
   _parent_kind: Option<&str>,
 ) -> Option<Declaration> {
   let name = _property_name(node)?;
-  let mut has_acc = false;
-  for c in node.children() {
-    if c.kind() == "getter" || c.kind() == "setter" {
-      has_acc = true;
-      break;
-    }
-  }
-  let kind = if has_acc {
+  let kind = if node.children().any(|c| _is_accessor(&c.kind())) {
     DeclarationKind::Property
   } else {
     DeclarationKind::Field
@@ -617,14 +662,8 @@ fn _callable_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
 }
 
 fn _property_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
-  let mut cut = None;
-  for c in node.children() {
-    if c.kind() == "getter" || c.kind() == "setter" {
-      cut = Some(c.range().start);
-      break;
-    }
-  }
-  let end = cut.unwrap_or(node.range().end);
+  let accessor = node.children().find(|c| _is_accessor(&c.kind()));
+  let end = accessor.map_or(node.range().end, |c| c.range().start);
   let text = String::from_utf8_lossy(&src[node.range().start..end]).to_string();
   let text = _strip_leading_annotations(&text);
   collapse_ws(&text)
@@ -847,7 +886,7 @@ fn _decl_name_or<'a, D: Doc>(node: &Node<'a, D>, fallback: &str) -> String {
 fn _property_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
   for c in node.children() {
-    if matches!(c.kind().as_ref(), "getter" | "setter") {
+    if _is_accessor(&c.kind()) {
       for part in c.children() {
         _walk_calls_in_body(&part, src, &mut out);
       }
