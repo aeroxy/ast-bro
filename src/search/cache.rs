@@ -11,7 +11,7 @@
 //! vector let it patch only the changed files); a full rebuild is the
 //! fallback path when that errors or when compaction kicks in.
 
-use crate::file_filter::{add_filters, should_skip_path};
+use crate::file_filter::add_filters;
 use crate::search::chunker::is_indexable;
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
@@ -106,11 +106,6 @@ pub fn compute_delta(walk_root: &Path, strip_root: &Path, cached_files: &[FileRe
   let files = builder.build().flatten().filter_map(|entry| {
     let path = entry.path();
     if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-      return None;
-    }
-    // Belt-and-suspenders: skip the hardcoded denylist even when
-    // .gitignore / .ast-bro-ignore don't list it.
-    if should_skip_path(path, walk_root) {
       return None;
     }
     is_indexable(path)?;

@@ -216,7 +216,7 @@ fn elsewhere(missing: &Path) -> Option<Found> {
           .to_str()
           .is_some_and(|f| crate::near_miss::loose_key(f) == k)
       });
-    if !(same || like) || crate::file_filter::should_skip_path(path, &root) {
+    if !(same || like) {
       continue;
     }
     if same {
