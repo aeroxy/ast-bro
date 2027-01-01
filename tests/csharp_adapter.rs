@@ -76,3 +76,18 @@ fn a_base_with_constructor_arguments_is_the_type() {
   assert!(ancestors.contains("class Base"), "{ancestors}");
   assert!(!ancestors.contains("external"), "{ancestors}");
 }
+
+/// The outline shortens a long arrow body, and a character may stand where the
+/// cut would be (#353).
+#[test]
+fn a_long_arrow_body_is_cut_after_a_whole_character() {
+  let r = Repo::new();
+  let units = ["é", "漢", "ab漢", "😀", "a😀"];
+  let property =
+    |(i, unit): (usize, &&str)| format!("    public string P{i} => \"{}\";\n", unit.repeat(40));
+  let properties: String = units.iter().enumerate().map(property).collect();
+  r.write("G.cs", &format!("class G {{\n{properties}}}\n"));
+  let map = ok(r.run(&["map", "G.cs", "--no-lines"]));
+  assert_eq!(map.matches("...").count(), units.len(), "{map}");
+  ok(r.run(&["callers", "G", "."]));
+}
