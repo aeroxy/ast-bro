@@ -1840,7 +1840,16 @@ pub fn qualified_segments(name: &str) -> impl Iterator<Item = &str> {
 
 /// Spells a qualified namespace path with dots. See [`qualified_segments`].
 pub fn dotted(name: &str) -> String {
+  if is_free_text(name) {
+    return name.to_string();
+  }
   qualified_segments(name).collect::<Vec<_>>().join(".")
+}
+
+/// Whether a namespace's name is a label, as the `describe "f(a \\ b)"` of
+/// ExUnit gives one, and no path.
+fn is_free_text(name: &str) -> bool {
+  name.contains(' ')
 }
 
 /// Returns the declaration path shared by symbol lookup, suggestions, and
@@ -1860,7 +1869,7 @@ pub(crate) fn declaration_trail(
 
   let mut trail = parents.to_vec();
   match d.kind {
-    DeclarationKind::Namespace => trail.extend(
+    DeclarationKind::Namespace if !is_free_text(&d.name) => trail.extend(
       qualified_segments(&d.name)
         .filter(|s| !s.is_empty())
         .map(str::to_string),

@@ -51,6 +51,11 @@ fn _walk_program<'a, D: Doc>(
       && child.kind() == "namespace_definition"
       && child.field("body").is_none();
     let Some(decl) = _node_to_decl(&child, src, adapter) else {
+      // `return [...];` below the last declaration is the namespace's too.
+      if let Some(ns) = &mut open {
+        ns.end_line = child.end_pos().line() + 1;
+        ns.end_byte = child.range().end;
+      }
       continue;
     };
     if statement_namespace {
