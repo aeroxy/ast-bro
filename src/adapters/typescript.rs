@@ -789,50 +789,81 @@ fn _strip_leading_decorators(text: &str) -> String {
   s.to_string()
 }
 
+/// The complete spelling of each superclass and implemented interface.
 fn _class_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
   let mut out = Vec::new();
-  for child in node.children() {
-    if child.kind() == "class_heritage" {
-      for h in child.children() {
-        if !h.is_named() || h.kind() == "comment" {
-          continue;
-        }
-        // TypeScript wraps the bases in a clause. JavaScript has the base
-        // expression right here.
-        let bases: Vec<_> = if h.kind().ends_with("_clause") {
-          h.children().collect()
-        } else {
-          vec![h]
-        };
-        for mut inner in bases {
-          while inner.kind() == "parenthesized_expression" {
-            let kid = inner
-              .children()
-              .find(|c| c.is_named() && c.kind() != "comment");
-            let Some(c) = kid else {
-              break;
+  for heritage in node.children().filter(|c| c.kind() == "class_heritage") {
+    for clause in heritage
+      .children()
+      .filter(|c| c.is_named() && c.kind() != "comment")
+    {
+      match clause.kind().as_ref() {
+        "extends_clause" => {
+          for value in clause.field_children("value") {
+            let Some(mut base) = _heritage_expr_text(&value) else {
+              continue;
             };
-            inner = c;
+            // TypeScript puts superclass `type_arguments` beside `value`, so
+            // descending blindly emitted `<T>` as a separate base.
+            if let Some(arguments) = value
+              .next_all()
+              .find(|next| next.kind() != "comment")
+              .filter(|next| next.kind() == "type_arguments")
+            {
+              base.push_str(&collapse_ws(&arguments.text()));
+            }
+            out.push(base);
           }
-          // `extends null` is a class without a base.
-          if !inner.is_named() || matches!(&*inner.kind(), "comment" | "null") {
-            continue;
+        }
+        "implements_clause" => {
+          for interface in clause
+            .children()
+            .filter(|c| c.is_named() && c.kind() != "comment")
+          {
+            let t = collapse_ws(&interface.text())
+              .trim_end_matches(',')
+              .to_string();
+            if !t.is_empty() {
+              out.push(t);
+            }
           }
-          let text: String = if inner.kind() == "member_expression" {
-            let parts = inner.children().filter(|c| c.kind() != "comment");
-            parts.map(|c| c.text().to_string()).collect()
-          } else {
-            inner.text().to_string()
-          };
-          let t = collapse_ws(&text).trim_end_matches(',').to_string();
-          if !t.is_empty() {
-            out.push(t);
+        }
+        // JavaScript has no `extends_clause`: the base expression sits
+        // directly under `class_heritage` (#304).
+        _ => {
+          if let Some(base) = _heritage_expr_text(&clause) {
+            out.push(base);
           }
         }
       }
     }
   }
   out
+}
+
+fn _heritage_expr_text<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
+  let mut inner = node.clone();
+  while inner.kind() == "parenthesized_expression" {
+    let kid = inner
+      .children()
+      .find(|c| c.is_named() && c.kind() != "comment");
+    let Some(c) = kid else {
+      break;
+    };
+    inner = c;
+  }
+  // `extends null` is a class without a base.
+  if !inner.is_named() || matches!(&*inner.kind(), "comment" | "null") {
+    return None;
+  }
+  let text: String = if inner.kind() == "member_expression" {
+    let parts = inner.children().filter(|c| c.kind() != "comment");
+    parts.map(|c| c.text().to_string()).collect()
+  } else {
+    inner.text().to_string()
+  };
+  let t = collapse_ws(&text).trim_end_matches(',').to_string();
+  (!t.is_empty()).then_some(t)
 }
 
 fn _interface_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
