@@ -2416,8 +2416,7 @@ fn _member_visible(d: &Declaration, include_fields: bool, include_private: bool)
   // A property, an event, and an indexer are fields as far as this
   // projection is concerned: each is state on the type rather than
   // behaviour, which is what a caller passing `--no-fields` is asking to
-  // drop. `Indexer` is the kind `csharp.rs` maps `indexer_declaration` to,
-  // though no C# source produces one yet.
+  // drop. `Indexer` is the kind `csharp.rs` maps `indexer_declaration` to.
   // A markdown code block sits in the same slot under a heading: the digest
   // preset has always hidden it, and `--include-fields` brings it back.
   if matches!(d.kind, Field | Property | Event | Indexer | CodeBlock) && !include_fields {

@@ -57,6 +57,49 @@ fn a_null_conditional_call_names_its_member() {
   assert!(run5.iter().any(|c| c["name"] == "actions?[0]"), "{run5:?}");
 }
 
+/// An indexer has no name of its own in the source, so it is called `this`
+/// (#290).
+#[test]
+fn an_indexer_is_outlined_and_calls() {
+  let r = Repo::new();
+  r.write(
+    "Grid.cs",
+    "class Cells { public static int At(int i) { return i; } public static void Put(int v) {} }\n\
+     class Grid {\n    public int this[int i] => Cells.At(i);\n\
+     \x20   public int this[string s] { get { return 1; } set { Cells.Put(value); } }\n}\n",
+  );
+  let map = ok(r.run(&["map", "Grid.cs"]));
+  assert!(
+    map.contains("    public int this[int i] => Cells.At(i)  L3"),
+    "{map}"
+  );
+  assert!(map.contains("    public int this[string s]"), "{map}");
+  let show = ok(r.run(&["show", "Grid.cs", "Grid.this"]));
+  assert!(show.contains("=> Cells.At(i);"), "{show}");
+  for target in ["At", "Put"] {
+    let callers = ok(r.run(&["callers", target, "."]));
+    assert!(
+      callers.contains("Grid.cs::Grid::this"),
+      "{target}: {callers}"
+    );
+  }
+}
+
+#[test]
+fn a_changed_indexer_is_in_a_review() {
+  let r = Repo::new();
+  let source =
+    |head: &str| format!("class Grid {{\n    {head} this[int i] {{ get {{ return 1; }} }}\n}}\n");
+  r.write("Grid.cs", &source("public int"));
+  r.commit("one");
+  r.write("Grid.cs", &source("internal long"));
+  let review = ok(r.run(&["review"]));
+  assert!(
+    review.contains("~ class Grid  Grid.cs:1  ~this\n"),
+    "{review}"
+  );
+}
+
 /// A base written with constructor arguments, by a record or a class with a
 /// primary constructor, is the type alone.
 #[test]

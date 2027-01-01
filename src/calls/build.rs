@@ -764,7 +764,7 @@ fn in_declarator(before: &str) -> bool {
 /// A property counts when it is declared as a function: a Python `@property`
 /// and its `@x.setter` are `def`s, and `--no-fields` needs them to be
 /// properties, but `callees` and `callers` still look them up as functions.
-/// A C# or Kotlin property is not one, and its accessors carry no call sites.
+/// A C# or Kotlin property is not one: no call binds to it.
 fn is_callable(d: &Declaration) -> bool {
   use DeclarationKind::*;
   match d.kind {
