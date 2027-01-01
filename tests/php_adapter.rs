@@ -253,6 +253,33 @@ fn ok(r: &common::Repo, args: &[&str]) -> String {
 }
 
 #[test]
+fn an_enum_is_outlined_and_its_methods_call() {
+  let r = common::Repo::new();
+  r.write(
+    "suit.php",
+    "<?php\nfunction pick() { return 1; }\ninterface HasLabel {}\n\
+     enum Suit: string implements HasLabel {\n    case Hearts = 'H';\n    #[Last] case Spades = 'S';\n\
+     \x20   const Wild = self::Hearts;\n    public function label(): string { return pick(); }\n}\n\
+     enum Plain { case One; }\n",
+  );
+  let map = ok(&r, &["map", "suit.php"]);
+  for line in [
+    "enum Suit: string implements HasLabel  L4-9",
+    "    case Hearts = 'H'  L5",
+    "    case Spades = 'S'  L6",
+    "    const Wild  L7",
+    "    public function label(): string  L8",
+    "enum Plain  L10",
+  ] {
+    assert!(map.contains(line), "{line}: {map}");
+  }
+  let callers = ok(&r, &["callers", "pick", "."]);
+  assert!(callers.contains("suit.php::Suit::label"), "{callers}");
+  let found = ok(&r, &["implements", "HasLabel", "."]);
+  assert!(found.contains("enum Suit"), "{found}");
+}
+
+#[test]
 fn a_constant_has_its_name() {
   let r = common::Repo::new();
   r.write(
