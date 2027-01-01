@@ -19,6 +19,8 @@ use super::io::{dispatch, emit_pass_through, read_stdin};
 struct InputEvent {
   tool_name: String,
   #[serde(default)]
+  cwd: Option<PathBuf>,
+  #[serde(default)]
   tool_input: ToolInput,
 }
 
@@ -55,6 +57,7 @@ pub fn run(opts: DecideOpts) -> i32 {
       tool_name,
       file_path: event.tool_input.absolute_path,
       has_offset_or_limit: event.tool_input.offset.is_some() || event.tool_input.limit.is_some(),
+      workspace: event.cwd,
     },
     &opts,
     Channel::Deny,

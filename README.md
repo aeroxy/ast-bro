@@ -345,6 +345,14 @@ that intercepts `read` the same way through `ast-bro hook --protocol claude-code
 Pi's agent directory is `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`.
 The other targets do not install a read-interceptor hook.
 
+The hook reads the file itself, before the agent's own permission check.
+So it answers only for files in the folder the agent works in, which it
+reads without asking. (In Claude Code, a `/cd` to a subfolder does not
+narrow that.) A read of any other file goes through untouched, and the
+agent's own rules say whether it asks you. On Claude Code a `deny` rule is
+checked before the hook. Pi checks no reads, so there the hook answers for
+any file.
+
 The substitution reaches the agent as a blocked tool call whose first
 line says that nothing failed. For a read that has not run yet, that is
 the only channel available: the map has to arrive instead of the file, so

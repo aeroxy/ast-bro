@@ -102,6 +102,28 @@ fn a_fifo_for_gits_commondir_leaves_the_walk_answering() {
 }
 
 #[test]
+fn a_fifo_called_git_leaves_the_read_hook_answering() {
+  // The hook looks for a linked worktree, whose `.git` is a file (#54).
+  let dir = project();
+  let (file, sub) = (dir.path().join("ok.ts"), dir.path().join("sub"));
+  std::fs::create_dir(&sub).unwrap();
+  mkfifo(&sub.join(".git"));
+  let event = serde_json::json!({
+    "hook_event_name": "PreToolUse", "session_id": "s", "cwd": sub,
+    "tool_name": "Read", "tool_input": {"file_path": file}
+  });
+  let args = ["hook", "--protocol", "claude-code", "--min-lines", "1"];
+  let out = output_within(
+    Command::new(bin())
+      .args(args)
+      .env("CLAUDE_PROJECT_DIR", dir.path()),
+    event.to_string().as_bytes(),
+    LIMIT,
+  );
+  assert!(stdout(&out).contains("function ok"), "{}", stdout(&out));
+}
+
+#[test]
 fn mcp_squeeze_of_a_fifo_answers_with_an_error() {
   let dir = project();
   mkfifo(&dir.path().join("x.log"));

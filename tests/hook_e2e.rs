@@ -19,12 +19,25 @@ fn big_file(dir: &TempDir) -> std::path::PathBuf {
 }
 
 fn run_hook(protocol: &str, stdin: &str, args: &[&str]) -> (String, String, i32) {
+  run_hook_in(None, protocol, stdin, args)
+}
+
+/// [`run_hook`] in a session that Claude Code started in `project`.
+fn run_hook_in(
+  project: Option<&std::path::Path>,
+  protocol: &str,
+  stdin: &str,
+  args: &[&str],
+) -> (String, String, i32) {
   let mut cmd = Command::new(binary());
   cmd
     .arg("hook")
     .arg("--protocol")
     .arg(protocol)
     .args(args)
+    // Set where an agent runs the tests, whose folder holds no fixture.
+    .env_remove("CLAUDE_PROJECT_DIR")
+    .envs(project.map(|p| ("CLAUDE_PROJECT_DIR", p)))
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
@@ -227,6 +240,59 @@ fn claude_code_post_tool_use_passes_through_small_file() {
   let (stdout, _, code) = run_hook("claude-code", &stdin, &["--min-lines", "200"]);
   assert_eq!(code, 0);
   assert!(stdout.contains("\"continue\":true"), "stdout: {}", stdout);
+}
+
+/// The refusal before a read takes the place of the question whether the agent
+/// may see the file, so a file outside the workspace is the user's to allow
+/// (#54).
+#[test]
+fn a_read_outside_the_workspace_reaches_the_permission_prompt() {
+  let (work, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+  let p = big_file(&other);
+  let substituted = |protocol: &str, event: serde_json::Value, project| {
+    let (stdout, _, code) = run_hook_in(project, protocol, &event.to_string(), &[]);
+    assert_eq!(code, 0);
+    stdout.contains("ast-bro")
+  };
+  let claude = |cwd: &TempDir, event: &str| {
+    serde_json::json!({
+      "hook_event_name": event, "session_id": "s", "cwd": cwd.path(),
+      "tool_name": "Read", "tool_input": {"file_path": p}
+    })
+  };
+  assert!(!substituted(
+    "claude-code",
+    claude(&work, "PreToolUse"),
+    None
+  ));
+  assert!(substituted(
+    "claude-code",
+    claude(&other, "PreToolUse"),
+    None
+  ));
+  // Claude has moved on from the folder the session started in.
+  assert!(!substituted(
+    "claude-code",
+    claude(&work, "PreToolUse"),
+    Some(other.path())
+  ));
+  // Pi asks before no read, and sends the event without a session.
+  let mut pi = claude(&work, "PreToolUse");
+  pi.as_object_mut().unwrap().remove("session_id");
+  assert!(substituted("claude-code", pi, None));
+  // The host has refused the file's size here, after its own check.
+  assert!(substituted(
+    "claude-code",
+    claude(&work, "PostToolUseFailure"),
+    None
+  ));
+  let gemini = |cwd: &TempDir| {
+    serde_json::json!({
+      "cwd": cwd.path(), "tool_name": "read_file", "tool_input": {"absolute_path": p}
+    })
+  };
+  assert!(!substituted("gemini", gemini(&work), None));
+  assert!(substituted("gemini", gemini(&other), None));
 }
 
 /// A UTF-16 script without an extension: both its shebang and its lines are
