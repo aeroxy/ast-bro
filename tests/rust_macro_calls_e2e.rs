@@ -122,3 +122,24 @@ fn matches_reads_its_scrutinee_alone() {
     "{shape}"
   );
 }
+
+/// Half-typed arguments can end in any character (#353).
+#[test]
+fn arguments_without_an_end_are_read_as_far_as_they_go() {
+  let r = Repo::new();
+  r.write(
+    "a.rs",
+    "pub fn good() -> bool { true }\nfn g() { assert!(good()); }\n",
+  );
+  for (file, text) in [
+    ("b.rs", "fn f() { matches![é }\n"),
+    ("c.rs", "fn f() { println!{\"{}\", 漢 }\n"),
+  ] {
+    r.write(file, text);
+  }
+  let out = r.run(&["map", "."]);
+  assert!(out.status.success(), "{}", stderr(&out));
+  assert!(stdout(&out).contains("b.rs"), "{}", stdout(&out));
+  let out = r.run(&["callers", "good", "."]);
+  assert!(stdout(&out).contains("a.rs::g"), "{}", stderr(&out));
+}
