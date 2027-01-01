@@ -76,6 +76,10 @@ fn store(
   );
 }
 
+/// Held while [`get_or_init`] loads or patches a graph. It guards no data, so a
+/// call that panicked with it leaves nothing wrong behind.
+static LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Get the unified graph for `root`, building (and persisting) it if no
 /// fresh cache exists. The deps half is always populated; the call half
 /// stays `None` until `promote_calls` is invoked.
@@ -105,8 +109,7 @@ pub fn get_or_init(root: &Path) -> std::io::Result<Arc<UnifiedGraph>> {
   // server is single-threaded today, but the registry is process-wide and
   // concurrency-designed, so close the TOCTOU properly. Mirrors
   // `search::shared::open_shared`.
-  static LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-  let _guard = LOAD_LOCK.lock().unwrap();
+  let _guard = LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
   // Re-read + re-check under the lock — another thread may have refreshed it.
   // Bind to a `let` so the read guard drops before `store`'s write lock
@@ -315,6 +318,21 @@ mod tests {
     );
 
     forget(root);
+  }
+
+  /// The MCP server answers a call that panicked with an error and goes on, so
+  /// the next call must not fail for it (#353).
+  #[test]
+  fn a_call_that_panicked_leaves_the_next_one_working() {
+    let panicked = std::thread::spawn(|| {
+      let _guard = LOAD_LOCK.lock();
+      panic!("as a bug would");
+    });
+    assert!(panicked.join().is_err());
+    let tmp = tempfile::tempdir().unwrap();
+    write(&tmp.path().join("a.py"), "x = 1\n");
+    get_or_init(tmp.path()).expect("the next call");
+    forget(tmp.path());
   }
 
   /// A long-lived session sees an edit to a file the search corpus skips
