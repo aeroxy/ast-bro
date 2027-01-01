@@ -100,11 +100,8 @@ impl Installer for Pi {
     "pi"
   }
 
-  fn detect(&self, scope: &Scope) -> Detection {
-    let dir_exists = match scope {
-      Scope::Local(root) => root.join(".pi").exists(),
-      Scope::Global => self.agent_dir().map(|d| d.exists()).unwrap_or(false),
-    };
+  fn detect(&self) -> Detection {
+    let dir_exists = self.agent_dir().map(|d| d.exists()).unwrap_or(false);
     Detection {
       present: dir_exists || paths::binary_on_path("pi"),
     }

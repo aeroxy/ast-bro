@@ -359,7 +359,8 @@ enum Commands {
     /// Which agent CLI to remove ast-bro from. `status` lists the names.
     #[arg(long, conflicts_with = "all")]
     target: Option<String>,
-    /// Remove from every agent CLI detected on this machine.
+    /// Remove from every agent CLI detected on this machine, with --local
+    /// from every one there is.
     #[arg(long, conflicts_with = "target")]
     all: bool,
     /// Act on the current directory instead of the user profile.
@@ -2993,7 +2994,7 @@ fn run_install(
 ) -> i32 {
   let registry = installers::registry();
   let chosen: Vec<&Box<dyn installers::Installer>> = if all {
-    select_all(&registry, scope)
+    select_all(&registry)
   } else if let Some(name) = target {
     match registry.iter().find(|i| i.name() == name) {
       Some(i) => vec![i],
@@ -3118,7 +3119,12 @@ fn run_uninstall(
 ) -> i32 {
   let registry = installers::registry();
   let chosen: Vec<&Box<dyn installers::Installer>> = if all {
-    select_all(&registry, scope)
+    match scope {
+      installers::Scope::Global => select_all(&registry),
+      // Any of them can have left files in the repository: an older version
+      // wrote every agent's.
+      installers::Scope::Local(_) => registry.iter().collect(),
+    }
   } else if let Some(name) = target {
     match registry.iter().find(|i| i.name() == name) {
       Some(i) => vec![i],
@@ -3209,23 +3215,15 @@ fn names(registry: &[Box<dyn installers::Installer>]) -> String {
     .join(", ")
 }
 
-/// Picks the adapters to act on for `--all`. For `Scope::Global`, we
-/// skip targets whose `detect()` reports the CLI is absent (and print a
-/// note). For `Scope::Local`, the user explicitly opted into this repo
-/// so detection is bypassed.
+/// Picks the adapters to act on for `--all`: the agent CLIs on this machine,
+/// with a note for each that is not. The user profile answers that wherever
+/// the files go, as a fresh checkout holds no agent's files yet (#64).
 #[allow(clippy::borrowed_box)]
-fn select_all<'a>(
-  registry: &'a [Box<dyn installers::Installer>],
-  scope: &installers::Scope,
-) -> Vec<&'a Box<dyn installers::Installer>> {
-  let bypass_detection = matches!(scope, installers::Scope::Local(_));
+fn select_all(registry: &[Box<dyn installers::Installer>]) -> Vec<&Box<dyn installers::Installer>> {
   registry
     .iter()
     .filter(|inst| {
-      if bypass_detection {
-        return true;
-      }
-      let d = inst.detect(scope);
+      let d = inst.detect();
       if !d.present {
         println!(
           "{:<14} {:<10} skipped  (not detected on this system)",
