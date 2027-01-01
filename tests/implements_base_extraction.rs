@@ -271,3 +271,26 @@ fn typescript_generic_superclass_resolves_inherited_receiver_call_exact() {
     .unwrap_or_else(|| panic!("missing save callee: {doc}"));
   assert_eq!(save["confidence"], "Exact", "{doc}");
 }
+
+/// An enum is a type like the others (#346): Rust's error types are mostly enums.
+#[test]
+fn an_enum_implements_too() {
+  let repo = Repo::new();
+  repo.write(
+    "shape.rs",
+    "pub trait Shape {}\npub struct Dot;\nimpl Shape for Dot {}\npub enum Solid { Cube(f64) }\nimpl Shape for Solid {}\n",
+  );
+  repo.write(
+    "Suit.java",
+    "interface HasLabel {}\nenum Suit implements HasLabel { HEARTS }\nclass Tag implements HasLabel {}\n",
+  );
+  // Traits of their names have heirs, and a struct and an enum have none.
+  repo.write(
+    "solid.rs",
+    "pub trait Solid {}\npub trait Dot {}\npub struct Ice;\nimpl Solid for Ice {}\nimpl Dot for Ice {}\n",
+  );
+  repo.write("Kind.kt", "enum class Kind : HasLabel { A }\n");
+  let names = |target: &str| match_names(&repo.run(&["implements", target, ".", "--json"]));
+  assert_eq!(names("Shape"), ["Dot", "Solid"]);
+  assert_eq!(names("HasLabel"), ["Kind", "Suit", "Tag"]);
+}

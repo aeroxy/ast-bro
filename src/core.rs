@@ -2182,7 +2182,14 @@ pub fn find_implementations(
     seen.insert((m.path.clone(), m.start_line));
   }
 
-  let mut frontier = direct;
+  // Nothing extends an enum, nor a struct in Rust: what extends a type of that
+  // name is another's.
+  let has_heirs = |m: &ImplMatch| match m.kind.as_str() {
+    "enum" => false,
+    "struct" => !m.path.ends_with(".rs"),
+    _ => true,
+  };
+  let mut frontier: Vec<_> = direct.into_iter().filter(has_heirs).collect();
   while !frontier.is_empty() {
     let mut next_frontier = Vec::new();
     for parent in frontier {
@@ -2199,7 +2206,7 @@ pub fn find_implementations(
             let m = _impl_match(path, d, chain);
             seen.insert(key.clone());
             out.push(_impl_match(path, d, m.via.clone()));
-            next_frontier.push(m);
+            next_frontier.extend(Some(m).filter(has_heirs));
             break;
           }
         }
@@ -2217,7 +2224,7 @@ fn _collect_candidate_types<'a>(
 ) {
   use DeclarationKind::*;
   for d in decls {
-    if matches!(d.kind, Class | Struct | Interface | Record) {
+    if matches!(d.kind, Class | Struct | Interface | Record | Enum) {
       out.push((path, d));
     }
     if !d.children.is_empty() {
