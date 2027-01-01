@@ -152,16 +152,45 @@ pub fn loose_key(s: &str) -> String {
     .collect()
 }
 
-/// Suggestions for `typed`, a dotted query as `show` and the call graph
-/// split it, among `trails`: each declaration's name and the names it is
-/// nested in, outermost first.
+/// Suggestions for `typed`, a dotted or native-namespaced query as `show`
+/// and the call graph split it, among `trails`: each declaration's name and
+/// the names it is nested in, outermost first.
+///
+/// Tries the dotted split first and, when `typed` carries `::` or `\`, also
+/// tries splitting on native namespace separators so both single-segment
+/// names holding `::` (`operator std::string`, `impl_a::Foo`, Ruby `X::Y`)
+/// and native namespace paths (`Geo::Core::Widget`, `App\Billing\Invoice`)
+/// produce suggestions.
 pub fn suggest<T, S>(typed: &str, trails: impl IntoIterator<Item = T>) -> Suggestions
 where
   T: AsRef<[S]>,
   S: AsRef<str>,
 {
-  let parts: Vec<&str> = typed.split('.').collect();
-  suggest_parts(&parts, trails)
+  let dotted: Vec<&str> = typed.split('.').collect();
+  if !(typed.contains("::") || typed.contains('\\')) {
+    return suggest_parts(&dotted, trails);
+  }
+  let native: Vec<&str> = crate::core::qualified_segments(typed)
+    .filter(|s| !s.is_empty())
+    .collect();
+  if native.is_empty() || native == dotted {
+    return suggest_parts(&dotted, trails);
+  }
+  let trails: Vec<T> = trails.into_iter().collect();
+  let (d_sugg, d_score) = suggest_parts_scored(&dotted, &trails);
+  let (n_sugg, n_score) = suggest_parts_scored(&native, &trails);
+  match (d_score, n_score) {
+    (Some(ds), Some(ns)) if ns < ds => n_sugg,
+    (Some(_), _) => d_sugg,
+    (None, Some(_)) => n_sugg,
+    (None, None) => {
+      if !d_sugg.is_empty() {
+        d_sugg
+      } else {
+        n_sugg
+      }
+    }
+  }
 }
 
 /// [`suggest`] for a query already split into parts. A query compared
@@ -171,9 +200,20 @@ where
   T: AsRef<[S]>,
   S: AsRef<str>,
 {
+  suggest_parts_scored(parts, trails).0
+}
+
+fn suggest_parts_scored<T, S>(
+  parts: &[&str],
+  trails: impl IntoIterator<Item = T>,
+) -> (Suggestions, Option<usize>)
+where
+  T: AsRef<[S]>,
+  S: AsRef<str>,
+{
   let typed: Vec<Typed> = parts.iter().map(|p| Typed::new(p)).collect();
   let Some(last) = parts.last() else {
-    return Suggestions::default();
+    return (Suggestions::default(), None);
   };
   let k = parts.len();
   let mut near: HashMap<String, usize> = HashMap::new();
@@ -204,14 +244,18 @@ where
   }
 
   if !near.is_empty() {
-    return closest(near, None);
+    let best = near.values().copied().min();
+    return (closest(near, None), best);
   }
   if declared.is_empty() {
-    return Suggestions::default();
+    return (Suggestions::default(), None);
   }
-  closest(
-    declared.into_iter().map(|n| (n, 0)).collect(),
-    Some(last.to_string()),
+  (
+    closest(
+      declared.into_iter().map(|n| (n, 0)).collect(),
+      Some(last.to_string()),
+    ),
+    None,
   )
 }
 

@@ -34,6 +34,8 @@ pub struct SymbolCount {
   pub symbol: String,
   pub total: usize,
   pub shown: usize,
+  #[serde(skip)]
+  pub(crate) has_exact_match: bool,
 }
 
 /// The result of a `show` query, rendered by [`render_text`] / [`render_json`].
@@ -85,20 +87,18 @@ pub fn looks_like_glob(p: &Path) -> bool {
 }
 
 /// True if `arg` reads as a path the caller meant to name, whether or not it
-/// exists: it carries a directory separator, or its extension is one an
-/// adapter handles.
+/// exists: it carries a platform directory separator (`std::path::is_separator`,
+/// so `\` is not a separator on Unix), or its extension is one an adapter handles.
 ///
 /// Needed because a non-existent path and a symbol are both "not a target",
 /// and collapsing them means `show a.rs missing.rs greet` searches for a
 /// *symbol* called `missing.rs` and reports it as absent — diagnosing the
-/// wrong thing about the wrong argument. A code symbol never contains a
-/// separator, and `Type.method` (the suffix form) has no source extension.
-/// A Markdown heading's name can hold a separator (`Config (src/main.rs)`):
-/// the caller asks `declares_name` before treating such an argument as a
-/// mistyped path (#55).
+/// wrong thing about the wrong argument. A Markdown heading's name can hold
+/// a separator (`Config (src/main.rs)`): the caller checks whether the symbol
+/// matched exactly before diagnosing it as a mistyped path (#55).
 pub fn looks_like_path(arg: &Path) -> bool {
   let s = arg.to_string_lossy();
-  if s.contains('/') || s.contains('\\') {
+  if s.contains(std::path::is_separator) {
     return true;
   }
   // `can_parse_for_hook` on a non-existent path answers the extension
@@ -164,49 +164,6 @@ pub fn partition(args: &[String]) -> (Vec<PathBuf>, Vec<String>) {
   }
   let symbols = args[targets.len()..].to_vec();
   (targets, symbols)
-}
-
-/// The first "symbol" that is really a path the caller got wrong, if any.
-///
-/// Partition classifies anything that isn't a usable target as a symbol, which
-/// silently rewrites a mistyped path into an absent symbol: `show a.rs
-/// missing.rs greet` would answer "no symbol matching 'missing.rs'". Naming
-/// the argument as a path restores the right diagnosis — exit 2, path not
-/// found, with a repair hint — instead of a confident claim about a symbol
-/// nobody asked for.
-pub fn misread_path<'a>(symbols: &'a [String], results: &[ParseResult]) -> Option<&'a str> {
-  symbols
-    .iter()
-    .find(|s| {
-      let p = Path::new(s.as_str());
-      !p.exists() && looks_like_path(p) && !declares_name(results, s)
-    })
-    .map(|s| s.as_str())
-}
-
-/// Does any of `results` declare a name exactly equal to `name`? Used to tell
-/// a symbol that holds a separator — a Markdown heading routinely does
-/// (`## Config (src/main.rs)`, a date, `and/or`) — from a mistyped path
-/// (#55). Exact on purpose: a path that only appears inside a heading's text
-/// is still a mistyped path.
-pub fn declares_name(results: &[ParseResult], name: &str) -> bool {
-  // A declaration's own name, or the dotted trail `show` prints for it
-  // (`Title.Config (src/main.rs)`), compared whole.
-  fn walk(decls: &[crate::core::Declaration], trail: &mut Vec<String>, name: &str) -> bool {
-    for d in decls {
-      trail.push(d.name.clone());
-      let hit = (0..trail.len()).any(|i| trail[i..].join(".") == name);
-      let found = hit || walk(&d.children, trail, name);
-      trail.pop();
-      if found {
-        return true;
-      }
-    }
-    false
-  }
-  results
-    .iter()
-    .any(|r| walk(&r.declarations, &mut Vec::new(), name))
 }
 
 /// Parse every target into a `ParseResult`, deduped and in path order.
@@ -334,12 +291,12 @@ pub struct Collected {
 
 /// The text test that lets [`collect`] skip parsing a file (#298).
 ///
-/// Code symbols match exactly (`core::_trail_matches`): a declaration that
-/// `a.b.c` names has `c` as the last segment of its trail, and an adapter
-/// that takes a name from the source puts that name, and so each run of word
-/// characters in it, in the text. So a file whose text lacks the [`needle`]
-/// of every requested symbol cannot declare any of them, and parsing it can
-/// only confirm as much.
+/// Code symbols match exactly (`core::find_symbols`): a declaration that
+/// `a.b.c` (or `a::b::c`, `a\b\c`) names has `c` as the last segment of its
+/// trail, and an adapter that takes a name from the source puts that name,
+/// and so each run of word characters in it, in the text. So a file whose
+/// text lacks the [`needle`] of every requested symbol cannot declare any of
+/// them, and parsing it can only confirm as much.
 ///
 /// The exceptions are the names an adapter builds rather than reads: a Rust
 /// impl block (`impl_Option<T>`), a C# operator (`operator+`,
@@ -376,9 +333,9 @@ impl TextFilter {
 }
 
 /// Text a file must hold to declare what `symbol` names: the longest run of
-/// word characters in its last dotted part (`empty` for `empty?`, `impact`
-/// for a quoted SQL `run-impact`), unless an adapter builds names of that
-/// shape rather than reading them.
+/// word characters in its last qualified segment (`empty` for `empty?`,
+/// `impact` for a quoted SQL `run-impact`), unless an adapter builds names
+/// of that shape rather than reading them.
 fn needle(symbol: &str) -> Option<&str> {
   read_part(symbol)?
     .split(|c: char| !is_word_char(c))
@@ -386,10 +343,16 @@ fn needle(symbol: &str) -> Option<&str> {
     .filter(|run| !run.is_empty())
 }
 
-/// [`crate::near_miss::Probe`]'s word for `symbol`: its last dotted part,
-/// `-` read as `_`, when that is all word characters. A near name is
-/// compared whole, so no shorter run will do.
+/// [`crate::near_miss::Probe`]'s word for `symbol`: its last qualified
+/// segment, `-` read as `_`, when that is all word characters. A near name
+/// is compared whole, so no shorter run will do.
 fn probe_word(symbol: &str) -> Option<String> {
+  // A `::` query may match a single-segment declaration name (`X::Y`,
+  // `impl_a::Foo`, `operator std::string`) whose whole-string edit budget is
+  // larger than its tail's, so let the suggestion pass inspect all files.
+  if symbol.contains("::") {
+    return None;
+  }
   let word = read_part(symbol)?.replace('-', "_");
   // A built name is not in the text, so the probe cannot vouch for one a
   // query is near: `implWidget` for `impl_Widget`, `Companio` for Kotlin's
@@ -401,11 +364,19 @@ fn probe_word(symbol: &str) -> Option<String> {
   (!word.is_empty() && !near_built && word.chars().all(is_word_char)).then_some(word)
 }
 
-/// The last dotted part of `symbol`, unless it has the shape of a name an
-/// adapter builds instead of reading from the source: an impl block, an
-/// operator, Kotlin's `Companion`, or a tuple field's position (`Pair.0`).
+/// The last qualified segment of `symbol`, unless it has the shape of a name
+/// an adapter builds instead of reading from the source: an impl block, an
+/// operator (including C++ conversion operators whose type holds `::`),
+/// Kotlin's `Companion`, or a tuple field's position (`Pair.0`).
 fn read_part(symbol: &str) -> Option<&str> {
-  let last = symbol.rsplit('.').next()?;
+  let mut last = None;
+  for part in crate::core::qualified_segments(symbol) {
+    if part.starts_with("operator ") || part.starts_with("impl_") {
+      return None;
+    }
+    last = Some(part);
+  }
+  let last = last?;
   let built = last.starts_with("impl_")
     || last.starts_with("operator")
     || last == "Companion"
@@ -433,6 +404,7 @@ pub fn resolve(
 ) -> Outcome {
   let files_scanned = results.len() + skipped;
   let mut matched_symbols: Vec<bool> = vec![false; symbols.len()];
+  let mut exact_symbols = vec![false; symbols.len()];
   let mut files: Vec<FileMatches> = Vec::new();
   let mut total = 0usize;
 
@@ -451,6 +423,7 @@ pub fn resolve(
       if !found.is_empty() {
         matched_symbols[i] = true;
       }
+      exact_symbols[i] |= found.iter().any(|symbol| symbol.exact);
       for m in found {
         let key = (m.start_line, m.end_line, m.qualified_name.clone());
         match seen.get(&key) {
@@ -521,10 +494,12 @@ pub fn resolve(
   }
   let mut per_symbol: Vec<SymbolCount> = symbols
     .iter()
-    .map(|s| SymbolCount {
+    .zip(exact_symbols)
+    .map(|(s, has_exact_match)| SymbolCount {
       symbol: s.clone(),
       total: 0,
       shown: 0,
+      has_exact_match,
     })
     .collect();
   for (owner, kept) in owners.iter().zip(&keep) {
@@ -938,6 +913,11 @@ mod tests {
   fn the_needle_is_the_longest_word_of_the_last_part() {
     assert_eq!(needle("greet"), Some("greet"));
     assert_eq!(needle("Player.take_damage"), Some("take_damage"));
+    assert_eq!(needle("A::B::Root"), Some("Root"));
+    assert_eq!(needle("::A::B::Root"), Some("Root"));
+    assert_eq!(needle(r"App\Base\Root"), Some("Root"));
+    assert_eq!(needle(r"\App\Base\Root"), Some("Root"));
+    assert_eq!(needle("Widget::Handle::operator api::detail::token"), None);
     assert_eq!(needle("$el"), Some("$el"));
     assert_eq!(needle("größe"), Some("größe"));
     assert_eq!(needle("empty?"), Some("empty"));

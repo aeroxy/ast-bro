@@ -3,7 +3,13 @@ use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult,
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
 
-pub struct PhpAdapter;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PhpAdapter {
+  /// Map v1 keeps declarations following `namespace X;` at the top level.
+  MapV1,
+  /// Navigation groups declarations following `namespace X;` under that namespace.
+  Scoped,
+}
 
 impl LanguageAdapter for PhpAdapter {
   fn language_name(&self) -> &'static str {
@@ -12,7 +18,7 @@ impl LanguageAdapter for PhpAdapter {
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
-    _walk_program(&root, source, &mut decls);
+    _walk_program(&root, source, &mut decls, *self);
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -28,32 +34,58 @@ impl LanguageAdapter for PhpAdapter {
   }
 }
 
-fn _walk_program<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
+fn _walk_program<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  out: &mut Vec<Declaration>,
+  adapter: PhpAdapter,
+) {
+  // The grammar puts declarations following `namespace X;` at the top level,
+  // as map v1 renders them. Navigation groups them under their namespace.
+  let mut open: Option<Declaration> = None;
   for child in node.children() {
     if !child.is_named() {
       continue;
     }
-    if let Some(decl) = _node_to_decl(&child, src, false) {
+    let statement_namespace = adapter == PhpAdapter::Scoped
+      && child.kind() == "namespace_definition"
+      && child.field("body").is_none();
+    let Some(decl) = _node_to_decl(&child, src, adapter) else {
+      continue;
+    };
+    if statement_namespace {
+      if let Some(previous) = open.take() {
+        out.push(previous);
+      }
+      open = Some(decl);
+    } else if let Some(ns) = &mut open {
+      ns.end_line = decl.end_line;
+      ns.end_byte = decl.end_byte;
+      ns.children.push(decl);
+    } else {
       out.push(decl);
     }
+  }
+  if let Some(ns) = open {
+    out.push(ns);
   }
 }
 
 fn _node_to_decl<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
-  inside_class: bool,
+  adapter: PhpAdapter,
 ) -> Option<Declaration> {
   let kind = node.kind();
 
   if kind == "class_declaration" || kind == "interface_declaration" || kind == "trait_declaration" {
-    return _class_to_decl(node, src);
+    return _class_to_decl(node, src, adapter);
   } else if kind == "function_definition" {
-    return _function_to_decl(node, src, inside_class);
+    return _function_to_decl(node, src);
   } else if kind == "method_declaration" {
     return _method_to_decl(node, src);
   } else if kind == "namespace_definition" {
-    return _namespace_to_decl(node, src);
+    return _namespace_to_decl(node, src, adapter);
   } else if kind == "const_declaration" || kind == "class_const_declaration" {
     return _const_to_decl(node, src);
   } else if kind == "property_declaration" {
@@ -63,7 +95,11 @@ fn _node_to_decl<'a, D: Doc>(
   None
 }
 
-fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
+fn _class_to_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  adapter: PhpAdapter,
+) -> Option<Declaration> {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
 
   let kind = node.kind();
@@ -86,7 +122,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
       if !child.is_named() {
         continue;
       }
-      if let Some(decl) = _node_to_decl(&child, src, true) {
+      if let Some(decl) = _node_to_decl(&child, src, adapter) {
         children.push(decl);
       }
     }
@@ -131,11 +167,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
   })
 }
 
-fn _function_to_decl<'a, D: Doc>(
-  node: &Node<'a, D>,
-  src: &[u8],
-  _inside_class: bool,
-) -> Option<Declaration> {
+fn _function_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
   let params = _function_params(node, src);
 
@@ -246,8 +278,15 @@ fn _php_modifiers<'a, D: Doc>(node: &Node<'a, D>) -> (String, Vec<String>) {
   (visibility, modifiers)
 }
 
-fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
-  let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
+fn _namespace_to_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  adapter: PhpAdapter,
+) -> Option<Declaration> {
+  let name = field_text(node, "name").unwrap_or_else(|| match adapter {
+    PhpAdapter::Scoped => String::new(),
+    PhpAdapter::MapV1 => "?".to_string(),
+  });
   let body = node.field("body");
   let mut children = Vec::new();
 
@@ -256,13 +295,17 @@ fn _namespace_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Decl
       if !child.is_named() {
         continue;
       }
-      if let Some(decl) = _node_to_decl(&child, src, false) {
+      if let Some(decl) = _node_to_decl(&child, src, adapter) {
         children.push(decl);
       }
     }
   }
 
-  let sig = format!("namespace {}", name);
+  let sig = if name.is_empty() {
+    "namespace".to_string()
+  } else {
+    format!("namespace {name}")
+  };
   let range = node.range();
   Some(Declaration {
     kind: DeclarationKind::Namespace,

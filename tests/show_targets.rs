@@ -473,3 +473,271 @@ fn a_dotted_declaration_name_matches_segment_by_segment() {
     assert!(out.contains("A.B"), "{query}:\n{out}");
   }
 }
+
+/// A qualified name another command prints is a name `show` takes back.
+#[test]
+fn a_qualified_name_surface_prints_resolves_in_show() {
+  let dir = tempfile::tempdir().unwrap();
+  let file = dir.path().join("Api.cs");
+  std::fs::write(
+    &file,
+    "namespace Example.Api { public interface Codec {} }\n",
+  )
+  .unwrap();
+  let file = file.to_str().unwrap();
+
+  let (code, listed, stderr) = run(&["surface", file]);
+  assert_eq!(code, Some(0), "{stderr}");
+  let qualified = listed
+    .lines()
+    .next()
+    .and_then(|l| l.split_whitespace().next())
+    .expect("surface listed nothing")
+    .to_string();
+  assert_eq!(qualified, "Example.Api.Codec");
+
+  let (code, stdout, stderr) = run(&["show", file, &qualified]);
+  assert_eq!(code, Some(0), "{qualified}: {stderr}");
+  assert!(
+    stdout.contains("interface Codec"),
+    "the qualified name did not resolve back:\n{stdout}"
+  );
+
+  // The segments still match on a suffix, so the short forms keep working.
+  for target in ["Codec", "Api.Codec"] {
+    let (code, stdout, _) = run(&["show", file, target]);
+    assert_eq!(code, Some(0), "{target}");
+    assert!(stdout.contains("interface Codec"), "{target}:\n{stdout}");
+  }
+}
+
+/// The name `map` prints for a namespace is a name `show` takes back, in the
+/// language's own spelling as well as in dots.
+#[test]
+fn a_namespace_resolves_in_its_own_spelling() {
+  let dir = tempfile::tempdir().unwrap();
+  let file = dir.path().join("a.cpp");
+  std::fs::write(&file, "namespace A::B { struct Root {}; }\n").unwrap();
+  let file = file.to_str().unwrap();
+
+  let (code, stdout, stderr) = run(&["show", file, "A::B"]);
+  assert_eq!(code, Some(0), "show {file} A::B: {stderr}");
+  assert!(
+    stdout.contains(" A.B (namespace)"),
+    "the match is not reported under the dotted name `surface` prints:\n{stdout}"
+  );
+  for target in ["A::B::Root", "A.B.Root"] {
+    let (code, stdout, stderr) = run(&["show", file, target]);
+    assert_eq!(code, Some(0), "show {file} {target}: {stderr}");
+    assert!(
+      stdout.contains("struct Root {}"),
+      "show {file} {target}:\n{stdout}"
+    );
+  }
+}
+
+#[test]
+fn a_php_namespace_with_a_backslash_is_a_symbol() {
+  let dir = tempfile::tempdir().unwrap();
+  let file = dir.path().join("base.php");
+  std::fs::write(&file, "<?php\nnamespace App\\Base;\nclass Root {}\n").unwrap();
+  let file = file.to_str().unwrap();
+
+  let (code, stdout, stderr) = run(&["show", file, "App\\Base\\Root"]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(stdout.contains("class Root"), "{stdout}");
+}
+
+fn cpp_conversion_fixture() -> tempfile::TempDir {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::write(
+    dir.path().join("types.cpp"),
+    "namespace Widget { struct Handle { operator std::string() const; operator api::detail::token() const; }; }",
+  )
+  .unwrap();
+  dir
+}
+
+fn assert_cpp_conversion(expected: &str, owner: &str) {
+  let dir = cpp_conversion_fixture();
+  let (code, out, err) = run_in(dir.path(), &["map", "types.cpp", "--json"]);
+  assert_eq!(code, Some(0), "{err}");
+  let outline: serde_json::Value = serde_json::from_str(&out).unwrap();
+  let converters = outline["files"][0]["declarations"][0]["children"][0]["children"]
+    .as_array()
+    .unwrap();
+  let name = converters
+    .iter()
+    .filter_map(|decl| decl["name"].as_str())
+    .find(|name| *name == expected)
+    .unwrap_or_else(|| panic!("map omitted {expected:?} from {converters:?}"));
+
+  let query = format!("{owner}{name}");
+  let (code, out, err) = run_in(dir.path(), &["show", "types.cpp", &query, "--json"]);
+  assert_eq!(code, Some(0), "{query}: {err}");
+  let shown: serde_json::Value = serde_json::from_str(&out).unwrap();
+  assert_eq!(shown["total"], 1, "{shown}");
+  assert_eq!(
+    shown["files"][0]["matches"][0]["qualified_name"],
+    format!("Widget.Handle.{name}"),
+    "{shown}"
+  );
+}
+
+#[test]
+fn a_bare_cpp_conversion_operator_keeps_the_type_scope() {
+  assert_cpp_conversion("operator std::string", "");
+}
+
+#[test]
+fn a_dotted_cpp_owner_qualifies_a_conversion_operator() {
+  assert_cpp_conversion("operator api::detail::token", "Widget.Handle.");
+}
+
+#[test]
+fn a_native_cpp_owner_qualifies_a_conversion_operator() {
+  assert_cpp_conversion("operator api::detail::token", "Widget::Handle::");
+}
+
+#[test]
+fn a_cpp_conversion_type_keeps_its_literal_separators() {
+  let dir = cpp_conversion_fixture();
+  let query = "Handle.operator api.detail.token";
+  let (code, _, err) = run_in(dir.path(), &["show", "types.cpp", query]);
+  assert_eq!(code, Some(2), "{query}: {err}");
+  assert!(err.contains("no symbol matching"), "{err}");
+}
+
+fn assert_show_names(file: &str, source: &str, query: &str, expected: &[&str]) {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::write(dir.path().join(file), source).unwrap();
+  let (code, out, err) = run_in(dir.path(), &["show", file, query, "--json"]);
+  assert_eq!(code, Some(0), "{query}: {err}");
+  let shown: serde_json::Value = serde_json::from_str(&out).unwrap();
+  let mut names: Vec<_> = shown["files"][0]["matches"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|matched| matched["qualified_name"].as_str().unwrap())
+    .collect();
+  names.sort_unstable();
+  assert_eq!(names, expected, "{query}: {shown}");
+}
+
+const CPP_NAMESPACES: &str =
+  "namespace A::B { struct Root {}; } namespace Other::A::B { struct Root {}; }";
+const PHP_NAMESPACES: &str =
+  r"<?php namespace A\B { class Root {} } namespace Other\A\B { class Root {} }";
+
+#[test]
+fn a_cpp_global_scope_qualifier_requires_the_full_path() {
+  assert_show_names("types.cpp", CPP_NAMESPACES, "::A::B::Root", &["A.B.Root"]);
+}
+
+#[test]
+fn an_unanchored_cpp_name_matches_a_suffix() {
+  assert_show_names(
+    "types.cpp",
+    CPP_NAMESPACES,
+    "A::B::Root",
+    &["A.B.Root", "Other.A.B.Root"],
+  );
+}
+
+#[test]
+fn a_php_global_scope_qualifier_requires_the_full_path() {
+  assert_show_names("types.php", PHP_NAMESPACES, r"\A\B\Root", &["A.B.Root"]);
+}
+
+#[test]
+fn an_unanchored_php_name_matches_a_suffix() {
+  assert_show_names(
+    "types.php",
+    PHP_NAMESPACES,
+    r"A\B\Root",
+    &["A.B.Root", "Other.A.B.Root"],
+  );
+}
+
+#[test]
+fn a_dotted_php_name_matches_a_suffix() {
+  assert_show_names(
+    "types.php",
+    PHP_NAMESPACES,
+    "A.B.Root",
+    &["A.B.Root", "Other.A.B.Root"],
+  );
+}
+
+#[test]
+fn a_heading_with_a_directory_separator_stays_a_symbol() {
+  assert_show_names("guide.md", "## lib/module\n", "lib/module", &["lib/module"]);
+}
+
+#[test]
+fn near_miss_suggestions_work_for_native_namespace_separators() {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::write(
+    dir.path().join("types.cpp"),
+    "namespace Geo::Core { struct Widget {}; }\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("billing.php"),
+    "<?php\nnamespace App\\Billing;\nclass Invoice {}\n",
+  )
+  .unwrap();
+
+  let (code, _, err) = run_in(dir.path(), &["show", "types.cpp", "Geo::Core::Widgt"]);
+  assert_eq!(code, Some(2), "{err}");
+  assert!(err.contains("Geo.Core.Widget"), "{err}");
+
+  let (code, _, err) = run_in(dir.path(), &["show", "billing.php", r"App\Billing\Invoce"]);
+  assert_eq!(code, Some(2), "{err}");
+  assert!(err.contains("App.Billing.Invoice"), "{err}");
+}
+
+#[test]
+fn near_miss_suggestions_keep_double_colon_declaration_names() {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::write(
+    dir.path().join("ops.cpp"),
+    "struct Handle { operator std::string() const; };\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("lib.rs"),
+    "mod a { pub struct Foo; }\nimpl a::Foo { pub fn run(&self) {} }\n",
+  )
+  .unwrap();
+  std::fs::write(
+    dir.path().join("mod.rb"),
+    "class X::Y\n  def run; end\nend\n",
+  )
+  .unwrap();
+
+  let (code, _, err) = run_in(dir.path(), &["show", "ops.cpp", "operator std::strng"]);
+  assert_eq!(code, Some(2), "{err}");
+  assert!(err.contains("operator std::string"), "{err}");
+
+  let (code, _, err) = run_in(dir.path(), &["show", "lib.rs", "impl_a::Fo"]);
+  assert_eq!(code, Some(2), "{err}");
+  assert!(err.contains("impl_a::Foo"), "{err}");
+
+  let (code, _, err) = run_in(dir.path(), &["show", "mod.rb", "X::Yy"]);
+  assert_eq!(code, Some(2), "{err}");
+  assert!(err.contains("X::Y"), "{err}");
+}
+
+#[test]
+fn php_anonymous_namespace_and_multiple_statement_namespaces_resolve_in_show() {
+  assert_show_names(
+    "anon.php",
+    r"<?php namespace { class Glob {} } namespace Sub { class Glob {} }",
+    r"\Glob",
+    &["Glob"],
+  );
+  let multi = "<?php\nnamespace First;\nclass Shared {}\nnamespace Second;\nclass Shared {}\n";
+  assert_show_names("multi.php", multi, r"\First\Shared", &["First.Shared"]);
+  assert_show_names("multi.php", multi, r"\Second\Shared", &["Second.Shared"]);
+}

@@ -1720,10 +1720,14 @@ fn _flatten_types(
         .unwrap_or_default();
       let new_prefix = if let Some(path) = qualified_path(language, &parents, d) {
         format!("{}.", path.join("."))
-      } else if prefix.is_empty() {
-        format!("{}.", d.name)
       } else {
-        format!("{}{}.", prefix, d.name)
+        // PHP digest v1 retains the source spelling of a braced namespace.
+        let name = if language == "php" {
+          d.name.clone()
+        } else {
+          dotted(&d.name)
+        };
+        format!("{prefix}{name}.")
       };
       out.extend(_flatten_types(&d.children, &new_prefix, language, opts));
     } else if matches!(d.kind, Class | Struct | Interface | Record | Enum) {
@@ -1823,154 +1827,130 @@ pub struct SymbolMatch {
   pub start_line: usize,
   pub end_line: usize,
   pub source: String,
+  #[serde(skip)]
+  pub(crate) exact: bool,
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub ancestor_signatures: Vec<String>,
 }
 
-pub fn find_symbols(result: &ParseResult, symbol: &str) -> Vec<SymbolMatch> {
-  let parts: Vec<&str> = symbol.split('.').collect();
-  let mut matches = Vec::new();
-  _search_walk(
-    &result.declarations,
-    &result.source,
-    result.language,
-    Vec::new(),
-    Vec::new(),
-    &parts,
-    &mut matches,
-  );
-  matches
+/// Splits a namespace path on dotted, C++, and PHP separators.
+pub fn qualified_segments(name: &str) -> impl Iterator<Item = &str> {
+  name.split("::").flat_map(|s| s.split(['.', '\\']))
 }
 
-fn _search_walk(
-  decls: &[Declaration],
-  src: &[u8],
+/// Spells a qualified namespace path with dots. See [`qualified_segments`].
+pub fn dotted(name: &str) -> String {
+  qualified_segments(name).collect::<Vec<_>>().join(".")
+}
+
+/// Returns the declaration path shared by symbol lookup, suggestions, and
+/// revision history.
+pub(crate) fn declaration_trail(
   language: &str,
-  trail: Vec<String>,
-  ancestors: Vec<&Declaration>,
-  parts: &[&str],
-  out: &mut Vec<SymbolMatch>,
-) {
-  for d in decls {
-    let new_trail = _child_trail(language, &trail, d);
-
-    // For markdown headings, fall back to case-insensitive substring
-    // per dotted part so `show README.md install` matches `## Installation`.
-    // Code symbols stay on exact suffix-equality — substring there would
-    // collide too easily (`new` matching `is_new`, `renew`, …).
-    let heading_relax = matches!(d.kind, DeclarationKind::Heading);
-    if !d.name.is_empty() && _trail_matches(&new_trail, parts, heading_relax) {
-      let start = if d.doc_start_byte > 0 {
-        std::cmp::max(d.doc_start_byte, d.start_byte)
-      } else {
-        d.start_byte
-      };
-      let end = d.end_byte;
-      let source = String::from_utf8_lossy(&src[start..end]).to_string();
-
-      out.push(SymbolMatch {
-        qualified_name: new_trail.join("."),
-        kind: d.kind.to_string(),
-        start_line: d.start_line,
-        end_line: d.end_line,
-        source,
-        ancestor_signatures: ancestors.iter().map(|a| a.signature.clone()).collect(),
-      });
-    }
-
-    if !d.children.is_empty() {
-      let mut new_ancestors = ancestors.clone();
-      new_ancestors.push(d);
-      _search_walk(
-        &d.children,
-        src,
-        language,
-        new_trail,
-        new_ancestors,
-        parts,
-        out,
-      );
-    }
-  }
-}
-
-/// The trail `show` matches `d` by: the names it is nested in and its own,
-/// one segment per dotted part, outermost first. `trail` is its parent's.
-fn _child_trail(language: &str, trail: &[String], d: &Declaration) -> Vec<String> {
-  if let Some(path) = qualified_path(language, trail, d) {
+  parents: &[String],
+  d: &Declaration,
+) -> Vec<String> {
+  if let Some(path) = qualified_path(language, parents, d) {
     return path
       .iter()
       .flat_map(|p| p.split('.').filter(|s| !s.is_empty()))
       .map(str::to_string)
       .collect();
   }
-  let mut new_trail = trail.to_vec();
-  if d.kind == DeclarationKind::Heading {
-    // A heading is prose: `v1.2 Release` is one segment.
-    if !d.name.is_empty() {
-      new_trail.push(d.name.clone());
-    }
-    return new_trail;
-  }
-  // A dotted declaration name (Elixir `defmodule Foo.Bar`, C#
-  // `namespace A.B`) is one segment per dot, the way the query is
-  // split — otherwise `Foo.Bar` and `Bar.baz` can never match it.
-  // A name that is nothing but dots (Elixir's `..` operator) stays
-  // whole, so it cannot collapse onto its parent's trail.
-  let before = new_trail.len();
-  new_trail.extend(
-    d.name
-      .split('.')
-      .filter(|s| !s.is_empty())
-      .map(str::to_string),
-  );
-  if new_trail.len() == before && !d.name.is_empty() {
-    new_trail.push(d.name.clone());
-  }
-  new_trail
-}
 
-/// Every code declaration's trail in `result`, as [`find_symbols`] matches
-/// it: the names a rejected `show` query could have meant (#297). Markdown
-/// is left out, since its headings already match loosely and `frontmatter`
-/// and code blocks are names no one mistypes.
-pub fn symbol_trails(result: &ParseResult) -> Vec<Vec<String>> {
-  symbol_trails_where(result, |_| true)
-}
-
-/// [`symbol_trails`] for the declarations `keep` accepts.
-fn symbol_trails_where(
-  result: &ParseResult,
-  keep: impl Fn(&Declaration) -> bool,
-) -> Vec<Vec<String>> {
-  fn walk(
-    language: &str,
-    decls: &[Declaration],
-    trail: &[String],
-    keep: &dyn Fn(&Declaration) -> bool,
-    out: &mut Vec<Vec<String>>,
-  ) {
-    for d in decls {
-      let child = _child_trail(language, trail, d);
-      if !d.name.is_empty() && d.kind != DeclarationKind::Heading && keep(d) {
-        out.push(child.clone());
+  let mut trail = parents.to_vec();
+  match d.kind {
+    DeclarationKind::Namespace => trail.extend(
+      qualified_segments(&d.name)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string),
+    ),
+    DeclarationKind::Heading if !d.name.is_empty() => trail.push(d.name.clone()),
+    _ => {
+      // Dotted names such as SQL's schema-qualified tables or Elixir modules
+      // provide several segments. An operator made of dots (`..`) still
+      // occupies one segment.
+      trail.extend(
+        d.name
+          .split('.')
+          .filter(|s| !s.is_empty())
+          .map(str::to_string),
+      );
+      if trail.len() == parents.len() && !d.name.is_empty() {
+        trail.push(d.name.clone());
       }
-      walk(language, &d.children, &child, keep, out);
     }
   }
-  let mut out = Vec::new();
-  if result.language != "markdown" {
-    walk(result.language, &result.declarations, &[], &keep, &mut out);
-  }
-  out
+  trail
 }
 
-/// Do the query's dotted `parts` match the end of `trail`? Each segment
-/// takes one part, or several joined back with `.` when the segment itself
-/// holds a dot: a heading keeps its name whole (`Release 1.2`), while the
-/// query is split at every dot (`Release 1`, `2`), so the two only line up
-/// that way (#146). A code segment never holds a dot, so it takes one part.
-fn _trail_matches(trail: &[String], parts: &[&str], substring: bool) -> bool {
+enum SymbolQuery<'a> {
+  Markdown { name: &'a str, parts: Vec<&'a str> },
+  Code { name: &'a str, anchored: bool },
+}
+
+impl<'a> SymbolQuery<'a> {
+  fn new(language: &str, name: &'a str) -> Self {
+    if language == "markdown" {
+      return Self::Markdown {
+        name,
+        parts: name.split('.').collect(),
+      };
+    }
+
+    let anchored = match language {
+      "cpp" => name.strip_prefix("::"),
+      "php" => name.strip_prefix('\\'),
+      _ => None,
+    };
+    Self::Code {
+      name: anchored.unwrap_or(name),
+      anchored: anchored.is_some(),
+    }
+  }
+
+  fn matches(&self, trail: &[String], kind: &DeclarationKind) -> bool {
+    match self {
+      Self::Markdown { parts, .. } => {
+        markdown_trail_matches(trail, parts, *kind == DeclarationKind::Heading)
+      }
+      Self::Code { name, anchored } => exact_trail_suffix(trail, name, *anchored, true),
+    }
+  }
+
+  fn exact(&self, trail: &[String]) -> bool {
+    match self {
+      Self::Markdown { name, .. } => exact_trail_suffix(trail, name, false, false),
+      Self::Code { .. } => true,
+    }
+  }
+}
+
+fn exact_trail_suffix(trail: &[String], mut name: &str, anchored: bool, native: bool) -> bool {
+  for (index, segment) in trail.iter().enumerate().rev() {
+    let Some(prefix) = name.strip_suffix(segment) else {
+      return false;
+    };
+    if prefix.is_empty() {
+      return !anchored || index == 0;
+    }
+    let remaining = if native {
+      prefix
+        .strip_suffix("::")
+        .or_else(|| prefix.strip_suffix(['.', '\\']))
+    } else {
+      prefix.strip_suffix('.')
+    };
+    let Some(prefix) = remaining else {
+      return false;
+    };
+    name = prefix;
+  }
+  false
+}
+
+/// Match dotted query parts against the end of a Markdown declaration trail.
+fn markdown_trail_matches(trail: &[String], parts: &[&str], substring: bool) -> bool {
   // `memo[i][j]`: do `parts[..j]` match the end of `trail[..i]`? Memoized
   // because under substring matching a dotted segment can take several
   // groupings of the parts, and retrying them blindly grows combinatorially.
@@ -2018,6 +1998,103 @@ fn _trail_matches(trail: &[String], parts: &[&str], substring: bool) -> bool {
   }
   let mut memo = vec![vec![None; parts.len() + 1]; trail.len() + 1];
   go(trail, parts, trail.len(), parts.len(), substring, &mut memo)
+}
+
+pub fn find_symbols(result: &ParseResult, symbol: &str) -> Vec<SymbolMatch> {
+  let query = SymbolQuery::new(result.language, symbol);
+  let mut matches = Vec::new();
+  _search_walk(
+    &result.declarations,
+    &result.source,
+    result.language,
+    Vec::new(),
+    Vec::new(),
+    &query,
+    &mut matches,
+  );
+  matches
+}
+
+fn _search_walk(
+  decls: &[Declaration],
+  src: &[u8],
+  language: &str,
+  trail: Vec<String>,
+  ancestors: Vec<&Declaration>,
+  query: &SymbolQuery<'_>,
+  out: &mut Vec<SymbolMatch>,
+) {
+  for d in decls {
+    let new_trail = declaration_trail(language, &trail, d);
+    if !d.name.is_empty() && query.matches(&new_trail, &d.kind) {
+      let start = if d.doc_start_byte > 0 {
+        std::cmp::max(d.doc_start_byte, d.start_byte)
+      } else {
+        d.start_byte
+      };
+      let end = d.end_byte;
+      let source = String::from_utf8_lossy(&src[start..end]).to_string();
+
+      out.push(SymbolMatch {
+        qualified_name: new_trail.join("."),
+        kind: d.kind.to_string(),
+        start_line: d.start_line,
+        end_line: d.end_line,
+        source,
+        exact: query.exact(&new_trail),
+        ancestor_signatures: ancestors.iter().map(|a| a.signature.clone()).collect(),
+      });
+    }
+
+    if !d.children.is_empty() {
+      let mut new_ancestors = ancestors.clone();
+      new_ancestors.push(d);
+      _search_walk(
+        &d.children,
+        src,
+        language,
+        new_trail,
+        new_ancestors,
+        query,
+        out,
+      );
+    }
+  }
+}
+
+/// Every code declaration's trail in `result`, as [`find_symbols`] matches
+/// it: the names a rejected `show` query could have meant (#297). Markdown
+/// is left out, since its headings already match loosely and `frontmatter`
+/// and code blocks are names no one mistypes.
+pub fn symbol_trails(result: &ParseResult) -> Vec<Vec<String>> {
+  symbol_trails_where(result, |_| true)
+}
+
+/// [`symbol_trails`] for the declarations `keep` accepts.
+fn symbol_trails_where(
+  result: &ParseResult,
+  keep: impl Fn(&Declaration) -> bool,
+) -> Vec<Vec<String>> {
+  fn walk(
+    language: &str,
+    decls: &[Declaration],
+    trail: &[String],
+    keep: &dyn Fn(&Declaration) -> bool,
+    out: &mut Vec<Vec<String>>,
+  ) {
+    for d in decls {
+      let child = declaration_trail(language, trail, d);
+      if !d.name.is_empty() && d.kind != DeclarationKind::Heading && keep(d) {
+        out.push(child.clone());
+      }
+      walk(language, &d.children, &child, keep, out);
+    }
+  }
+  let mut out = Vec::new();
+  if result.language != "markdown" {
+    walk(result.language, &result.declarations, &[], &keep, &mut out);
+  }
+  out
 }
 
 /// Whether any *type* declaration in `results` matches `target` — the gate
