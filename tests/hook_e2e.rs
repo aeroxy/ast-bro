@@ -29,12 +29,12 @@ fn run_hook(protocol: &str, stdin: &str, args: &[&str]) -> (String, String, i32)
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
   let mut child = cmd.spawn().expect("spawn ast-bro");
-  child
-    .stdin
-    .as_mut()
-    .unwrap()
-    .write_all(stdin.as_bytes())
-    .unwrap();
+  // A rejected call exits without reading its input, which can close the pipe
+  // before this write (#321).
+  let written = child.stdin.as_mut().unwrap().write_all(stdin.as_bytes());
+  if let Err(e) = written {
+    assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+  }
   let out = child.wait_with_output().unwrap();
   (
     String::from_utf8_lossy(&out.stdout).to_string(),
