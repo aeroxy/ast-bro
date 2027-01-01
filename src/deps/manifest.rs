@@ -1,27 +1,93 @@
 //! Project-manifest reading for resolver hints:
 //!
 //! - `tsconfig.json` (or, without one, `jsconfig.json`): extract
-//!   `compilerOptions.paths` + `baseUrl`, through any relative `extends`.
+//!   `compilerOptions.paths` + `baseUrl`, through any relative `extends`,
+//!   at the graph root and in nested package directories (nearest wins).
+//! - `package.json` `"workspaces"` / `pnpm-workspace.yaml`: discover TS/JS
+//!   monorepo workspace members (`name`, `exports`, `main`/`module`/`types`).
 //! - `Cargo.toml`: extract `[package].name` (with hyphen→underscore).
 //! - `composer.json`: extract `autoload.psr-4` map (PHP).
 //! - `go.mod`: extract the `module <prefix>` directive.
 //!
-//! The first three are read at the graph root only. `go.mod` is the
-//! exception: a repository may keep its module in a subdirectory or
-//! declare several, so the resolver's index walk calls `parse_go_module`
-//! for every `go.mod` it meets — see `resolver::build::build_suffix_index`.
+//! `Cargo.toml` and `composer.json` are read at the graph root; `go.mod` is
+//! walked by `resolver::build::build_suffix_index`, and nested TS/JS configs
+//! and workspace member manifests are discovered via `deps_walk`.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// The manifests `detect_aliases` reads at the graph root. They are read
 /// directly, whatever the ignore files say, so the graph cache tracks them
-/// by name rather than through its walk (#123). A config they extend is
-/// read too: see `alias_sources`.
-pub const ROOT_MANIFESTS: [&str; 4] = [CARGO_TOML, TSCONFIG_JSON, JSCONFIG_JSON, COMPOSER_JSON];
+/// by name rather than through its walk (#123). Nested configs, configs they
+/// extend, and workspace member `package.json`s are tracked too: see
+/// `alias_sources`.
+pub const ROOT_MANIFESTS: [&str; 6] = [
+  CARGO_TOML,
+  TSCONFIG_JSON,
+  JSCONFIG_JSON,
+  COMPOSER_JSON,
+  PACKAGE_JSON,
+  PNPM_WORKSPACE_YAML,
+];
 const CARGO_TOML: &str = "Cargo.toml";
-const TSCONFIG_JSON: &str = "tsconfig.json";
-const JSCONFIG_JSON: &str = "jsconfig.json";
+pub(crate) const TSCONFIG_JSON: &str = "tsconfig.json";
+pub(crate) const JSCONFIG_JSON: &str = "jsconfig.json";
 const COMPOSER_JSON: &str = "composer.json";
+pub(crate) const PACKAGE_JSON: &str = "package.json";
+const PNPM_WORKSPACE_YAML: &str = "pnpm-workspace.yaml";
+
+/// Resolved TS/JS compiler path settings for one directory (root or nested).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TsConfigSettings {
+  /// TS `compilerOptions.paths`, one entry per key, in file order.
+  pub path_aliases: Vec<PathAlias>,
+  /// TS `compilerOptions.baseUrl`, relative to the root, without a leading
+  /// `./`; `""` when it is the root itself. `None` when there is none or it
+  /// leaves the root.
+  pub base_url: Option<String>,
+}
+
+/// One subpath export rule from a workspace member's `package.json` `"exports"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageExport {
+  /// Export key before `*` (e.g. `"."`, `"./utils"`, `"./"` from `"./*"`).
+  pub prefix: String,
+  /// Export key after `*`; `None` for an exact key without `*`.
+  pub suffix: Option<String>,
+  /// Candidate target strings in preference order (split at optional `*`).
+  /// Empty when `"exports"` explicitly maps the key to `null` (blocked).
+  pub targets: Vec<(String, Option<String>)>,
+}
+
+impl PackageExport {
+  /// The part of `key` this entry's `*` matches, `""` for a key without one,
+  /// or `None` when the key does not match.
+  pub fn matches<'s>(&self, key: &'s str) -> Option<&'s str> {
+    match &self.suffix {
+      None => (key == self.prefix).then_some(""),
+      Some(suffix) => {
+        let rest = key.strip_prefix(self.prefix.as_str())?;
+        rest.strip_suffix(suffix.as_str())
+      }
+    }
+  }
+}
+
+/// A TS/JS monorepo workspace member discovered via root `package.json`
+/// `"workspaces"` or `pnpm-workspace.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePackage {
+  /// Package `"name"` from `package.json` (e.g. `"shared"` or `"@acme/ui"`).
+  pub name: String,
+  /// Root-relative POSIX directory holding this `package.json` (non-empty).
+  pub dir: String,
+  /// Parsed `"exports"` entries when `package.json` declares `"exports"`.
+  /// `None` when `"exports"` is absent (allows direct subpath imports).
+  pub exports: Option<Vec<PackageExport>>,
+  /// Root entry targets from `types`/`typings`/`module`/`main` in priority
+  /// order (relative to `dir`).
+  pub root_entries: Vec<String>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ProjectAliases {
@@ -29,15 +95,44 @@ pub struct ProjectAliases {
   /// when resolving `crate::x::y` in inter-crate workspaces.
   #[allow(dead_code)]
   pub rust_crate_name: Option<String>,
-  /// TS `compilerOptions.paths`, one entry per key, in file order.
+  /// Root TS `compilerOptions.paths`, one entry per key, in file order.
   pub ts_path_aliases: Vec<PathAlias>,
-  /// TS `compilerOptions.baseUrl`, relative to the root, without a leading
+  /// Root TS `compilerOptions.baseUrl`, relative to the root, without a leading
   /// `./`; `""` when it is the root itself. `None` when there is none or it
   /// leaves the root.
   pub ts_base_url: Option<String>,
+  /// Per-directory TS/JS configs keyed by root-relative POSIX directory
+  /// (`""` for root, `"apps/web"` for `apps/web/tsconfig.json`).
+  pub ts_configs: HashMap<String, TsConfigSettings>,
+  /// Workspace packages discovered from root `package.json` `"workspaces"`
+  /// and/or `pnpm-workspace.yaml`.
+  pub workspace_packages: Vec<WorkspacePackage>,
   /// PHP PSR-4 namespace prefix → directory pairs from `composer.json`.
   /// Prefixes are normalised to slash form (e.g. `App/` from `App\\`).
   pub php_psr4: Vec<(String, String)>,
+}
+
+impl ProjectAliases {
+  /// The effective `paths` and `baseUrl` for `from_file`: the nearest
+  /// enclosing directory holding a `tsconfig.json` / `jsconfig.json`, up to
+  /// `root`. Falls back to the root `ts_path_aliases` / `ts_base_url` if
+  /// `ts_configs` is empty (e.g. manually constructed `ProjectAliases`).
+  pub fn ts_for(&self, from_file: &Path, root: &Path) -> (&[PathAlias], Option<&str>) {
+    if self.ts_configs.is_empty() {
+      return (&self.ts_path_aliases, self.ts_base_url.as_deref());
+    }
+    if let Ok(rel) = from_file.strip_prefix(root) {
+      let mut cur = rel.parent();
+      while let Some(dir) = cur {
+        let key = dir_to_posix(dir);
+        if let Some(cfg) = self.ts_configs.get(&key) {
+          return (&cfg.path_aliases, cfg.base_url.as_deref());
+        }
+        cur = dir.parent();
+      }
+    }
+    (&[], None)
+  }
 }
 
 /// One `compilerOptions.paths` entry, ready to match the way `tsc` does
@@ -100,33 +195,423 @@ pub fn best_path_alias<'a, 's>(
   best
 }
 
+/// Pick the `exports` entry matching `key` (`"."` or `"./subpath"`): exact
+/// key first, then the `*` pattern with the longest prefix (tie-broken by
+/// file order, matching Node.js subpath exports).
+pub fn best_package_export<'a, 's>(
+  exports: &'a [PackageExport],
+  key: &'s str,
+) -> Option<(&'a PackageExport, &'s str)> {
+  if let Some(exact) = exports
+    .iter()
+    .find(|e| e.suffix.is_none() && e.matches(key).is_some())
+  {
+    return Some((exact, ""));
+  }
+  let mut best: Option<(&PackageExport, &str)> = None;
+  for entry in exports.iter().filter(|e| e.suffix.is_some()) {
+    if let Some(star) = entry.matches(key) {
+      if best.is_none_or(|(b, _)| entry.prefix.len() > b.prefix.len()) {
+        best = Some((entry, star));
+      }
+    }
+  }
+  best
+}
+
 pub fn detect_aliases(root: &Path) -> ProjectAliases {
-  // Read once: `paths` and `baseUrl` come from the same version of the files.
-  let ts = read_ts_config(root);
+  let (walked_tsconfigs, walked_pkg_jsons) = collect_walked_ts_manifests(root);
+  let (ts_configs, _ts_files) = read_all_ts_configs(root, &walked_tsconfigs);
+  let (workspace_packages, _ws_files) = read_workspace_packages(root, &walked_pkg_jsons);
+  let root_ts = ts_configs.get("").cloned().unwrap_or_default();
   ProjectAliases {
     rust_crate_name: parse_cargo_name(&root.join(CARGO_TOML)),
-    ts_path_aliases: ts.path_aliases(),
-    ts_base_url: ts.base_url.clone().flatten(),
+    ts_path_aliases: root_ts.path_aliases,
+    ts_base_url: root_ts.base_url,
+    ts_configs,
+    workspace_packages,
     php_psr4: parse_composer_psr4(&root.join(COMPOSER_JSON)),
   }
 }
 
-/// Every file `detect_aliases` reads: the root manifests that exist, and
-/// each config the root `tsconfig.json` (or `jsconfig.json`) extends. The
-/// graph cache tracks their contents, so an edit to a base config reaches
-/// the graph like an edit to the root one.
+/// Every file `detect_aliases` reads: the root manifests that exist, every
+/// nested `tsconfig.json`/`jsconfig.json`, every config any of them extends,
+/// and every matched workspace member `package.json`. The graph cache tracks
+/// their contents, so an edit to any of them reaches the graph (#123, #302).
 pub fn alias_sources(root: &Path) -> Vec<PathBuf> {
+  let (walked_tsconfigs, walked_pkg_jsons) = collect_walked_ts_manifests(root);
+  alias_sources_with_walked(root, &walked_tsconfigs, &walked_pkg_jsons)
+}
+
+/// Same as [`alias_sources`], reusing `tsconfig.json`/`jsconfig.json` and
+/// `package.json` paths already collected by the caller's `deps_walk` so warm
+/// cache freshness checks walk the tree only once.
+pub(crate) fn alias_sources_with_walked(
+  root: &Path,
+  walked_tsconfigs: &[PathBuf],
+  walked_pkg_jsons: &[PathBuf],
+) -> Vec<PathBuf> {
   let mut out: Vec<PathBuf> = ROOT_MANIFESTS
     .iter()
     .map(|name| root.join(name))
     .filter(|p| p.is_file())
     .collect();
-  for file in read_ts_config(root).files {
+  let (_, ts_files) = read_all_ts_configs(root, walked_tsconfigs);
+  let (_, ws_files) = read_workspace_packages(root, walked_pkg_jsons);
+  for file in ts_files.into_iter().chain(ws_files) {
     if !out.contains(&file) {
       out.push(file);
     }
   }
   out
+}
+
+/// Walk `root` once with `deps_walk` and collect nested `tsconfig.json` /
+/// `jsconfig.json` files and `package.json` files (excluding ignored paths).
+fn collect_walked_ts_manifests(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+  let mut tsconfigs = Vec::new();
+  let mut pkg_jsons = Vec::new();
+  for entry in crate::deps::resolver::build::deps_walk(root).flatten() {
+    if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+      continue;
+    }
+    let path = entry.path();
+    if crate::file_filter::should_skip_path(path, root) {
+      continue;
+    }
+    match path.file_name().and_then(|n| n.to_str()) {
+      Some(TSCONFIG_JSON | JSCONFIG_JSON) => tsconfigs.push(path.to_path_buf()),
+      Some(PACKAGE_JSON) => pkg_jsons.push(path.to_path_buf()),
+      _ => {}
+    }
+  }
+  (tsconfigs, pkg_jsons)
+}
+
+fn dir_to_posix(dir: &Path) -> String {
+  dir
+    .components()
+    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+    .collect::<Vec<_>>()
+    .join("/")
+}
+
+/// Read the root TS/JS config (even if gitignored) plus every walked nested
+/// `tsconfig.json` / `jsconfig.json`. Within any single directory,
+/// `tsconfig.json` wins over `jsconfig.json`. Returns `(configs_by_dir, files)`
+/// where `files` holds every config file read (including `extends` targets).
+fn read_all_ts_configs(
+  root: &Path,
+  walked_tsconfigs: &[PathBuf],
+) -> (HashMap<String, TsConfigSettings>, Vec<PathBuf>) {
+  // Group candidate config files by root-relative directory; `tsconfig.json`
+  // takes precedence over `jsconfig.json` in the same directory.
+  let mut by_dir: BTreeMap<String, PathBuf> = BTreeMap::new();
+  for path in walked_tsconfigs {
+    let Some(parent) = path.parent() else {
+      continue;
+    };
+    let Ok(rel_dir) = parent.strip_prefix(root) else {
+      continue;
+    };
+    let dir_key = dir_to_posix(rel_dir);
+    if dir_key.is_empty() {
+      // Root is handled directly below so gitignored root configs still load.
+      continue;
+    }
+    let is_ts = path.file_name().and_then(|n| n.to_str()) == Some(TSCONFIG_JSON);
+    match by_dir.get(&dir_key) {
+      None => {
+        by_dir.insert(dir_key, path.clone());
+      }
+      Some(_) if is_ts => {
+        by_dir.insert(dir_key, path.clone());
+      }
+      Some(_) => {}
+    }
+  }
+  if let Some(root_cfg) = [TSCONFIG_JSON, JSCONFIG_JSON]
+    .iter()
+    .map(|name| root.join(name))
+    .find(|p| p.is_file())
+  {
+    by_dir.insert(String::new(), root_cfg);
+  }
+
+  let mut configs = HashMap::with_capacity(by_dir.len());
+  let mut files = Vec::new();
+  for (dir_key, path) in by_dir {
+    let mut cfg = TsConfig::default();
+    load_ts_config(root, &path, &mut cfg, &mut Vec::new());
+    for f in &cfg.files {
+      if !files.contains(f) {
+        files.push(f.clone());
+      }
+    }
+    configs.insert(
+      dir_key,
+      TsConfigSettings {
+        path_aliases: cfg.path_aliases(),
+        base_url: cfg.base_url.clone().flatten(),
+      },
+    );
+  }
+  (configs, files)
+}
+
+/// Read workspace glob patterns from root `package.json` (`"workspaces": [...]`
+/// or `"workspaces": { "packages": [...] }`) and `pnpm-workspace.yaml`
+/// (`packages: [...]`), then parse every walked member `package.json` whose
+/// directory matches. Returns `(packages, matched_manifest_files)` — the
+/// second list includes matched `package.json`s even if they currently fail
+/// to parse so a subsequent fix invalidates the cache.
+fn read_workspace_packages(
+  root: &Path,
+  walked_pkg_jsons: &[PathBuf],
+) -> (Vec<WorkspacePackage>, Vec<PathBuf>) {
+  let pkg_patterns = read_package_json_workspaces(&root.join(PACKAGE_JSON));
+  let pnpm_patterns = read_pnpm_workspaces(&root.join(PNPM_WORKSPACE_YAML));
+  if pkg_patterns.is_empty() && pnpm_patterns.is_empty() {
+    return (Vec::new(), Vec::new());
+  }
+
+  let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+  for path in walked_pkg_jsons {
+    let Some(parent) = path.parent() else {
+      continue;
+    };
+    let Ok(rel_dir) = parent.strip_prefix(root) else {
+      continue;
+    };
+    let dir = dir_to_posix(rel_dir);
+    if dir.is_empty() {
+      continue;
+    }
+    let matched = matches_workspace_patterns(&dir, &pkg_patterns)
+      || matches_workspace_patterns(&dir, &pnpm_patterns);
+    if matched {
+      candidates.push((dir, path.clone()));
+    }
+  }
+  candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+  let mut packages = Vec::new();
+  let mut matched_files = Vec::with_capacity(candidates.len());
+  for (dir, path) in candidates {
+    matched_files.push(path.clone());
+    if let Some(pkg) = parse_workspace_package(&path, dir) {
+      packages.push(pkg);
+    }
+  }
+  // Longest package name first so scoped/prefixed names match cleanly.
+  packages.sort_by(|a, b| {
+    b.name
+      .len()
+      .cmp(&a.name.len())
+      .then_with(|| a.name.cmp(&b.name))
+      .then_with(|| a.dir.cmp(&b.dir))
+  });
+  (packages, matched_files)
+}
+
+fn read_package_json_workspaces(path: &Path) -> Vec<String> {
+  let Ok(s) = crate::file_filter::read_regular_to_string(path) else {
+    return Vec::new();
+  };
+  let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else {
+    return Vec::new();
+  };
+  let Some(ws) = v.get("workspaces") else {
+    return Vec::new();
+  };
+  let arr = match ws {
+    serde_json::Value::Array(a) => a,
+    serde_json::Value::Object(m) => match m.get("packages").and_then(|p| p.as_array()) {
+      Some(a) => a,
+      None => return Vec::new(),
+    },
+    _ => return Vec::new(),
+  };
+  arr
+    .iter()
+    .filter_map(|x| x.as_str().map(str::to_string))
+    .collect()
+}
+
+fn read_pnpm_workspaces(path: &Path) -> Vec<String> {
+  let Ok(s) = crate::file_filter::read_regular_to_string(path) else {
+    return Vec::new();
+  };
+  let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(&s) else {
+    return Vec::new();
+  };
+  let Some(arr) = v.get("packages").and_then(|p| p.as_sequence()) else {
+    return Vec::new();
+  };
+  arr
+    .iter()
+    .filter_map(|x| x.as_str().map(str::to_string))
+    .collect()
+}
+
+/// Evaluate workspace glob patterns (including `!` negations) in declaration
+/// order against a root-relative POSIX directory path like `"packages/shared"`.
+fn matches_workspace_patterns(dir: &str, patterns: &[String]) -> bool {
+  if patterns.is_empty() {
+    return false;
+  }
+  let opts = glob::MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+  };
+  let mut included = false;
+  for raw in patterns {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+      continue;
+    }
+    let (negated, rest) = match trimmed.strip_prefix('!') {
+      Some(r) => (true, r.trim()),
+      None => (false, trimmed),
+    };
+    let norm = rest.replace('\\', "/");
+    let norm = norm.trim_start_matches("./").trim_end_matches('/');
+    if norm.is_empty() || norm == "." {
+      continue;
+    }
+    let matches = glob::Pattern::new(norm)
+      .map(|p| p.matches_with(dir, opts))
+      .unwrap_or(false);
+    if matches {
+      included = !negated;
+    }
+  }
+  included
+}
+
+/// Conditions considered when flattening conditional `package.json` `"exports"`
+/// objects, preferring source/TypeScript entries ahead of compiled output.
+const WORKSPACE_EXPORT_CONDITIONS: &[&str] = &[
+  "source",
+  "typescript",
+  "types",
+  "import",
+  "module",
+  "default",
+  "node",
+  "require",
+  "browser",
+];
+
+fn parse_workspace_package(path: &Path, dir: String) -> Option<WorkspacePackage> {
+  let s = crate::file_filter::read_regular_to_string(path).ok()?;
+  let v = serde_json::from_str::<serde_json::Value>(&s).ok()?;
+  let name = v.get("name").and_then(|n| n.as_str())?.trim();
+  if name.is_empty() {
+    return None;
+  }
+  let exports = v.get("exports").map(parse_package_exports);
+  let mut root_entries = Vec::new();
+  for field in ["types", "typings", "module", "main"] {
+    if let Some(entry) = v.get(field).and_then(|e| e.as_str()).map(str::trim) {
+      if !entry.is_empty() && !root_entries.iter().any(|x| x == entry) {
+        root_entries.push(entry.to_string());
+      }
+    }
+  }
+  Some(WorkspacePackage {
+    name: name.to_string(),
+    dir,
+    exports,
+    root_entries,
+  })
+}
+
+fn parse_package_exports(val: &serde_json::Value) -> Vec<PackageExport> {
+  match val {
+    serde_json::Value::String(_) | serde_json::Value::Array(_) => {
+      let mut targets = Vec::new();
+      collect_export_targets(val, &mut targets);
+      vec![PackageExport {
+        prefix: ".".to_string(),
+        suffix: None,
+        targets,
+      }]
+    }
+    serde_json::Value::Null => vec![PackageExport {
+      prefix: ".".to_string(),
+      suffix: None,
+      targets: Vec::new(),
+    }],
+    serde_json::Value::Object(map) => {
+      // Subpath map when keys start with `.` (`"."`, `"./utils"`, `"./*"`);
+      // otherwise a top-level condition object (`{ "import": "...", ... }`)
+      // applying to the package root `"."`.
+      let is_subpath_map = map.keys().any(|k| k.starts_with('.'));
+      if !is_subpath_map {
+        let mut targets = Vec::new();
+        collect_export_targets(val, &mut targets);
+        return vec![PackageExport {
+          prefix: ".".to_string(),
+          suffix: None,
+          targets,
+        }];
+      }
+      let mut out = Vec::new();
+      for (key, target_val) in map {
+        if !key.starts_with('.') {
+          continue;
+        }
+        let Some((prefix, suffix)) = split_star(key) else {
+          continue;
+        };
+        let mut targets = Vec::new();
+        collect_export_targets(target_val, &mut targets);
+        out.push(PackageExport {
+          prefix,
+          suffix,
+          targets,
+        });
+      }
+      out
+    }
+    _ => Vec::new(),
+  }
+}
+
+fn collect_export_targets(val: &serde_json::Value, out: &mut Vec<(String, Option<String>)>) {
+  match val {
+    serde_json::Value::String(s) => {
+      let s = s.trim();
+      if !s.is_empty() {
+        if let Some(split) = split_star(s) {
+          if !out.contains(&split) {
+            out.push(split);
+          }
+        }
+      }
+    }
+    serde_json::Value::Array(arr) => {
+      for item in arr {
+        collect_export_targets(item, out);
+      }
+    }
+    serde_json::Value::Object(map) => {
+      for cond in WORKSPACE_EXPORT_CONDITIONS {
+        if let Some(v) = map.get(*cond) {
+          collect_export_targets(v, out);
+        }
+      }
+      // Also visit any custom conditions (e.g. `"@acme/source"`) in file order.
+      for (k, v) in map {
+        if !WORKSPACE_EXPORT_CONDITIONS.contains(&k.as_str()) {
+          collect_export_targets(v, out);
+        }
+      }
+    }
+    _ => {}
+  }
 }
 
 /// Parse `module github.com/aero/foo` from `go.mod`. Returns the value.
@@ -318,6 +803,7 @@ const MAX_EXTENDS: usize = 16;
 /// exponentially often.
 const MAX_READS: usize = 256;
 
+#[cfg(test)]
 fn read_ts_config(root: &Path) -> TsConfig {
   let mut cfg = TsConfig::default();
   let file = [TSCONFIG_JSON, JSCONFIG_JSON]
@@ -1047,5 +1533,95 @@ mod tests {
       read_ts_config(root).base_url.flatten().as_deref(),
       Some("ts")
     );
+  }
+
+  #[test]
+  fn workspace_glob_patterns_support_wildcards_globs_and_negations() {
+    let pats = |list: &[&str]| -> Vec<String> { list.iter().map(|s| s.to_string()).collect() };
+    let simple = pats(&["./packages/*", "apps/web/", "!packages/ignored"]);
+    assert!(matches_workspace_patterns("packages/shared", &simple));
+    assert!(matches_workspace_patterns("apps/web", &simple));
+    assert!(!matches_workspace_patterns("packages/ignored", &simple));
+    // Single `*` does not cross path separators.
+    assert!(!matches_workspace_patterns("packages/a/b", &simple));
+
+    let deep = pats(&["packages/**", "!**/fixtures/**"]);
+    assert!(matches_workspace_patterns("packages/a", &deep));
+    assert!(matches_workspace_patterns("packages/a/b", &deep));
+    assert!(!matches_workspace_patterns(
+      "packages/a/fixtures/demo",
+      &deep
+    ));
+  }
+
+  #[test]
+  fn package_exports_handles_strings_conditions_subpaths_wildcards_and_null() {
+    let v: serde_json::Value = serde_json::from_str(
+      r#"{
+        ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js", "@acme/source": "./src/index.ts" },
+        "./utils": "./src/utils.ts",
+        "./*": "./src/*",
+        "./internal/*": null
+      }"#,
+    )
+    .unwrap();
+    let exports = parse_package_exports(&v);
+
+    let (root_entry, star) = best_package_export(&exports, ".").unwrap();
+    assert_eq!(star, "");
+    assert_eq!(
+      root_entry.targets,
+      vec![
+        ("./dist/index.d.ts".to_string(), None),
+        ("./dist/index.js".to_string(), None),
+        ("./src/index.ts".to_string(), None),
+      ]
+    );
+
+    let (utils, _) = best_package_export(&exports, "./utils").unwrap();
+    assert_eq!(utils.targets, vec![("./src/utils.ts".to_string(), None)]);
+
+    let (wild, star) = best_package_export(&exports, "./helpers/date").unwrap();
+    assert_eq!(star, "helpers/date");
+    assert_eq!(
+      wild.targets,
+      vec![("./src/".to_string(), Some(String::new()))]
+    );
+
+    // More specific `./internal/*: null` beats `./*` and blocks resolution.
+    let (blocked, _) = best_package_export(&exports, "./internal/secret").unwrap();
+    assert!(blocked.targets.is_empty());
+
+    // Bare string shorthand applies to `"."`.
+    let bare = parse_package_exports(&serde_json::json!("./src/main.ts"));
+    let (bare_root, _) = best_package_export(&bare, ".").unwrap();
+    assert_eq!(bare_root.targets, vec![("./src/main.ts".to_string(), None)]);
+  }
+
+  #[test]
+  fn ts_for_picks_the_nearest_enclosing_tsconfig() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+      root.join("tsconfig.json"),
+      r#"{ "compilerOptions": { "paths": { "@root/*": ["shared/*"] } } }"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+    std::fs::write(
+      root.join("apps/web/tsconfig.json"),
+      r#"{ "compilerOptions": { "paths": { "@web/*": ["src/*"] } } }"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("packages/lib/src")).unwrap();
+
+    let aliases = detect_aliases(root);
+    let (web_paths, _) = aliases.ts_for(&root.join("apps/web/src/page.ts"), root);
+    assert!(best_path_alias(web_paths, "@web/foo").is_some());
+    assert!(best_path_alias(web_paths, "@root/foo").is_none());
+
+    let (lib_paths, _) = aliases.ts_for(&root.join("packages/lib/src/a.ts"), root);
+    assert!(best_path_alias(lib_paths, "@root/foo").is_some());
+    assert!(best_path_alias(lib_paths, "@web/foo").is_none());
   }
 }

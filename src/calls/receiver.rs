@@ -410,16 +410,10 @@ fn rust_module_file(
   if !inside {
     return (path_outside(Some(head), scopes) || path_unsure(head, scopes)).then_some(Err(()));
   }
-  let rctx = crate::deps::resolver::ResolveCtx {
-    from_file: file,
-    lang: Lang::Rust,
-    path_aliases: &ctx.aliases.ts_path_aliases,
-    base_url: ctx.aliases.ts_base_url.as_deref(),
-    php_psr4: &ctx.aliases.php_psr4,
-    rust_crate_name: crate_name,
-    rust_mods: Some(&mods),
-    rust_path_mods: Some(ctx.path_mods),
-  };
+  let mut rctx =
+    crate::deps::resolver::ResolveCtx::from_aliases(file, Lang::Rust, ctx.aliases, &ctx.idx.root);
+  rctx.rust_mods = Some(&mods);
+  rctx.rust_path_mods = Some(ctx.path_mods);
   crate::deps::resolver::resolve(spec, &rctx, ctx.idx).map(Ok)
 }
 

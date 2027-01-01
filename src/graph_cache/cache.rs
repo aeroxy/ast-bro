@@ -8,7 +8,9 @@
 
 use crate::core::JSON_SCHEMA_GRAPH_INDEX;
 use crate::deps::build_graph;
-use crate::deps::manifest::alias_sources;
+use crate::deps::manifest::{
+  alias_sources_with_walked, JSCONFIG_JSON, PACKAGE_JSON, TSCONFIG_JSON,
+};
 use crate::deps::resolver::build::{deps_walk, is_deps_input};
 use crate::file_filter::should_skip_path;
 use crate::graph_cache::delta::{apply_delta_to_calls, apply_delta_to_deps, refresh_records};
@@ -532,36 +534,58 @@ fn write_gitignore(dir: &Path) -> std::io::Result<()> {
 /// unseen (#123).
 fn graph_inputs(root: &Path) -> Vec<(PathBuf, Option<fs::Metadata>)> {
   let mut out = Vec::new();
-  let sources = alias_sources(root);
+  let mut walked_tsconfigs = Vec::new();
+  let mut walked_pkg_jsons = Vec::new();
   let mut manifests_walked = HashSet::new();
   let mut rust_dirs: HashSet<PathBuf> = HashSet::new();
   for entry in deps_walk(root).flatten() {
     if !entry.file_type().is_some_and(|t| t.is_file()) || should_skip_path(entry.path(), root) {
       continue;
     }
-    if entry.path().extension().is_some_and(|e| e == "rs") {
-      if let Some(dir) = entry.path().parent() {
+    let path = entry.path();
+    if path.extension().is_some_and(|e| e == "rs") {
+      if let Some(dir) = path.parent() {
         rust_dirs.insert(dir.to_path_buf());
       }
     }
-    if entry.file_name() == "Cargo.toml" {
-      manifests_walked.insert(entry.path().to_path_buf());
+    match path.file_name().and_then(|n| n.to_str()) {
+      Some("Cargo.toml") => {
+        manifests_walked.insert(path.to_path_buf());
+      }
+      Some(TSCONFIG_JSON | JSCONFIG_JSON) => {
+        walked_tsconfigs.push(path.to_path_buf());
+      }
+      Some(PACKAGE_JSON) => {
+        walked_pkg_jsons.push(path.to_path_buf());
+      }
+      _ => {}
     }
-    if !tracks_contents(entry.path(), root, &sources) {
+    if !is_deps_input(path, root) && !path.file_name().is_some_and(|n| n == "Cargo.toml") {
       out.push((entry.into_path(), None));
       continue;
     }
     let Ok(meta) = entry.metadata() else {
       continue;
     };
-    if sources.iter().any(|s| s == entry.path()) {
-      manifests_walked.insert(entry.path().to_path_buf());
-    }
     out.push((entry.into_path(), Some(meta)));
   }
+
+  // Upgrade any walked file that `alias_sources` reads from existence-only
+  // (`None`) to content-tracked (`Some(meta)`), without a second walk.
+  let sources = alias_sources_with_walked(root, &walked_tsconfigs, &walked_pkg_jsons);
+  let source_set: HashSet<&Path> = sources.iter().map(PathBuf::as_path).collect();
+  for (path, meta) in &mut out {
+    if source_set.contains(path.as_path()) {
+      manifests_walked.insert(path.clone());
+      if meta.is_none() {
+        *meta = fs::metadata(path).ok().filter(|m| m.is_file());
+      }
+    }
+  }
+
   // The call graph reads each `Cargo.toml` above a Rust file up to the
   // root (`resolve::scope_paths`), also one the ignore files leave out of
-  // the walk.
+  // the walk. Same for root/extended configs in `sources`.
   let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
   let manifests_above = rust_dirs
     .iter()

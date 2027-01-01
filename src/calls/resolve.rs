@@ -2062,7 +2062,7 @@ pub(crate) fn resolve_via_imports(
   let Some(lang) = lang else {
     return Imported::Outside;
   };
-  let ctx = resolve_ctx(from_file, lang, aliases);
+  let ctx = resolve_ctx(from_file, lang, aliases, root);
   let module = binding_module(binding, lang);
   // The name the module declares: `real` in `real as alias`. A binding of
   // a whole module or a default export has none, and goes by its local name.
@@ -2187,17 +2187,9 @@ fn resolve_ctx<'a>(
   from_file: &'a Path,
   lang: Lang,
   aliases: &'a crate::deps::manifest::ProjectAliases,
+  root: &Path,
 ) -> ResolveCtx<'a> {
-  ResolveCtx {
-    from_file,
-    lang,
-    path_aliases: &aliases.ts_path_aliases,
-    base_url: aliases.ts_base_url.as_deref(),
-    php_psr4: &aliases.php_psr4,
-    rust_crate_name: aliases.rust_crate_name.as_deref(),
-    rust_mods: None,
-    rust_path_mods: None,
-  }
+  ResolveCtx::from_aliases(from_file, lang, aliases, root)
 }
 
 /// The module spec of `binding` as the dep resolver reads it. A Python
@@ -2387,7 +2379,7 @@ pub(crate) fn module_call(
     .filter(|m| !m.contains("::"))
     .map(str::to_string)
     .collect();
-  let mut ctx = resolve_ctx(from_file, lang, aliases);
+  let mut ctx = resolve_ctx(from_file, lang, aliases, root);
   if lang == Lang::Rust {
     ctx.rust_mods = Some(&mods);
   }

@@ -29,6 +29,9 @@ pub struct ResolveCtx<'a> {
   /// TS `tsconfig.json` `compilerOptions.baseUrl`, relative to the root: a
   /// bare specifier no `paths` entry maps resolves under it.
   pub base_url: Option<&'a str>,
+  /// TS/JS workspace packages discovered from root `package.json` `"workspaces"`
+  /// or `pnpm-workspace.yaml`.
+  pub workspace_packages: &'a [crate::deps::manifest::WorkspacePackage],
   /// PHP PSR-4 prefix → directory pairs from `composer.json`. Prefixes are
   /// already in slash form (`App/`) — see `manifest::parse_composer_psr4`.
   /// Sorted longest-first so the resolver picks the most specific match.
@@ -57,8 +60,31 @@ impl<'a> ResolveCtx<'a> {
       lang,
       path_aliases: &[],
       base_url: None,
+      workspace_packages: &[],
       php_psr4: &[],
       rust_crate_name: None,
+      rust_mods: None,
+      rust_path_mods: None,
+    }
+  }
+
+  /// Build a `ResolveCtx` from `ProjectAliases`, selecting the nearest
+  /// enclosing `tsconfig.json` / `jsconfig.json` for `from_file`.
+  pub fn from_aliases(
+    from_file: &'a Path,
+    lang: Lang,
+    aliases: &'a crate::deps::manifest::ProjectAliases,
+    root: &Path,
+  ) -> Self {
+    let (path_aliases, base_url) = aliases.ts_for(from_file, root);
+    Self {
+      from_file,
+      lang,
+      path_aliases,
+      base_url,
+      workspace_packages: &aliases.workspace_packages,
+      php_psr4: &aliases.php_psr4,
+      rust_crate_name: aliases.rust_crate_name.as_deref(),
       rust_mods: None,
       rust_path_mods: None,
     }
@@ -127,8 +153,12 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
         }
       }
     }
-    let base = ctx.base_url?;
-    return under_root(join_in_root(base, spec)?);
+    if let Some(base) = ctx.base_url {
+      if let Some(p) = join_in_root(base, spec).and_then(&under_root) {
+        return Some(p);
+      }
+    }
+    return resolve_workspace_package(spec, ctx, idx, &under_root);
   }
 
   // Go `import "mymod/pkg/foo"` — strip the module prefix. The module may
@@ -482,6 +512,113 @@ fn probe_path(
 /// lookups where the probe builds and hashes up to 21 absolute paths, for
 /// every call through the import. An Elixir file is in `by_file` but not
 /// in `by_suffix`; no TS import names one.
+/// Resolve a TS/JS bare specifier against monorepo workspace packages
+/// discovered from `package.json` `"workspaces"` / `pnpm-workspace.yaml` (#302).
+fn resolve_workspace_package(
+  spec: &str,
+  ctx: &ResolveCtx<'_>,
+  idx: &SuffixIndex,
+  under_root: &impl Fn(String) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+  use crate::deps::manifest::{best_package_export, join_in_root};
+
+  if ctx.workspace_packages.is_empty() {
+    return None;
+  }
+
+  let mut matches: Vec<(&crate::deps::manifest::WorkspacePackage, Option<&str>)> = Vec::new();
+  for pkg in ctx.workspace_packages {
+    if spec == pkg.name {
+      matches.push((pkg, None));
+    } else if let Some(rest) = spec.strip_prefix(pkg.name.as_str()) {
+      if let Some(subpath) = rest.strip_prefix('/') {
+        if !subpath.is_empty() {
+          matches.push((pkg, Some(subpath)));
+        }
+      }
+    }
+  }
+  if matches.is_empty() {
+    return None;
+  }
+  // Longest package name first, then nearest to the importer on duplicate names.
+  matches.sort_by(|a, b| {
+    b.0
+      .name
+      .len()
+      .cmp(&a.0.name.len())
+      .then_with(|| {
+        let ca = shared_leading_segments(ctx.from_file, &idx.root.join(&a.0.dir));
+        let cb = shared_leading_segments(ctx.from_file, &idx.root.join(&b.0.dir));
+        cb.cmp(&ca)
+      })
+      .then_with(|| a.0.dir.cmp(&b.0.dir))
+  });
+
+  // Try `target` under `pkg_dir`; when a compiled output path under `dist/` or
+  // `build/` is gitignored and therefore not indexed, fall back to `src/`.
+  let try_pkg_target = |pkg_dir: &str, target: &str| -> Option<PathBuf> {
+    if let Some(p) = join_in_root(pkg_dir, target).and_then(under_root) {
+      return Some(p);
+    }
+    let clean = target.trim_start_matches("./");
+    let rest = clean
+      .strip_prefix("dist/")
+      .or_else(|| clean.strip_prefix("build/"))?;
+    let src_target = format!("src/{rest}");
+    join_in_root(pkg_dir, &src_target).and_then(under_root)
+  };
+
+  for (pkg, subpath) in matches {
+    if let Some(exports) = &pkg.exports {
+      let export_key = match subpath {
+        None => ".".to_string(),
+        Some(sub) => format!("./{sub}"),
+      };
+      if let Some((entry, star)) = best_package_export(exports, &export_key) {
+        if entry.targets.is_empty() {
+          // Explicitly blocked (`null`) in `"exports"`.
+          return None;
+        }
+        for (before, after) in &entry.targets {
+          let target = match after {
+            Some(_) if entry.suffix.is_none() => continue,
+            Some(after) => format!("{before}{star}{after}"),
+            None => before.clone(),
+          };
+          if let Some(p) = try_pkg_target(&pkg.dir, &target) {
+            return Some(p);
+          }
+        }
+      }
+      // Explicit `"exports"` encapsulates the package — do not bypass it.
+      continue;
+    }
+
+    match subpath {
+      None => {
+        for entry in &pkg.root_entries {
+          if let Some(p) = try_pkg_target(&pkg.dir, entry) {
+            return Some(p);
+          }
+        }
+        if let Some(p) = try_pkg_target(&pkg.dir, "index") {
+          return Some(p);
+        }
+        if let Some(p) = try_pkg_target(&pkg.dir, "src/index") {
+          return Some(p);
+        }
+      }
+      Some(sub) => {
+        if let Some(p) = try_pkg_target(&pkg.dir, sub) {
+          return Some(p);
+        }
+      }
+    }
+  }
+  None
+}
+
 fn may_name_an_indexed_file(idx: &SuffixIndex, rel: &str) -> bool {
   let index = if rel.is_empty() {
     "index".to_string()
