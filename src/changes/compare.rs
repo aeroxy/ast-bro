@@ -572,9 +572,11 @@ pub fn compare(bv: &Version, b: &Declaration, hv: &Version, h: &Declaration) -> 
       parts.push(Part::Body);
     }
   }
-  if parts.is_empty() && b.name == h.name {
+  let explained = parts.iter().any(|p| *p != Part::Docs);
+  if !explained && b.name == h.name {
     // The text changed in a way none of the parts above names (a keyword
-    // the signature does not carry, say): still a change, never "nothing".
+    // the signature does not carry, a getter's code): still a change, never
+    // "nothing". Nor is it the doc comment, which is no part of it (#365).
     // A new name alone is the rename itself, which the row's status says.
     parts.push(if field_like(b.kind) {
       Part::Value
@@ -832,34 +834,33 @@ fn region_start(parent: &Declaration, child: &Declaration) -> usize {
 }
 
 /// The byte ranges a declaration's own text excludes: its children (each
-/// compared on its own) and a docstring inside it (compared as `docs`).
+/// compared on its own) and what of its doc comment is a string in its span
+/// (compared as `docs`): a docstring, or Elixir's `@doc` above a function.
 fn exclusions(v: &Version, d: &Declaration) -> Vec<(usize, usize)> {
-  let mut ex: Vec<(usize, usize)> = d
-    .children
-    .iter()
-    .map(|c| (region_start(d, c), c.end_byte))
-    .collect();
-  if d.docs_inside {
-    let span = &v.src()[d.start_byte..d.end_byte.min(v.src().len())];
-    for doc in &d.docs {
-      let needle = doc.trim();
-      if needle.is_empty() {
-        continue;
-      }
-      if let Some(pos) = find_bytes(span, needle.as_bytes()) {
-        ex.push((d.start_byte + pos, d.start_byte + pos + needle.len()));
-      }
-    }
+  let children = d.children.iter().map(|c| (region_start(d, c), c.end_byte));
+  let mut ex: Vec<(usize, usize)> = children.collect();
+  if d.docs_inside || d.doc_start_byte == d.start_byte {
+    let end = d.end_byte.min(v.src().len());
+    let span = v.src().get(d.start_byte..end).unwrap_or_default();
+    let docs = docs_range(std::str::from_utf8(span).unwrap_or_default(), &d.docs);
+    ex.extend(docs.map(|(s, e)| (d.start_byte + s, d.start_byte + e)));
   }
   ex.sort();
   ex
 }
 
-fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
-  if needle.is_empty() || needle.len() > hay.len() {
-    return None;
-  }
-  hay.windows(needle.len()).position(|w| w == needle)
+/// Where the lines `docs` stand in `text`, one below the other, with the breaks
+/// between them (#367).
+fn docs_range(text: &str, docs: &[String]) -> Option<(usize, usize)> {
+  let mut lines = docs.iter().map(|d| d.trim()).filter(|d| !d.is_empty());
+  let first = lines.next()?;
+  text.match_indices(first).find_map(|(start, _)| {
+    let mut rest = &text[start + first.len()..];
+    for line in lines.clone() {
+      rest = rest.trim_start().strip_prefix(line)?;
+    }
+    Some((start, text.len() - rest.len()))
+  })
 }
 
 struct Own {

@@ -446,3 +446,67 @@ fn a_side_whose_parse_gave_up_is_left_out_not_read_as_removed() {
   assert!(stdout(&o).contains("ui.tsx"), "not listed:\n{}", stdout(&o));
   assert!(stderr(&o).contains("given up"), "{}", stderr(&o));
 }
+
+/// Only the doc comment was named where a getter changed with it, so `review` took the
+/// change for one of documentation (#365).
+#[test]
+fn a_getter_that_changes_with_its_doc_comment_is_named() {
+  let r = Repo::new();
+  let source = |doc: &str, n: u32| {
+    format!(
+      "class Order\n{{\n    /// <summary>{doc}</summary>\n    public int Total {{ get {{ return {n}; }} }}\n    \
+       /// <summary>{doc}</summary>\n    public int this[int i] {{ get {{ return {n}; }} }}\n}}\n"
+    )
+  };
+  let parts = |doc: &str, n: u32| {
+    r.write("Order.cs", &source(doc, n));
+    let diff = stdout(&r.run(&["diff"]));
+    ["Order.Total", "Order.this"].map(|name| {
+      let parts = row(&diff, name).split_whitespace().last();
+      parts.unwrap_or_default().to_string()
+    })
+  };
+  r.write("Order.cs", &source("One.", 1));
+  r.commit("one");
+  assert_eq!(parts("Two.", 2), ["docs,value", "docs,value"]);
+  assert_eq!(parts("Two.", 1), ["docs", "docs"]);
+  assert_eq!(parts("One.", 2), ["value", "value"]);
+}
+
+/// A docstring is a string and not a comment, and so is Elixir's `@doc`. A change to
+/// its text read as one of the code (#367).
+#[test]
+fn a_docstring_is_no_part_of_the_code() {
+  let r = Repo::new();
+  let parts = |doc: &str, n: u32| {
+    let python = format!(
+      "def total():\n    \"\"\"{doc}\n    \"\"\"\n    return {n}\n\n\nclass Cart:\n    @property\n    \
+       def size(self):\n        \"\"\"{doc}\n        \"\"\"\n        return {n}\n"
+    );
+    r.write("cart.py", &python);
+    let elixir =
+      format!("defmodule Shop do\n  @doc \"\"\"\n  {doc}\n  \"\"\"\n  def count, do: {n}\nend\n");
+    r.write("shop.ex", &elixir);
+    let diff = stdout(&r.run(&["diff"]));
+    ["total", "Cart.size", "Shop.count"].map(|name| {
+      let changed = diff
+        .lines()
+        .any(|l| l.split_whitespace().nth(2) == Some(name));
+      let parts = changed.then(|| row(&diff, name).split_whitespace().last());
+      parts.flatten().unwrap_or_default().to_string()
+    })
+  };
+  parts("One.", 1);
+  r.commit("one");
+  assert_eq!(parts("One.\n\n    More.", 1), ["docs", "docs", "docs"]);
+  // An ideographic space indents the second line.
+  assert_eq!(
+    parts("Two.\n\n    \u{3000}More.", 1),
+    ["docs", "docs", "docs"]
+  );
+  assert_eq!(parts("One.", 2), ["body", "value", "body"]);
+  assert_eq!(
+    parts("One.\n\n    More.", 2),
+    ["docs,body", "docs,value", "docs,body"]
+  );
+}
