@@ -11,6 +11,7 @@ use ast_grep_language::SupportLang;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+use crate::adapters::base::children_through_conditionals;
 use crate::deps::graph::ImportKind;
 use crate::deps::resolver::build::Lang;
 use crate::surface::imports as surface_imports;
@@ -749,75 +750,66 @@ fn _walk_kotlin<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
 // ---- C# ----
 
 fn extract_csharp(src: &str) -> Vec<RawImport> {
-  let lang = SupportLang::CSharp;
-  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+  let Some(ast) = crate::parse::ast_grep(SupportLang::CSharp, src) else {
     return Vec::new();
   };
-  let root = ast.root();
   let mut out = Vec::new();
-  _walk_csharp(&root, &mut out);
+  _walk_csharp(&ast.root(), &mut out);
   out
 }
 
-fn _walk_csharp<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
-  for c in node.children() {
-    if !c.is_named() {
-      continue;
-    }
-    let kind = c.kind();
-    let kind = kind.as_ref();
-    if kind == "using_directive" {
-      let line = (c.start_pos().line() + 1) as u32;
-      let stmt = c.text().into_owned();
-      let body = stmt
-        .trim_start_matches("using")
-        .trim_end_matches(';')
-        .trim()
-        .to_string();
-      let is_static = body.starts_with("static ");
-      let rest = body.trim_start_matches("static ").trim().to_string();
-
-      // Alias form: `A = X.Y` (no `static`).
-      if !is_static {
-        if let Some((alias, target)) = rest.split_once('=') {
-          let dotted = target.trim().to_string();
-          out.push(RawImport {
-            spec: dotted.replace('.', "/"),
-            kind: ImportKind::Alias,
-            line,
-            statement: stmt,
-            local_name: Some(alias.trim().to_string()),
-            raw_path: Some(dotted),
-            namespace: false,
-            exports: Vec::new(),
-          });
-          continue;
-        }
+fn _walk_csharp<D: Doc>(node: &Node<'_, D>, out: &mut Vec<RawImport>) {
+  for child in children_through_conditionals(node) {
+    match child.kind().as_ref() {
+      "using_directive" => out.extend(csharp_using(&child)),
+      "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list" => {
+        _walk_csharp(&child, out);
       }
-
-      let dotted = rest.to_string();
-      out.push(RawImport {
-        spec: dotted.replace('.', "/"),
-        kind: if is_static {
-          ImportKind::Static
-        } else {
-          ImportKind::Bare
-        },
-        line,
-        statement: stmt,
-        local_name: None,
-        raw_path: Some(dotted),
-        namespace: false,
-        exports: Vec::new(),
-      });
-    } else if matches!(
-      kind,
-      "namespace_declaration" | "file_scoped_namespace_declaration"
-    ) {
-      // Recurse into namespace bodies; usings can live inside.
-      _walk_csharp(&c, out);
+      _ => {}
     }
   }
+}
+
+fn csharp_using<D: Doc>(node: &Node<'_, D>) -> Option<RawImport> {
+  let alias = node.field("name");
+  let target = node
+    .children()
+    .filter(|child| {
+      child.is_named()
+        && !matches!(child.kind().as_ref(), "comment" | "ERROR")
+        && alias
+          .as_ref()
+          .is_none_or(|alias| alias.range() != child.range())
+    })
+    .last()?;
+  let mut dotted = String::new();
+  crate::adapters::base::walk_preorder(&target, |part| {
+    if part.kind() == "comment" {
+      return false;
+    }
+    if part.children().next().is_none() {
+      dotted.push_str(&part.text());
+      return false;
+    }
+    true
+  });
+  let is_static = node.children().any(|child| child.kind() == "static");
+  Some(RawImport {
+    spec: dotted.replace('.', "/"),
+    kind: if alias.is_some() {
+      ImportKind::Alias
+    } else if is_static {
+      ImportKind::Static
+    } else {
+      ImportKind::Bare
+    },
+    line: (node.start_pos().line() + 1) as u32,
+    statement: node.text().into_owned(),
+    local_name: alias.map(|alias| alias.text().into_owned()),
+    raw_path: Some(dotted),
+    namespace: false,
+    exports: Vec::new(),
+  })
 }
 
 // ---- Go ----
