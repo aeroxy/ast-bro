@@ -229,6 +229,43 @@ fn claude_code_post_tool_use_passes_through_small_file() {
   assert!(stdout.contains("\"continue\":true"), "stdout: {}", stdout);
 }
 
+/// A UTF-16 script without an extension: both its shebang and its lines are
+/// found (#301). One byte of `上` is that of a newline.
+#[test]
+fn a_utf16_script_is_answered_with_its_map() {
+  let dir = TempDir::new().unwrap();
+  let p = dir.path().join("deploy");
+  for (code, is_long) in [("def f(): pass\n", true), ("# 上 ", false)] {
+    let text = format!("\u{feff}#!/usr/bin/env python3\n{}", code.repeat(300));
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&p, bytes).unwrap();
+    let event = serde_json::json!({"tool_name": "Read", "tool_input": {"file_path": p}});
+    let (stdout, _, _) = run_hook("claude-code", &event.to_string(), &[]);
+    assert_eq!(stdout.contains("def f()"), is_long, "{stdout}");
+    assert_eq!(!stdout.contains("\"continue\":true"), is_long, "{stdout}");
+  }
+}
+
+/// A video can have the extension of a source file. The host refuses to read a
+/// large one, and its map would be junk.
+#[test]
+fn a_binary_file_gets_no_map() {
+  let dir = TempDir::new().unwrap();
+  let p = dir.path().join("clip.ts");
+  std::fs::write(&p, b"G\0\xff\x10 if (a) { b(); }\n".repeat(300)).unwrap();
+  for (event, args) in [
+    ("PreToolUse", &[][..]),
+    ("PreToolUse", &["--always"]),
+    ("PostToolUseFailure", &[]),
+  ] {
+    let event = serde_json::json!({
+      "hook_event_name": event, "tool_name": "Read", "tool_input": {"file_path": p}
+    });
+    let (stdout, _, _) = run_hook("claude-code", &event.to_string(), args);
+    assert!(stdout.contains("\"continue\":true"), "{event}: {stdout}");
+  }
+}
+
 #[test]
 fn claude_code_pass_through_for_png() {
   let stdin = r#"{"tool_name":"Read","tool_input":{"file_path":"image.png"}}"#;
