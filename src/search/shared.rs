@@ -69,7 +69,8 @@ pub fn open_shared(path_arg: &Path, cwd: &Path) -> std::io::Result<Arc<Index>> {
   // (vs per-root) is fine: the slow path is rare and single-threaded in
   // practice, so cross-repo contention is moot.
   static LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-  let _guard = LOAD_LOCK.lock().unwrap();
+  // It guards no data, so a call that panicked leaves nothing wrong behind.
+  let _guard = LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
   // Double-check: another thread may have refreshed the entry while we waited.
   let cached = registry().read().unwrap().get(&key).cloned();
