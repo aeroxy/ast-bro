@@ -242,7 +242,6 @@ fn _member_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
       // its accessors' bodies make calls too, as the member's (#181).
       | DeclarationKind::Field
       | DeclarationKind::Property
-      // Waits for #290: an indexer has no name, so none gets this far yet.
       | DeclarationKind::Indexer
       // An event field's initializer runs too.
       | DeclarationKind::Event
@@ -515,7 +514,6 @@ fn _member_name<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<String> {
       | "property_declaration"
       | "event_declaration"
       | "delegate_declaration"
-      | "indexer_declaration"
       | "constructor_declaration"
       | "destructor_declaration"
   ) {
@@ -535,6 +533,11 @@ fn _member_name<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<String> {
 
   if kind == "enum_member_declaration" {
     return field_text(node, "name");
+  }
+
+  // `public int this[int i]`
+  if kind == "indexer_declaration" {
+    return Some("this".to_string());
   }
 
   if kind == "operator_declaration" {

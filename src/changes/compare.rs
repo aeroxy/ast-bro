@@ -594,6 +594,7 @@ pub fn field_like(k: DeclarationKind) -> bool {
     DeclarationKind::Field
       | DeclarationKind::EnumMember
       | DeclarationKind::Property
+      | DeclarationKind::Indexer
       | DeclarationKind::Event
   )
 }
