@@ -45,9 +45,9 @@ pub struct RawImport {
   /// import and for `export *`.
   #[serde(default)]
   pub exports: Vec<String>,
-  /// TypeScript/JavaScript: `true` for CommonJS `require('...')` declarations
-  /// so package `"exports"` evaluation selects `"require"` rather than
-  /// `"import"`.
+  /// TypeScript/JavaScript: `true` for CommonJS `require('...')` calls and
+  /// declarations so package `"exports"` evaluation selects `"require"` rather
+  /// than `"import"`.
   #[serde(default)]
   pub require: bool,
 }
@@ -552,7 +552,7 @@ fn consume_ts_require<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) 
         raw_path: Some(from.to_string()),
         namespace: false,
         exports: Vec::new(),
-        require: false,
+        require: true,
       });
     }
   }

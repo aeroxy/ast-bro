@@ -3676,6 +3676,16 @@ fn ts_workspace_conditional_exports_preserve_order_require_and_null_blocks() {
   );
   write_in(
     root,
+    "packages/cjs-only/package.json",
+    r#"{ "name": "cjs-only", "exports": { "require": "./cjs.js" } }"#,
+  );
+  write_in(
+    root,
+    "packages/cjs-only/cjs.js",
+    "module.exports = { c: 1 };\n",
+  );
+  write_in(
+    root,
     "esm.mjs",
     "import { m } from \"dual\";\nimport { n } from \"order-node\";\nimport { d } from \"order-default\";\nimport { f } from \"null-cond\";\nexport { m, n, d, f };\n",
   );
@@ -3683,6 +3693,11 @@ fn ts_workspace_conditional_exports_preserve_order_require_and_null_blocks() {
     root,
     "cjs.cjs",
     "const dual = require(\"dual\");\nconst nc = require(\"null-cond\");\nmodule.exports = { dual, nc };\n",
+  );
+  write_in(
+    root,
+    "standalone.cjs",
+    "require(\"dual\");\nrequire(\"cjs-only\");\n",
   );
 
   let edges = incremental_matches_cold(root, |root| write_in(root, "d.js", "\n"));
@@ -3716,6 +3731,107 @@ fn ts_workspace_conditional_exports_preserve_order_require_and_null_blocks() {
   );
   assert!(
     has_edge(&edges, "cjs.cjs", "packages/null-cond/fallback.js"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "standalone.cjs", "packages/dual/require.js"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "standalone.cjs", "packages/dual/import.js"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "standalone.cjs", "packages/cjs-only/cjs.js"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn ts_workspace_nested_custom_export_conditions_under_active_branch() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(
+    root,
+    "packages/nested-custom/package.json",
+    r#"{
+      "name": "nested-custom",
+      "exports": {
+        ".": {
+          "import": { "@acme/source": "./src/esm.ts" },
+          "require": { "@acme/source": "./src/cjs.ts" }
+        },
+        "./browser-null": {
+          "import": {
+            "browser": null,
+            "@acme/source": "./src/custom.ts"
+          }
+        },
+        "./cjs-only": {
+          "require": { "@acme/source": "./src/only-cjs.ts" }
+        }
+      }
+    }"#,
+  );
+  write_in(
+    root,
+    "packages/nested-custom/src/esm.ts",
+    "export const v = 1;\n",
+  );
+  write_in(
+    root,
+    "packages/nested-custom/src/cjs.ts",
+    "export const v = 2;\n",
+  );
+  write_in(
+    root,
+    "packages/nested-custom/src/custom.ts",
+    "export const c = 3;\n",
+  );
+  write_in(
+    root,
+    "packages/nested-custom/src/only-cjs.ts",
+    "export const only = 4;\n",
+  );
+  write_in(
+    root,
+    "esm.mts",
+    "import { v } from \"nested-custom\";\nimport { c } from \"nested-custom/browser-null\";\nimport { only } from \"nested-custom/cjs-only\";\nexport { v, c, only };\n",
+  );
+  write_in(
+    root,
+    "cjs.cjs",
+    "require(\"nested-custom\");\nconst only = require(\"nested-custom/cjs-only\");\nmodule.exports = { only };\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "d.ts", "\n"));
+  assert!(
+    has_edge(&edges, "esm.mts", "packages/nested-custom/src/esm.ts"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "esm.mts", "packages/nested-custom/src/cjs.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "esm.mts", "packages/nested-custom/src/custom.ts"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "esm.mts", "packages/nested-custom/src/only-cjs.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "cjs.cjs", "packages/nested-custom/src/cjs.ts"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "cjs.cjs", "packages/nested-custom/src/esm.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "cjs.cjs", "packages/nested-custom/src/only-cjs.ts"),
     "{edges}"
   );
 }

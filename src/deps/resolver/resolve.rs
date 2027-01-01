@@ -552,20 +552,30 @@ enum ExportResolution {
 /// - `ExportPass::Runtime`: active runtime conditions (`source`, `typescript`,
 ///   `import`/`module` or `require`, `node`, `default`). A matching `null`
 ///   branch returns `Blocked` immediately so later conditions cannot bypass it.
-/// - `ExportPass::Other`: custom/browser conditions (never crossing `import`/
-///   `module` <-> `require`, and skipping `types`/`typings`).
+/// - `ExportPass::Other`: searching for custom/browser conditions, descending
+///   through active ancestor branches without accepting targets until a custom
+///   condition is entered (never crossing `import`/`module` <-> `require` or
+///   `types`/`typings`).
+/// - `ExportPass::InOther`: inside a custom condition branch, accepting targets
+///   and descending through active or nested custom conditions.
 /// - `ExportPass::Types`: declaration-only `types`/`typings` fallback,
-///   including ones nested inside active condition branches.
-#[derive(Clone, Copy)]
+///   including ones nested inside active or custom condition branches.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ExportPass {
   /// Only active runtime conditions (`source`, `typescript`, `import`/`module`
   /// or `require`, `node`, `default`).
   Runtime,
-  /// Custom/browser conditions (never crossing `import`/`module` <-> `require`
-  /// and skipping `types`/`typings`).
+  /// Searching for custom/browser conditions (also descending through active
+  /// ancestor branches without accepting a target until a custom condition is
+  /// entered; never crossing `import`/`module` <-> `require` or `types`/`typings`).
   Other,
-  /// Declaration-only `types`/`typings` fallback (including nested inside an
-  /// active condition branch).
+  /// Inside a custom condition branch during the custom-condition pass:
+  /// accepts targets and descends through active or nested custom conditions
+  /// (never crossing `import`/`module` <-> `require` or `types`/`typings`).
+  InOther,
+  /// Declaration-only `types`/`typings` fallback (descending through active or
+  /// custom ancestor branches without accepting targets until a `types`/`typings`
+  /// branch is entered; never crossing `import`/`module` <-> `require`).
   Types,
 }
 
@@ -589,10 +599,16 @@ fn eval_export_target(
   let is_types = |c: &str| matches!(c, "types" | "typings");
 
   match node {
-    ExportTarget::Null => ExportResolution::Blocked,
-    ExportTarget::Path(raw) => match try_target(&expand(raw)) {
-      Some(p) => ExportResolution::Found(p),
-      None => ExportResolution::NotFound,
+    ExportTarget::Null => match pass {
+      ExportPass::Runtime | ExportPass::InOther => ExportResolution::Blocked,
+      ExportPass::Other | ExportPass::Types => ExportResolution::NotFound,
+    },
+    ExportTarget::Path(raw) => match pass {
+      ExportPass::Runtime | ExportPass::InOther => match try_target(&expand(raw)) {
+        Some(p) => ExportResolution::Found(p),
+        None => ExportResolution::NotFound,
+      },
+      ExportPass::Other | ExportPass::Types => ExportResolution::NotFound,
     },
     ExportTarget::Array(items) => {
       let mut saw_non_blocked = false;
@@ -619,16 +635,15 @@ fn eval_export_target(
     ExportTarget::Conditions(entries) => {
       for (cond, child) in entries {
         let c = cond.as_str();
+        let active = active_conditions.contains(&c);
+        let custom = !active && !is_opposite(c) && !is_types(c);
         let next_pass = match pass {
-          ExportPass::Runtime if active_conditions.contains(&c) => ExportPass::Runtime,
-          ExportPass::Other
-            if !active_conditions.contains(&c) && !is_opposite(c) && !is_types(c) =>
-          {
-            // Once inside a custom condition branch, evaluate nested runtime conditions.
-            ExportPass::Runtime
-          }
+          ExportPass::Runtime if active => ExportPass::Runtime,
+          ExportPass::Other if active => ExportPass::Other,
+          ExportPass::Other if custom => ExportPass::InOther,
+          ExportPass::InOther if active || custom => ExportPass::InOther,
           ExportPass::Types if is_types(c) => ExportPass::Runtime,
-          ExportPass::Types if active_conditions.contains(&c) => ExportPass::Types,
+          ExportPass::Types if active || custom => ExportPass::Types,
           _ => continue,
         };
         let res = eval_export_target(
@@ -642,11 +657,12 @@ fn eval_export_target(
         match res {
           ExportResolution::Found(p) => return ExportResolution::Found(p),
           ExportResolution::Blocked => {
-            // When scanning for a declaration fallback inside an active branch,
-            // a runtime `null` was already honored in Pass 1 (Pass 2 never runs
-            // after Pass 1 returns `Blocked`); a `null` on a matched `types`
-            // branch still blocks.
-            return ExportResolution::Blocked;
+            // Only an active (or matched `types`) branch blocks sibling
+            // conditions and subsequent passes; `null` under an inactive custom
+            // condition (e.g. `"browser": null`) only disables that branch.
+            if !custom {
+              return ExportResolution::Blocked;
+            }
           }
           ExportResolution::NotFound => {}
         }
