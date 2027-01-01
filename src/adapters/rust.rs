@@ -775,15 +775,13 @@ fn _calls_in_macro_arguments<'a, D: Doc>(
   // Braces would read as a block. For `matches!` brackets would read as an
   // array, whose fallback walk would take in the pattern too; only `vec!`
   // needs its brackets, for `[x; n]`.
-  let swap = match arguments {
-    MacroArguments::All => text.starts_with('{'),
-    MacroArguments::First => text.starts_with(['{', '[']),
+  let inside = |open, close| text.strip_prefix(open)?.strip_suffix(close);
+  let inside = match arguments {
+    MacroArguments::All => inside('{', '}'),
+    MacroArguments::First => inside('{', '}').or_else(|| inside('[', ']')),
   };
-  let tokens = if swap && text.len() >= 2 {
-    format!("({})", &text[1..text.len() - 1])
-  } else {
-    text
-  };
+  // Half-typed arguments have no end.
+  let tokens = inside.map_or_else(|| text.clone(), |tokens| format!("({tokens})"));
   let snippet = format!("fn _f() {{ let _ = {tokens}; }}");
   let own = crate::parse::deadline_for(snippet.len());
   let limit = MACRO_SCOPE.with(|s| {
