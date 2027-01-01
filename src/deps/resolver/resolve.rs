@@ -532,15 +532,6 @@ fn probe_path(
   None
 }
 
-/// Whether a `baseUrl` candidate (`rel`, root-relative) can name an
-/// indexed file at all. The suffix index keys a file by its path without
-/// the last extension, so every file `probe_path` could find has one of
-/// these keys: `rel` (`rel.ts`), `rel.d` (`rel.d.ts`), `rel/index`,
-/// `rel/index.d`, or `rel` without its own extension (`lib/x.js`). Most
-/// bare specifiers are packages, and ruling one out takes a few short
-/// lookups where the probe builds and hashes up to 21 absolute paths, for
-/// every call through the import. An Elixir file is in `by_file` but not
-/// in `by_suffix`; no TS import names one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ExportResolution {
   Found(PathBuf),
@@ -548,18 +539,6 @@ enum ExportResolution {
   NotFound,
 }
 
-/// Evaluate a preserved `ExportTarget` tree in manifest declaration order:
-/// - `ExportPass::Runtime`: active runtime conditions (`source`, `typescript`,
-///   `import`/`module` or `require`, `node`, `default`). A matching `null`
-///   branch returns `Blocked` immediately so later conditions cannot bypass it.
-/// - `ExportPass::Other`: searching for custom/browser conditions, descending
-///   through active ancestor branches without accepting targets until a custom
-///   condition is entered (never crossing `import`/`module` <-> `require` or
-///   `types`/`typings`).
-/// - `ExportPass::InOther`: inside a custom condition branch, accepting targets
-///   and descending through active or nested custom conditions.
-/// - `ExportPass::Types`: declaration-only `types`/`typings` fallback,
-///   including ones nested inside active or custom condition branches.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExportPass {
   /// Only active runtime conditions (`source`, `typescript`, `import`/`module`
@@ -579,6 +558,18 @@ enum ExportPass {
   Types,
 }
 
+/// Evaluate a preserved `ExportTarget` tree in manifest declaration order:
+/// - `ExportPass::Runtime`: active runtime conditions (`source`, `typescript`,
+///   `import`/`module` or `require`, `node`, `default`). A matching `null`
+///   branch returns `Blocked` immediately so later conditions cannot bypass it.
+/// - `ExportPass::Other`: searching for custom/browser conditions, descending
+///   through active ancestor branches without accepting targets until a custom
+///   condition is entered (never crossing `import`/`module` <-> `require` or
+///   `types`/`typings`).
+/// - `ExportPass::InOther`: inside a custom condition branch, accepting targets
+///   and descending through active or nested custom conditions.
+/// - `ExportPass::Types`: declaration-only `types`/`typings` fallback,
+///   including ones nested inside active or custom condition branches.
 fn eval_export_target(
   node: &crate::deps::manifest::ExportTarget,
   active_conditions: &[&str],
@@ -774,7 +765,7 @@ fn resolve_workspace_package(
   };
 
   // Try `target` strictly inside `pkg_dir`; when a compiled output path under
-  // `dist/` or `build/` is gitignored and therefore not indexed, fall back to `src/`.
+  // `dist/`, `build/`, or `lib/` is gitignored and therefore not indexed, fall back to `src/`.
   let try_pkg_target = |pkg_dir: &str, target: &str| -> Option<PathBuf> {
     // Guard against `..` escaping `pkg_dir` (even while staying inside the repo).
     let rel_in_pkg = join_in_root("", target)?;
@@ -784,6 +775,7 @@ fn resolve_workspace_package(
     if let Some(rest) = rel_in_pkg
       .strip_prefix("dist/")
       .or_else(|| rel_in_pkg.strip_prefix("build/"))
+      .or_else(|| rel_in_pkg.strip_prefix("lib/"))
     {
       let src_rel = format!("src/{rest}");
       if let Some(p) = try_src_rel(pkg_dir, &src_rel) {
@@ -875,6 +867,15 @@ fn resolve_workspace_package(
   None
 }
 
+/// Whether a `baseUrl` candidate (`rel`, root-relative) can name an
+/// indexed file at all. The suffix index keys a file by its path without
+/// the last extension, so every file `probe_path` could find has one of
+/// these keys: `rel` (`rel.ts`), `rel.d` (`rel.d.ts`), `rel/index`,
+/// `rel/index.d`, or `rel` without its own extension (`lib/x.js`). Most
+/// bare specifiers are packages, and ruling one out takes a few short
+/// lookups where the probe builds and hashes up to 21 absolute paths, for
+/// every call through the import. An Elixir file is in `by_file` but not
+/// in `by_suffix`; no TS import names one.
 fn may_name_an_indexed_file(idx: &SuffixIndex, rel: &str) -> bool {
   let index = if rel.is_empty() {
     "index".to_string()

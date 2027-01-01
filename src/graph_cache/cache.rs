@@ -8,9 +8,7 @@
 
 use crate::core::JSON_SCHEMA_GRAPH_INDEX;
 use crate::deps::build_graph;
-use crate::deps::manifest::{
-  alias_sources_with_walked, JSCONFIG_JSON, PACKAGE_JSON, TSCONFIG_JSON,
-};
+use crate::deps::manifest::{alias_sources, JSCONFIG_JSON, PACKAGE_JSON, TSCONFIG_JSON};
 use crate::deps::resolver::build::{deps_walk, is_deps_input};
 use crate::file_filter::should_skip_path;
 use crate::graph_cache::delta::{apply_delta_to_calls, apply_delta_to_deps, refresh_records};
@@ -519,9 +517,10 @@ fn write_gitignore(dir: &Path) -> std::io::Result<()> {
 ///
 /// - Contents: every deps input (`deps_walk` + `is_deps_input`, the walk
 ///   and rule `build_suffix_index` uses), every file `detect_aliases`
-///   reads (`alias_sources`: the root manifests and the configs a root
-///   `tsconfig.json` extends), whatever the ignore files say, every
-///   walked `Cargo.toml`, whose package name the call graph reads, and
+///   reads (`alias_sources`: root manifests, nested `tsconfig.json`/
+///   `jsconfig.json` and configs any of them extend, and matched workspace
+///   member `package.json`s), every walked `Cargo.toml`, whose package name
+///   the call graph reads, and
 ///   every `Cargo.toml` above a walked Rust file up to the root, which the
 ///   call graph reads whatever the ignore files say.
 /// - Existence: every other walked file. A relative import may name any
@@ -572,13 +571,15 @@ fn graph_inputs(root: &Path) -> Vec<(PathBuf, Option<fs::Metadata>)> {
 
   // Upgrade any walked file that `alias_sources` reads from existence-only
   // (`None`) to content-tracked (`Some(meta)`), without a second walk.
-  let sources = alias_sources_with_walked(root, &walked_tsconfigs, &walked_pkg_jsons);
+  let sources = alias_sources(root, &walked_tsconfigs, &walked_pkg_jsons);
   let source_set: HashSet<&Path> = sources.iter().map(PathBuf::as_path).collect();
-  for (path, meta) in &mut out {
-    if source_set.contains(path.as_path()) {
-      manifests_walked.insert(path.clone());
-      if meta.is_none() {
-        *meta = fs::metadata(path).ok().filter(|m| m.is_file());
+  if !source_set.is_empty() {
+    for (path, meta) in &mut out {
+      if source_set.contains(path.as_path()) {
+        manifests_walked.insert(path.clone());
+        if meta.is_none() {
+          *meta = fs::metadata(path).ok().filter(|m| m.is_file());
+        }
       }
     }
   }

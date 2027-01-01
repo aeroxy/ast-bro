@@ -47,8 +47,8 @@ pub fn build_graph(root: &Path) -> Result<DepGraph, DepError> {
     source: e,
   })?;
 
-  let aliases = detect_aliases(&root_canon);
   let idx = build_suffix_index(&root_canon);
+  let aliases = detect_aliases(&root_canon, &idx.ts_configs, &idx.package_jsons);
 
   // Per-file extract in parallel; the index has already filtered the walk.
   let mut g = DepGraph::empty(root_canon.clone());

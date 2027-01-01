@@ -3866,3 +3866,216 @@ fn ts_workspace_supports_multiple_wildcards_and_blocks_package_escapes() {
   );
   assert!(!has_edge(&edges, "app.ts", "outside.ts"), "{edges}");
 }
+
+#[test]
+fn ts_workspace_lib_output_falls_back_to_src_and_keeps_indexed_lib() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(
+    root,
+    "packages/docs-like/package.json",
+    r#"{ "name": "docs-like", "exports": { "./client": "./lib/client/index.js", "./types": "./lib/types/index.d.ts" } }"#,
+  );
+  write_in(
+    root,
+    "packages/docs-like/src/client/index.ts",
+    "export const client = 1;\n",
+  );
+  write_in(
+    root,
+    "packages/docs-like/src/types/index.ts",
+    "export type DocType = string;\n",
+  );
+  write_in(
+    root,
+    "packages/indexed-lib/package.json",
+    r#"{ "name": "indexed-lib", "exports": { "./client": "./lib/client/index.js" } }"#,
+  );
+  write_in(
+    root,
+    "packages/indexed-lib/lib/client/index.js",
+    "export const client = 2;\n",
+  );
+  write_in(
+    root,
+    "packages/indexed-lib/src/client/index.ts",
+    "export const client = 3;\n",
+  );
+  write_in(
+    root,
+    "app.ts",
+    "import { client as c1 } from \"docs-like/client\";\nimport type { DocType } from \"docs-like/types\";\nimport { client as c2 } from \"indexed-lib/client\";\nexport { c1, c2 };\nexport type { DocType };\n",
+  );
+  write_in(
+    root,
+    "app.js",
+    "import { client as c1 } from \"docs-like/client\";\nimport { client as c2 } from \"indexed-lib/client\";\nexport { c1, c2 };\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "d.ts", "\n"));
+  assert!(
+    has_edge(&edges, "app.ts", "packages/docs-like/src/client/index.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.ts", "packages/docs-like/src/types/index.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.ts", "packages/indexed-lib/lib/client/index.js"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.js", "packages/docs-like/src/client/index.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.js", "packages/indexed-lib/lib/client/index.js"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn ts_workspace_incremental_refresh_tracks_new_and_upgraded_manifests() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  std::fs::create_dir_all(root.join(".git")).unwrap();
+
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/a"] }"#);
+  write_in(
+    root,
+    "packages/a/package.json",
+    r#"{ "name": "pkg-a", "exports": { ".": "./src/index.ts" } }"#,
+  );
+  write_in(root, "packages/a/src/index.ts", "export const a = 1;\n");
+
+  // Pre-existing package outside initial workspaces.
+  write_in(
+    root,
+    "packages/late/package.json",
+    r#"{ "name": "late", "exports": { ".": "./src/v1.ts" } }"#,
+  );
+  write_in(root, "packages/late/src/v1.ts", "export const late = 1;\n");
+  write_in(root, "packages/late/src/v2.ts", "export const late = 2;\n");
+
+  // Nested tsconfig extending a base config outside tsconfig.json naming.
+  write_in(
+    root,
+    "configs/base.json",
+    r#"{ "compilerOptions": { "baseUrl": "../src1" } }"#,
+  );
+  write_in(root, "src1/util.ts", "export const u = 1;\n");
+  write_in(root, "src2/util.ts", "export const u = 2;\n");
+  write_in(root, "src3/util.ts", "export const u = 3;\n");
+  write_in(
+    root,
+    "apps/web/tsconfig.json",
+    r#"{ "extends": "../../configs/base.json" }"#,
+  );
+  write_in(
+    root,
+    "apps/web/main.ts",
+    "import { u } from \"util\";\nimport { a } from \"pkg-a\";\nimport { late } from \"late\";\nimport { f } from \"fresh\";\nexport { u, a, late, f };\n",
+  );
+
+  // Cold build.
+  let cold0 = graph_answer(root, true);
+  assert!(
+    has_edge(&cold0.1, "apps/web/main.ts", "src1/util.ts"),
+    "{}",
+    cold0.1
+  );
+  assert!(
+    !has_edge(&cold0.1, "apps/web/main.ts", "packages/late/src/v1.ts"),
+    "{}",
+    cold0.1
+  );
+
+  // Step 1: add brand-new workspace member `fresh`, widen workspaces to include `late`,
+  // and update `configs/base.json` (while `apps/web/tsconfig.json` stays untouched).
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(
+    root,
+    "packages/fresh/package.json",
+    r#"{ "name": "fresh", "exports": { ".": "./src/v1.ts" } }"#,
+  );
+  write_in(root, "packages/fresh/src/v1.ts", "export const f = 1;\n");
+  write_in(root, "packages/fresh/src/v2.ts", "export const f = 2;\n");
+  write_in(
+    root,
+    "configs/base.json",
+    r#"{ "compilerOptions": { "baseUrl": "../src2" } }"#,
+  );
+
+  // Do NOT rebuild between step 1 and step 2 so step 2 exercises the records
+  // written by `refresh_records` during step 1.
+  let inc1 = graph_answer(root, false);
+  assert!(
+    has_edge(&inc1.1, "apps/web/main.ts", "packages/fresh/src/v1.ts"),
+    "{}",
+    inc1.1
+  );
+  assert!(
+    has_edge(&inc1.1, "apps/web/main.ts", "packages/late/src/v1.ts"),
+    "{}",
+    inc1.1
+  );
+  assert!(
+    has_edge(&inc1.1, "apps/web/main.ts", "src2/util.ts"),
+    "{}",
+    inc1.1
+  );
+
+  // Step 2: edit `fresh/package.json`, `late/package.json`, and `configs/base.json` again
+  // (refresh_records must have kept/promoted all three as content-tracked without re-walking).
+  write_in(
+    root,
+    "packages/fresh/package.json",
+    r#"{ "name": "fresh", "exports": { ".": "./src/v2.ts" } }"#,
+  );
+  write_in(
+    root,
+    "packages/late/package.json",
+    r#"{ "name": "late", "exports": { ".": "./src/v2.ts" } }"#,
+  );
+  write_in(
+    root,
+    "configs/base.json",
+    r#"{ "compilerOptions": { "baseUrl": "../src3" } }"#,
+  );
+
+  let inc2 = graph_answer(root, false);
+  let cold2 = graph_answer(root, true);
+  assert_eq!(inc2, cold2, "step 2 incremental differs from cold");
+  assert!(
+    has_edge(&inc2.1, "apps/web/main.ts", "packages/fresh/src/v2.ts"),
+    "{}",
+    inc2.1
+  );
+  assert!(
+    !has_edge(&inc2.1, "apps/web/main.ts", "packages/fresh/src/v1.ts"),
+    "{}",
+    inc2.1
+  );
+  assert!(
+    has_edge(&inc2.1, "apps/web/main.ts", "packages/late/src/v2.ts"),
+    "{}",
+    inc2.1
+  );
+  assert!(
+    !has_edge(&inc2.1, "apps/web/main.ts", "packages/late/src/v1.ts"),
+    "{}",
+    inc2.1
+  );
+  assert!(
+    has_edge(&inc2.1, "apps/web/main.ts", "src3/util.ts"),
+    "{}",
+    inc2.1
+  );
+  assert!(
+    !has_edge(&inc2.1, "apps/web/main.ts", "src2/util.ts"),
+    "{}",
+    inc2.1
+  );
+}

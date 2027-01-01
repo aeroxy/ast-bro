@@ -73,13 +73,15 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// `ImportBinding::whole_module` and `CallGraph::package_names`, so an
 /// update looks a call up again in the module its receiver names (#203,
 /// #228). v19 writes each qn and each candidate list once and leaves out the
-/// reverse index (`graph_cache::repeats`, #198).
+/// reverse index (`graph_cache::repeats`, #198). v20 adds
+/// `RawImport::require` and `ImportBinding::require` so conditional package
+/// exports distinguish `require()` from ESM `import` (#302).
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
 /// extraction change reaches every file with the next release. Two builds
 /// of one version share a cache; `--rebuild` covers that during review.
-pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v19";
+pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v20";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy, Default)]
 pub enum DeclarationKind {

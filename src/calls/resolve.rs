@@ -142,8 +142,8 @@ pub fn run_with_table(
   types: &TypeTables,
 ) -> HashMap<Qn, Vec<CallEdge>> {
   // ---------- Suffix index for import resolution (reused from deps). ----------
-  let aliases = detect_aliases(root);
   let suffix_idx = build_suffix_index(root);
+  let aliases = detect_aliases(root, &suffix_idx.ts_configs, &suffix_idx.package_jsons);
   let path_mods = crate::deps::rust_path_mods(deps, &suffix_idx);
 
   // ---------- Per file: pass A + B, then pass C with the dep graph. ----------

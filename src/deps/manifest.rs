@@ -10,10 +10,12 @@
 //! - `go.mod`: extract the `module <prefix>` directive.
 //!
 //! `Cargo.toml` and `composer.json` are read at the graph root; `go.mod` is
-//! walked by `resolver::build::build_suffix_index`, and nested TS/JS configs
-//! and workspace member manifests are discovered via `deps_walk`.
+//! walked by `resolver::build::build_suffix_index`, which also supplies the
+//! walked nested TS/JS configs and `package.json` paths (reused from
+//! `graph_inputs` / `refresh_records` for cache checks) so this module never
+//! walks the tree itself.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The manifests `detect_aliases` reads at the graph root. They are read
@@ -271,10 +273,17 @@ pub fn best_package_export<'a, 's>(
   best
 }
 
-pub fn detect_aliases(root: &Path) -> ProjectAliases {
-  let (walked_tsconfigs, walked_pkg_jsons) = collect_walked_ts_manifests(root);
-  let (ts_configs, _ts_files) = read_all_ts_configs(root, &walked_tsconfigs);
-  let (workspace_packages, _ws_files) = read_workspace_packages(root, &walked_pkg_jsons);
+/// Read root manifests plus nested TS/JS configs and workspace packages from
+/// the `tsconfig.json`/`jsconfig.json` and `package.json` paths already
+/// collected by `build_suffix_index`, so graph building never walks the tree a
+/// second time.
+pub fn detect_aliases(
+  root: &Path,
+  walked_tsconfigs: &[PathBuf],
+  walked_pkg_jsons: &[PathBuf],
+) -> ProjectAliases {
+  let (ts_configs, _ts_files) = read_all_ts_configs(root, walked_tsconfigs);
+  let workspace_packages = read_workspace_packages(root, walked_pkg_jsons);
   let root_ts = ts_configs.get("").cloned().unwrap_or_default();
   ProjectAliases {
     rust_crate_name: parse_cargo_name(&root.join(CARGO_TOML)),
@@ -288,17 +297,10 @@ pub fn detect_aliases(root: &Path) -> ProjectAliases {
 
 /// Every file `detect_aliases` reads: the root manifests that exist, every
 /// nested `tsconfig.json`/`jsconfig.json`, every config any of them extends,
-/// and every matched workspace member `package.json`. The graph cache tracks
-/// their contents, so an edit to any of them reaches the graph (#123, #302).
-pub fn alias_sources(root: &Path) -> Vec<PathBuf> {
-  let (walked_tsconfigs, walked_pkg_jsons) = collect_walked_ts_manifests(root);
-  alias_sources_with_walked(root, &walked_tsconfigs, &walked_pkg_jsons)
-}
-
-/// Same as [`alias_sources`], reusing `tsconfig.json`/`jsconfig.json` and
-/// `package.json` paths already collected by the caller's `deps_walk` so warm
-/// cache freshness checks walk the tree only once.
-pub(crate) fn alias_sources_with_walked(
+/// and every matched workspace member `package.json`. Reuses the paths
+/// already collected by `graph_inputs` (or `prev` records + delta) so cache
+/// freshness checks walk the tree only once (#123, #302).
+pub(crate) fn alias_sources(
   root: &Path,
   walked_tsconfigs: &[PathBuf],
   walked_pkg_jsons: &[PathBuf],
@@ -308,36 +310,17 @@ pub(crate) fn alias_sources_with_walked(
     .map(|name| root.join(name))
     .filter(|p| p.is_file())
     .collect();
+  let mut seen: HashSet<PathBuf> = out.iter().cloned().collect();
   let (_, ts_files) = read_all_ts_configs(root, walked_tsconfigs);
-  let (_, ws_files) = read_workspace_packages(root, walked_pkg_jsons);
+  let ws_files = matched_workspace_manifests(root, walked_pkg_jsons)
+    .into_iter()
+    .map(|(_, path)| path);
   for file in ts_files.into_iter().chain(ws_files) {
-    if !out.contains(&file) {
+    if seen.insert(file.clone()) {
       out.push(file);
     }
   }
   out
-}
-
-/// Walk `root` once with `deps_walk` and collect nested `tsconfig.json` /
-/// `jsconfig.json` files and `package.json` files (excluding ignored paths).
-fn collect_walked_ts_manifests(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-  let mut tsconfigs = Vec::new();
-  let mut pkg_jsons = Vec::new();
-  for entry in crate::deps::resolver::build::deps_walk(root).flatten() {
-    if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-      continue;
-    }
-    let path = entry.path();
-    if crate::file_filter::should_skip_path(path, root) {
-      continue;
-    }
-    match path.file_name().and_then(|n| n.to_str()) {
-      Some(TSCONFIG_JSON | JSCONFIG_JSON) => tsconfigs.push(path.to_path_buf()),
-      Some(PACKAGE_JSON) => pkg_jsons.push(path.to_path_buf()),
-      _ => {}
-    }
-  }
-  (tsconfigs, pkg_jsons)
 }
 
 fn dir_to_posix(dir: &Path) -> String {
@@ -392,11 +375,12 @@ fn read_all_ts_configs(
 
   let mut configs = HashMap::with_capacity(by_dir.len());
   let mut files = Vec::new();
+  let mut seen_files = HashSet::new();
   for (dir_key, path) in by_dir {
     let mut cfg = TsConfig::default();
     load_ts_config(root, &path, &mut cfg, &mut Vec::new());
     for f in &cfg.files {
-      if !files.contains(f) {
+      if seen_files.insert(f.clone()) {
         files.push(f.clone());
       }
     }
@@ -411,20 +395,20 @@ fn read_all_ts_configs(
   (configs, files)
 }
 
-/// Read workspace glob patterns from root `package.json` (`"workspaces": [...]`
-/// or `"workspaces": { "packages": [...] }`) and `pnpm-workspace.yaml`
-/// (`packages: [...]`), then parse every walked member `package.json` whose
-/// directory matches. Returns `(packages, matched_manifest_files)` — the
-/// second list includes matched `package.json`s even if they currently fail
-/// to parse so a subsequent fix invalidates the cache.
-fn read_workspace_packages(
+/// Match walked `package.json` paths against root `package.json`
+/// (`"workspaces": [...]` or `"workspaces": { "packages": [...] }`) and
+/// `pnpm-workspace.yaml` (`packages: [...]`) without reading or parsing member
+/// manifests. Returned sorted by root-relative directory.
+fn matched_workspace_manifests(
   root: &Path,
   walked_pkg_jsons: &[PathBuf],
-) -> (Vec<WorkspacePackage>, Vec<PathBuf>) {
-  let pkg_patterns = read_package_json_workspaces(&root.join(PACKAGE_JSON));
-  let pnpm_patterns = read_pnpm_workspaces(&root.join(PNPM_WORKSPACE_YAML));
+) -> Vec<(String, PathBuf)> {
+  let pkg_patterns =
+    compile_workspace_patterns(&read_package_json_workspaces(&root.join(PACKAGE_JSON)));
+  let pnpm_patterns =
+    compile_workspace_patterns(&read_pnpm_workspaces(&root.join(PNPM_WORKSPACE_YAML)));
   if pkg_patterns.is_empty() && pnpm_patterns.is_empty() {
-    return (Vec::new(), Vec::new());
+    return Vec::new();
   }
 
   let mut candidates: Vec<(String, PathBuf)> = Vec::new();
@@ -439,18 +423,22 @@ fn read_workspace_packages(
     if dir.is_empty() {
       continue;
     }
-    let matched = matches_workspace_patterns(&dir, &pkg_patterns)
-      || matches_workspace_patterns(&dir, &pnpm_patterns);
+    let matched = matches_compiled_patterns(&dir, &pkg_patterns)
+      || matches_compiled_patterns(&dir, &pnpm_patterns);
     if matched {
       candidates.push((dir, path.clone()));
     }
   }
   candidates.sort_by(|a, b| a.0.cmp(&b.0));
+  candidates
+}
 
+/// Parse every matched workspace member `package.json` into a
+/// `WorkspacePackage`.
+fn read_workspace_packages(root: &Path, walked_pkg_jsons: &[PathBuf]) -> Vec<WorkspacePackage> {
+  let candidates = matched_workspace_manifests(root, walked_pkg_jsons);
   let mut packages = Vec::new();
-  let mut matched_files = Vec::with_capacity(candidates.len());
   for (dir, path) in candidates {
-    matched_files.push(path.clone());
     if let Some(pkg) = parse_workspace_package(&path, dir) {
       packages.push(pkg);
     }
@@ -463,7 +451,7 @@ fn read_workspace_packages(
       .then_with(|| a.name.cmp(&b.name))
       .then_with(|| a.dir.cmp(&b.dir))
   });
-  (packages, matched_files)
+  packages
 }
 
 fn read_package_json_workspaces(path: &Path) -> Vec<String> {
@@ -506,9 +494,34 @@ fn read_pnpm_workspaces(path: &Path) -> Vec<String> {
     .collect()
 }
 
-/// Evaluate workspace glob patterns (including `!` negations) in declaration
-/// order against a root-relative POSIX directory path like `"packages/shared"`.
-fn matches_workspace_patterns(dir: &str, patterns: &[String]) -> bool {
+/// Compile workspace glob patterns (including `!` negations) once for
+/// repeated matching against root-relative POSIX directory paths.
+fn compile_workspace_patterns(patterns: &[String]) -> Vec<(bool, glob::Pattern)> {
+  patterns
+    .iter()
+    .filter_map(|raw| {
+      let trimmed = raw.trim();
+      if trimmed.is_empty() {
+        return None;
+      }
+      let (negated, rest) = match trimmed.strip_prefix('!') {
+        Some(r) => (true, r.trim()),
+        None => (false, trimmed),
+      };
+      let norm = rest.replace('\\', "/");
+      let norm = norm.trim_start_matches("./").trim_end_matches('/');
+      if norm.is_empty() || norm == "." {
+        return None;
+      }
+      glob::Pattern::new(norm).ok().map(|p| (negated, p))
+    })
+    .collect()
+}
+
+/// Evaluate precompiled workspace glob patterns (including `!` negations) in
+/// declaration order against a root-relative POSIX directory path like
+/// `"packages/shared"`.
+fn matches_compiled_patterns(dir: &str, patterns: &[(bool, glob::Pattern)]) -> bool {
   if patterns.is_empty() {
     return false;
   }
@@ -518,28 +531,17 @@ fn matches_workspace_patterns(dir: &str, patterns: &[String]) -> bool {
     require_literal_leading_dot: false,
   };
   let mut included = false;
-  for raw in patterns {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-      continue;
-    }
-    let (negated, rest) = match trimmed.strip_prefix('!') {
-      Some(r) => (true, r.trim()),
-      None => (false, trimmed),
-    };
-    let norm = rest.replace('\\', "/");
-    let norm = norm.trim_start_matches("./").trim_end_matches('/');
-    if norm.is_empty() || norm == "." {
-      continue;
-    }
-    let matches = glob::Pattern::new(norm)
-      .map(|p| p.matches_with(dir, opts))
-      .unwrap_or(false);
-    if matches {
+  for (negated, pattern) in patterns {
+    if pattern.matches_with(dir, opts) {
       included = !negated;
     }
   }
   included
+}
+
+#[cfg(test)]
+fn matches_workspace_patterns(dir: &str, patterns: &[String]) -> bool {
+  matches_compiled_patterns(dir, &compile_workspace_patterns(patterns))
 }
 
 fn parse_workspace_package(path: &Path, dir: String) -> Option<WorkspacePackage> {
@@ -1701,7 +1703,8 @@ mod tests {
     .unwrap();
     std::fs::create_dir_all(root.join("packages/lib/src")).unwrap();
 
-    let aliases = detect_aliases(root);
+    let idx = crate::deps::resolver::build_suffix_index(root);
+    let aliases = detect_aliases(root, &idx.ts_configs, &idx.package_jsons);
     let ((web_paths, _), (web_fb, _)) =
       aliases.ts_for_with_fallback(&root.join("apps/web/src/page.ts"), root);
     assert!(web_paths.is_empty());
@@ -1730,7 +1733,8 @@ mod tests {
     .unwrap();
     std::fs::create_dir_all(root.join("packages/lib/src")).unwrap();
 
-    let aliases = detect_aliases(root);
+    let idx = crate::deps::resolver::build_suffix_index(root);
+    let aliases = detect_aliases(root, &idx.ts_configs, &idx.package_jsons);
     let (web_paths, _) = aliases.ts_for(&root.join("apps/web/src/page.ts"), root);
     assert!(best_path_alias(web_paths, "@web/foo").is_some());
     assert!(best_path_alias(web_paths, "@root/foo").is_none());
