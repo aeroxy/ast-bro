@@ -65,6 +65,14 @@ pub const HINT_MAX_MEMBERS: usize = 8;
 /// Doc-comment lines `map` prints per declaration before clipping.
 pub const MAX_DOC_LINES: usize = 6;
 
+/// [`MAX_DOC_LINES`], which a call that names the level `full` lifts (#45).
+pub fn doc_lines(named_full: bool) -> usize {
+  match named_full {
+    true => crate::UNLIMITED,
+    false => MAX_DOC_LINES,
+  }
+}
+
 /// Nesting levels of type headings `digest` renders before flattening.
 pub const MAX_HEADING_DEPTH: usize = 3;
 

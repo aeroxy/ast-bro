@@ -1098,3 +1098,34 @@ fn markdown_headings_past_the_depth_limit_are_flattened_not_dropped() {
   let fields = run(&["digest", path, "--include-fields"]);
   assert!(fields.contains("sh code block"), "{fields}");
 }
+
+#[test]
+fn detail_full_prints_a_long_doc_comment_whole() {
+  // The default cuts one at 6 lines, and no flag lifted that (#45).
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("a.rs");
+  let docs: String = (1..=12).map(|i| format!("/// line {i}\n")).collect();
+  std::fs::write(&path, format!("{docs}pub fn documented() {{}}\n")).unwrap();
+  let map = |args: &[&str]| run(&[&["map", path.to_str().unwrap()], args].concat());
+  for args in [&[][..], &["--no-attrs"]] {
+    let out = map(args);
+    assert!(
+      out.contains("/// line 6\n... 6 more line(s)\n"),
+      "{args:?}: {out}"
+    );
+    assert!(!out.contains("line 7"), "{args:?}: {out}");
+  }
+  // A block comment counts with all its lines.
+  let block = format!(
+    "{}/** a\n * b\n */\npub fn mixed() {{}}\n",
+    &docs[..docs.find("/// line 7").unwrap()]
+  );
+  std::fs::write(dir.path().join("b.rs"), block).unwrap();
+  let out = run(&["map", dir.path().join("b.rs").to_str().unwrap()]);
+  assert!(out.contains("/// line 6\n... 3 more line(s)\n"), "{out}");
+  let out = map(&["--detail", "full"]);
+  assert!(
+    out.contains("/// line 12\n") && !out.contains("more line"),
+    "{out}"
+  );
+}

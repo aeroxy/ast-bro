@@ -841,7 +841,8 @@ struct MapArgs {
   /// Detail level: `full` (signatures + docs), `signatures` (signatures,
   /// no docs), `names` (bare member names — the digest renderer).
   /// Defaults to `full` for `map`, `names` under `--preset digest` /
-  /// the `digest` alias.
+  /// the `digest` alias. The default cuts line comments and docstrings after
+  /// 6 lines; `--detail full` prints them whole.
   #[arg(long, value_enum)]
   detail: Option<DetailLevel>,
 
@@ -1910,7 +1911,7 @@ fn run_map_digest(a: &MapArgs, digest_alias: bool) {
     include_docs,
     include_attributes: !a.no_attrs,
     include_line_numbers: !a.no_lines,
-    max_doc_lines: crate::defaults::MAX_DOC_LINES,
+    max_doc_lines: crate::defaults::doc_lines(a.detail == Some(DetailLevel::Full)),
     max_members,
   };
 

@@ -1385,7 +1385,11 @@ fn _clip_docs(docs: &[String], limit: usize) -> Vec<String> {
     docs.to_vec()
   } else {
     let mut clipped = docs[..limit].to_vec();
-    clipped.push("...".to_string());
+    // A block comment is one entry.
+    let hidden = docs[limit..]
+      .iter()
+      .map(|d| d.trim_end().lines().count().max(1));
+    clipped.push(format!("... {} more line(s)", hidden.sum::<usize>()));
     clipped
   }
 }
