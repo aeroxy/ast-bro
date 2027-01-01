@@ -111,7 +111,7 @@ pub fn run_impact(target: &str, path: &Path, opts: &ImpactOptions, rebuild: bool
       Some(_) => Default::default(),
       None => crate::calls::cli_helpers::near_misses(calls, target, false, |_| true),
     };
-    return crate::cli_error::no_call_target("impact", target, reason, &near, opts.json);
+    return crate::cli_error::no_call_target("impact", target, path, reason, &near, opts.json);
   }
 
   let reports: Vec<ImpactReport> = candidates

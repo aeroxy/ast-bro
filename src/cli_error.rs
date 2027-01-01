@@ -12,6 +12,7 @@
 //!   every subcommand, so a consumer needs exactly one check.
 
 use serde_json::json;
+use std::path::Path;
 
 pub const JSON_SCHEMA_ERROR: &str = "ast-bro.error.v1";
 
@@ -132,17 +133,39 @@ impl CliError {
   }
 }
 
+/// What finds a symbol when nothing has the name: a listing, as no suffix
+/// narrows an empty list (#68). `path` is what the call was about; a file is
+/// named.
+fn where_to_look(path: &Path) -> String {
+  let map = match path.is_file() {
+    true => {
+      let mut path = path.to_string_lossy();
+      // `-a.rs` would be read as a flag.
+      if path.starts_with('-') {
+        path.to_mut().insert_str(0, "./");
+      }
+      format!(
+        "`ast-bro map {}` lists what that file declares",
+        crate::shell_quote(&path)
+      )
+    }
+    false => "`ast-bro map <file>` lists what a file declares".to_string(),
+  };
+  format!("{map}, `ast-bro search` finds code by what it does.")
+}
+
 /// [`symbol_not_found`] for a target of `callers` or `impact`, which says
 /// `reason` when the name is known but nothing can call it.
 pub fn no_call_target(
   command: &str,
   target: &str,
+  path: &Path,
   reason: Option<String>,
   near: &crate::near_miss::Suggestions,
   json_mode: bool,
 ) -> i32 {
   let Some(reason) = reason else {
-    return symbol_not_found(command, target, near, json_mode);
+    return symbol_not_found(command, target, path, near, json_mode);
   };
   CliError::new(command, ErrorKind::SymbolNotFound, reason)
     .hint(format!(
@@ -157,19 +180,19 @@ pub fn no_call_target(
 pub fn symbol_not_found(
   command: &str,
   target: &str,
+  path: &Path,
   near: &crate::near_miss::Suggestions,
   json_mode: bool,
 ) -> i32 {
-  let generic =
-    "Try a more specific suffix like 'Type.method', or `ast-bro search` to locate the name.";
+  let look = where_to_look(path);
   let mut e = CliError::new(
     command,
     ErrorKind::SymbolNotFound,
     format!("no symbol matches '{}'", target),
   )
   .hint(match near.line() {
-    Some(line) => format!("{line}\n{generic}"),
-    None => generic.to_string(),
+    Some(line) => format!("{line}\n{look}"),
+    None => look,
   });
   if !near.is_empty() {
     e = e.extra("suggestions", json!(near.names));
