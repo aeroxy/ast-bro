@@ -71,7 +71,8 @@ pub struct Status {
 
 pub trait Installer: Sync + Send {
   fn name(&self) -> &'static str;
-  fn detect(&self, scope: &Scope) -> Detection;
+  /// Whether the agent CLI is on this machine, by its user profile or its binary.
+  fn detect(&self) -> Detection;
   fn install_prompt(&self, scope: &Scope, opts: &InstallOpts) -> Result<Change, String>;
   fn install_hook(&self, scope: &Scope, opts: &InstallOpts) -> Result<Change, String>;
   fn install_subagents(&self, _scope: &Scope, _opts: &InstallOpts) -> Result<Vec<Change>, String> {

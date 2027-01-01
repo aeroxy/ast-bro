@@ -199,9 +199,9 @@ impl Installer for OpenCode {
     "opencode"
   }
 
-  fn detect(&self, scope: &Scope) -> Detection {
+  fn detect(&self) -> Detection {
     let config_exists = self
-      .config_paths(scope)
+      .config_paths(&Scope::Global)
       .ok()
       .map(|paths| paths.iter().any(|path| path.exists()))
       .unwrap_or(false);
