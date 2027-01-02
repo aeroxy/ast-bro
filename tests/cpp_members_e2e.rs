@@ -454,6 +454,22 @@ fn a_macro_statement_hides_no_empty_function() {
   }
 }
 
+/// Nor does one that is all a struct holds.
+#[test]
+fn a_struct_of_macros_is_listed() {
+  let text = "struct stream {\n  HANDLE_FIELDS\n  STREAM_FIELDS\n};\n\n\
+     int stop(struct stream* s);\n\nstruct handle {\n  HANDLE_FIELDS\n};\nint size(int a);\n";
+  for file in ["uv.h", "uv.hpp"] {
+    let r = Repo::new();
+    r.write(file, text);
+    let map = ok(r.run(&["map", file]));
+    for entry in ["struct stream  L1-4", "struct handle  L8-10"] {
+      assert!(map.lines().any(|line| line == entry), "{entry}: {map}");
+    }
+    assert!(!map.contains("parse error"), "{map}");
+  }
+}
+
 /// The parser ends a macro at a comment, and read its other lines as code (#373).
 #[test]
 fn a_comment_in_a_macro_hides_nothing() {
