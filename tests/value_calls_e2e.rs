@@ -282,3 +282,63 @@ fn a_type_beside_a_variable_of_its_name_is_still_a_type() {
     "{out}"
   );
 }
+
+/// An object's method is no declaration of the graph, so its calls are those of what is
+/// around the object. Its `this` is the object.
+#[test]
+fn the_calls_in_an_objects_methods_have_a_caller() {
+  let text = "\
+function now() { return 0; }
+function load() { return 1; }
+class Page {
+  load() {}
+  open() {
+    const load = 1;
+    return { start() { now(); this.load(); const now2 = () => now(); } };
+  }
+  show(load) { return { go(now) { now(); load(); } }; }
+}
+export const store = make({ state: 1, actions: { async fetch(id) { now(); load(); } } });
+describe('page', () => { mount({ setup() { now(); } }); });
+";
+  for file in ["a.ts", "a.js"] {
+    let want = ["<module>", "Page::open", "store"];
+    assert_eq!(callers(file, text, "now"), want, "{file}");
+    assert_eq!(callers(file, text, &format!("{file}::load")), ["store"]);
+    assert_eq!(callers(file, text, "Page.load"), [""; 0], "{file}");
+  }
+}
+
+/// What such a method binds is its own too.
+#[test]
+fn a_local_of_an_objects_method_is_no_other_name() {
+  let text = "\
+class A { save() {} }
+class B { save() {} }
+function outer() {
+  const x = new A();
+  const o = { run() {
+    const x = new B();
+    x.save();
+  } };
+  x.save();
+  const p = { run() { class A {} } };
+  x.save(); const q = { run() { const x = new B(); } };
+}
+";
+  for file in ["a.ts", "a.js"] {
+    let r = Repo::new();
+    r.write(file, text);
+    let out = ok(&r, &["callees", "outer", "."]);
+    let words = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+    let found: Vec<String> = out.lines().map(words).collect();
+    for row in [
+      format!("{file}:7 {file}::B::save (Exact)"),
+      format!("{file}:9 {file}::A::save (Exact)"),
+      // On one line with such a method it can be either's.
+      format!("{file}:11 [unresolved] save (Ambiguous)"),
+    ] {
+      assert!(found.contains(&row), "{row}: {out}");
+    }
+  }
+}

@@ -83,6 +83,17 @@ impl ReceiverTypes {
     all.push((ty, first, last));
   }
 
+  /// Take in what the function `node`, nested in this one, binds. Its names are
+  /// its own, on its lines.
+  pub fn nest<D: Doc>(&mut self, node: &Node<'_, D>, inner: ReceiverTypes) {
+    for (name, ty) in inner.outer {
+      self.bind_in(node, &name, ty);
+    }
+    for (name, mut bound) in inner.scoped {
+      self.scoped.entry(name).or_default().append(&mut bound);
+    }
+  }
+
   /// Forget each type whose first name (`mod` of `mod.Foo`) is one of `names`:
   /// what a function declares in its own body (a class written in a test). The
   /// call graph does not hold it, so a receiver of one would read as a type
@@ -122,11 +133,13 @@ impl ReceiverTypes {
     let mut covering = scoped.filter(|(_, first, last)| (*first..=*last).contains(&line));
     match covering.next() {
       None => self.get(name),
-      Some((ty, ..)) => {
+      Some((ty, first, last)) => {
         let ty = ty.as_deref()?;
-        covering
-          .all(|(t, ..)| t.as_deref() == Some(ty))
-          .then_some(ty)
+        // On its first and its last line a call can stand outside of it.
+        let is_inside = ![*first, *last].contains(&line) || !self.outer.contains_key(name);
+        let is_sure = is_inside || self.get(name) == Some(ty);
+        let is_one = covering.all(|(t, ..)| t.as_deref() == Some(ty));
+        (is_sure && is_one).then_some(ty)
       }
     }
   }
