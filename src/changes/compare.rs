@@ -1141,6 +1141,9 @@ pub fn uncovered(
 /// language's own and would bury the rest.
 pub fn calls_of(d: &Declaration) -> Vec<String> {
   use crate::core::CallKind;
+  // `crate::` (a line) `store` is the path `crate::store`.
+  let trimmed = |r: &str, mark: &str| r.split(mark).map(str::trim).collect::<Vec<_>>().join(mark);
+  let on_one_line = |r: &str| trimmed(&trimmed(r, "::"), ".");
   let plain = |r: &str| {
     r.len() <= 40
       && r
@@ -1151,16 +1154,20 @@ pub fn calls_of(d: &Declaration) -> Vec<String> {
     .calls
     .iter()
     .filter(|c| c.kind != CallKind::Macro)
-    .filter_map(|c| match c.receiver.as_deref() {
-      None | Some("") => Some(c.name.clone()),
-      Some(r) if matches!(r, "self" | "Self" | "this" | "super") => Some(format!("{r}.{}", c.name)),
-      Some(r)
-        if plain(r) && (r.contains("::") || r.chars().next().is_some_and(char::is_uppercase)) =>
-      {
-        Some(format!("{r}::{}", c.name))
-      }
-      _ => None,
-    })
+    .filter_map(
+      |c| match c.receiver.as_deref().map(on_one_line).as_deref() {
+        None | Some("") => Some(c.name.clone()),
+        Some(r) if matches!(r, "self" | "Self" | "this" | "super") => {
+          Some(format!("{r}.{}", c.name))
+        }
+        Some(r)
+          if plain(r) && (r.contains("::") || r.chars().next().is_some_and(char::is_uppercase)) =>
+        {
+          Some(format!("{r}::{}", c.name))
+        }
+        _ => None,
+      },
+    )
     .collect();
   v.sort();
   v.dedup();

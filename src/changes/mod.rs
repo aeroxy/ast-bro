@@ -484,7 +484,10 @@ fn pair_row(p: &compare::Pair, old_path: Option<String>, section: Section) -> Ch
     .parts
     .contains(&Part::Sig)
     .then(|| (compare::signature(b.decl), compare::signature(h.decl)));
-  let (calls_added, calls_removed) = if p.parts.contains(&Part::Body) {
+  // A getter and an initializer call too, and their change is a `value` (#369), or the
+  // `sig` or the `vis` that changed beside it.
+  let may_call = |part: &Part| !matches!(part, Part::Format | Part::Docs);
+  let (calls_added, calls_removed) = if p.parts.iter().any(may_call) {
     let before = compare::calls_of(b.decl);
     let after = compare::calls_of(h.decl);
     (
