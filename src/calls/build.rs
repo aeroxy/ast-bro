@@ -647,9 +647,17 @@ fn walk(
     if is_callable(d) && !d.name.is_empty() {
       let qn = qn_from(rel_file, &next_parents);
       defined.push(qn.clone());
-      let file_local = matches!(language, "c" | "cpp")
-        && d.kind == DeclarationKind::Function
-        && d.visibility == "private";
+      // A C/C++ free function has no access level, so `private` on one is the
+      // adapter's mark for internal linkage. A private method is still callable
+      // from the class's other files, but a class of Kotlin or Java has none.
+      // A constructor can have a public one beside it that is not written, as
+      // that of a Java record.
+      let file_local = d.visibility == "private"
+        && match language {
+          "c" | "cpp" => d.kind == DeclarationKind::Function,
+          "java" | "kotlin" => d.kind != DeclarationKind::Constructor,
+          _ => false,
+        };
       let cpp_member = language == "cpp"
         && match d.kind {
           DeclarationKind::Constructor | DeclarationKind::Destructor => true,
@@ -671,11 +679,7 @@ fn walk(
         line: d.start_line as u32,
         kind: d.kind.to_string(),
         arities: crate::calls::elixir::arities(rel_file, d),
-        // A C/C++ free function has no access level, so `private` on one is
-        // the adapter's mark for internal linkage. A private method is
-        // still callable from the class's other files.
         file_local,
-        private: d.visibility == "private",
         extension: marks.is_extension(language, d),
         cpp_member,
         c_unreachable_external: file_local || cpp_member || cpp_namespaced,
@@ -719,7 +723,6 @@ fn walk(
           kind: d.kind.to_string(),
           arities: Vec::new(),
           file_local: false,
-          private: false,
           extension: false,
           cpp_member: false,
           c_unreachable_external: false,

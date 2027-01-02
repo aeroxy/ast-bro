@@ -364,12 +364,10 @@ pub struct CallableMeta {
   #[serde(default)]
   pub arities: Vec<Arity>,
   /// Only its own file can call it: a C++ free function declared `static`
-  /// or in an unnamed namespace, which has internal linkage (#172).
+  /// or in an unnamed namespace, which has internal linkage (#172), and a
+  /// private function of Kotlin or Java (#166).
   #[serde(default)]
   pub file_local: bool,
-  /// Declared `private`, which in Kotlin no other file sees.
-  #[serde(default)]
-  pub private: bool,
   /// A Kotlin extension (`fun Foo.bar()`), which a `Foo` calls without naming
   /// itself.
   #[serde(default)]
@@ -429,7 +427,6 @@ pub(crate) fn add_callable(
   if let Some(old) = callable_meta.get(qn) {
     meta.arities.extend(&old.arities);
     meta.file_local &= old.file_local;
-    meta.private &= old.private;
     meta.extension |= old.extension;
     meta.cpp_member &= old.cpp_member;
     meta.c_unreachable_external &= old.c_unreachable_external;
