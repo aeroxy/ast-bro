@@ -494,6 +494,78 @@ fn a_call_through_another_crates_path_is_not_a_project_call() {
   assert!(!s.contains("std::fs::read"), "{s}");
 }
 
+/// A getter or an initializer that changes is a `value`, and calls too (#369).
+#[test]
+fn a_changed_getter_or_initializer_shows_its_calls() {
+  let r = Repo::new();
+  let write = |cs: &str, rs: &str, go: &str| {
+    r.write(
+      "Cart.cs",
+      &format!(
+        "class Cart\n{{\n  public int Total {{ get {{ return {cs}(); }} }}\n  \
+         public int Left = 1;\n  public static int First() {{ return 1; }}\n  \
+         public static int Second() {{ return 2; }}\n}}\n"
+      ),
+    );
+    r.write(
+      "src/lib.rs",
+      &format!("const fn one() -> u8 {{ 1 }}\nconst fn two() -> u8 {{ 2 }}\npub const LIMIT: u8 = {rs}();\n"),
+    );
+    r.write(
+      "main.go",
+      &format!("package main\n\nfunc low() int {{ return 1 }}\nfunc high() int {{ return 2 }}\n\nvar level = {go}()\n"),
+    );
+  };
+  write("First", "one", "low");
+  r.commit("one");
+  write("Second", "two", "high");
+  let o = r.run(&["review"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(s.contains("## calls added or dropped: 3\n"), "{s}");
+  for row in [
+    "Cart.Total  Cart.cs:3  + Second  - First\n",
+    "LIMIT  src/lib.rs:3  + two  - one\n",
+    "level  main.go:6  + high  - low\n",
+  ] {
+    assert!(s.contains(row), "{row}: {s}");
+  }
+
+  // With another type, the change is one of the signature.
+  r.commit("two");
+  let cart = std::fs::read_to_string(r.path().join("Cart.cs")).unwrap();
+  let typed = cart.replace("int Total", "long Total");
+  r.write(
+    "Cart.cs",
+    &typed.replace("return Second();", "return First();"),
+  );
+  let s = stdout(&r.run(&["review"]));
+  assert!(s.contains("+ First  - Second\n"), "{s}");
+
+  // A comment in a path is a matter of format, and a path that is cut over two lines
+  // beside another change is the same call.
+  let written = |path: &str, more: &str| {
+    format!(
+      "mod store;\npub fn run() -> u8 {{\n  {path}get(){more}\n}}\n\
+       pub const TOP: u8 = {path}get(){more};\n"
+    )
+  };
+  r.write("src/store.rs", "pub const fn get() -> u8 { 1 }\n");
+  r.write("src/lib.rs", &written("crate::store::", ""));
+  r.commit("three");
+  for (path, more) in [
+    ("crate::/* here */store::", ""),
+    ("crate::\n    store::", " + 1"),
+  ] {
+    r.write("src/lib.rs", &written(path, more));
+    let o = r.run(&["review"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let s = stdout(&o);
+    assert!(s.contains("2 declaration(s) changed"), "{s}");
+    assert!(!s.contains("calls added or dropped"), "{s}");
+  }
+}
+
 #[test]
 fn a_test_in_a_test_module_of_any_name_reaches_what_it_calls() {
   let r = Repo::new();
