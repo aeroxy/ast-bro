@@ -450,7 +450,10 @@ impl<'s> Tokens<'s> {
     // A parameter has no line of its own, and no enumerator is one.
     let is_parameter = matches!(self.text(before), "(" | ",");
     let is_line = !is_parameter && self.ends_line(i - 1) && self.ends_line(i);
-    let is_only = self.text(before) == "{" && next == "}";
+    // The one enumerator of `enum Mode { ONLY };`, and no macro that is all a struct or a
+    // namespace holds.
+    let is_body = self.scopes[i] == Scope::Body;
+    let is_only = is_body && self.text(before) == "{" && next == "}";
     let is_prefix = !is_only && (is_line || self.is_declared(i)) && self.is_whole(i + 1, is_line);
     is_prefix.then_some(i + 1)
   }
@@ -1496,6 +1499,7 @@ mod tests {
       "HANDLE\nWINAPI\nOpen(int n) {}\nBOOL\nEnv::Close() {}\nstruct S {\n  UINT\n    size;\n};\n",
     );
     check("enum E {\n  ONLY\n};\nenum F {\n  RED,\n  BLUE\n};\nint a[] = {`\n  ONE\n`};\n");
+    check("struct S {\n  `FIELDS`\n};\nunion U {\n  `A_FIELDS`\n  `B_FIELDS`\n};\nenum class E {\n  ONLY\n};\nnamespace n {\n  `DECLARATIONS`\n}\n");
     check("#define F(a) \\\n  FOO\nconst char *s = \"\\\nFOO\\\n\";\n/*\nFOO\n*/\nint b;\n");
   }
 
