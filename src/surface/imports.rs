@@ -340,8 +340,23 @@ pub fn extract_python_imports(src: &str) -> PythonImports {
 
 /// [`extract_python_imports`] of the parsed module `root`.
 pub fn python_imports_of<'a, D: Doc>(root: &Node<'a, D>, src: &str) -> PythonImports {
+  _python_imports_of(root, src, false)
+}
+
+pub(crate) fn python_imports_from_tree_with_conditionals<'a, D: Doc>(
+  root: &Node<'a, D>,
+  src: &str,
+) -> PythonImports {
+  _python_imports_of(root, src, true)
+}
+
+fn _python_imports_of<'a, D: Doc>(
+  root: &Node<'a, D>,
+  src: &str,
+  include_conditionals: bool,
+) -> PythonImports {
   let mut out = PythonImports::default();
-  _walk_python(root, src, &mut out);
+  _walk_python(root, src, true, include_conditionals, &mut out);
   crate::adapters::base::walk_preorder(root, |n| {
     if n.kind() == "identifier" && n.text() == "__all__" {
       out.dunder_all_is = out.dunder_all_is.max(_listed_by(n));
@@ -396,7 +411,13 @@ fn _listed_by<'a, D: Doc>(all: &Node<'a, D>) -> Listed {
   }
 }
 
-fn _walk_python<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut PythonImports) {
+fn _walk_python<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &str,
+  top_level: bool,
+  include_conditionals: bool,
+  out: &mut PythonImports,
+) {
   for child in node.children() {
     if !child.is_named() {
       continue;
@@ -406,7 +427,7 @@ fn _walk_python<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut PythonImpor
       if let Some(fi) = _parse_from_import(&child, src) {
         out.from_imports.push(fi);
       }
-    } else if kind == "expression_statement" {
+    } else if top_level && kind == "expression_statement" {
       for inner in child.children() {
         // `__all__ += ["b"]`, `__all__.extend(["b"])`.
         let more = match inner.kind().as_ref() {
@@ -428,6 +449,22 @@ fn _walk_python<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut PythonImpor
           }
         }
       }
+    } else if include_conditionals
+      && matches!(
+        kind.as_ref(),
+        "if_statement"
+          | "elif_clause"
+          | "else_clause"
+          | "try_statement"
+          | "except_clause"
+          | "finally_clause"
+          | "with_statement"
+          | "match_statement"
+          | "case_clause"
+          | "block"
+      )
+    {
+      _walk_python(&child, src, false, true, out);
     }
   }
 }

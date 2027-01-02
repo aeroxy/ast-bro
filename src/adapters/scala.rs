@@ -29,6 +29,8 @@ impl LanguageAdapter for ScalaAdapter {
       inner_imports: Vec::new(),
       self_types: _self_types(&root),
       calls,
+      hierarchy_imports: Default::default(),
+      java_imports: Vec::new(),
     }
   }
 }
