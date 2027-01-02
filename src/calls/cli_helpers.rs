@@ -153,7 +153,7 @@ pub fn is_member(calls: &CallGraph, qn: &Qn) -> bool {
   calls.callable_meta.get(qn).is_some_and(|meta| {
     !matches!(
       meta.kind.as_str(),
-      "function" | "method" | "constructor" | "destructor" | "operator"
+      "function" | "method" | "ctor" | "dtor" | "operator"
     )
   }) && !calls
     .symbol_table

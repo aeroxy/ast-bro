@@ -356,7 +356,7 @@ pub struct GraphStats {
 pub struct CallableMeta {
   pub file: PathBuf,
   pub line: u32,
-  /// `function` / `method` / `constructor` / `destructor` / `operator`
+  /// `function` / `method` / `ctor` / `dtor` / `operator`
   /// — lifted from `Declaration::kind.as_str()` at build time.
   pub kind: String,
   /// The argument counts each definition accepts, where the language
