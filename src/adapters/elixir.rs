@@ -94,6 +94,7 @@ impl LanguageAdapter for ElixirAdapter {
       calls: Vec::new(),
       hierarchy_imports: Default::default(),
       java_imports: Vec::new(),
+      type_parameter_counts: Default::default(),
     }
   }
 }

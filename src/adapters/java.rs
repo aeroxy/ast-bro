@@ -31,6 +31,7 @@ impl LanguageAdapter for JavaAdapter {
       calls: Vec::new(),
       hierarchy_imports: Default::default(),
       java_imports,
+      type_parameter_counts: Default::default(),
     }
   }
 }

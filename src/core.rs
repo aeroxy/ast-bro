@@ -668,6 +668,9 @@ pub struct ParseResult {
   /// Syntax-level targets of Java compilation-unit imports.
   #[serde(skip)]
   pub java_imports: Vec<JavaImport>,
+  /// Generic C# types by declaration start byte, with their number of type parameters.
+  #[serde(skip)]
+  pub type_parameter_counts: std::collections::HashMap<usize, usize>,
 }
 
 /// A class with a base declared inside a function (Python and

@@ -7,7 +7,7 @@ impl Lookup<'_, '_> {
   pub(super) fn resolve_java(&self, visible: &[FileImport], spelling: Spelling) -> BaseRef {
     let segments = &spelling.reference.segments;
     let head = &segments[0];
-    if let Some(members) = self.inherited_lexical_member(head) {
+    if let Some(members) = self.inherited_lexical_member(head, 0) {
       return self.nested_type(members, spelling);
     }
     if let Some(bound) = self.java_bound(visible, &spelling) {
@@ -204,7 +204,7 @@ impl Lookup<'_, '_> {
 
   fn java_static_members(&self, owner: usize, head: &str) -> Vec<usize> {
     self
-      .member_types(self.types[owner].identity, head)
+      .member_types(self.types[owner].identity, head, 0)
       .into_iter()
       .filter(|&member| {
         let ty = &self.types[member];

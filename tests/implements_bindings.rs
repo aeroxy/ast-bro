@@ -180,6 +180,40 @@ fn kotlin_type_import_on_demand_exposes_its_nested_class() {
   assert_children(dir.path(), "p.Outer.Base", &["Child"]);
 }
 
+#[test]
+fn nested_members_are_visible_across_parts_of_the_enclosing_type() {
+  let dir = project(&[
+    ("desktop/App.csproj", "<Project />"),
+    ("desktop/Model.cs", "namespace p { public class Base {} public partial class Outer { public class Base {} } }"),
+    ("desktop/Child.cs", "namespace p { public partial class Outer { public class Child : Base {} } public class Other { public class Unrelated : Base {} } }"),
+    ("mobile/App.csproj", "<Project />"),
+    ("mobile/Child.cs", "namespace p { public class Base {} public partial class Outer { public class OtherProject : Base {} } }"),
+  ]);
+  assert_children(dir.path(), "p.Outer.Base", &["Child"]);
+  assert_children(dir.path(), "p.Base", &["OtherProject", "Unrelated"]);
+}
+
+#[test]
+fn nested_partial_types_belong_to_their_enclosing_generic_arity() {
+  let dir = project(&[
+    ("App.csproj", "<Project />"),
+    ("Roots.cs", "namespace p { public class PlainBase {} public class GenericBase {} public partial class Outer { public partial class Inner : PlainBase {} } public partial class Outer<T> { public partial class Inner : GenericBase {} } }"),
+    ("Children.cs", "namespace p { public partial class Outer { public partial class Inner {} public class PlainChild : Inner {} } public partial class Outer<T> { public partial class Inner {} public class GenericChild : Inner {} } }"),
+  ]);
+  assert_children(dir.path(), "p.PlainBase", &["Inner", "PlainChild"]);
+  assert_children(dir.path(), "p.GenericBase", &["GenericChild", "Inner"]);
+}
+
+#[test]
+fn a_base_clause_cannot_see_members_declared_in_its_own_type_body() {
+  let dir = project(&[(
+    "Scope.cs",
+    "namespace p { public class Base {} public class Child : Base { public class Base {} } }",
+  )]);
+  assert_children(dir.path(), "p.Base", &["Child"]);
+  assert_children(dir.path(), "p.Child.Base", &[]);
+}
+
 fn report(dir: &Path, target: &str) -> serde_json::Value {
   let out = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
     .args(["implements", target, "--json"])
@@ -315,6 +349,44 @@ fn php_qualified_names_expand_only_their_unanchored_head() {
     assert_children(dir.path(), "B.X.Root", &["Relative"]);
     assert_children(dir.path(), "A.X.Root", &["Imported"]);
   }
+}
+
+#[test]
+fn csharp_aliases_stay_in_the_namespace_block_that_declares_them() {
+  let dir = project(&[
+    ("Types.cs", "namespace A { public class Base { public class Nested {} } } namespace B { public class Base { public class Nested {} } }"),
+    ("Children.cs", "namespace Shared { using Pick = A.Base; class Left : Pick {} class LeftNested : Pick.Nested {} } namespace Shared { using Pick = B.Base; class Right : Pick {} class RightNested : Pick.Nested {} }"),
+  ]);
+  assert_children(dir.path(), "A.Base", &["Left"]);
+  assert_children(dir.path(), "B.Base", &["Right"]);
+  assert_children(dir.path(), "A.Base.Nested", &["LeftNested"]);
+  assert_children(dir.path(), "B.Base.Nested", &["RightNested"]);
+}
+
+#[test]
+fn csharp_namespace_alias_shadows_an_outer_alias_on_the_same_line() {
+  let dir = project(&[
+    ("Types.cs", "namespace A { public class Base {} } namespace B { public class Base {} }"),
+    ("Children.cs", "using Pick = A.Base; namespace N { class Outer : Pick {} namespace M { using Pick = B.Base; class Inner : Pick {} } }"),
+  ]);
+  assert_children(dir.path(), "A.Base", &["Outer"]);
+  assert_children(dir.path(), "B.Base", &["Inner"]);
+}
+
+#[test]
+fn csharp_file_scoped_namespace_starts_after_compilation_unit_usings() {
+  let dir = project(&[
+    (
+      "Types.cs",
+      "namespace A { public class Base {} } namespace B { public class Base {} }",
+    ),
+    (
+      "Children.cs",
+      "using Pick = A.Base; namespace N; using Pick = B.Base; class Child : Pick {}",
+    ),
+  ]);
+  assert_children(dir.path(), "A.Base", &[]);
+  assert_children(dir.path(), "B.Base", &["Child"]);
 }
 
 fn assert_php_namespace_imports(source: &str) {
@@ -466,6 +538,25 @@ fn java_qualified_member_type_declared_in_owner_hides_inherited_member() {
 }
 
 #[test]
+fn csharp_qualified_type_can_name_an_inherited_member() {
+  let dir = project(&[(
+    "main.cs",
+    "class Base { public class Nested {} } class Middle : Base {} class Outer : Middle {} class Child : Outer.Nested {}",
+  )]);
+  assert_children(dir.path(), "Base.Nested", &["Child"]);
+}
+
+#[test]
+fn csharp_qualified_member_type_declared_in_owner_hides_inherited_member() {
+  let dir = project(&[(
+    "main.cs",
+    "class Base { public class Nested {} } class Outer : Base { public new class Nested {} } class Child : Outer.Nested {}",
+  )]);
+  assert_children(dir.path(), "Base.Nested", &[]);
+  assert_children(dir.path(), "Outer.Nested", &["Child"]);
+}
+
+#[test]
 fn java_fully_qualified_owner_exposes_its_inherited_member_type() {
   let dir = project(&[
     (
@@ -496,10 +587,49 @@ fn java_single_type_import_exposes_the_owners_inherited_member_type() {
 }
 
 #[test]
+fn csharp_globally_qualified_owner_exposes_its_inherited_member_type() {
+  let dir = project(&[(
+    "Types.cs",
+    "namespace P { class Base { public class Nested {} } class Outer : Base {} } namespace Q { class Child : global::P.Outer.Nested {} }",
+  )]);
+  assert_children(dir.path(), "P.Base.Nested", &["Child"]);
+}
+
+#[test]
+fn csharp_namespace_qualified_owner_exposes_its_inherited_member_type() {
+  let dir = project(&[(
+    "Types.cs",
+    "namespace P { class Base { public class Nested {} } class Outer : Base {} } namespace Q { class Child : P.Outer.Nested {} }",
+  )]);
+  assert_children(dir.path(), "P.Base.Nested", &["Child"]);
+}
+
+#[test]
+fn csharp_partial_owner_inherits_member_from_base_written_in_another_part() {
+  let dir = project(&[
+    (
+      "Types.cs",
+      "class Base { public class Nested {} } partial class Outer {} class Child : Outer.Nested {}",
+    ),
+    ("Other.cs", "partial class Outer : Base {}"),
+  ]);
+  assert_children(dir.path(), "Base.Nested", &["Child"]);
+}
+
+#[test]
 fn java_nested_class_sees_members_inherited_by_its_enclosing_type() {
   let dir = project(&[(
     "p/Main.java",
     "package p; class Base { public static class Nested {} } class Outer extends Base { public static class Child extends Nested {} }",
   )]);
   assert_children(dir.path(), "p.Base.Nested", &["Child"]);
+}
+
+#[test]
+fn csharp_nested_class_sees_members_inherited_by_its_enclosing_type() {
+  let dir = project(&[(
+    "Types.cs",
+    "class Base { public class Nested {} } class Outer : Base { public class Child : Nested {} }",
+  )]);
+  assert_children(dir.path(), "Base.Nested", &["Child"]);
 }

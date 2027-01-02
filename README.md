@@ -310,7 +310,7 @@ Use `--json` on the CLI or set `json: true` in MCP to inspect the full result (n
 - `target_candidates` lists declarations matched by the target name when the result covers more than one type.
 - `external_spellings` lists the distinct qualified names covered by a bare target outside the searched paths.
 
-Qualify the target with its namespace or module to select a declaration. When copies share a qualified name across source trees, narrow the search paths to the intended source tree. Read `ambiguous` after refining a query to see which source references still have several possible bases.
+Qualify the target with its namespace, module, or C# type arguments to select a declaration. When copies share a qualified name across source trees, narrow the search paths to the intended source tree. Read `ambiguous` after refining a query to see which source references still have several possible bases.
 
 ---
 

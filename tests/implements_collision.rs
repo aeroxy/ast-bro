@@ -98,6 +98,11 @@ fn java_unrelated_subtree_stays_out_of_the_closure() {
 }
 
 #[test]
+fn csharp_unrelated_subtree_stays_out_of_the_closure() {
+  assert_unrelated_subtree_stays_out_of_the_closure("csharp");
+}
+
+#[test]
 fn kotlin_unrelated_subtree_stays_out_of_the_closure() {
   assert_unrelated_subtree_stays_out_of_the_closure("kotlin");
 }
@@ -105,6 +110,27 @@ fn kotlin_unrelated_subtree_stays_out_of_the_closure() {
 #[test]
 fn python_unrelated_subtree_stays_out_of_the_closure() {
   assert_unrelated_subtree_stays_out_of_the_closure("python");
+}
+
+/// C# `using Example.Api;` names a namespace, and Python's `from .base
+/// import X` names a sibling file. Both are the only thing that can decide
+/// between two same-named declarations when neither the qualifier nor the
+/// referring scope does.
+#[test]
+fn a_namespace_using_and_a_relative_import_both_decide() {
+  let (code, stdout, _) = run(&["implements", "Example.Api.TextCodec", &fixture("csharp")]);
+  assert_eq!(code, Some(0));
+  assert!(
+    stdout.contains("UsingCodec"),
+    "the C# using directive did not select its namespace:\n{stdout}"
+  );
+
+  let (code, stdout, _) = run(&["implements", "BinaryCodec", &fixture("python")]);
+  assert_eq!(code, Some(0));
+  assert!(
+    stdout.contains("BoxCodec"),
+    "the relative import did not select the sibling module:\n{stdout}"
+  );
 }
 
 /// A single-type import outranks the referring file's own package (JLS
@@ -349,7 +375,7 @@ fn an_implicit_java_platform_base_has_its_qualified_hierarchy() {
 /// the import can say what was meant.
 #[test]
 fn a_renamed_import_still_names_its_target() {
-  for lang in ["kotlin"] {
+  for lang in ["kotlin", "csharp"] {
     let dir = format!("{}/{lang}", fixture("rename"));
     let (code, stdout, _) = run(&["implements", "Base", &dir]);
     assert_eq!(code, Some(0), "{lang}");
@@ -509,6 +535,29 @@ fn one_local_declaration_does_not_capture_a_qualified_reference() {
   );
 }
 
+/// A rename shadows a declaration of the same name elsewhere, in the
+/// resolver as in the language, and the alias syntax is recognised however
+/// it is spaced — `using Alias=A.B.Base;` is valid C#.
+#[test]
+fn a_rename_outranks_a_same_named_declaration() {
+  let dir = format!("{}/csharp", fixture("rename"));
+
+  let (code, stdout, _) = run(&["implements", "Base", &dir]);
+  assert_eq!(code, Some(0));
+  assert!(
+    stdout.contains("Child") && stdout.contains("Compact"),
+    "a rename lost to a same-named declaration, or the compact spelling \
+         was not recognised:\n{stdout}"
+  );
+
+  let (code, stdout, _) = run(&["implements", "Zz.Alias", &dir]);
+  assert_eq!(code, Some(0));
+  assert!(
+    stdout.contains("0 match(es)"),
+    "the declaration named Alias captured the renamed references:\n{stdout}"
+  );
+}
+
 /// A bare out-of-walk target covers every spelling of the name, and those
 /// spellings can name different types. Merging them is the defect this
 /// resolver exists to stop, so the answer reports what it merged.
@@ -597,6 +646,19 @@ fn python_module_alias_selects_its_own_export() {
   assert_qualified_child(dir, "base.Base", "api.Base");
 }
 
+#[test]
+fn csharp_namespace_alias_selects_its_own_declaration() {
+  let repo = tempfile::tempdir().unwrap();
+  let dir = repo.path();
+  std::fs::write(dir.join("Bases.cs"), "namespace Example.Other { public interface Base {} } namespace Competing.Other { public interface Base {} }").unwrap();
+  std::fs::write(
+    dir.join("Child.cs"),
+    "using Api = Example.Other; namespace X { public class Child : Api.Base {} }",
+  )
+  .unwrap();
+  assert_qualified_child(dir, "Example.Other.Base", "Competing.Other.Base");
+}
+
 /// A qualifier that fits several declarations narrows rather than decides,
 /// so the rules below it still have to run. `Outer.Inner` fits both
 /// packages; the referring file's own package is what picks one.
@@ -637,7 +699,7 @@ fn an_edge_never_crosses_a_language() {
   // walked next to the others, and nothing may be reported as ambiguous.
   let (code, stdout, stderr) = run(&["implements", "Base", &fixture("")]);
   assert_eq!(code, Some(0));
-  for lang in ["python", "kotlin"] {
+  for lang in ["csharp", "python", "kotlin"] {
     assert!(
       stdout.contains(
         &Path::new("alias_qualifier")
@@ -725,6 +787,25 @@ fn qualified_java_spellings_with_a_shared_suffix_name_distinct_types() {
   );
 }
 
+/// A rename is scoped: a C# file-scope alias loses to a type the enclosing
+/// namespace declares.
+#[test]
+fn a_rename_reaches_only_its_own_scope() {
+  let dir = format!("{}/csharp", fixture("scope"));
+  let (code, stdout, _) = run(&["implements", "Target", &dir]);
+  assert_eq!(code, Some(0), "csharp");
+  assert!(
+    stdout.contains("AChild"),
+    "csharp: the rename did not reach its own scope:\n{stdout}"
+  );
+  assert!(
+    !stdout.contains("BChild"),
+    "csharp: the rename leaked into a sibling scope:\n{stdout}"
+  );
+  let (_, stdout, _) = run(&["implements", "B.Alias", &dir]);
+  assert!(stdout.contains("BChild"), "{stdout}");
+}
+
 /// The merged-spellings note has to see a spelling the clause reached
 /// through a rename, or two distinct out-of-walk types merge in silence —
 /// the clause itself says only `A`.
@@ -763,6 +844,20 @@ fn a_relative_module_alias_names_one_file() {
     !stderr.contains("could be"),
     "the edge was dropped rather than resolved:\n{stderr}"
   );
+}
+
+/// C# searches the whole enclosing namespace chain before its aliases, so
+/// a type in an ancestor namespace outranks a file-scope alias too.
+#[test]
+fn csharp_prefers_an_ancestor_namespace_over_an_alias() {
+  let dir = format!("{}/csharp_nested", fixture("scope"));
+  let (_, stdout, _) = run(&["implements", "X.Real.Target", &dir]);
+  assert!(
+    stdout.contains("0 match(es)"),
+    "the file-scope alias beat an ancestor namespace's type:\n{stdout}"
+  );
+  let (_, stdout, _) = run(&["implements", "A.Alias", &dir]);
+  assert!(stdout.contains("Child"), "{stdout}");
 }
 
 /// A nested type can be written several ways, and each has to reach the
@@ -963,6 +1058,30 @@ fn the_dropped_edge_note_respects_a_direct_only_answer() {
   );
 }
 
+/// Where two visible imports bind one name, the inner one is in force.
+#[test]
+fn the_inner_binding_of_a_name_shadows_the_outer_one() {
+  let cs = format!("{}/csharp_shadow", fixture("scope"));
+  let subtypes = |target: &str, dir: &str| -> Vec<String> {
+    let (code, stdout, stderr) = run(&["implements", target, dir]);
+    assert_eq!(code, Some(0), "{target}: {stderr}");
+    let mut out: Vec<String> = stdout
+      .lines()
+      .skip(1)
+      .filter_map(|l| l.split_whitespace().nth(2).map(str::to_string))
+      .collect();
+    out.sort();
+    out
+  };
+  assert_eq!(subtypes("B.Root", &cs), ["Child"]);
+  assert_eq!(subtypes("A.Root", &cs), ["InnerOnly", "NamedChild"]);
+  let (_, _, stderr) = run(&["implements", "Root", &cs]);
+  assert!(
+    !stderr.contains("could be"),
+    "a shadowed binding was reported as ambiguous:\n{stderr}"
+  );
+}
+
 /// A type is not its own subtype, whatever the graph says.
 ///
 /// Not a self-edge — a reference never resolves to the type it is written on
@@ -1015,6 +1134,32 @@ fn a_shared_direct_subtype_does_not_close_the_other_root_s_branch() {
   assert_eq!(names("ma.Base"), ["C", "D"]);
   assert_eq!(names("mb.Base"), ["Base", "C", "D"]);
   assert_eq!(names("Base"), ["Base", "C", "D"]);
+}
+
+/// A leading `global::` names where to start looking, not a namespace.
+#[test]
+fn a_leading_anchor_is_not_a_namespace_segment() {
+  let dir = fixture("anchors");
+  let names = |target: &str| -> Vec<String> {
+    let (code, stdout, stderr) = run(&["implements", target, &dir]);
+    assert_eq!(code, Some(0), "{target}: {stderr}");
+    let mut out: Vec<String> = stdout
+      .lines()
+      .skip(1)
+      .filter_map(|l| l.split_whitespace().nth(2).map(str::to_string))
+      .collect();
+    out.sort();
+    out
+  };
+  for target in ["Root", "Anchored.Root", "global::Anchored.Root"] {
+    assert_eq!(
+      names(target),
+      ["GlobalChild", "PlainChild"],
+      "{target}: the anchored reference lost its edge"
+    );
+  }
+  let (code, _, _) = run(&["implements", "global::Other.Root", &dir]);
+  assert_eq!(code, Some(2), "an anchor let a wrong namespace through");
 }
 
 /// Two bindings of one name at the *same* scope are ordered by nothing the
@@ -1074,8 +1219,29 @@ fn assert_the_namespace_outranks_the_file(lang: &str) {
 }
 
 #[test]
+fn csharp_resolves_a_name_in_its_namespace_rather_than_its_file() {
+  assert_the_namespace_outranks_the_file("csharp");
+}
+
+#[test]
 fn php_resolves_a_name_in_its_namespace_rather_than_its_file() {
   assert_the_namespace_outranks_the_file("php");
+}
+
+#[test]
+fn csharp_searches_the_enclosing_namespaces() {
+  let dir = format!("{}/enclosing/csharp", fixture("scope"));
+  let (code, stdout, stderr) = run(&["implements", "A.Enclosed", &dir]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(
+    stdout.contains("class Child") && !stderr.contains("could be"),
+    "implements A.Enclosed over {dir} did not reach the enclosing namespace:\n{stdout}\n{stderr}"
+  );
+  let (_, stdout, _) = run(&["implements", "C.Enclosed", &dir]);
+  assert!(
+    stdout.contains("0 match(es)"),
+    "implements C.Enclosed over {dir} took a namespace that does not enclose the reference:\n{stdout}"
+  );
 }
 
 /// `from .. import Parent as Renamed` names the parent package, the way
@@ -1167,6 +1333,90 @@ fn an_unrelated_rename_does_not_change_how_a_tie_resolves() {
   }
 }
 
+/// C# looks a name up one namespace at a time, outward from the reference:
+/// the types a namespace declares, then the `using` directives in its body.
+/// The global namespace's types come before the file-scope directives.
+fn assert_the_csharp_alias_level(dir: &str, meant: &str, other: &str) {
+  let dir = format!("{}/csharp_alias_levels/{dir}", fixture("scope"));
+  let (code, stdout, stderr) = run(&["implements", meant, &dir]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(
+    stdout.contains("class Child"),
+    "implements {meant} over {dir} lost the edge:\n{stdout}\n{stderr}"
+  );
+  let (_, stdout, _) = run(&["implements", other, &dir]);
+  assert!(
+    stdout.contains("0 match(es)"),
+    "implements {other} over {dir} took the binding not in force:\n{stdout}"
+  );
+}
+
+#[test]
+fn a_csharp_alias_in_the_namespace_body_outranks_an_enclosing_namespace() {
+  assert_the_csharp_alias_level("in_body", "X.Picked", "A.Picked");
+}
+
+#[test]
+fn an_enclosing_csharp_namespace_outranks_a_file_scope_alias() {
+  assert_the_csharp_alias_level("file_scope", "A.Picked", "X.Picked");
+}
+
+/// The parts of a C# `partial class` are one type, so a reference to it is
+/// not ambiguous and a target naming it is not declared twice.
+#[test]
+fn a_partial_class_is_one_type() {
+  let dir = format!("{}/csharp_partial", fixture("scope"));
+  let (code, stdout, stderr) = run(&["implements", "A.Part", &dir]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(
+    stdout.contains("1 match(es)") && stdout.contains("class Child"),
+    "implements A.Part over {dir}:\n{stdout}\n{stderr}"
+  );
+  assert!(
+    !stderr.contains("could be") && !stderr.contains("declared in"),
+    "the parts of one class were reported as two:\n{stderr}"
+  );
+}
+
+/// A subtype of one part is a subtype of every part, including the part that
+/// wrote the base clause; here that part sorts after the one a reference
+/// resolves to.
+#[test]
+fn a_base_clause_on_any_part_reaches_the_subtypes_of_the_class() {
+  let dir = format!("{}/csharp_partial_base", fixture("scope"));
+  let (code, stdout, stderr) = run(&["implements", "A.IFoo", &dir]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(
+    stdout.contains("class Split") && stdout.contains("class Child [via Split]"),
+    "implements A.IFoo over {dir}:\n{stdout}\n{stderr}"
+  );
+}
+
+/// The parts of a `partial` class in the global namespace are one type too.
+#[test]
+fn a_partial_class_in_the_global_namespace_is_one_type() {
+  let dir = format!("{}/csharp_partial_global", fixture("scope"));
+  let (code, stdout, stderr) = run(&["implements", "IWhole", &dir]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(
+    stdout.contains("class WholeChild [via Whole]"),
+    "implements IWhole over {dir}:\n{stdout}\n{stderr}"
+  );
+}
+
+/// `Crate<T>` and `Crate` are two C# types, `partial` or not, so a subtype of
+/// one is not a subtype of what the other implements.
+#[test]
+fn partial_classes_of_different_generic_arity_are_two_types() {
+  let dir = format!("{}/csharp_partial_arity", fixture("scope"));
+  let (code, stdout, stderr) = run(&["implements", "A.ICrate", &dir]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(
+    stdout.contains("1 match(es)") && !stdout.contains("class Plain"),
+    "implements A.ICrate over {dir}:\n{stdout}\n{stderr}"
+  );
+}
+
 /// A Scala class and its companion `object` share a qualified name and are
 /// two types, so a subtype of the class is not a subtype of what the object
 /// extends.
@@ -1245,7 +1495,7 @@ fn deferred_languages_preserve_bare_name_matches() {
     ("TsBase", "TsChild"),
     ("::CppBase", "CppChild"),
     ("IHandler", "CsChild"),
-    ("Control", "Control"),
+    ("System.Forms.Control", "Control"),
     ("Display", "F"),
     ("RsBase", "RsChild"),
   ] {
@@ -1256,6 +1506,24 @@ fn deferred_languages_preserve_bare_name_matches() {
       "{target}: expected {child}:\n{stdout}\n{stderr}"
     );
   }
+}
+
+#[test]
+fn a_generic_base_does_not_change_a_partial_class_arity() {
+  let dir = format!("{}/csharp_partial_parameters", fixture("scope"));
+  let (code, stdout, stderr) = run(&["implements", "A.Handler", &dir]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(stdout.contains("class Child"), "{stdout}\n{stderr}");
+  assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
+fn partial_types_with_the_same_parameters_allow_whitespace_after_the_name() {
+  let dir = format!("{}/csharp_partial_parameters", fixture("scope"));
+  let (code, stdout, stderr) = run(&["implements", "A.Pair", &dir]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(stdout.contains("class PairChild"), "{stdout}\n{stderr}");
+  assert!(stderr.is_empty(), "{stderr}");
 }
 
 #[test]

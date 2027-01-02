@@ -188,3 +188,201 @@ fn duplicate_qualified_names_prefer_the_closest_source_root() {
   let notes = String::from_utf8(all.stderr).unwrap();
   assert!(notes.contains("Narrow the search paths"), "{notes}");
 }
+
+#[test]
+fn partial_types_share_their_children_within_each_csharp_project() {
+  let tree = tempfile::tempdir().unwrap();
+  for (project, base, child) in [
+    ("desktop", "Desktop", "DeskChild"),
+    ("desktop/mobile", "Mobile", "MobileChild"),
+  ] {
+    let dir = tree.path().join(project);
+    fs::create_dir_all(dir.join("model")).unwrap();
+    fs::create_dir_all(dir.join("consumer")).unwrap();
+    fs::write(dir.join(format!("{base}.csproj")), "<Project />").unwrap();
+    fs::write(
+      dir.join("model/Part.cs"),
+      format!("namespace p {{ public class {base} {{}} public partial class Root : {base} {{}} }}"),
+    )
+    .unwrap();
+    fs::write(
+      dir.join("model/OtherPart.cs"),
+      "namespace p { public partial class Root {} }",
+    )
+    .unwrap();
+    fs::write(
+      dir.join("consumer/Child.cs"),
+      format!("namespace p {{ public class {child} : Root {{}} }}"),
+    )
+    .unwrap();
+  }
+  fs::write(
+    tree.path().join("Shared.cs"),
+    "namespace p { public class Shared : Root {} }",
+  )
+  .unwrap();
+  for (base, child, other) in [
+    ("Desktop", "DeskChild", "MobileChild"),
+    ("Mobile", "MobileChild", "DeskChild"),
+  ] {
+    let output = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+      .args(["implements", base, "--json"])
+      .arg(tree.path())
+      .output()
+      .unwrap();
+    assert!(
+      output.status.success(),
+      "{}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let matches = report["matches"].as_array().unwrap();
+    assert!(
+      matches
+        .iter()
+        .any(|m| m["name"] == child && !m["ambiguous"].as_bool().unwrap_or(false)),
+      "{report}"
+    );
+    assert!(!matches.iter().any(|m| m["name"] == other), "{report}");
+    assert!(
+      matches
+        .iter()
+        .any(|m| m["name"] == "Shared" && m["ambiguous"].as_bool().unwrap_or(false)),
+      "{report}"
+    );
+    let dropped = report["ambiguous"].as_array().unwrap();
+    assert_eq!(dropped.len(), 1, "{report}");
+    assert_eq!(dropped[0]["name"], "Shared");
+  }
+
+  // Querying `p.Root` directly covers all same-qname copies as one type.
+  let root_out = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+    .args(["implements", "p.Root", "--json"])
+    .arg(tree.path())
+    .output()
+    .unwrap();
+  assert!(root_out.status.success());
+  let root_report: serde_json::Value = serde_json::from_slice(&root_out.stdout).unwrap();
+  let mut root_definite: Vec<_> = root_report["matches"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter(|m| !m["ambiguous"].as_bool().unwrap_or(false))
+    .map(|m| m["name"].as_str().unwrap())
+    .collect();
+  root_definite.sort_unstable();
+  assert_eq!(
+    root_definite,
+    ["DeskChild", "MobileChild", "Shared"],
+    "{root_report}"
+  );
+  assert!(root_report["ambiguous"].is_null(), "{root_report}");
+}
+
+#[test]
+fn non_partial_type_prefers_its_own_csharp_project_over_nested_project_copy() {
+  let tree = tempfile::tempdir().unwrap();
+  for (project, base, child) in [
+    ("desktop", "Desktop", "DeskChild"),
+    ("desktop/mobile", "Mobile", "MobileChild"),
+  ] {
+    let dir = tree.path().join(project);
+    fs::create_dir_all(dir.join("model")).unwrap();
+    fs::create_dir_all(dir.join("consumer")).unwrap();
+    fs::write(dir.join(format!("{base}.csproj")), "<Project />").unwrap();
+    fs::write(
+      dir.join("model/Root.cs"),
+      format!("namespace p {{ public class {base} {{}} public class Root : {base} {{}} }}"),
+    )
+    .unwrap();
+    fs::write(
+      dir.join("consumer/Child.cs"),
+      format!("namespace p {{ public class {child} : Root {{}} }}"),
+    )
+    .unwrap();
+  }
+  for (base, child, other) in [
+    ("Desktop", "DeskChild", "MobileChild"),
+    ("Mobile", "MobileChild", "DeskChild"),
+  ] {
+    let output = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+      .args(["implements", base, "--json"])
+      .arg(tree.path())
+      .output()
+      .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let matches = report["matches"].as_array().unwrap();
+    assert!(
+      matches
+        .iter()
+        .any(|m| m["name"] == child && !m["ambiguous"].as_bool().unwrap_or(false)),
+      "{report}"
+    );
+    assert!(!matches.iter().any(|m| m["name"] == other), "{report}");
+    assert!(report["ambiguous"].is_null(), "{report}");
+  }
+}
+
+#[test]
+fn partial_types_without_a_unique_csharp_project_do_not_merge_their_base_clauses() {
+  let tree = tempfile::tempdir().unwrap();
+  for manifest in ["Desktop.csproj", "Mobile.csproj"] {
+    fs::write(tree.path().join(manifest), "<Project />").unwrap();
+  }
+  fs::write(
+    tree.path().join("First.cs"),
+    "public interface IBase {}\npublic partial class Root : IBase {}",
+  )
+  .unwrap();
+  fs::write(
+    tree.path().join("Second.cs"),
+    "public partial class Root {}",
+  )
+  .unwrap();
+  fs::write(tree.path().join("Child.cs"), "public class Child : Root {}").unwrap();
+
+  // Querying `Root` itself still resolves `Child` definitely (same qualified name = same type).
+  let root_out = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+    .args(["implements", "Root", "--json"])
+    .arg(tree.path())
+    .output()
+    .unwrap();
+  assert!(root_out.status.success());
+  let root_report: serde_json::Value = serde_json::from_slice(&root_out.stdout).unwrap();
+  assert_eq!(root_report["matches"][0]["name"], "Child", "{root_report}");
+  assert!(
+    !root_report["matches"][0]["ambiguous"]
+      .as_bool()
+      .unwrap_or(false),
+    "{root_report}"
+  );
+  assert!(root_report["ambiguous"].is_null(), "{root_report}");
+
+  // Querying `IBase` keeps the two partial declarations separate under multi-.csproj,
+  // so `Child` is marked Ambiguous instead of inheriting `First.cs`'s `: IBase` as definite.
+  let base_out = Command::new(env!("CARGO_BIN_EXE_ast-bro"))
+    .args(["implements", "IBase", "--json"])
+    .arg(tree.path())
+    .output()
+    .unwrap();
+  assert!(base_out.status.success());
+  let base_report: serde_json::Value = serde_json::from_slice(&base_out.stdout).unwrap();
+  let matches = base_report["matches"].as_array().unwrap();
+  assert!(
+    matches
+      .iter()
+      .any(|m| m["name"] == "Root" && !m["ambiguous"].as_bool().unwrap_or(false)),
+    "{base_report}"
+  );
+  assert!(
+    matches
+      .iter()
+      .any(|m| m["name"] == "Child" && m["ambiguous"].as_bool().unwrap_or(false)),
+    "{base_report}"
+  );
+  assert_eq!(
+    base_report["ambiguous"][0]["name"], "Child",
+    "{base_report}"
+  );
+}

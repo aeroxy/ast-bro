@@ -10,11 +10,15 @@
 //! Shared by the CLI and the MCP tool so the two cannot drift.
 
 use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEMENTS};
+mod csharp_member_access;
+mod csharp_project;
+mod csharp_resolution;
 mod java_resolution;
 
 use crate::deps::extract::HierarchyImports;
 use crate::deps::graph::ImportKind;
 use crate::deps::resolver::Lang;
+use csharp_project::{CSharpProject, CSharpProjects};
 
 use crate::type_reference::{normalize_type_name, TypeReference};
 use colored::Colorize;
@@ -117,6 +121,8 @@ pub struct AmbiguousBase {
 #[derive(Clone, Serialize)]
 pub struct BaseCandidate {
   pub qname: String,
+  #[serde(skip)]
+  target: String,
   /// File holding the declaration, with `/` between components on every
   /// platform.
   pub path: String,
@@ -125,8 +131,25 @@ pub struct BaseCandidate {
 
 fn _candidate(types: &[TypeEntry<'_>], candidate: usize) -> BaseCandidate {
   let t = &types[candidate];
+  let mut segments: Vec<_> = t.qname.split('.').map(str::to_owned).collect();
+  if t.lang == "csharp" {
+    let owners = std::iter::successors(Some(candidate), |&i| types[i].owner);
+    for (segment, owner) in segments.iter_mut().rev().zip(owners) {
+      let arity = types[owner].type_parameter_count;
+      if arity == 1 {
+        segment.push_str("<T>");
+      } else if arity > 1 {
+        let arguments = (1..=arity)
+          .map(|i| format!("T{i}"))
+          .collect::<Vec<_>>()
+          .join(", ");
+        segment.push_str(&format!("<{arguments}>"));
+      }
+    }
+  }
   BaseCandidate {
     qname: t.qname.clone(),
+    target: segments.join("."),
     path: crate::project_root::posix_display(t.path),
     start_line: t.decl.start_line,
   }
@@ -137,7 +160,7 @@ impl std::fmt::Display for BaseCandidate {
     write!(
       f,
       "{} ({}:{})",
-      note_field(&self.qname),
+      note_field(&self.target),
       note_field(&self.path),
       self.start_line,
     )
@@ -173,7 +196,7 @@ pub fn find_implementations(
   transitive: bool,
 ) -> ImplementsReport {
   let imports = ImportIndex::new(results);
-  let types = _collect_types(results);
+  let types = _collect_types(results, &imports.csharp_projects);
   let index = _name_index(&types);
   let member_ancestors = RefCell::new(HashMap::new());
 
@@ -208,6 +231,11 @@ pub fn find_implementations(
   if absolute_target {
     let qname = target_segments.join(".");
     roots.retain(|&c| types[c].lang == "php" && _eq_ident("php", &types[c].qname, &qname));
+  }
+  let csharp_global_target = _csharp_global(type_name).map(TypeReference::parse);
+  if let Some(target) = &csharp_global_target {
+    let qname = target.segments.join(".");
+    roots.retain(|&c| types[c].lang != "csharp" || types[c].qname == qname);
   }
   _prefer_python_impl(&types, &mut roots);
   roots.sort_unstable();
@@ -282,27 +310,39 @@ pub fn find_implementations(
   }
 
   let exact_spelling = |path: &Spelling| {
+    let target = csharp_global_target
+      .as_ref()
+      .filter(|_| path.lang == "csharp")
+      .unwrap_or(&target_reference);
     (!absolute_target || path.lang == "php")
       && (!native_global_target || matches!(path.lang, "cpp" | "ruby"))
       && (!scala_rooted_target || path.lang == "scala")
-      && target_reference.segments.len() == path.reference.segments.len()
-      && target_reference
+      && target.segments.len() == path.reference.segments.len()
+      && target
         .segments
         .iter()
         .zip(&path.reference.segments)
         .all(|(a, b)| _eq_ident(path.lang, a, b))
+      && target.matches_spelling(&path.reference, path.lang)
   };
   let exact_declaration = |index: usize| {
     let ty = &types[index];
-    ty.qname.split('.').count() == target_reference.segments.len()
+    let target = csharp_global_target
+      .as_ref()
+      .filter(|_| ty.lang == "csharp")
+      .unwrap_or(&target_reference);
+    ty.qname.split('.').count() == target.segments.len()
       && ty
         .qname
         .split('.')
-        .zip(target_reference.segments.iter().map(String::as_str))
+        .zip(target.segments.iter().map(String::as_str))
         .all(|(a, b)| _eq_ident(ty.lang, a, b))
   };
-  let qualified =
-    target_segments.len() > 1 || native_global_target || absolute_target || scala_rooted_target;
+  let qualified = target_segments.len() > 1
+    || csharp_global_target.is_some()
+    || native_global_target
+    || absolute_target
+    || scala_rooted_target;
   let external_exact = qualified
     && external
       .iter()
@@ -317,6 +357,7 @@ pub fn find_implementations(
   if qualified
     && roots.is_empty()
     && !external_exact
+    && csharp_global_target.is_none()
     && !absolute_target
     && !native_global_target
     && !scala_rooted_target
@@ -338,7 +379,7 @@ pub fn find_implementations(
     roots.retain(|&root| exact_declaration(root));
   }
   let applies = |path: &Spelling| {
-    if native_global_target || scala_rooted_target {
+    if csharp_global_target.is_some() || native_global_target || scala_rooted_target {
       return exact_spelling(path);
     }
     if prefer_exact && path.reference.segments.len() > 1 {
@@ -753,7 +794,7 @@ pub fn find_implementations(
   ambig_records.sort_by(|a, b| (&a.path, a.start_line).cmp(&(&b.path, b.start_line)));
   let ambiguous = ambig_records;
 
-  let target_candidates = if roots.len() > 1 {
+  let target_candidates = if roots.len() > 1 && _one_type(&types, &roots).is_none() {
     roots.iter().map(|&r| _candidate(&types, r)).collect()
   } else {
     Vec::new()
@@ -847,9 +888,12 @@ pub(crate) fn implements_notes(
   }
   if !report.target_candidates.is_empty() {
     let distinct: HashSet<_> = report.target_candidates.iter().map(|c| &c.qname).collect();
+    let targets: HashSet<_> = report.target_candidates.iter().map(|c| &c.target).collect();
     let paths: HashSet<_> = report.target_candidates.iter().map(|c| &c.path).collect();
     let hint = if distinct.len() == report.target_candidates.len() {
       "Qualify the target to pick one."
+    } else if paths.len() == 1 && targets.len() > distinct.len() {
+      "Specify type arguments to select a generic declaration."
     } else if paths.len() > 1 {
       "Narrow the search paths to select a source root."
     } else {
@@ -918,6 +962,8 @@ struct TypeEntry<'a> {
   lang: &'static str,
   path: &'a Path,
   decl: &'a Declaration,
+  type_parameter_count: usize,
+  project: CSharpProject,
   /// Enclosing `Namespace` chain, dot-joined. Empty for languages whose
   /// module is a file rather than a declaration (Python, TypeScript) —
   /// the same-package rule then simply does not apply, which is correct:
@@ -931,12 +977,36 @@ struct TypeEntry<'a> {
   qname: String,
 }
 
-fn _collect_types<'a>(results: &'a [ParseResult]) -> Vec<TypeEntry<'a>> {
+fn _collect_types<'a>(
+  results: &'a [ParseResult],
+  projects: &[CSharpProject],
+) -> Vec<TypeEntry<'a>> {
   let mut out = Vec::new();
   for (file, r) in results.iter().enumerate() {
     _collect_types_in(&r.declarations, r, file, "", None, &[], &mut out);
   }
+  for entry in &mut out {
+    entry.project = projects[entry.file];
+  }
+  if out.iter().any(_is_partial) {
+    _identify_partial_types(&mut out);
+  }
   out
+}
+
+/// Resolve enclosing types before their members so nested declarations inherit
+/// the identity of their enclosing partial type, including its generic arity.
+fn _identify_partial_types(types: &mut [TypeEntry<'_>]) {
+  let mut partials = HashMap::new();
+  for i in 0..types.len() {
+    let owner = types[i].owner.map(|owner| types[owner].identity);
+    let t = &mut types[i];
+    t.owner = owner;
+    if _is_partial(t) && t.project.permits_partial_merge() {
+      let key = (t.project, owner, t.qname.clone(), t.type_parameter_count);
+      t.identity = *partials.entry(key).or_insert(i);
+    }
+  }
 }
 
 fn _collect_types_in<'a>(
@@ -978,6 +1048,8 @@ fn _collect_types_in<'a>(
             lang: result.language,
             path: &result.path,
             decl: d,
+            project: CSharpProject::NoManifest,
+            type_parameter_count: 0,
             owner: None,
             identity: index,
             package: String::new(),
@@ -1000,6 +1072,12 @@ fn _collect_types_in<'a>(
           lang: result.language,
           path: &result.path,
           decl: d,
+          project: CSharpProject::NoManifest,
+          type_parameter_count: result
+            .type_parameter_counts
+            .get(&d.start_byte)
+            .copied()
+            .unwrap_or(0),
           owner,
           identity: index,
           package: package.to_string(),
@@ -1116,6 +1194,12 @@ enum Bind {
 enum ImportScope {
   Php(std::ops::Range<usize>),
   Line(u32),
+  CSharp {
+    namespace: String,
+    bytes: std::ops::Range<usize>,
+    file: usize,
+    exclusive_branches: Vec<std::ops::Range<usize>>,
+  },
 }
 
 #[derive(Clone)]
@@ -1134,6 +1218,10 @@ struct FileImport {
   /// Segments of the imported path: `["org", "postgresql", "api",
   /// "codec", "TextCodec"]`, or `["helpers"]` for `from './helpers'`.
   segments: Vec<String>,
+  csharp_arities: Vec<usize>,
+  csharp_global: bool,
+  csharp_static: bool,
+  csharp_target_alias: bool,
   java_static: bool,
   scala_rooted: bool,
   /// The file-relative module path and how many leading import segments it replaces.
@@ -1156,19 +1244,64 @@ struct PythonModuleIndex {
 }
 
 /// Bindings from the syntax trees that supplied the walked declarations.
+/// Project-wide C# directives are available before resolving any base.
 struct ImportIndex<'a> {
   results: &'a [ParseResult],
   source_identities: Vec<OnceCell<PathBuf>>,
   python_modules: OnceCell<PythonModuleIndex>,
+  csharp_namespaces: HashMap<CSharpProject, HashSet<String>>,
+  csharp_projects: Vec<CSharpProject>,
+  csharp_globals: HashMap<CSharpProject, Vec<FileImport>>,
   cache: RefCell<HashMap<usize, std::rc::Rc<Vec<FileImport>>>>,
 }
 
 impl<'a> ImportIndex<'a> {
   fn new(results: &'a [ParseResult]) -> Self {
+    let mut projects = CSharpProjects::default();
+    let mut csharp_namespaces: HashMap<CSharpProject, HashSet<String>> = HashMap::new();
+    let csharp_projects: Vec<_> = results
+      .iter()
+      .map(|file| {
+        if file.language == "csharp" {
+          let project = projects.project_for(&file.path);
+          _csharp_namespaces(
+            &file.declarations,
+            "",
+            csharp_namespaces.entry(project).or_default(),
+          );
+          project
+        } else {
+          CSharpProject::NoManifest
+        }
+      })
+      .collect();
+    let mut csharp_globals: HashMap<_, Vec<_>> = HashMap::new();
+    for (file, (result, &project)) in results.iter().zip(&csharp_projects).enumerate() {
+      if let (HierarchyImports::CSharp { directives, .. }, CSharpProject::One(_)) =
+        (&result.hierarchy_imports, project)
+      {
+        for directive in directives.iter().filter(|directive| directive.global) {
+          if let Some(mut binding) =
+            FileImport::from_raw(&directive.raw, &result.path, Some(Lang::CSharp))
+          {
+            binding.scope = ImportScope::CSharp {
+              namespace: String::new(),
+              bytes: 0..usize::MAX,
+              file,
+              exclusive_branches: directive.exclusive_branches.clone(),
+            };
+            csharp_globals.entry(project).or_default().push(binding);
+          }
+        }
+      }
+    }
     Self {
       results,
       source_identities: (0..results.len()).map(|_| OnceCell::new()).collect(),
       python_modules: OnceCell::new(),
+      csharp_namespaces,
+      csharp_projects,
+      csharp_globals,
       cache: RefCell::new(HashMap::new()),
     }
   }
@@ -1263,6 +1396,18 @@ impl<'a> ImportIndex<'a> {
       .filter_map(|i| {
         let span = match &i.scope {
           ImportScope::Php(bytes) => bytes.contains(&decl.start_byte).then_some(0),
+          ImportScope::CSharp {
+            bytes,
+            file: originating_file,
+            exclusive_branches,
+            ..
+          } => {
+            let exclusive = *originating_file == file
+              && exclusive_branches
+                .iter()
+                .any(|branch| branch.contains(&decl.start_byte));
+            (bytes.contains(&decl.start_byte) && !exclusive).then_some(bytes.len())
+          }
           ImportScope::Line(line) => {
             let scope = if lang == "scala" {
               _innermost_scala_scope(&self.results[file].declarations, *line as usize)
@@ -1308,6 +1453,10 @@ impl<'a> ImportIndex<'a> {
             line: 0,
             binds,
             segments: import.segments.clone(),
+            csharp_arities: Vec::new(),
+            csharp_global: false,
+            csharp_static: false,
+            csharp_target_alias: false,
             java_static: import.is_static,
             scala_rooted: false,
             resolved: None,
@@ -1325,6 +1474,33 @@ impl<'a> ImportIndex<'a> {
             Some(binding)
           })
           .collect(),
+        HierarchyImports::CSharp { directives, .. } => {
+          let project = self.csharp_projects[file];
+          let mut bindings: Vec<_> = directives
+            .iter()
+            .filter(|directive| !directive.global || !matches!(project, CSharpProject::One(_)))
+            .filter_map(|directive| {
+              let (namespace, bytes) = _namespace_at_byte(&result.declarations, directive.byte);
+              let mut binding = FileImport::from_raw(&directive.raw, path, Some(Lang::CSharp))?;
+              binding.scope = ImportScope::CSharp {
+                namespace,
+                bytes,
+                file,
+                exclusive_branches: directive.exclusive_branches.clone(),
+              };
+              Some(binding)
+            })
+            .collect();
+          bindings.extend(
+            self
+              .csharp_globals
+              .get(&project)
+              .into_iter()
+              .flatten()
+              .cloned(),
+          );
+          bindings
+        }
         HierarchyImports::Plain { lang, bindings } => bindings
           .iter()
           .filter_map(|raw| FileImport::from_raw(raw, path, Some(*lang)))
@@ -1371,6 +1547,10 @@ impl FileImport {
         scope: ImportScope::Line(raw.line),
         line: raw.line,
         binds,
+        csharp_arities: Vec::new(),
+        csharp_global: false,
+        csharp_static: false,
+        csharp_target_alias: false,
         java_static: false,
         scala_rooted: false,
         resolved: None,
@@ -1378,7 +1558,13 @@ impl FileImport {
         segments,
       });
     }
-    let mut segments = _module_segments(path);
+    let (mut segments, csharp_arities, csharp_global) = if lang == Some(Lang::CSharp) {
+      let absolute = _csharp_global(path);
+      let reference = TypeReference::parse(absolute.unwrap_or(path));
+      (reference.segments, reference.arities, absolute.is_some())
+    } else {
+      (_module_segments(path), Vec::new(), false)
+    };
     let mut scala_rooted = false;
     if lang == Some(Lang::Scala) && segments.first().is_some_and(|s| s == "_root_") {
       segments.remove(0);
@@ -1389,6 +1575,10 @@ impl FileImport {
         scope: ImportScope::Line(raw.line),
         line: raw.line,
         binds: Bind::Package,
+        csharp_arities: Vec::new(),
+        csharp_global: false,
+        csharp_static: false,
+        csharp_target_alias: false,
         java_static: false,
         scala_rooted,
         resolved: None,
@@ -1403,6 +1593,10 @@ impl FileImport {
         scope: ImportScope::Line(raw.line),
         line: raw.line,
         binds: Bind::Hide(hidden),
+        csharp_arities: Vec::new(),
+        csharp_global: false,
+        csharp_static: false,
+        csharp_target_alias: false,
         java_static: false,
         scala_rooted,
         resolved: None,
@@ -1421,6 +1615,10 @@ impl FileImport {
       Bind::OnDemand
     } else if let Some(alias) = raw.local_name.clone() {
       Bind::Name(alias)
+    } else if lang == Some(Lang::CSharp) {
+      // C# `using Example.Api;` and `using static Example.Outer;` bring
+      // members into scope on demand, after the enclosing namespace's types.
+      Bind::OnDemand
     } else if lang.is_some_and(_specifier_ends_at_the_item) {
       segments.last().cloned().map_or(Bind::Module, Bind::Name)
     } else {
@@ -1445,6 +1643,15 @@ impl FileImport {
     Some(Self {
       scope: ImportScope::Line(raw.line),
       line: raw.line,
+      csharp_arities,
+      csharp_global,
+      csharp_static: lang == Some(Lang::CSharp)
+        && raw.kind == crate::deps::graph::ImportKind::Static,
+      csharp_target_alias: lang == Some(Lang::CSharp)
+        && !csharp_global
+        && segments
+          .first()
+          .is_some_and(|head| csharp_resolution::has_alias_qualifier(path, head)),
       binds,
       java_static: false,
       scala_rooted,
@@ -1460,7 +1667,7 @@ impl FileImport {
 /// keep legacy bare-name matching in Core so no existing edge is dropped
 /// before its resolver lands.
 fn _uses_legacy_bare_matching(lang: &str) -> bool {
-  matches!(lang, "rust" | "typescript" | "cpp" | "ruby" | "csharp")
+  matches!(lang, "rust" | "typescript" | "cpp" | "ruby")
 }
 
 /// Does this extension name a source file rather than part of a module's
@@ -1517,6 +1724,21 @@ fn _relative_module(spec: &str, from: &Path) -> Option<RelativeModule> {
   })
 }
 
+/// The innermost namespace block containing the byte, or the compilation unit.
+fn _namespace_at_byte(mut decls: &[Declaration], byte: usize) -> (String, std::ops::Range<usize>) {
+  let mut name = String::new();
+  let mut bytes = 0..usize::MAX;
+  while let Some(d) = decls
+    .iter()
+    .find(|d| d.kind == DeclarationKind::Namespace && d.start_byte < byte && byte < d.end_byte)
+  {
+    name = _join_dot(&name, &d.name);
+    bytes = d.start_byte..d.end_byte;
+    decls = &d.children;
+  }
+  (name, bytes)
+}
+
 /// The line range of the innermost namespace containing `line`, if any.
 fn _innermost_namespace(decls: &[Declaration], line: usize) -> Option<(usize, usize)> {
   for d in decls {
@@ -1541,6 +1763,28 @@ fn _innermost_scala_scope(decls: &[Declaration], line: usize) -> Option<(usize, 
     return _innermost_scala_scope(&d.children, line).or(Some((d.start_line, d.end_line)));
   }
   None
+}
+
+fn _csharp_global(name: &str) -> Option<&str> {
+  name
+    .trim_start()
+    .strip_prefix("global")?
+    .trim_start()
+    .strip_prefix("::")
+}
+
+fn _csharp_namespaces(declarations: &[Declaration], parent: &str, names: &mut HashSet<String>) {
+  for d in declarations
+    .iter()
+    .filter(|d| d.kind == DeclarationKind::Namespace)
+  {
+    let mut path = parent.to_owned();
+    for name in crate::core::qualified_segments(&d.name) {
+      path = _join_dot(&path, name);
+      names.insert(path.clone());
+    }
+    _csharp_namespaces(&d.children, &path, names);
+  }
 }
 
 /// The declarations a reference written on `from` may even consider.
@@ -1588,6 +1832,18 @@ fn _can_be_supertype(t: &TypeEntry<'_>) -> bool {
     && !_is_singleton_object(t)
 }
 
+/// Whether two C# declarations share the same generic arity at every enclosing
+/// level (`Box` vs `Box<T>` and `Outer.Inner` vs `Outer<T>.Inner` are distinct).
+fn _same_csharp_arity_chain(types: &[TypeEntry<'_>], a: usize, b: usize) -> bool {
+  if types[a].lang != "csharp" {
+    return true;
+  }
+  let chain = |start: usize| {
+    std::iter::successors(Some(start), |&i| types[i].owner).map(|i| types[i].type_parameter_count)
+  };
+  chain(a).eq(chain(b))
+}
+
 fn _same_qualified_type(types: &[TypeEntry<'_>], candidates: &[usize]) -> bool {
   let Some(&first) = candidates.first() else {
     return false;
@@ -1596,9 +1852,9 @@ fn _same_qualified_type(types: &[TypeEntry<'_>], candidates: &[usize]) -> bool {
   if _module_is_a_file(t0.lang) || t0.qname.is_empty() {
     return false;
   }
-  candidates
-    .iter()
-    .all(|&c| _eq_ident(t0.lang, &types[c].qname, &t0.qname))
+  candidates.iter().all(|&c| {
+    _eq_ident(t0.lang, &types[c].qname, &t0.qname) && _same_csharp_arity_chain(types, c, first)
+  })
 }
 
 fn _type_candidates_for(
@@ -1659,6 +1915,9 @@ struct Spelling {
 
 impl Spelling {
   fn matches(&self, target: &TypeReference, absolute: bool, need_qualifier: bool) -> bool {
+    if !target.matches_spelling(&self.reference, self.lang) {
+      return false;
+    }
     let target = &target.segments;
     let segments = &self.reference.segments;
     if segments.is_empty()
@@ -1699,16 +1958,16 @@ struct Lookup<'q, 'r> {
 
 /// Keep the nearest copies of a qualified type declared in several source trees.
 fn _nearest_source_root(lookup: &Lookup<'_, '_>, spelling: &[String], candidates: &mut Vec<usize>) {
-  let [first, _, ..] = candidates.as_slice() else {
+  let [first_idx, _, ..] = candidates.as_slice() else {
     return;
   };
   let types = lookup.types;
   let from = lookup.from;
-  let first = &types[*first];
-  if !candidates
-    .iter()
-    .all(|&i| _eq_ident(first.lang, &types[i].qname, &first.qname))
-  {
+  let first = &types[*first_idx];
+  if !candidates.iter().all(|&i| {
+    _eq_ident(first.lang, &types[i].qname, &first.qname)
+      && _same_csharp_arity_chain(types, i, *first_idx)
+  }) {
     return;
   }
   if _module_is_a_file(first.lang) {
@@ -1721,6 +1980,9 @@ fn _nearest_source_root(lookup: &Lookup<'_, '_>, spelling: &[String], candidates
     {
       return;
     }
+  }
+  if matches!(types[from].project, CSharpProject::One(_)) {
+    _narrow(candidates, |&i| types[i].project == types[from].project);
   }
   let directory = |i: usize| {
     lookup
@@ -1742,6 +2004,26 @@ fn _nearest_source_root(lookup: &Lookup<'_, '_>, spelling: &[String], candidates
   }
 }
 
+fn _narrow(live: &mut Vec<usize>, keep: impl Fn(&usize) -> bool) {
+  if live.len() > 1 && live.iter().any(&keep) {
+    live.retain(keep);
+  }
+}
+
+/// The canonical identity that stands for `candidates` when they are all
+/// parts of one C# `partial` type (grouped by `_identify_partial_types`).
+fn _one_type(types: &[TypeEntry<'_>], candidates: &[usize]) -> Option<usize> {
+  let identity = types[*candidates.first()?].identity;
+  candidates
+    .iter()
+    .all(|&c| types[c].identity == identity)
+    .then_some(identity)
+}
+
+fn _is_partial(t: &TypeEntry<'_>) -> bool {
+  t.lang == "csharp" && t.decl.modifiers.iter().any(|m| m == "partial")
+}
+
 impl Lookup<'_, '_> {
   fn candidates(&self, path: &TypeReference) -> Vec<usize> {
     path.segments.last().map_or_else(Vec::new, |name| {
@@ -1760,7 +2042,7 @@ impl Lookup<'_, '_> {
     let types = self.types;
     let file = types[from].file;
     let lang = types[from].lang;
-    let base = if lang == "java" {
+    let base = if matches!(lang, "java" | "csharp") {
       crate::type_reference::without_block_comments(base)
     } else {
       Cow::Borrowed(base)
@@ -1779,6 +2061,12 @@ impl Lookup<'_, '_> {
       module: None,
     };
     match lang {
+      "csharp" => {
+        if let Some(path) = _csharp_global(&base) {
+          return self.csharp_absolute(TypeReference::parse(path), spelling);
+        }
+        self.resolve_csharp(&visible, spelling, &base)
+      }
       "java" => self.resolve_java(&visible, spelling),
       "kotlin" => self.resolve_kotlin(&visible, spelling),
       "scala" => self.resolve_scala(&visible, spelling),
@@ -1841,7 +2129,7 @@ impl Lookup<'_, '_> {
     use java_resolution::{append_java_path, java_path, Heads};
     let segments = &spelling.reference.segments;
     let head = &segments[0];
-    if let Some(members) = self.inherited_lexical_member(head) {
+    if let Some(members) = self.inherited_lexical_member(head, 0) {
       return self.nested_type(members, spelling);
     }
     if let Some(bound) = self.jvm_explicit_bound(visible, &spelling, false) {
@@ -1967,7 +2255,7 @@ impl Lookup<'_, '_> {
     }
     let segments = &spelling.reference.segments;
     let head = &segments[0];
-    if let Some(members) = self.inherited_lexical_member(head) {
+    if let Some(members) = self.inherited_lexical_member(head, 0) {
       return self.nested_type(members, spelling);
     }
     if let Some(bound) = self.jvm_explicit_bound(visible, &spelling, true) {
@@ -2573,6 +2861,11 @@ impl Lookup<'_, '_> {
     None
   }
 
+  fn csharp_absolute(&self, path: TypeReference, mut spelling: Spelling) -> BaseRef {
+    spelling.reference = path;
+    self.absolute_type(spelling)
+  }
+
   fn absolute_type(&self, mut spelling: Spelling) -> BaseRef {
     let reference = &spelling.reference;
     let last_idx = reference.segments.len().saturating_sub(1);
@@ -2587,7 +2880,9 @@ impl Lookup<'_, '_> {
         .into_iter()
         .filter(|&c| {
           let t = &self.types[c];
-          t.owner.is_none() && _eq_ident(t.lang, &t.qname, &qname)
+          t.owner.is_none()
+            && _eq_ident(t.lang, &t.qname, &qname)
+            && (t.lang != "csharp" || t.type_parameter_count == reference.arities[offset])
         })
         .collect();
       if !heads.is_empty() {
@@ -2640,7 +2935,7 @@ impl Lookup<'_, '_> {
       for name in reference.segments.iter().skip(1) {
         parents = parents
           .into_iter()
-          .flat_map(|owner| self.member_types(owner, name))
+          .flat_map(|owner| self.member_types(owner, name, 0))
           .collect();
         parents.sort_unstable();
         parents.dedup();
@@ -2673,6 +2968,9 @@ impl Lookup<'_, '_> {
     live.dedup();
     if live.len() > 1 {
       _nearest_source_root(self, &spelling.reference.segments, &mut live);
+      if let Some(one) = _one_type(self.types, &live) {
+        return BaseRef::One(one);
+      }
     }
     match live.as_slice() {
       [] => BaseRef::External(spelling),
@@ -2685,18 +2983,51 @@ impl Lookup<'_, '_> {
     }
   }
 
-  fn inherited_lexical_member(&self, name: &str) -> Option<Vec<usize>> {
+  fn inherited_lexical_member(&self, name: &str, arity: usize) -> Option<Vec<usize>> {
     std::iter::successors(self.types[self.from].owner, |&owner| {
       self.types[owner].owner
     })
     .find_map(|owner| {
-      let mut members = self.member_types(owner, name);
+      let mut members = self.member_types(owner, name, arity);
       members.retain(|&member| member != self.types[self.from].identity);
       (!members.is_empty()).then_some(members)
     })
   }
 
-  fn member_types(&self, start: usize, name: &str) -> Vec<usize> {
+  fn inherited_lexical_member_blocked_by_assembly(&self, name: &str, arity: usize) -> Vec<usize> {
+    let mut blocked = Vec::new();
+    for owner in std::iter::successors(self.types[self.from].owner, |&owner| {
+      self.types[owner].owner
+    }) {
+      blocked.extend(
+        self
+          .member_types_blocked_by_assembly(owner, name, arity)
+          .into_iter()
+          .filter(|&member| member != self.types[self.from].identity),
+      );
+    }
+    blocked.sort_unstable();
+    blocked.dedup();
+    blocked
+  }
+
+  fn member_types(&self, start: usize, name: &str, arity: usize) -> Vec<usize> {
+    self.member_types_with_filter(start, name, arity, |i| self.csharp_can_access_member(i))
+  }
+
+  fn member_types_blocked_by_assembly(&self, start: usize, name: &str, arity: usize) -> Vec<usize> {
+    self.member_types_with_filter(start, name, arity, |i| {
+      self.csharp_blocked_only_by_assembly(i)
+    })
+  }
+
+  fn member_types_with_filter(
+    &self,
+    start: usize,
+    name: &str,
+    arity: usize,
+    csharp_allow: impl Fn(usize) -> bool,
+  ) -> Vec<usize> {
     let mut members = Vec::new();
     let mut seen = HashSet::new();
     let mut pending = vec![(start, true)];
@@ -2717,7 +3048,10 @@ impl Lookup<'_, '_> {
             "kotlin" | "scala" => t.decl.visibility != "private",
             _ => true,
           };
-        (t.owner == Some(owner) && accessible).then_some(t.identity)
+        (t.owner == Some(owner)
+          && accessible
+          && (t.lang != "csharp" || (t.type_parameter_count == arity && csharp_allow(i))))
+        .then_some(t.identity)
       });
       let before = members.len();
       members.extend(direct);
@@ -2752,9 +3086,19 @@ impl Lookup<'_, '_> {
       };
       for base in &self.types[part].decl.bases {
         match lookup.resolve(base) {
-          BaseRef::One(parent) => parents.push(self.types[parent].identity),
+          BaseRef::One(parent) => {
+            let parent = self.types[parent].identity;
+            if self.types[owner].lang != "csharp" || self.csharp_inherits_members(owner, parent) {
+              parents.push(parent);
+            }
+          }
           BaseRef::SameType(copies) => {
-            parents.extend(copies.into_iter().map(|p| self.types[p].identity));
+            for copy in copies {
+              let parent = self.types[copy].identity;
+              if self.types[owner].lang != "csharp" || self.csharp_inherits_members(owner, parent) {
+                parents.push(parent);
+              }
+            }
           }
           _ => {}
         }
@@ -2782,33 +3126,67 @@ impl Lookup<'_, '_> {
     let tied = heads.len() > 1 && !_same_qualified_type(self.types, &heads);
     let mut candidates = Vec::new();
     let mut outside = Vec::new();
+    let mut assembly_blocked = Vec::new();
     for head in heads {
       let mut parents = vec![head];
-      for name in reference.segments.iter().skip(1) {
-        parents = parents
-          .into_iter()
-          .flat_map(|owner| self.member_types(owner, name))
+      let mut blocked_parents = Vec::new();
+      let is_csharp = self.types[head].lang == "csharp";
+      for (name, &arity) in reference.segments.iter().zip(&reference.arities).skip(1) {
+        let prev = parents;
+        parents = prev
+          .iter()
+          .copied()
+          .flat_map(|owner| self.member_types(owner, name, arity))
           .collect();
         parents.sort_unstable();
         parents.dedup();
+        if is_csharp {
+          let mut next_blocked: Vec<_> = prev
+            .into_iter()
+            .flat_map(|owner| self.member_types_blocked_by_assembly(owner, name, arity))
+            .collect();
+          for owner in blocked_parents {
+            next_blocked.extend(self.member_types(owner, name, arity));
+            next_blocked.extend(self.member_types_blocked_by_assembly(owner, name, arity));
+          }
+          next_blocked.sort_unstable();
+          next_blocked.dedup();
+          blocked_parents = next_blocked;
+        }
       }
       if parents.is_empty() {
         let mut path = TypeReference::parse(&self.types[head].qname);
+        for (arity, i) in path
+          .arities
+          .iter_mut()
+          .rev()
+          .zip(std::iter::successors(Some(head), |&i| self.types[i].owner))
+        {
+          *arity = self.types[i].type_parameter_count;
+        }
         path.segments.extend_from_slice(&reference.segments[1..]);
         path.arities.extend_from_slice(&reference.arities[1..]);
         outside.push(Spelling {
           reference: path,
           ..spelling.clone()
         });
+        assembly_blocked.extend(blocked_parents.into_iter().filter(|&i| i != self.from));
       } else {
         candidates.extend(parents.into_iter().filter(|&i| i != self.from));
       }
     }
-    let members: Vec<_> = candidates
+    let mut members: Vec<_> = candidates
       .into_iter()
       .filter(|&i| i != self.from && _can_be_supertype(&self.types[i]))
       .collect();
-    if tied || (!members.is_empty() && !outside.is_empty()) {
+    let blocked_members: Vec<_> = assembly_blocked
+      .into_iter()
+      .filter(|&i| i != self.from && _can_be_supertype(&self.types[i]))
+      .collect();
+    if tied || !blocked_members.is_empty() || (!members.is_empty() && !outside.is_empty()) {
+      members.extend(blocked_members);
+      members.sort_unstable();
+      members.dedup();
       BaseRef::Several {
         candidates: members,
         outside,
@@ -2978,7 +3356,7 @@ impl Lookup<'_, '_> {
         for seg in nested_tail {
           parents = parents
             .into_iter()
-            .flat_map(|o| self.member_types(o, seg))
+            .flat_map(|o| self.member_types(o, seg, 0))
             .collect();
           parents.sort_unstable();
           parents.dedup();
@@ -3209,12 +3587,24 @@ fn _resolve_target(
   candidates: &[usize],
   target: &TypeReference,
 ) -> Vec<usize> {
-  candidates
+  let matching: Vec<usize> = candidates
     .iter()
     .copied()
     .filter(|&c| {
       target.segments.len() < 2 || _qualifiers_agree(&types[c], imports, &target.segments)
     })
+    .collect();
+  let strict: Vec<usize> = matching
+    .iter()
+    .copied()
+    .filter(|&c| target.matches_declaration(types, c, true, false))
+    .collect();
+  if !strict.is_empty() {
+    return strict;
+  }
+  matching
+    .into_iter()
+    .filter(|&c| target.matches_declaration(types, c, true, true))
     .collect()
 }
 
@@ -3363,6 +3753,45 @@ impl TypeReference {
     let mut arities = vec![0; binding.segments.len()];
     arities.extend(self.arities.iter().skip(1).copied());
     Self { segments, arities }
+  }
+
+  /// A C# source reference specifies arity on every type it names. A query
+  /// that omits type arguments on its final name searches all its arities; if
+  /// `relax_enclosing` is set (query fallback when no non-generic enclosing
+  /// type matches), omitted enclosing arities also match generic owners.
+  fn matches_declaration(
+    &self,
+    types: &[TypeEntry<'_>],
+    candidate: usize,
+    query: bool,
+    relax_enclosing: bool,
+  ) -> bool {
+    if types[candidate].lang != "csharp" {
+      return true;
+    }
+    let owners = std::iter::successors(Some(candidate), |&i| types[i].owner)
+      .map(|i| types[i].type_parameter_count)
+      .chain(std::iter::repeat(0));
+    self
+      .arities
+      .iter()
+      .rev()
+      .zip(owners)
+      .enumerate()
+      .all(|(depth, (&written, declared))| {
+        (query && written == 0 && (depth == 0 || relax_enclosing)) || written == declared
+      })
+  }
+
+  fn matches_spelling(&self, reference: &Self, lang: &str) -> bool {
+    lang != "csharp"
+      || self
+        .arities
+        .iter()
+        .rev()
+        .zip(reference.arities.iter().rev())
+        .enumerate()
+        .all(|(depth, (&target, &written))| (depth == 0 && target == 0) || target == written)
   }
 }
 

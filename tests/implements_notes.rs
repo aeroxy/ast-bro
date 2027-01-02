@@ -48,3 +48,35 @@ fn ambiguity_note_escapes_line_breaks_and_json_keeps_path_spelling() {
     "{doc}"
   );
 }
+
+fn assert_arity_guidance(target: &str) {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("Sample.cs"),
+    "namespace P { class Base {} class Base<T> {} class Plain : Base {} class Generic : Base<int> {} }",
+  )
+  .unwrap();
+  let result = query(dir.path(), target, false);
+  let stderr = String::from_utf8_lossy(&result.stderr);
+  assert_eq!(result.status.code(), Some(0), "{stderr}");
+  assert!(
+    stderr.contains("P.Base (")
+      && stderr.contains("P.Base<T> (")
+      && stderr.contains("type arguments"),
+    "{stderr}"
+  );
+  let result = query(dir.path(), "P.Base<int>", true);
+  let doc: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+  assert_eq!(doc["matches"].as_array().unwrap().len(), 1, "{doc}");
+  assert_eq!(doc["matches"][0]["name"], "Generic", "{doc}");
+}
+
+#[test]
+fn bare_csharp_target_notes_describe_same_file_generic_arity() {
+  assert_arity_guidance("Base");
+}
+
+#[test]
+fn qualified_csharp_target_notes_describe_same_file_generic_arity() {
+  assert_arity_guidance("P.Base");
+}

@@ -196,11 +196,13 @@ fn parse_source_for(path: &Path, source: String, purpose: ParseFor) -> Option<Pa
     SupportLang::Elixir => ElixirAdapter.parse(path, source.as_bytes(), root),
     _ => return None,
   };
-  // Another Java file can supply a static member type, and a Python module
-  // (such as `__init__.py`) can re-export a class without declaring a base.
+  // Another file can supply a Java static member type, a Python re-export
+  // (such as `__init__.py`), or a C# global using / member-access modifier.
   if purpose == ParseFor::Hierarchy
-    && (matches!(lang, SupportLang::Java | SupportLang::Python)
-      || has_base_reference(&result.declarations))
+    && (matches!(
+      lang,
+      SupportLang::Java | SupportLang::Python | SupportLang::CSharp
+    ) || has_base_reference(&result.declarations))
   {
     result.hierarchy_imports = crate::deps::extract::hierarchy_imports(lang, &ast.root(), &source);
   }
@@ -242,5 +244,25 @@ mod tests {
     };
     assert_eq!(lang, Lang::Python);
     assert_eq!(bindings[0].spec, "dep/Base");
+  }
+
+  #[test]
+  fn hierarchy_captures_a_csharp_global_using_file_with_no_declarations() {
+    let result = parse_source_for(
+      Path::new("GlobalUsings.cs"),
+      "global using App.Billing;".to_string(),
+      ParseFor::Hierarchy,
+    )
+    .unwrap();
+    assert!(result.declarations.is_empty(), "{:?}", result.declarations);
+    let HierarchyImports::CSharp {
+      directives: bindings,
+      ..
+    } = result.hierarchy_imports
+    else {
+      panic!("expected C# bindings, got {:?}", result.hierarchy_imports);
+    };
+    assert!(bindings[0].global, "{bindings:?}");
+    assert_eq!(bindings[0].raw.spec, "App/Billing");
   }
 }

@@ -78,6 +78,31 @@ fn java_implicit_lang_import_leaves_an_unrelated_class_unselected() {
   assert_matches(dir.path(), "java.lang.Object", &["Child"]);
 }
 
+fn repeated_partial_types() -> tempfile::TempDir {
+  project(&[
+    ("P.csproj", "<Project />"),
+    ("A.cs", "interface IRoot {} partial class Split : IRoot {} partial interface ISplit : IRoot {}"),
+    ("B.cs", "partial class Split : IRoot {} partial interface ISplit : IRoot {} class Leaf : Split {} interface ILeaf : ISplit {}"),
+  ])
+}
+
+#[test]
+fn repeated_partial_base_clauses_report_each_type_once_in_direct_results() {
+  let dir = repeated_partial_types();
+  let (code, body) = query(dir.path(), "IRoot", &["."], true);
+  assert_eq!(
+    (code, match_names(&body)),
+    (Some(0), vec!["ISplit", "Split"]),
+    "{body}"
+  );
+}
+
+#[test]
+fn repeated_partial_base_clauses_report_each_type_and_its_children_once() {
+  let dir = repeated_partial_types();
+  assert_matches(dir.path(), "IRoot", &["ILeaf", "ISplit", "Leaf", "Split"]);
+}
+
 fn ties_between_target_roots() -> tempfile::TempDir {
   project(&[
     ("first/p/Base.java", "package p; public class Base {}"),
@@ -332,6 +357,15 @@ fn java_qualified_base_ignores_trivia_between_its_segments() {
     ("Child.java", "class Child extends p. /*keep*/ Base {}"),
   ]);
   assert_matches(dir.path(), "p.Base", &["Child"]);
+}
+
+#[test]
+fn csharp_qualified_base_ignores_trivia_between_its_segments() {
+  let dir = project(&[(
+    "Types.cs",
+    "namespace P { public class Base {} } public class Child : P. /*keep*/ Base {}",
+  )]);
+  assert_matches(dir.path(), "P.Base", &["Child"]);
 }
 
 #[test]

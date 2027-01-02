@@ -18,7 +18,10 @@ use crate::deps::resolver::build::Lang;
 use crate::surface::imports as surface_imports;
 use crate::surface::imports::Listed;
 
+mod csharp_member_access;
 mod java_static;
+
+pub(crate) use csharp_member_access::CSharpMemberAccess;
 
 /// One extracted import. Targets are normalised slash-joined module
 /// paths (e.g. `com/foo/Bar`, `crate/net/client`); resolver does the
@@ -107,6 +110,10 @@ pub fn extract(path: &Path, lang: Lang) -> Vec<RawImport> {
 pub(crate) enum HierarchyImports {
   #[default]
   Adapter,
+  CSharp {
+    directives: Vec<CSharpImport>,
+    member_access: std::collections::HashMap<usize, CSharpMemberAccess>,
+  },
   Java {
     static_member_types: std::collections::HashSet<usize>,
   },
@@ -123,6 +130,12 @@ pub(crate) fn hierarchy_imports<D: Doc>(
   source: &str,
 ) -> HierarchyImports {
   let (lang, bindings) = match lang {
+    SupportLang::CSharp => {
+      return HierarchyImports::CSharp {
+        directives: csharp_imports_from_tree(root),
+        member_access: csharp_member_access::member_access(root),
+      }
+    }
     SupportLang::Java => {
       return HierarchyImports::Java {
         static_member_types: java_static::static_member_types(root),
@@ -981,20 +994,31 @@ fn _walk_kotlin<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
 
 // ---- C# ----
 
+#[derive(Debug)]
+pub(crate) struct CSharpImport {
+  pub(crate) byte: usize,
+  pub(crate) global: bool,
+  pub(crate) exclusive_branches: Vec<std::ops::Range<usize>>,
+  pub(crate) raw: RawImport,
+}
+
 fn extract_csharp(src: &str) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(SupportLang::CSharp, src) else {
     return Vec::new();
   };
   csharp_imports_from_tree(&ast.root())
+    .into_iter()
+    .map(|directive| directive.raw)
+    .collect()
 }
 
-fn csharp_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<RawImport> {
+fn csharp_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<CSharpImport> {
   let mut out = Vec::new();
   _walk_csharp(root, &mut out);
   out
 }
 
-fn _walk_csharp<D: Doc>(node: &Node<'_, D>, out: &mut Vec<RawImport>) {
+fn _walk_csharp<D: Doc>(node: &Node<'_, D>, out: &mut Vec<CSharpImport>) {
   for child in children_through_conditionals(node) {
     match child.kind().as_ref() {
       "using_directive" => out.extend(csharp_using(&child)),
@@ -1006,7 +1030,7 @@ fn _walk_csharp<D: Doc>(node: &Node<'_, D>, out: &mut Vec<RawImport>) {
   }
 }
 
-fn csharp_using<D: Doc>(node: &Node<'_, D>) -> Option<RawImport> {
+fn csharp_using<D: Doc>(node: &Node<'_, D>) -> Option<CSharpImport> {
   let alias = node.field("name");
   let target = node
     .children()
@@ -1031,24 +1055,48 @@ fn csharp_using<D: Doc>(node: &Node<'_, D>) -> Option<RawImport> {
     true
   });
   let is_static = node.children().any(|child| child.kind() == "static");
-  Some(RawImport {
-    spec: dotted.replace('.', "/"),
-    kind: if alias.is_some() {
-      ImportKind::Alias
-    } else if is_static {
-      ImportKind::Static
-    } else {
-      ImportKind::Bare
+  Some(CSharpImport {
+    byte: node.range().start,
+    global: node.children().any(|child| child.kind() == "global"),
+    exclusive_branches: csharp_exclusive_branches(node),
+    raw: RawImport {
+      spec: dotted.replace('.', "/"),
+      kind: if alias.is_some() {
+        ImportKind::Alias
+      } else if is_static {
+        ImportKind::Static
+      } else {
+        ImportKind::Bare
+      },
+      line: (node.start_pos().line() + 1) as u32,
+      statement: node.text().into_owned(),
+      local_name: alias.map(|alias| alias.text().into_owned()),
+      raw_path: Some(dotted),
+      namespace: false,
+      exports: Vec::new(),
+      require: false,
+      scope: UseScope::default(),
     },
-    line: (node.start_pos().line() + 1) as u32,
-    statement: node.text().into_owned(),
-    local_name: alias.map(|alias| alias.text().into_owned()),
-    raw_path: Some(dotted),
-    namespace: false,
-    exports: Vec::new(),
-    require: false,
-    scope: UseScope::default(),
   })
+}
+
+fn csharp_exclusive_branches<D: Doc>(node: &Node<'_, D>) -> Vec<std::ops::Range<usize>> {
+  let mut ranges = Vec::new();
+  let mut child = node.clone();
+  while let Some(parent) = child.parent() {
+    if matches!(parent.kind().as_ref(), "preproc_if" | "preproc_elif") {
+      if let Some(alternative) = parent.field("alternative") {
+        let alternative = alternative.range();
+        ranges.push(if child.range() == alternative {
+          parent.range().start..alternative.start
+        } else {
+          alternative
+        });
+      }
+    }
+    child = parent;
+  }
+  ranges
 }
 
 // ---- Go ----
@@ -1795,6 +1843,50 @@ fn consume_ruby_call<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_csharp_global_using_binds_a_namespace() {
+    let source = "global /* keep */ using App. /* keep */ Billing;";
+    let ast = crate::parse::ast_grep(SupportLang::CSharp, source).unwrap();
+    let imports = csharp_imports_from_tree(&ast.root());
+    let [import] = imports.as_slice() else {
+      panic!("expected one import, got {imports:?}");
+    };
+    assert!(import.global, "{import:?}");
+    assert_eq!(import.raw.kind, ImportKind::Bare);
+    assert_eq!(import.raw.raw_path.as_deref(), Some("App.Billing"));
+    assert_eq!(import.raw.statement, source);
+  }
+
+  #[test]
+  fn a_csharp_global_using_can_bind_static_generic_members() {
+    let source = "global using static App.Container<int>.Nested;";
+    let ast = crate::parse::ast_grep(SupportLang::CSharp, source).unwrap();
+    let imports = csharp_imports_from_tree(&ast.root());
+    let [import] = imports.as_slice() else {
+      panic!("expected one import, got {imports:?}");
+    };
+    assert!(import.global, "{import:?}");
+    assert_eq!(import.raw.kind, ImportKind::Static);
+    assert_eq!(
+      import.raw.raw_path.as_deref(),
+      Some("App.Container<int>.Nested")
+    );
+  }
+
+  #[test]
+  fn a_csharp_using_alias_can_have_an_explicit_root_without_global_scope() {
+    let source = "using Local = global::App.Billing;";
+    let ast = crate::parse::ast_grep(SupportLang::CSharp, source).unwrap();
+    let imports = csharp_imports_from_tree(&ast.root());
+    let [import] = imports.as_slice() else {
+      panic!("expected one import, got {imports:?}");
+    };
+    assert!(!import.global, "{import:?}");
+    assert_eq!(import.raw.kind, ImportKind::Alias);
+    assert_eq!(import.raw.local_name.as_deref(), Some("Local"));
+    assert_eq!(import.raw.raw_path.as_deref(), Some("global::App.Billing"));
+  }
 
   #[test]
   fn strip_quotes_handles_lone_quote_without_panic() {
