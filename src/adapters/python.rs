@@ -857,9 +857,9 @@ fn _py_type_params<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
   out
 }
 
-/// Whether `func` is decorated `@staticmethod`.
+/// Whether `func` is decorated `@staticmethod`, or `@builtins.staticmethod`.
 fn _py_is_static<'a, D: Doc>(func: &Node<'a, D>) -> bool {
-  _py_has_decorator(func, |d| d == "staticmethod")
+  _py_has_decorator(func, |d| d.rsplit('.').next() == Some("staticmethod"))
 }
 
 fn _py_parameters<'a, 'p, D: Doc>(

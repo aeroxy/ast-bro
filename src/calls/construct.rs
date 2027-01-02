@@ -942,8 +942,10 @@ impl<'l, 'a> Place<'l, 'a> {
     }
     // `okhttp3.Request()`: the path can start at a package. It can start at a
     // value too (`config.Item()`), which a project function of the called name
-    // speaks for.
-    if self.is_function(|_| true) {
+    // speaks for. A Java constructor is called on none.
+    let meta = self.lookup.reexports.callable_meta;
+    let is_constructor = |f: &Qn| meta.get(f).is_some_and(|m| m.kind == "ctor");
+    if self.is_function(|f| !is_constructor(f)) {
       return None;
     }
     let (roots, path) = self.roots(path);

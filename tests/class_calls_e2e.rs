@@ -777,6 +777,23 @@ fn a_private_kotlin_name_hides_the_class_in_its_own_file_only() {
   }
 }
 
+/// `q.Tax()` starts at the package, whatever Java class has a constructor of the name.
+#[test]
+fn a_java_constructor_hides_no_kotlin_class_of_another_package() {
+  for access in ["public", "private"] {
+    let r = Repo::new();
+    let tax = format!("package p;\n\npublic class Tax {{\n  {access} Tax() {{}}\n}}\n");
+    r.write("p/Tax.java", &tax);
+    r.write("q/Tax.kt", "package q\n\nclass Tax\n");
+    r.write("Use.kt", "package r\n\nfun use() = q.Tax()\n");
+    assert_eq!(
+      callees(&r, "use"),
+      ["q/Tax.kt::q::Tax Inferred"],
+      "{access}"
+    );
+  }
+}
+
 /// A struct and a value can share a name in Rust, and a literal builds the struct.
 #[test]
 fn no_value_hides_the_struct_of_a_rust_literal() {
@@ -796,7 +813,7 @@ fn a_static_python_hook_is_not_given_its_class() {
   for (hook, want) in [
     ("def __class_getitem__(cls, item):", "m.py::Tax Exact"),
     (
-      "@staticmethod\n    def __class_getitem__(cls):",
+      "@builtins.staticmethod\n    def __class_getitem__(cls):",
       "[unresolved] cls Ambiguous",
     ),
     ("@staticmethod\n    def __new__(cls):", "m.py::Tax Exact"),
