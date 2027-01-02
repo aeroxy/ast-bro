@@ -285,7 +285,10 @@ fn extract_python(src: &str) -> Vec<RawImport> {
   // A name that the module gives to something else is none of its imports or
   // classes from there on, and a star import of the module brings it in.
   let rebound = crate::adapters::python::rebound_names(&root).into_iter();
-  out.extend(rebound.map(|(name, line)| about(ImportKind::Assigned, line, Some(name), Vec::new())));
+  out.extend(rebound.map(|(name, line, scope)| RawImport {
+    scope,
+    ..about(ImportKind::Assigned, line, Some(name), Vec::new())
+  }));
   // `*` stands for names that `__all__` may have too, `?` for a list that is not
   // known.
   let listed = imports.dunder_all_is;

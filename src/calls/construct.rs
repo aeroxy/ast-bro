@@ -201,14 +201,35 @@ impl Reexports<'_> {
     // Not a variable, which is there as the caller of what its value calls.
     let function = self.callable_meta.get(&qn).filter(|f| f.kind != "field");
     let function = function.map(|f| f.line);
-    let class = self.types.meta(&qn).map(|t| t.line);
+    let imports = self.deps.imports.get(module);
+    let imports = imports.map_or(&[][..], Vec::as_slice);
+    // Where the module declares the class, more than once in `if` and `else`.
+    let classes = self.types.meta(&qn).into_iter();
+    let classes: HashSet<u32> = classes
+      .flat_map(|t| t.twins.iter().chain([&t.line]))
+      .copied()
+      .collect();
+    let is_class = |i: &&RawImport| {
+      let is_name = i.kind == ImportKind::Assigned && i.local_name.as_deref() == Some(name);
+      is_name && classes.contains(&i.line)
+    };
+    // Those of them in a block (`if fast:`), which is sure only where nothing
+    // else has the name.
+    let in_block: HashMap<u32, UseScope> = imports
+      .iter()
+      .filter(is_class)
+      .map(|i| (i.line, i.scope))
+      .collect();
+    // What only a run of the module as a script has is none of another file's.
+    let is_of_module = |line: &u32| in_block.get(line) != Some(&UseScope::Script);
+    let class = classes.iter().copied().filter(is_of_module).max();
     let (line, mut own) = match class > function {
       true => (class, Held::Type(qn)),
       false if function.is_some() => (function, Held::Other),
       false => (None, Held::Nothing),
     };
-    let imports = self.deps.imports.get(module).into_iter().flatten();
-    // What only a run of the module as a script imports is none of another file's.
+    let is_sure = class <= function || !line.is_some_and(|line| in_block.contains_key(&line));
+    let imports = imports.iter().filter(|i| !is_class(i));
     let imports = imports.filter(|i| i.scope.is_of_module() && i.scope != UseScope::Script);
     let imports = imports.map(|i| (i.scope.gives_way(), i.line, Some(i)));
     let mut bindings: Vec<_> = imports
@@ -242,7 +263,7 @@ impl Reexports<'_> {
         (Some(_), _) => return Held::Other,
         _ => {}
       }
-      if import.is_none_or(|i| i.scope != UseScope::Branch) {
+      if import.map_or(is_sure, |i| i.scope != UseScope::Branch) {
         return held;
       }
       maybe = Some(held);

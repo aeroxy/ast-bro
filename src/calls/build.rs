@@ -356,7 +356,7 @@ pub(crate) fn add_type(types: &mut HashMap<Qn, TypeMeta>, qn: &Qn, meta: &TypeMe
       meta.by_call = true;
     }
     meta.self_types.append(&mut had.self_types);
-    if qn_lang(qn) == Some(Lang::Scala) {
+    if matches!(qn_lang(qn), Some(Lang::Scala | Lang::Python)) {
       meta.twins.append(&mut had.twins);
       meta.twins.push(had.line);
     }
