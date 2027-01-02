@@ -34,7 +34,7 @@ fn every_adapter_records_its_supertypes() {
   let root = fixture_root();
   // The list is checked against the directory rather than trusted, so a
   // fixture added without a line here fails instead of going unrun.
-  let mut on_disk: Vec<String> = std::fs::read_dir(&root)
+  let mut on_disk: Vec<String> = std::fs::read_dir(root)
     .expect("fixture dir")
     .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
     .collect();
