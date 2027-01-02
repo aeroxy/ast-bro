@@ -929,5 +929,9 @@ fn a_python_name_that_is_an_object_builds_nothing() {
      @traced_classmethod\n    def trace(cls):\n        return cls()\n",
   );
   assert_eq!(callees(&r, "Duty.build"), ["cls.py::Duty Exact"]);
-  assert_eq!(callees(&r, "Duty.trace"), ["[unresolved] cls Ambiguous"]);
+  let traced = "[unresolved] traced_classmethod Ambiguous";
+  assert_eq!(
+    callees(&r, "Duty.trace"),
+    [traced, "[unresolved] cls Ambiguous"]
+  );
 }

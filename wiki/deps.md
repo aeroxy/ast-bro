@@ -102,8 +102,8 @@ Storage: `HashMap<String, SmallVec<[PathBuf; 2]>>`. Multi-value because suffix c
 | Lang | AST nodes walked | Source |
 |---|---|---|
 | Rust | `use_declaration`, `mod_item` (`#[path]` aware) | `surface::imports::extract_rust_imports` |
-| Python | `import_from_statement`, `import_statement`, `__all__`; for the call graph also names that the module gives to something else (`ImportKind::Assigned`, no import) | `surface::imports::python_imports_of` + a bare-`import` pass, on one parse |
-| TS/JS | `import_statement` (with `import_clause`/`namespace_import`/`named_imports`), `export_statement`, top-level `require()` calls | new pass in `extract.rs` |
+| Python | `import_from_statement` and `import_statement` in every block of the file, each with where it stands (`UseScope`, #331): the name of one in an `except` or under `if TYPE_CHECKING` counts where nothing above it has the name, and one that two branches of an `if` bind is left to the rules by name; `__all__`; for the call graph also names that the module gives to something else (`ImportKind::Assigned`, no import) | `adapters::python::visit_imports`, `surface::imports::python_imports_of` |
+| TS/JS | `import_statement` (with `import_clause`/`namespace_import`/`named_imports`/`import_require_clause`), `export_statement`, every `require('…')` and `import('…')` call (#342) | new pass in `extract.rs` |
 | Scala | `import_declaration`: each path between commas, selector lists `{a => b, _}`, `as` and `*` of Scala 3, descends into bodies | new pass in `extract.rs` |
 | Java | `import_declaration` (regular + `static`, `.*` glob, inner-class trailing-segment) | new pass in `extract.rs` |
 | Kotlin | `import_header` / `import_directive` (with `as Quux`, `.*` glob), read from its child nodes: the grammar takes a comment below the last import into it, and its text then named no file | new pass in `extract.rs` |
@@ -136,7 +136,7 @@ Output: `Vec<Cycle>`. Filter rule:
 - Singleton SCCs → kept iff the node has a self-edge.
 - All others dropped.
 
-`ref` edges (an Elixir module named without a directive, mostly a runtime call) are left out unless `--include-refs` is passed: runtime cycles are normal in Elixir and would fail every CI gate on an Elixir tree, while a cycle through `alias` / `import` / `require` / `use` / `impl` still counts. When leaving them out changes the answer, `cycles` says so: a `# note:` with both counts (on stderr in the CLI, in front of the text on MCP), and a `cycles_with_refs` count in the JSON on both surfaces. `scc::report` makes that decision once for both.
+`ref` edges (an Elixir module named without a directive, mostly a runtime call) are left out unless `--include-refs` is passed: runtime cycles are normal in Elixir and would fail every CI gate on an Elixir tree, while a cycle through `alias` / `import` / `require` / `use` / `impl` still counts. A late import is left out too: a Python one in a function, or under `if TYPE_CHECKING` (in a class too) or `if __name__ == "__main__"` (`UseScope::is_late`, marked `late` in the output), does not run when its file loads, and people write it so to break a cycle. So are JavaScript's `import()` and a `require()` in a function, unless that one is called where it is written (`(function () { … })()`). (Each module of rich ends in a demo under `__name__` that imports its `Console`.) An edge is late only when every import of that file is, as `dedup_edges` keeps one that runs. When leaving them out changes the answer, `cycles` says so: a `# note:` with both counts (on stderr in the CLI, in front of the text on MCP), and a `cycles_with_refs` count in the JSON on both surfaces. `scc::report` makes that decision once for both.
 
 Cycles sort by member count descending; members within each cycle sort lexicographically — stable for diffs and snapshot tests.
 

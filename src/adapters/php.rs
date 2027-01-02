@@ -1,7 +1,9 @@
 use super::base::{code_text, collapse_ws, document, field_text, is_block_doc, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
+use std::collections::HashSet;
 use std::path::Path;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PhpAdapter {
@@ -80,6 +82,9 @@ fn _node_to_decls<'a, D: Doc>(
   src: &[u8],
   adapter: PhpAdapter,
 ) -> Vec<Declaration> {
+  if node.kind() == "if_statement" {
+    return _branch_decls(node, src, adapter);
+  }
   let mut decls = _undocumented_decls(node, src, adapter);
   let first = decls.first_mut();
   if let Some(first) = first.filter(|d| d.kind != DeclarationKind::Namespace) {
@@ -106,6 +111,30 @@ fn _undocumented_decls<'a, D: Doc>(
     _ => None,
   };
   decl.into_iter().collect()
+}
+
+/// The declarations in the branches of the `if` statement `node`: `if (! function_exists('app'))
+/// { function app() { … } }`.
+fn _branch_decls<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  adapter: PhpAdapter,
+) -> Vec<Declaration> {
+  let (mut out, mut rest) = (Vec::new(), vec![node.clone()]);
+  while let Some(node) = rest.pop() {
+    let is_branch = matches!(
+      node.kind().as_ref(),
+      "if_statement" | "else_if_clause" | "else_clause" | "compound_statement" | "colon_block"
+    );
+    if is_branch {
+      let first = rest.len();
+      rest.extend(node.children().filter(|c| c.is_named()));
+      rest[first..].reverse();
+    } else {
+      out.extend(_node_to_decls(&node, src, adapter));
+    }
+  }
+  out
 }
 
 fn _class_to_decl<'a, D: Doc>(
@@ -530,54 +559,47 @@ fn _function_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> 
 
 fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
-  let body = node.field("body").unwrap_or_else(|| node.clone());
-  _walk_calls_in_body(&body, src, &mut out);
+  for part in super::base::calling_parts(node, node.field("body"), "formal_parameters") {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
   out
 }
 
+/// Every call below `node`. Nothing in a body is a declaration of its own, so the
+/// calls in a closure, an arrow function and the methods of an anonymous class
+/// are the enclosing one's (#330).
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
+  let mut around = super::base::Around::default();
   crate::adapters::base::walk_preorder(node, |node| {
-    let kind = node.kind();
-    let kind: &str = kind.as_ref();
-    if matches!(
-      kind,
-      // A closure is walked through: it is no declaration of its own and keeps the
-      // `$this` around it, so its calls are the enclosing one's (#179).
-      "function_definition"
-        | "method_declaration"
-        | "class_declaration"
-        | "interface_declaration"
-        | "trait_declaration"
-        | "enum_declaration"
-    ) {
-      return false;
-    }
-
-    match kind {
-      "function_call_expression" => {
-        if let Some(cs) = _call_site_from_function_call_php(node, src) {
-          out.push(cs);
-        }
+    around.reach(node);
+    let call = match node.kind().as_ref() {
+      "declaration_list" | "enum_declaration_list" => {
+        around.enter(node, Some(("$this", _method_names(node))));
+        None
       }
+      "function_call_expression" => _call_site_from_function_call_php(node, src),
       "member_call_expression" | "nullsafe_member_call_expression" => {
-        if let Some(cs) = _call_site_from_member_call_php(node, src) {
-          out.push(cs);
-        }
+        _call_site_from_member_call_php(node, src)
       }
-      "scoped_call_expression" => {
-        if let Some(cs) = _call_site_from_scoped_call_php(node, src) {
-          out.push(cs);
+      "scoped_call_expression" => _call_site_from_scoped_call_php(node, src).map(|mut cs| {
+        // `self::` in an anonymous class is that one.
+        if cs.receiver.as_deref() == Some("self") && around.is_in_object() {
+          cs.receiver = Some("$this".to_string());
         }
-      }
-      "object_creation_expression" => {
-        if let Some(cs) = _call_site_from_object_creation_php(node, src) {
-          out.push(cs);
-        }
-      }
-      _ => {}
-    }
+        cs
+      }),
+      "object_creation_expression" => _call_site_from_object_creation_php(node, src),
+      _ => None,
+    };
+    out.extend(call.and_then(|cs| around.settle(cs, false)));
     true
   });
+}
+
+/// The names of the methods in `body`, that of a class.
+fn _method_names<'a, D: Doc>(body: &Node<'a, D>) -> Rc<HashSet<String>> {
+  let methods = body.children().filter(|m| m.kind() == "method_declaration");
+  Rc::new(methods.filter_map(|m| field_text(&m, "name")).collect())
 }
 
 fn _call_site_from_function_call_php<'a, D: Doc>(

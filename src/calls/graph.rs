@@ -504,8 +504,9 @@ pub struct TypeMeta {
   /// `trait A { self: B with C => … }`.
   #[serde(default)]
   pub self_types: Vec<String>,
-  /// Where else a Scala type's qn is declared, beside `line`: a `class Left`
-  /// in `class Ior` and an `object Left` in `object Ior` are one qn.
+  /// Where else a Scala or Python type's qn is declared, beside `line`: a `class
+  /// Left` in `class Ior` and an `object Left` in `object Ior` are one qn, and so
+  /// are a Python class in an `if` and one in its `else`.
   #[serde(default)]
   pub twins: Vec<u32>,
 }

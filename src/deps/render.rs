@@ -45,6 +45,12 @@ pub fn frontier_note(command: &str, depth: usize, frontier_truncated: bool) -> O
     })
 }
 
+/// An edge's kind in the text output. A late import is marked, as `cycles`
+/// leaves it out.
+fn kind_label(kind: ImportKind, late: bool) -> String {
+  format!("({}{})", kind.label(), if late { ", late" } else { "" })
+}
+
 pub fn render_deps_text(
   graph: &DepGraph,
   start: &Path,
@@ -71,7 +77,7 @@ pub fn render_deps_text(
       "{}{} {}{}",
       prefix,
       graph.rel(&h.file).green(),
-      format!("({})", h.kind.label()).dimmed(),
+      kind_label(h.kind, h.late).dimmed(),
       alias
     );
   }
@@ -146,7 +152,7 @@ pub fn render_reverse_deps_text(
 pub fn ref_cycles_note(report: &Report) -> Option<String> {
   report.with_refs.map(|with_refs| {
         format!(
-            "# note: `ref` edges (modules named without a directive) are left out; with them there are {} cycle(s), not {}: pass --include-refs",
+            "# note: late imports (in a function, `import()`, for type checkers, for a script's run) and `ref` edges (modules named without a directive) are left out; with them there are {} cycle(s), not {}: pass --include-refs",
             with_refs,
             report.cycles.len()
         )
@@ -182,12 +188,13 @@ pub fn render_cycles_text(graph: &DepGraph, cycles: &[Cycle]) -> String {
 pub fn render_graph_text(graph: &DepGraph, include_external: bool) -> String {
   let mut out = String::new();
   let edges = graph.sorted_edges();
-  let mut grouped: BTreeMap<String, Vec<(String, Option<ImportKind>)>> = BTreeMap::new();
-  for (s, t, k) in edges {
+  let mut grouped: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
+  for (from, e) in edges {
+    let label = kind_label(e.kind, e.scope.is_late());
     grouped
-      .entry(graph.rel(&s))
+      .entry(graph.rel(from))
       .or_default()
-      .push((graph.rel(&t), Some(k)));
+      .push((graph.rel(&e.target), Some(label)));
   }
   if include_external {
     for (file, externals) in &graph.external {
@@ -212,16 +219,9 @@ pub fn render_graph_text(graph: &DepGraph, include_external: bool) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", s.cyan().bold());
     for (t, k) in ts {
-      let kind_label = k
-        .map(|kind| format!(" ({})", kind.label()))
-        .unwrap_or_else(|| format!(" {}", "[external]".cyan()));
-      let _ = writeln!(
-        out,
-        "  {} {} {}",
-        "→".dimmed(),
-        if k.is_some() { t.green() } else { t.dimmed() },
-        kind_label.dimmed()
-      );
+      let name = if k.is_some() { t.green() } else { t.dimmed() };
+      let label = k.unwrap_or_else(|| "[external]".cyan().to_string());
+      let _ = writeln!(out, "  {} {}  {}", "→".dimmed(), name, label.dimmed());
     }
   }
   out
@@ -250,6 +250,10 @@ struct JsonHit<'a> {
   line: u32,
   #[serde(skip_serializing_if = "Option::is_none")]
   local_name: Option<&'a str>,
+  /// The import runs after its file has loaded, if at all; `cycles` leaves it
+  /// out.
+  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  late: bool,
 }
 
 pub fn render_deps_json(
@@ -277,6 +281,7 @@ pub fn render_deps_json(
         kind: h.kind.label(),
         line: h.line,
         local_name: h.local_name.as_deref(),
+        late: h.late,
       })
       .collect(),
     external,
@@ -324,6 +329,7 @@ pub fn render_reverse_deps_json(
         kind: h.kind.label(),
         line: h.line,
         local_name: h.local_name.as_deref(),
+        late: h.late,
       })
       .collect(),
   };
@@ -339,7 +345,8 @@ pub fn render_cycles_json(graph: &DepGraph, report: &Report, pretty: bool) -> St
   struct Doc {
     schema: &'static str,
     cycles: Vec<JsonCycle>,
-    /// Present only when leaving out `ref` edges changed the answer.
+    /// Present only when leaving out `ref` edges and late imports changed the
+    /// answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     cycles_with_refs: Option<usize>,
   }
@@ -383,29 +390,25 @@ pub fn render_graph_json(graph: &DepGraph, include_external: bool, pretty: bool)
     to: String,
     kind: &'a str,
     line: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    late: bool,
   }
   #[derive(Serialize)]
   struct JsonExternal {
     from: String,
     spec: String,
   }
-  let mut edges = Vec::new();
-  let sorted = graph.sorted_edges();
-  for (s, t, k) in &sorted {
-    // Find the edge to grab its line.
-    let line = graph
-      .forward
-      .get(s)
-      .and_then(|es| es.iter().find(|e| e.target == *t))
-      .map(|e| e.line)
-      .unwrap_or(0);
-    edges.push(JsonEdge {
-      from: graph.rel(s),
-      to: graph.rel(t),
-      kind: k.label(),
-      line,
-    });
-  }
+  let edges: Vec<_> = graph
+    .sorted_edges()
+    .into_iter()
+    .map(|(from, e)| JsonEdge {
+      from: graph.rel(from),
+      to: graph.rel(&e.target),
+      kind: e.kind.label(),
+      line: e.line,
+      late: e.scope.is_late(),
+    })
+    .collect();
   let mut external = Vec::new();
   if include_external {
     let mut keys: Vec<_> = graph.external.keys().collect();

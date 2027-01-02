@@ -58,13 +58,47 @@ pub struct RawImport {
   pub scope: UseScope,
 }
 
-/// Where a Rust `use` binds its name.
+/// Where a Rust `use`, a Python import or a JavaScript `require` stands: who has the
+/// name it binds, and whether it runs when its file loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UseScope {
-  /// In the file's module, and who else sees it there.
+  /// In the file's module, and in Rust who else sees it there.
   Module(Visible),
-  /// In an inline module of the file (`mod tests { use …; }`).
+  /// In an inline module of a Rust file (`mod tests { use …; }`), or in the
+  /// body of a Python class.
   Inline,
+  /// In a branch of an `if` of a Python module, whose name another branch may
+  /// bind too.
+  Branch,
+  /// In the `except ImportError:` of a Python module, for a name that the `try`
+  /// does not get.
+  Fallback,
+  /// Below `if TYPE_CHECKING:`, which Python does not come to.
+  Skipped,
+  /// Below `if __name__ == "__main__":`, which Python does not come to when
+  /// another file imports this one.
+  Script,
+  /// In a function of Python, JavaScript or TypeScript, or for type checkers in a
+  /// Python class.
+  Function,
+}
+
+impl UseScope {
+  /// Whether the file's module has the name.
+  pub fn is_of_module(self) -> bool {
+    !matches!(self, Self::Inline | Self::Function)
+  }
+
+  /// Whether the import runs after its file has loaded, if at all. People write
+  /// it so to break an import cycle.
+  pub fn is_late(self) -> bool {
+    matches!(self, Self::Skipped | Self::Script | Self::Function)
+  }
+
+  /// Whether the name counts only where nothing else in the module binds it.
+  pub fn gives_way(self) -> bool {
+    matches!(self, Self::Fallback | Self::Skipped | Self::Script)
+  }
 }
 
 impl Default for UseScope {
@@ -225,72 +259,18 @@ fn extract_python(src: &str) -> Vec<RawImport> {
   };
   let root = ast.root();
   let imports = surface_imports::python_imports_of(&root, src);
-  for fi in imports.from_imports {
-    let prefix: String = ".".repeat(fi.relative_dots);
-    let module = if fi.module.is_empty() {
-      prefix.clone()
-    } else {
-      format!("{}{}", prefix, fi.module)
-    };
-    if fi.is_glob {
-      // Treat `from x import *` as one edge to the source module.
-      let spec = normalise_python(&module, fi.relative_dots);
-      out.push(RawImport {
-        spec,
-        kind: ImportKind::StarFrom,
-        line: fi.line as u32,
-        statement: fi.statement.clone(),
-        local_name: None,
-        raw_path: Some(module.clone()),
-        namespace: false,
-        exports: Vec::new(),
-        require: false,
-        scope: UseScope::default(),
-      });
-      continue;
-    }
-    // For each name imported, emit one edge — first try resolving
-    // the full `module.name` path (e.g. `pkg.sub.fn`), the resolver
-    // will fall back to dropping the trailing segment.
-    if fi.names.is_empty() {
-      let spec = normalise_python(&module, fi.relative_dots);
-      out.push(RawImport {
-        spec,
-        kind: ImportKind::From,
-        line: fi.line as u32,
-        statement: fi.statement.clone(),
-        local_name: None,
-        raw_path: Some(module),
-        namespace: false,
-        exports: Vec::new(),
-        require: false,
-        scope: UseScope::default(),
-      });
-      continue;
-    }
-    for n in fi.names {
-      let dotted = if fi.module.is_empty() {
-        format!("{}{}", prefix, n.name)
-      } else {
-        format!("{}.{}", module, n.name)
-      };
-      let spec = normalise_python(&dotted, fi.relative_dots);
-      out.push(RawImport {
-        spec,
-        kind: ImportKind::From,
-        line: fi.line as u32,
-        statement: fi.statement.clone(),
-        local_name: n.alias,
-        raw_path: Some(dotted),
-        namespace: false,
-        exports: Vec::new(),
-        require: false,
-        scope: UseScope::default(),
-      });
-    }
+  let mut statements = Vec::new();
+  crate::adapters::python::visit_imports(&root, &mut |n, scope| {
+    statements.push((n.clone(), scope));
+  });
+  // Of several imports of a file the graph keeps the first, and a `from` says
+  // more about it than an `import`.
+  for (n, scope) in &statements {
+    _python_from(n, src, *scope, &mut out);
   }
-  // Bare `import x.y` — surface::imports doesn't extract these.
-  _walk_python_bare(&root, &mut out);
+  for (n, scope) in &statements {
+    _python_bare(n, *scope, &mut out);
+  }
   let about = |kind, line, name: Option<String>, exports| RawImport {
     spec: String::new(),
     kind,
@@ -306,7 +286,10 @@ fn extract_python(src: &str) -> Vec<RawImport> {
   // A name that the module gives to something else is none of its imports or
   // classes from there on, and a star import of the module brings it in.
   let rebound = crate::adapters::python::rebound_names(&root).into_iter();
-  out.extend(rebound.map(|(name, line)| about(ImportKind::Assigned, line, Some(name), Vec::new())));
+  out.extend(rebound.map(|(name, line, scope)| RawImport {
+    scope,
+    ..about(ImportKind::Assigned, line, Some(name), Vec::new())
+  }));
   // `*` stands for names that `__all__` may have too, `?` for a list that is not
   // known.
   let listed = imports.dunder_all_is;
@@ -345,51 +328,74 @@ pub(crate) fn normalise_python(module: &str, dots: usize) -> String {
   s
 }
 
-fn _walk_python_bare<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
-  for c in node.children() {
-    if !c.is_named() {
+/// An edge for each name of `from a.b import c, d`. The resolver looks for
+/// `a/b/c.py` first and drops the last name where there is none.
+fn _python_from<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &str,
+  scope: UseScope,
+  out: &mut Vec<RawImport>,
+) {
+  let Some(fi) = surface_imports::parse_from_import(node, src) else {
+    return;
+  };
+  let module = format!("{}{}", ".".repeat(fi.relative_dots), fi.module);
+  let mut add = |path: String, kind, local_name| {
+    out.push(RawImport {
+      spec: normalise_python(&path, fi.relative_dots),
+      kind,
+      line: fi.line as u32,
+      statement: fi.statement.clone(),
+      local_name,
+      raw_path: Some(path),
+      namespace: false,
+      exports: Vec::new(),
+      require: false,
+      scope,
+    });
+  };
+  if fi.is_glob {
+    return add(module, ImportKind::StarFrom, None);
+  }
+  if fi.names.is_empty() {
+    return add(module, ImportKind::From, None);
+  }
+  for n in fi.names {
+    let dot = if fi.module.is_empty() { "" } else { "." };
+    add(
+      format!("{module}{dot}{}", n.name),
+      ImportKind::From,
+      n.alias,
+    );
+  }
+}
+
+/// An edge for each module of `import a.b, c as d`.
+fn _python_bare<'a, D: Doc>(node: &Node<'a, D>, scope: UseScope, out: &mut Vec<RawImport>) {
+  if node.kind() != "import_statement" {
+    return;
+  }
+  for n in node.children() {
+    let (name, alias) = match n.kind().as_ref() {
+      "dotted_name" => (Some(n), None),
+      "aliased_import" => (n.field("name"), n.field("alias")),
+      _ => continue,
+    };
+    let Some(name) = name.map(|n| n.text().into_owned()) else {
       continue;
-    }
-    if c.kind() == "import_statement" {
-      // Children include `dotted_name` or `aliased_import` for each name.
-      let line = (c.start_pos().line() + 1) as u32;
-      let stmt = c.text().into_owned();
-      for n in c.children() {
-        let k = n.kind();
-        if k == "dotted_name" {
-          let mod_name = n.text().into_owned();
-          out.push(RawImport {
-            spec: mod_name.replace('.', "/"),
-            kind: ImportKind::Bare,
-            line,
-            statement: stmt.clone(),
-            local_name: None,
-            raw_path: Some(mod_name),
-            namespace: false,
-            exports: Vec::new(),
-            require: false,
-            scope: UseScope::default(),
-          });
-        } else if k == "aliased_import" {
-          let name = n.field("name").map(|f| f.text().into_owned());
-          let alias = n.field("alias").map(|f| f.text().into_owned());
-          if let Some(name) = name {
-            out.push(RawImport {
-              spec: name.replace('.', "/"),
-              kind: ImportKind::Bare,
-              line,
-              statement: stmt.clone(),
-              local_name: alias,
-              raw_path: Some(name),
-              namespace: false,
-              exports: Vec::new(),
-              require: false,
-              scope: UseScope::default(),
-            });
-          }
-        }
-      }
-    }
+    };
+    out.push(RawImport {
+      spec: name.replace('.', "/"),
+      kind: ImportKind::Bare,
+      line: node.start_pos().line() as u32 + 1,
+      statement: node.text().into_owned(),
+      local_name: alias.map(|a| a.text().into_owned()),
+      raw_path: Some(name),
+      namespace: false,
+      exports: Vec::new(),
+      require: false,
+      scope,
+    });
   }
 }
 
@@ -412,51 +418,94 @@ fn extract_typescript(src: &str, lang: Lang) -> Vec<RawImport> {
 }
 
 fn _walk_ts<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
-  for c in node.children() {
-    if !c.is_named() {
-      continue;
-    }
-    let kind = c.kind();
-    let kind = kind.as_ref();
-    if kind == "import_statement" {
-      consume_ts_import(&c, out);
-    } else if kind == "export_statement" {
-      // Re-exports are also dependency edges.
-      consume_ts_export(&c, out);
-    } else if kind == "expression_statement" {
-      // Top-level CommonJS `require('x')` calls.
-      consume_ts_require(&c, out);
-    } else if matches!(kind, "lexical_declaration" | "variable_declaration") {
-      // `const x = require('./m')`, the common CommonJS form (#153).
-      consume_ts_require_declaration(&c, out);
+  for c in node.children().filter(|c| c.is_named()) {
+    match c.kind().as_ref() {
+      "comment" => {}
+      "import_statement" => consume_ts_import(&c, out),
+      kind => {
+        if kind == "export_statement" {
+          // Re-exports are also dependency edges.
+          consume_ts_export(&c, out);
+        }
+        consume_ts_calls(&c, out);
+      }
     }
   }
 }
 
-/// `const x = require('./m')` and `const { a } = require('./m')`: an import
-/// for each declarator whose value is a `require` of a string literal.
-fn consume_ts_require_declaration<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
-  let line = (node.start_pos().line() + 1) as u32;
-  for decl in node.children() {
-    if decl.kind() != "variable_declarator" {
-      continue;
-    }
-    let Some(spec) = decl.field("value").and_then(|v| ts_require_spec(&v)) else {
-      continue;
-    };
-    out.push(RawImport {
-      spec: spec.clone(),
-      kind: ImportKind::Bare,
-      line,
-      statement: node.text().into_owned(),
-      local_name: None,
-      raw_path: Some(spec),
-      namespace: false,
-      exports: Vec::new(),
-      require: true,
-      scope: UseScope::default(),
-    });
+/// An edge for each `require('./m')` (#153) and `import('./m')` in the statement
+/// `node` (#342). A `require` in a function or in the value of an object's field runs later,
+/// and so does every `import()`.
+fn consume_ts_calls<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
+  let text = node.text();
+  if !text.contains("require") && !text.contains("import") {
+    return;
   }
+  // Where the last function ends.
+  let mut function = 0;
+  crate::adapters::base::walk_preorder(node, |n| {
+    let at = n.range();
+    let is_field = n.kind().ends_with("field_definition");
+    let is_of_object = is_field && !n.children().any(|c| c.kind() == "static");
+    if is_of_object || _is_ts_function(&n.kind()) && !_is_called_right_away(n) {
+      function = function.max(at.end);
+    }
+    let required = ts_require_spec(n);
+    let require = required.is_some();
+    if let Some(spec) = required.or_else(|| ts_import_spec(n)) {
+      out.push(RawImport {
+        spec: spec.clone(),
+        kind: ImportKind::Bare,
+        line: n.start_pos().line() as u32 + 1,
+        statement: n.text().into_owned(),
+        local_name: None,
+        raw_path: Some(spec),
+        namespace: false,
+        exports: Vec::new(),
+        require,
+        scope: match require && at.start >= function {
+          true => UseScope::default(),
+          false => UseScope::Function,
+        },
+      });
+    }
+    true
+  });
+}
+
+fn _is_ts_function(kind: &str) -> bool {
+  matches!(
+    kind,
+    "arrow_function"
+      | "function"
+      | "function_declaration"
+      | "function_expression"
+      | "generator_function"
+      | "generator_function_declaration"
+      | "method_definition"
+  )
+}
+
+/// Whether the function `node` is called where it is written: `(function () { … })()`,
+/// `(() => { … }).call(this)`.
+fn _is_called_right_away<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  let (mut inner, mut outer) = (node.clone(), node.parent());
+  while let Some(around) = outer {
+    let calls_it = |method: Node<'a, D>| matches!(method.text().as_ref(), "call" | "apply");
+    match around.kind().as_ref() {
+      "member_expression" if !around.field("property").is_some_and(calls_it) => return false,
+      "parenthesized_expression" | "member_expression" => {
+        outer = around.parent();
+        inner = around;
+      }
+      "call_expression" => {
+        let callee = around.field("function");
+        return callee.is_some_and(|f| f.range() == inner.range());
+      }
+      _ => return false,
+    }
+  }
+  false
 }
 
 /// The module a `require('<literal>')` call names, if `call` is one. Read
@@ -466,19 +515,40 @@ pub(crate) fn ts_require_spec<'a, D: Doc>(call: &Node<'a, D>) -> Option<String> 
   if call.kind() != "call_expression" || call.field("function")?.text() != "require" {
     return None;
   }
+  _ts_literal_argument(call)
+}
+
+/// The module of `import('<literal>')`, also in a type: `typeof import('./m')`.
+fn ts_import_spec<'a, D: Doc>(call: &Node<'a, D>) -> Option<String> {
+  if call.kind() != "call_expression" || call.field("function")?.kind() != "import" {
+    return None;
+  }
+  _ts_literal_argument(call)
+}
+
+/// The first argument of `call`, if it is a text with nothing to fill in.
+fn _ts_literal_argument<'a, D: Doc>(call: &Node<'a, D>) -> Option<String> {
   let first = call
     .field("arguments")?
     .children()
     .find(|c| c.is_named() && c.kind() != "comment")?;
-  if first.kind() != "string" {
-    return None;
-  }
-  let spec = strip_quotes(&first.text());
+  let spec = match first.kind().as_ref() {
+    "string" => strip_quotes(&first.text()),
+    "template_string" if !first.text().contains("${") => first.text().replace('`', ""),
+    _ => return None,
+  };
   (!spec.is_empty()).then_some(spec)
 }
 
 fn consume_ts_import<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
-  let Some(source) = node.field("source") else {
+  // `import cart = require('./cart')`
+  let whole = node
+    .children()
+    .find(|c| c.kind() == "import_require_clause");
+  let source = node
+    .field("source")
+    .or_else(|| whole.as_ref().and_then(|c| c.field("source")));
+  let Some(source) = source else {
     return;
   };
   let from = strip_quotes(&source.text());
@@ -520,7 +590,7 @@ fn consume_ts_import<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
     raw_path: Some(from),
     namespace: star_seen,
     exports: Vec::new(),
-    require: false,
+    require: whole.is_some(),
     scope: UseScope::default(),
   });
 }
@@ -585,35 +655,6 @@ fn ts_exported_names<'a, D: Doc>(clause: &Node<'a, D>) -> Vec<String> {
     .filter_map(|c| c.field("alias").or_else(|| c.field("name")))
     .map(|n| n.text().into_owned())
     .collect()
-}
-
-fn consume_ts_require<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
-  // Look for `require('x')` or `require("x")` calls, top-level only.
-  let text = node.text();
-  let s = text.as_ref();
-  if !s.contains("require(") {
-    return;
-  }
-  let line = (node.start_pos().line() + 1) as u32;
-  if let Some(start) = s.find("require(") {
-    let after = &s[start + "require(".len()..];
-    let arg = after.split(')').next().unwrap_or("").trim();
-    let from = arg.trim_matches('\'').trim_matches('"');
-    if !from.is_empty() && (from.starts_with('.') || !from.contains(' ')) {
-      out.push(RawImport {
-        spec: from.to_string(),
-        kind: ImportKind::Bare,
-        line,
-        statement: s.to_string(),
-        local_name: None,
-        raw_path: Some(from.to_string()),
-        namespace: false,
-        exports: Vec::new(),
-        require: true,
-        scope: UseScope::default(),
-      });
-    }
-  }
 }
 
 fn strip_quotes(s: &str) -> String {

@@ -8,6 +8,7 @@ use ast_grep_core::{Doc, Node};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 
 pub struct CppAdapter;
 
@@ -2127,34 +2128,37 @@ fn _drill_function_declarator_qname<'a, D: Doc>(node: &Node<'a, D>) -> Option<St
 
 fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
-  let body = node.field("body").unwrap_or_else(|| node.clone());
-  _walk_calls_in_body(&body, src, &mut out);
+  let mut parts = super::base::calling_parts(node, node.field("body"), "field_initializer_list");
+  if node.field("body").is_some() {
+    let declarator = node.field("declarator");
+    let function = declarator.and_then(|d| _function_declarator(&d));
+    parts.extend(function.and_then(|(f, _)| f.field("parameters")));
+  }
+  for part in parts {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
   out
 }
 
+/// Every call below `node`. Nothing in a body is a declaration of its own, so the
+/// calls in a lambda (#179) and in the methods of a local class (#330) are the
+/// enclosing one's.
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
+  let mut around = super::base::Around::default();
   walk_preorder_built(node, |node| {
-    let kind = node.kind();
-    let kind: &str = kind.as_ref();
-    // A lambda is walked through: an anonymous closure is no declaration of its own, so its calls
-    // are the enclosing one's (#179).
-    let is_other = matches!(
-      kind,
-      "class_specifier" | "struct_specifier" | "namespace_definition"
-    );
-    if is_other || _is_function(node) {
-      return false;
-    }
-
-    if kind == "call_expression" {
-      if let Some(cs) = _call_site_from_call_cpp(node, src) {
-        out.push(cs);
+    around.reach(node);
+    let call = match node.kind().as_ref() {
+      "field_declaration_list" => {
+        let members = children_through_conditionals(node);
+        let names = members.iter().filter_map(_function_definition_name);
+        around.enter(node, Some(("this", Rc::new(names.collect()))));
+        None
       }
-    } else if kind == "new_expression" {
-      if let Some(cs) = _call_site_from_new_expression(node, src) {
-        out.push(cs);
-      }
-    }
+      "call_expression" => _call_site_from_call_cpp(node, src),
+      "new_expression" => _call_site_from_new_expression(node, src),
+      _ => None,
+    };
+    out.extend(call.and_then(|cs| around.settle(cs, true)));
     true
   });
 }

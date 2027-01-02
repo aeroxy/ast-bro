@@ -1,7 +1,9 @@
 use super::base::{collapse_ws, field_text, walk_back, without_comments, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
+use std::collections::HashSet;
 use std::path::Path;
+use std::rc::Rc;
 
 pub struct ScalaAdapter;
 
@@ -289,6 +291,7 @@ fn _type_to_decl<'a, D: Doc>(
     }
   }
 
+  let calls = _type_calls(node, src, &children);
   let range = node.range();
   Declaration {
     kind,
@@ -309,7 +312,7 @@ fn _type_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -362,6 +365,7 @@ fn _enum_to_decl<'a, D: Doc>(
     }
   }
 
+  let calls = _type_calls(node, src, &children);
   let range = node.range();
   Declaration {
     kind: DeclarationKind::Enum,
@@ -382,7 +386,7 @@ fn _enum_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -479,6 +483,7 @@ fn _given_to_decl<'a, D: Doc>(
     }
   }
 
+  let calls = _type_calls(node, src, &children);
   let range = node.range();
   Some(Declaration {
     kind: DeclarationKind::Class,
@@ -499,7 +504,7 @@ fn _given_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   })
 }
 
@@ -546,6 +551,7 @@ fn _package_object_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declar
     }
   }
 
+  let calls = _type_calls(node, src, &children);
   let range = node.range();
   Declaration {
     kind: DeclarationKind::Class,
@@ -566,7 +572,7 @@ fn _package_object_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declar
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -1001,9 +1007,40 @@ fn _field_text<'a, D: Doc>(node: &Node<'a, D>, field_name: &str) -> Option<Strin
 
 fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
-  let body = node.field("body").unwrap_or_else(|| node.clone());
-  _walk_calls_in_body(&body, src, &mut out);
+  for part in super::base::calling_parts(node, node.field("body"), "parameters") {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
   crate::adapters::base::mark_own_names(&mut out, &_parameter_names(node, true));
+  crate::adapters::base::mark_given(&mut out, &_parameter_names(node, false));
+  out
+}
+
+/// The calls that the type `node` makes itself when it is built: in the defaults of
+/// its plain parameters, in what it gives to its base, and in the statements of its
+/// body, as ScalaTest's `test("…") { … }`. Its declarations `children` have their
+/// own.
+fn _type_calls<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  children: &[Declaration],
+) -> Vec<CallSite> {
+  let parameters = node.children().filter(|c| c.kind() == "class_parameters");
+  let parameters = parameters.flat_map(|n| super::base::loose(&n, children));
+  let mut out = Vec::new();
+  for part in node.field("extend").into_iter().chain(parameters) {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
+  super::base::mark_header(&mut out);
+  let header = out.len();
+  let body = node.field("body");
+  for part in body.iter().flat_map(|n| super::base::loose(n, children)) {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
+  // What the body imports is none of the header's.
+  let mut names = _parameter_names(node, false);
+  names.extend(node.parent().iter().flat_map(|n| _parameter_names(n, true)));
+  crate::adapters::base::mark_own_names(&mut out[..header], &names);
+  crate::adapters::base::mark_own_names(&mut out[header..], &_parameter_names(node, true));
   crate::adapters::base::mark_given(&mut out, &_parameter_names(node, false));
   out
 }
@@ -1080,50 +1117,74 @@ fn _bound_name<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
   Some(name.text().into_owned())
 }
 
+/// Every call below `node`. Nothing in a body is a declaration of its own, so the
+/// calls in a lambda (#179), a local function and a local or anonymous class
+/// (#330) are the enclosing one's. `Tax(1)` beside a local `class Tax` builds no
+/// other `Tax`.
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
   let first = out.len();
-  // `Tax(1)` beside a local `class Tax` builds no other `Tax`.
-  let mut bound = std::collections::HashSet::new();
-  // Where the last anonymous class ends, which sees what its base has.
+  let mut around = super::base::Around::default();
+  // Where the last class ends that has a supertype, and sees the classes it holds.
   let mut object = 0;
   crate::adapters::base::walk_preorder(node, |node| {
+    around.reach(node);
     let kind = node.kind();
     let kind: &str = kind.as_ref();
-    bound.extend(_bound_name(node));
-    if kind == "template_body" {
-      object = object.max(node.range().end);
+    let has_super = |n: Node<'a, D>| {
+      n.kind() == "instance_expression" || n.children().any(|c| c.kind() == "extends_clause")
+    };
+    // A lambda binds its parameter inside of it, and a declaration its name
+    // outside.
+    if kind == "lambda_expression" {
+      around.enter(node, None);
     }
-    if kind == "import_declaration" {
-      bound.extend(crate::deps::extract::scala_import_names(node));
-      return false;
-    }
-    if matches!(
-      kind,
-      // A lambda is walked through: an anonymous closure is no declaration of its own, so its calls
-      // are the enclosing one's (#179).
-      "function_definition"
-        | "function_declaration"
-        | "class_definition"
-        | "trait_definition"
-        | "object_definition"
-        | "case_class_pattern"
-    ) {
-      return false;
-    }
-
-    if matches!(kind, "call_expression" | "generic_function") {
-      if let Some(mut cs) = _call_site_from_call_scala(node, src, false) {
-        cs.receiver_local = node.range().start < object;
-        out.push(cs);
-      }
-    } else if kind == "instance_expression" {
-      if let Some(cs) = _call_site_from_instance(node, src) {
-        out.push(cs);
+    if let Some(name) = _bound_name(node) {
+      around.bind(&name);
+      if kind.ends_with("parameter") {
+        around.give(&name);
       }
     }
+    let call = match kind {
+      "import_declaration" => {
+        for name in crate::deps::extract::scala_import_names(node) {
+          around.bind(&name);
+        }
+        return false;
+      }
+      "case_class_pattern" => return false,
+      "function_definition" | "class_definition" | "trait_definition" | "object_definition" => {
+        around.enter(node, None);
+        None
+      }
+      "template_body" | "with_template_body" | "enum_body" => {
+        around.enter(node, Some(("this", _method_names(node))));
+        if node.parent().is_some_and(has_super) {
+          object = object.max(node.range().end);
+        }
+        None
+      }
+      "call_expression" | "generic_function" => _call_site_from_call_scala(node, src, false),
+      "instance_expression" => _call_site_from_instance(node, src),
+      _ => None,
+    };
+    let call = call.and_then(|cs| around.settle(cs, true));
+    out.extend(call.map(|mut cs| {
+      let is_class = cs.first_name().starts_with(char::is_uppercase);
+      let may_be_its = is_class && kind != "instance_expression";
+      cs.receiver_local |= may_be_its && node.range().start < object;
+      cs
+    }));
     true
   });
-  crate::adapters::base::mark_own_names(&mut out[first..], &bound);
+  around.mark(&mut out[first..]);
+}
+
+/// The names of the methods in `body`, that of a class.
+fn _method_names<'a, D: Doc>(body: &Node<'a, D>) -> Rc<HashSet<String>> {
+  let methods = body
+    .children()
+    .filter(|m| m.kind() == "function_definition");
+  Rc::new(methods.filter_map(|m| field_text(&m, "name")).collect())
 }
 
 fn _call_site_from_call_scala<'a, D: Doc>(

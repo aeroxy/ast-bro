@@ -403,7 +403,7 @@ fn _walk_python<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut PythonImpor
     }
     let kind = child.kind();
     if kind == "import_from_statement" {
-      if let Some(fi) = _parse_from_import(&child, src) {
+      if let Some(fi) = parse_from_import(&child, src) {
         out.from_imports.push(fi);
       }
     } else if kind == "expression_statement" {
@@ -432,7 +432,11 @@ fn _walk_python<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut PythonImpor
   }
 }
 
-fn _parse_from_import<'a, D: Doc>(node: &Node<'a, D>, src: &str) -> Option<FromImport> {
+/// The Python statement `node`, if it is a `from … import`.
+pub fn parse_from_import<'a, D: Doc>(node: &Node<'a, D>, src: &str) -> Option<FromImport> {
+  if node.kind() != "import_from_statement" {
+    return None;
+  }
   // Tree-sitter Python `import_from_statement`:
   //   `module_name` field for the source
   //   `name` field (repeated) for each imported name (`dotted_name` or

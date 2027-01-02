@@ -155,10 +155,13 @@ pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &Pro
             line: ri.line,
             local_name: ri.local_name.clone(),
             raw_path: ri.raw_path.clone(),
+            scope: ri.scope,
           }),
           None => external.push(ri.raw_path.clone().unwrap_or_else(|| ri.spec.clone())),
         }
       }
+      let mut seen = std::collections::HashSet::new();
+      external.retain(|module| seen.insert(module.clone()));
       (file.clone(), edges, external)
     })
     .collect();

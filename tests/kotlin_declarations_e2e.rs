@@ -209,9 +209,7 @@ fn a_function_has_no_accessor() {
   let callers = map(&r, &["callers", "prev", "."]);
   assert!(callers.contains("u.kt::user"), "{callers}");
   let callers = map(&r, &["callers", "far", "."]);
-  for variable in ["t.kts::a ", "t.kts::b "] {
-    assert!(!callers.contains(variable), "{callers}");
-  }
+  assert!(callers.contains("t.kts::<module>"), "{callers}");
 }
 
 /// A `fun interface` is an interface (#326), and hides nothing of the class around it.
@@ -291,7 +289,7 @@ fun run() = each(object : Plain { override fun go() { make() } })
   let callers = map(&r, &["callers", "make", "."]);
   assert!(callers.contains("one.kt::Single::levy"), "{callers}");
   let callees = map(&r, &["callees", "run", "."]);
-  assert!(callees.starts_with("# 1 callee(s)"), "{callees}");
+  assert!(callees.starts_with("# 2 callee(s)"), "{callees}");
   // The lines are right behind blank ones and a byte order mark.
   for head in ["\n\n\n", "\u{feff}", "\u{feff}\n\n\n", "// é\n\n\n"] {
     r.write("one.kt", &format!("{head}{text}"));
@@ -460,7 +458,7 @@ fn a_head_ends_where_a_statement_does() {
   let text = "\
 import kotlin.io.println
 /** Own doc. */
-@Of<Int>(\"a b\") internal
+@`Of`<(Int) -> Unit>(\"a b\") internal
 data object Own {
   val a = 1
 }
@@ -488,7 +486,7 @@ fun make() = 1
   let outline = map(&r, &["map", "one.kt"]);
   for line in [
     "/** Own doc. */",
-    "@Of<Int>(\"a b\") internal data object Own  L3-6",
+    "@`Of`<(Int) -> Unit>(\"a b\") internal data object Own  L3-6",
     "@[A B(\"a b\")] private data object List  L8-13",
     "@Dsl internal abstract class Config  L15-24",
     "    private val dot = value  L17-18",

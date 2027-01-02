@@ -20,6 +20,7 @@ use crate::calls::cli_helpers::{
   ResolvedTarget, SymbolKind,
 };
 use crate::calls::graph::{CallGraph, CallTarget, Confidence, Qn};
+use crate::calls::trace::meta_loc;
 use crate::calls::traverse;
 use crate::graph_cache;
 
@@ -499,19 +500,13 @@ fn build_context(
       let sig_tok = estimate_tokens(sig.len());
       if sig_tok <= budget_tokens.saturating_sub(used) {
         used += sig_tok;
-        // A callee can be a type, which the call builds.
-        let callable = calls.callable_meta.get(qn);
-        let meta = callable.map(|m| (&m.file, m.line, &m.kind));
-        let meta = meta.or_else(|| calls.types.get(qn).map(|m| (&m.file, m.line, &m.kind)));
-        let (decl_file, decl_line) = meta
-          .map(|(file, line, _)| (file.display().to_string(), line))
-          .unwrap_or_else(|| (h.edge.file.display().to_string(), h.edge.line));
+        let (decl_file, decl_line, kind) = meta_loc(calls, qn);
         entries.push(ContextEntry {
           label: "transitive dependency (signature)".into(),
           qn: qn.as_str().to_string(),
           file: decl_file,
           line: decl_line,
-          kind: meta.map(|(_, _, kind)| kind.clone()),
+          kind: Some(kind),
           body: None,
           signature: Some(sig),
           tokens: sig_tok,
@@ -855,9 +850,13 @@ fn caller_of(
   root: &Path,
   cache: &mut ParsedFileCache,
 ) -> Option<(String, String, u32, Option<String>)> {
-  let meta = calls.callable_meta.get(&edge.source);
+  let callable = calls.callable_meta.get(&edge.source);
+  let callable = callable.map(|m| (&m.file, m.line, &m.kind));
+  // A class can call something too.
+  let typed = || calls.types.get(&edge.source);
+  let meta = callable.or_else(|| typed().map(|t| (&t.file, t.line, &t.kind)));
   let at_call = || (edge.file.display().to_string(), edge.line);
-  let kind = meta.map(|m| m.kind.clone());
+  let kind = meta.map(|(.., kind)| kind.clone());
   if edge.source.name() == crate::calls::build::TOP_LEVEL {
     let parsed = parse_file_cached(&root.join(&edge.file), cache).as_ref()?;
     let text = String::from_utf8_lossy(&parsed.source);
@@ -866,7 +865,9 @@ fn caller_of(
     return Some((line.trim().to_string(), file, at, kind));
   }
   let signature = signature_from_meta(calls, &edge.source, root, cache)?;
-  let (file, line) = meta.map_or_else(at_call, |m| (m.file.display().to_string(), m.line));
+  let (file, line) = meta.map_or_else(at_call, |(file, line, _)| {
+    (file.display().to_string(), line)
+  });
   Some((signature, file, line, kind))
 }
 

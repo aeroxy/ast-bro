@@ -5,6 +5,7 @@ use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, LocalClass, ParseResult,
   ReceiverScope,
 };
+use crate::deps::extract::UseScope;
 use ast_grep_core::{Doc, Node};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -17,11 +18,10 @@ impl LanguageAdapter for PythonAdapter {
   }
 
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
-    let mut decls = Vec::new();
     CLASS_ATTRS.with(|c| c.borrow_mut().clear());
     let names = _py_names(&root, &HashMap::new(), Bound::Open);
     FILE_NAMES.with(|c| c.replace(FileNames::new(names)));
-    _walk_module(&root, source, &mut decls);
+    let (decls, _) = _walk_scope(&root, source, false);
     let calls = super::base::loose_calls(&root, &decls, |part, calls| {
       calls.extend(_calls_of(part, part, source, true));
     });
@@ -262,47 +262,117 @@ fn _function_names<'a, D: Doc>(f: &Node<'a, D>, src: &[u8]) -> FunctionNames {
   out
 }
 
-fn _walk_module<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
-  for child in node.children() {
-    if !child.is_named() {
-      continue;
-    }
-    if let Some(decl) = _node_to_decl(&child, src, false) {
-      out.push(decl);
-    }
-  }
-}
-
-fn _walk_class_body<'a, D: Doc>(block: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
-  let mut children: Vec<Declaration> = Vec::new();
+/// The declarations of `scope`, a module or the body of a class. Functions and
+/// classes count in the blocks of its `if`, `try` and the like too, with one
+/// declaration for each branch that has the name. With them, what the other
+/// statements of a class call, which run with it.
+fn _walk_scope<'a, D: Doc>(
+  scope: &Node<'a, D>,
+  src: &[u8],
+  inside_class: bool,
+) -> (Vec<Declaration>, Vec<CallSite>) {
+  let mut out: Vec<Declaration> = Vec::new();
+  let mut loose = Vec::new();
   // Whether each name that the class has bound so far is a method.
   let mut names = HashMap::new();
-  for c in block.children() {
-    if !c.is_named() {
-      continue;
-    }
-    if c.kind() == "delete_statement" {
-      for target in c.children().filter(|t| t.is_named()) {
+  let add = |n: &Node<'a, D>, names: &HashMap<String, bool>| {
+    let mut decl = _node_to_decl(n, src, inside_class)?;
+    let mut calls = _calls_outside(n, src, names);
+    calls.append(&mut decl.calls);
+    decl.calls = calls;
+    Some(decl)
+  };
+  for child in scope.children().filter(|c| c.is_named()) {
+    if child.kind() == "delete_statement" {
+      for target in child.children().filter(|t| t.is_named()) {
         _py_target_names(&target, &mut |name| {
           names.remove(name);
         });
       }
     }
-    let Some(mut decl) = _node_to_decl(&c, src, true) else {
-      continue;
-    };
-    let is_field = decl.kind == DeclarationKind::Field;
-    if is_field {
-      _call_the_class(&c, src, &names, &mut decl.calls);
+    let first = out.len();
+    if _is_compound(&child.kind()) {
+      _visit_definitions(&child, |n| out.extend(add(n, &names)));
+    } else if let Some(mut decl) = add(&child, &names) {
+      if inside_class && decl.kind == DeclarationKind::Field {
+        _call_the_class(&child, src, &names, &mut decl.calls);
+      }
+      out.push(decl);
     }
-    // `make: Maker` alone binds nothing.
-    if !is_field || c.children().any(|a| a.field("right").is_some()) {
-      let is_method = decl.kind == DeclarationKind::Method;
-      names.insert(decl.name.clone(), is_method);
+    for decl in out[first..].iter().filter(|_| inside_class) {
+      let is_field = decl.kind == DeclarationKind::Field;
+      // `make: Maker` alone binds nothing.
+      if !is_field || child.children().any(|a| a.field("right").is_some()) {
+        names.insert(decl.name.clone(), decl.kind == DeclarationKind::Method);
+      }
     }
-    children.push(decl);
+    if inside_class {
+      for part in super::base::loose(&child, &out[first..]) {
+        let mut calls = _calls_of(&part, &part, src, false);
+        _call_the_class(&part, src, &names, &mut calls);
+        loose.append(&mut calls);
+      }
+    }
   }
-  children
+  (out, loose)
+}
+
+/// Visits each function and class that the statements of `block` define in the
+/// scope it stands in.
+fn _visit_definitions<'a, D: Doc>(block: &Node<'a, D>, mut visit: impl FnMut(&Node<'a, D>)) {
+  crate::adapters::base::walk_preorder(block, |n| {
+    let kind = n.kind();
+    if matches!(
+      kind.as_ref(),
+      "function_definition" | "class_definition" | "decorated_definition"
+    ) {
+      visit(n);
+    }
+    _is_compound(&kind)
+  });
+}
+
+/// Whether a node of `kind` holds statements of the scope it stands in.
+fn _is_compound(kind: &str) -> bool {
+  matches!(
+    kind,
+    "block"
+      | "if_statement"
+      | "elif_clause"
+      | "else_clause"
+      | "try_statement"
+      | "except_clause"
+      | "except_group_clause"
+      | "finally_clause"
+      | "with_statement"
+      | "for_statement"
+      | "while_statement"
+      | "match_statement"
+      | "case_clause"
+  )
+}
+
+/// The calls that the definition `n` makes where it stands (#333): in its decorators, its
+/// parameters and the bases of a class. `names` are what the class around has bound above it.
+fn _calls_outside<'a, D: Doc>(
+  n: &Node<'a, D>,
+  src: &[u8],
+  names: &HashMap<String, bool>,
+) -> Vec<CallSite> {
+  let definition = n.field("definition").unwrap_or_else(|| n.clone());
+  let mut out = Vec::new();
+  if !definition.kind().ends_with("_definition") {
+    return out;
+  }
+  let decorators = n.children().filter(|c| c.kind() == "decorator");
+  let parts = ["parameters", "return_type", "superclasses"];
+  let parts = parts.into_iter().filter_map(|p| definition.field(p));
+  for part in decorators.chain(parts) {
+    let mut calls = _calls_of(&part, &part, src, true);
+    _call_the_class(&part, src, names, &mut calls);
+    out.append(&mut calls);
+  }
+  out
 }
 
 /// `at = _make()` in the body of a class calls the `_make` above it, one of its `names`: a
@@ -447,9 +517,9 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
     .as_ref()
     .map(|b| _docstring(b, src))
     .unwrap_or_default();
-  let children = body
+  let (children, calls) = body
     .as_ref()
-    .map(|b| _walk_class_body(b, src))
+    .map(|b| _walk_scope(b, src, true))
     .unwrap_or_default();
 
   let mut sig = format!("class {}", name);
@@ -479,7 +549,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -871,21 +941,76 @@ fn _receiver_types_with<'a, D: Doc>(
 
 /// The calls in the `body` of the function `func`, or in a statement of no function, which is
 /// both where it `is_top`. A lambda or a comprehension has names of its own, which hide the
-/// others there. It is no declaration, so its calls are among them (#179).
+/// others there. It is no declaration, so its calls are among them (#179), and so are those of
+/// a function in the body (#330).
 fn _calls_of<'a, D: Doc>(
   func: &Node<'a, D>,
   body: &Node<'a, D>,
   src: &[u8],
   is_top: bool,
 ) -> Vec<CallSite> {
-  let statement = func.parent().filter(|_| func.kind() == "assignment");
+  let mut out = Vec::new();
+  // The function, and behind it the ones in its body, each with the one around it.
+  let mut functions = vec![(func.clone(), body.clone(), 0)];
+  let mut found = Vec::new();
+  while let Some((func, body, _)) = functions.get(found.len()).cloned() {
+    let (calls, inner) = _calls_in_scopes(&func, &body, src, &mut out);
+    let around = found.len();
+    let inner = inner.into_iter().filter(|_| !is_top);
+    functions.extend(inner.filter_map(|f| f.field("body").map(|body| (f, body, around))));
+    found.push(calls);
+  }
+  // What an inner one does not bind itself, the one around it may.
+  while let (Some((func, body, around)), Some(mut calls)) = (functions.pop(), found.pop()) {
+    let is_inner = !functions.is_empty();
+    let mut types = _receiver_types(&func, &body);
+    if is_inner {
+      let base = _on_own_self(&func, &mut calls);
+      types.bind("(self)", base.clone());
+      types.bind("(super)", base);
+    }
+    types.fill(&mut calls);
+    _mark_own_names(&body, &mut calls, is_top, is_inner);
+    let names: HashSet<&str> = types.names().collect();
+    let is_bound = |c: &CallSite| {
+      let is_own = c.receiver_local || c.receiver_scope == ReceiverScope::Own;
+      is_own || names.contains(c.first_name())
+    };
+    let (bound, free): (Vec<_>, Vec<_>) = calls.into_iter().partition(|c| !is_inner || is_bound(c));
+    out.extend(bound);
+    if let Some(calls) = found.get_mut(around) {
+      calls.extend(free);
+    }
+  }
+  out
+}
+
+/// The calls in the `body` of `func`, and the functions in it. The calls of what a lambda or a
+/// comprehension binds itself go to `own`.
+fn _calls_in_scopes<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  src: &[u8],
+  own: &mut Vec<CallSite>,
+) -> (Vec<CallSite>, Vec<Node<'a, D>>) {
+  let statement = match func.kind().as_ref() {
+    "assignment" => func.parent(),
+    "decorator" => Some(func.clone()),
+    _ => None,
+  };
   let class_body = statement.and_then(|s| _enclosing_class(&s));
-  let (mut calls, mut own) = (Vec::new(), Vec::new());
+  let (mut calls, mut functions) = (Vec::new(), Vec::new());
   let mut parts = vec![(body.clone(), HashSet::new())];
   while let Some((part, given)) = parts.pop() {
     let (found, scopes) = _walk_calls_in_body(&part, src);
     for scope in scopes {
-      parts.extend(_py_scope_parts(&scope, &given));
+      if scope.kind() == "function_definition" {
+        // Its defaults are read outside of it.
+        parts.extend(scope.field("parameters").map(|ps| (ps, given.clone())));
+        functions.push(scope);
+      } else {
+        parts.extend(_py_scope_parts(&scope, &given));
+      }
     }
     for mut cs in found {
       if !given.contains(cs.first_name()) {
@@ -912,10 +1037,47 @@ fn _calls_of<'a, D: Doc>(
       own.push(cs);
     }
   }
-  _receiver_types(func, body).fill(&mut calls);
-  _mark_own_names(body, &mut calls, is_top);
-  calls.append(&mut own);
-  calls
+  (calls, functions)
+}
+
+/// Names the `self` that the function `func` in a body takes `(self)`, as it is another object
+/// than the one around, and the `super()` of a local class `(super)`, and leaves out the `calls` of a method that its local class has
+/// itself. Returns the class's one base, whose methods it has too.
+fn _on_own_self<'a, D: Doc>(func: &Node<'a, D>, calls: &mut Vec<CallSite>) -> Option<String> {
+  let parameters = func.field("parameters")?;
+  let first = parameters.children().find(|c| c.is_named())?;
+  // `self: Cart` and `self=None` too.
+  let is_name = |n: &Node<'a, D>| n.kind() == "identifier";
+  let name = first.children().find(is_name).filter(|_| !is_name(&first));
+  let first = name.unwrap_or(first).text().to_string();
+  if !matches!(first.as_str(), "self" | "cls") {
+    return None;
+  }
+  let class = _enclosing_class(func);
+  let mut defined = HashSet::new();
+  if let Some(body) = class.as_ref().and_then(|c| c.field("body")) {
+    _visit_definitions(&body, |n| {
+      let definition = n.field("definition").unwrap_or_else(|| n.clone());
+      defined.extend(definition.field("name").map(|n| n.text().to_string()));
+    });
+  }
+  calls.retain_mut(|c| {
+    // `cls()` builds one of the local class.
+    if c.receiver.is_none() && c.name == "cls" && first == "cls" {
+      c.receiver_local = true;
+      c.receiver_scope = ReceiverScope::Own;
+    }
+    let receiver = c.receiver.as_deref().unwrap_or_default();
+    let is_own = receiver == first;
+    if is_own {
+      c.receiver = Some(format!("({first})"));
+    } else if receiver.starts_with("super(") && class.is_some() {
+      c.receiver = Some("(super)".to_string());
+    }
+    !(is_own && defined.contains(&c.name))
+  });
+  let mut bases = _class_bases(&class?, &[]);
+  bases.pop().filter(|_| bases.is_empty())
 }
 
 /// What the lambda or the comprehension `scope` has that is read outside of it, its defaults
@@ -975,8 +1137,14 @@ fn _py_scope_parts<'a, D: Doc>(
 /// Notes the calls of a value that the function around them binds, in its `body`, or the
 /// file ([`ReceiverScope::Own`]), and leaves out those of a function or a class that the
 /// function declares, which the graph does not hold. What `body` binds is the file's if it
-/// `is_top`, a statement of no function.
-fn _mark_own_names<'a, D: Doc>(body: &Node<'a, D>, calls: &mut Vec<CallSite>, is_top: bool) {
+/// `is_top`, a statement of no function. Of one that `is_inner`, the names that it does not
+/// bind are left to the function around it.
+fn _mark_own_names<'a, D: Doc>(
+  body: &Node<'a, D>,
+  calls: &mut Vec<CallSite>,
+  is_top: bool,
+  is_inner: bool,
+) {
   let file = FILE_NAMES.with(|c| c.borrow().clone());
   let has_own = calls
     .iter()
@@ -993,6 +1161,7 @@ fn _mark_own_names<'a, D: Doc>(body: &Node<'a, D>, calls: &mut Vec<CallSite>, is
       (Some(bound), None) => Some(*bound),
       // A parameter, which no statement binds.
       (None, None) if c.receiver_local => Some(Bound::Value),
+      (None, None) if is_inner => None,
       (None, None) => of_file,
     };
     if bound == Some(Bound::Value) {
@@ -1004,8 +1173,7 @@ fn _mark_own_names<'a, D: Doc>(body: &Node<'a, D>, calls: &mut Vec<CallSite>, is
 
 /// What the statements of `scope`, in a file that binds `file`, give each name, where a
 /// function or a class is `declared`. Whatever an import binds as well is the project's or
-/// another one's, and a star import may bind any. At the top of a file, the graph holds no
-/// function and no class that stands in a block (#332).
+/// another one's, and a star import may bind any.
 fn _py_names<'a, D: Doc>(
   scope: &Node<'a, D>,
   file: &HashMap<String, Bound>,
@@ -1017,9 +1185,7 @@ fn _py_names<'a, D: Doc>(
     let holder = by.ancestors().find(|a| !wrappers.contains(&&*a.kind()));
     let is_at_top = holder.is_some_and(|h| h.kind() == "module");
     let bound = match by.kind().as_ref() {
-      "function_definition" | "class_definition" if declared != Bound::Open || is_at_top => {
-        declared
-      }
+      "function_definition" | "class_definition" => declared,
       kind if kind.starts_with("import") => {
         // It may bind any name that has its value above it, or in a block.
         if name == "*" {
@@ -1185,32 +1351,38 @@ pub fn module_names(source: &[u8]) -> Vec<String> {
   out
 }
 
-/// The names that the module `root` gives to something else than an import, a
-/// `def` or a `class` at its top, or drops (`del Tax`), each with its line. One
-/// of an `except` is left
-/// out, as it stands in for what the `try` binds, and so are `Tax = wrap(Tax)`,
-/// which still means the `Tax` above, an import below the top, which is not
-/// read (#331), and what is under `if __name__ == "__main__":`.
-pub fn rebound_names<'a, D: Doc>(root: &Node<'a, D>) -> Vec<(String, u32)> {
-  let is_read = |s: &Node<'a, D>| match s.kind().as_ref() {
-    "import_statement"
-    | "import_from_statement"
-    | "function_definition"
-    | "class_definition"
-    | "decorated_definition" => false,
-    "if_statement" => {
-      let condition = s.field("condition");
-      let is_main = |c: &str| c.contains("__name__") && !c.contains("!=");
-      !condition.is_some_and(|c| is_main(&c.text()))
-    }
-    _ => true,
-  };
+/// The names that the module `root` gives to something else than an import, or to a function
+/// or a class of a block, which it may not run, or drops (`del Tax`), each with its line. An
+/// assignment in an `except` is left out, as it stands in for what the `try` binds, and so is
+/// `Tax = wrap(Tax)`, which still means the `Tax` above. Under `if __name__ == "__main__":`
+/// only functions and classes count, in a scope of their own.
+pub fn rebound_names<'a, D: Doc>(root: &Node<'a, D>) -> Vec<(String, u32, UseScope)> {
   let mut out = Vec::new();
-  for statement in root.children().filter(is_read) {
+  for statement in root.children() {
+    let scope = match _is_script(&statement) {
+      true => UseScope::Script,
+      false => UseScope::default(),
+    };
     _bound_names(&statement, &mut |name, by| {
+      let kind = by.kind();
+      if kind.starts_with("import") {
+        return;
+      }
+      if kind.ends_with("_definition") {
+        let decorated = by.parent();
+        let decorated = decorated.filter(|p| p.kind() == "decorated_definition");
+        let at = decorated.unwrap_or_else(|| by.clone());
+        if at.parent().is_some_and(|p| p.kind() != "module") {
+          out.push((name.to_string(), at.start_pos().line() as u32 + 1, scope));
+        }
+        return;
+      }
+      if scope == UseScope::Script {
+        return;
+      }
       let mut around = by.ancestors();
       let in_except = around.any(|a| a.kind().starts_with("except"));
-      let value = by.field("right").filter(|_| by.kind() == "assignment");
+      let value = by.field("right").filter(|_| kind == "assignment");
       // Not the `Tax` of `b.Tax` or of `make(Tax=1)`, nor that of `Tax()`,
       // `Tax.make()` or `Tax[int]()`, which give an object.
       let is_name = |n: &Node<'a, D>| {
@@ -1229,14 +1401,17 @@ pub fn rebound_names<'a, D: Doc>(root: &Node<'a, D>) -> Vec<(String, u32)> {
           n.kind() != "lambda" && !n.parent().is_some_and(is_called)
         });
       }
-      if !in_except && !wraps && !by.kind().starts_with("import") {
-        out.push((name.to_string(), by.start_pos().line() as u32 + 1));
+      if !in_except && !wraps {
+        out.push((name.to_string(), by.start_pos().line() as u32 + 1, scope));
       }
     });
+    if scope == UseScope::Script {
+      continue;
+    }
     crate::adapters::base::walk_preorder(&statement, |n| {
       if n.kind() == "delete_statement" {
         let line = n.start_pos().line() as u32 + 1;
-        let mut drop = |name: &str| out.push((name.to_string(), line));
+        let mut drop = |name: &str| out.push((name.to_string(), line, scope));
         for target in n.children().filter(|c| c.is_named()) {
           _py_target_names(&target, &mut drop);
         }
@@ -1326,8 +1501,8 @@ fn _enclosing_class<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
   let mut n = func.parent();
   while let Some(cur) = n {
     match cur.kind().as_ref() {
-      "block" | "decorated_definition" => n = cur.parent(),
       "class_definition" => return Some(cur),
+      kind if kind == "decorated_definition" || _is_compound(kind) => n = cur.parent(),
       _ => return None,
     }
   }
@@ -1560,7 +1735,8 @@ const PY_WRAPPERS: &[&str] = &[
 
 /// An annotation as a type name: `Foo` for `Foo` and `Foo[int]`, `mod.Foo`
 /// for `mod.Foo` (the module's import decides the type);
-/// `list` for `list[str]`. `None` for a string annotation, a union
+/// `list` for `list[str]`, and all of these in quotes, as a file writes a name
+/// that it imports for type checkers only. `None` for a union
 /// (`Foo | None`), `Optional[Foo]` and the other wrappers.
 fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
   // Peel in a loop: a frame per level overflowed the stack on deeply
@@ -1580,6 +1756,32 @@ fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
         let name = ty.field("attribute")?.text().to_string();
         return (!PY_WRAPPERS.contains(&name.as_str())).then(|| ty.text().to_string());
       }
+      "string" => {
+        let text = ty.text();
+        let text = text.trim_matches(['"', '\'']).trim();
+        let (name, given) = text.split_at(text.find('[').unwrap_or(text.len()));
+        let name = name.trim();
+        // `Box[int]`, and no `Box[int] | None`.
+        let mut depth = 0;
+        let closes = |(_, c): &(usize, char)| {
+          depth += i32::from(*c == '[') - i32::from(*c == ']');
+          depth == 0
+        };
+        let end = given.char_indices().find(closes);
+        if end.map_or(!given.is_empty(), |(at, _)| at + 1 < given.len()) {
+          return None;
+        }
+        let is_word = |part: &str| {
+          let is_part = |c: char| c.is_alphanumeric() || c == '_';
+          let is_number = part.starts_with(|c: char| c.is_ascii_digit());
+          !part.is_empty() && !is_number && part.chars().all(is_part)
+        };
+        let is_wrapper = name
+          .rsplit('.')
+          .next()
+          .is_some_and(|n| PY_WRAPPERS.contains(&n));
+        return (name.split('.').all(is_word) && !is_wrapper).then(|| name.to_string());
+      }
       "generic_type" | "subscript" => {
         let base = ty
           .field("value")
@@ -1591,8 +1793,8 @@ fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
   }
 }
 
-/// The calls in `node`, and the lambdas and comprehensions in it, whose calls are not among
-/// them.
+/// The calls in `node`, and the functions, lambdas and comprehensions in it, whose calls are
+/// not among them.
 fn _walk_calls_in_body<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
@@ -1600,8 +1802,8 @@ fn _walk_calls_in_body<'a, D: Doc>(
   let (mut out, mut scopes) = (Vec::new(), Vec::new());
   crate::adapters::base::walk_preorder(node, |node| {
     match node.kind().as_ref() {
-      "function_definition" | "class_definition" | "decorated_definition" => return false,
-      "lambda"
+      "function_definition"
+      | "lambda"
       | "list_comprehension"
       | "set_comprehension"
       | "dictionary_comprehension"
@@ -1610,6 +1812,7 @@ fn _walk_calls_in_body<'a, D: Doc>(
         return false;
       }
       "call" => out.extend(_call_site_from_call(node, src)),
+      "decorator" => out.extend(_call_site_from_decorator(node, src)),
       _ => {}
     }
     true
@@ -1617,10 +1820,29 @@ fn _walk_calls_in_body<'a, D: Doc>(
   (out, scopes)
 }
 
+/// The call of `cached` that `@cached` makes. `@option("--url")` holds a call already, and
+/// Python's own `@property` and the like are none to record.
+fn _call_site_from_decorator<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
+  let text = node.text();
+  let name = _decorator_name(&text).unwrap_or_default();
+  let name = name.trim_start_matches('@').rsplit('.').next();
+  let is_of_python = matches!(name, Some("staticmethod" | "classmethod" | "property"));
+  if is_of_python || _is_property_decorator(&text) {
+    return None;
+  }
+  let mut parts = node.children();
+  let named = parts.find(|c| matches!(c.kind().as_ref(), "identifier" | "attribute"))?;
+  _call_site(&named, src)
+}
+
 fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
-  let func = node.field("function")?;
-  let (name, receiver) = _extract_callee_name(&func, src)?;
-  let line = node.start_pos().line() as u32 + 1;
+  _call_site(&node.field("function")?, src)
+}
+
+/// A call of what the expression `func` names.
+fn _call_site<'a, D: Doc>(func: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
+  let (name, receiver) = _extract_callee_name(func, src)?;
+  let line = func.start_pos().line() as u32 + 1;
   Some(CallSite {
     name,
     receiver: crate::core::bounded_receiver(receiver),
@@ -1676,17 +1898,117 @@ fn _extract_callee_name<'a, D: Doc>(
 //   from . import x
 // ---------------------------------------------------------------------------
 
-fn _walk_imports<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<ImportBinding>) {
-  for child in node.children() {
-    let kind = child.kind();
-    let kind: &str = kind.as_ref();
-    let line = child.start_pos().line() as u32 + 1;
-    match kind {
-      "import_statement" => _handle_import_statement(&child, src, line, out),
-      "import_from_statement" => _handle_import_from(&child, src, line, out),
-      _ => {}
+/// The names that the module `root` imports. One of a block that may not run
+/// counts only where nothing above it binds the name (`UseScope::gives_way`), and
+/// one that two branches of an `if` bind is left to the rules by name.
+fn _walk_imports<'a, D: Doc>(root: &Node<'a, D>, src: &[u8], out: &mut Vec<ImportBinding>) {
+  // Where `out` has the import of each name, if one of them is meant, and whether that
+  // one gives way.
+  let mut given: HashMap<String, Option<(usize, bool)>> = HashMap::new();
+  visit_imports(root, &mut |statement, scope| {
+    if !scope.is_of_module() {
+      return;
     }
+    let line = statement.start_pos().line() as u32 + 1;
+    let mut found = Vec::new();
+    match statement.kind().as_ref() {
+      "import_statement" => _handle_import_statement(statement, src, line, &mut found),
+      _ => _handle_import_from(statement, src, line, &mut found),
+    }
+    for binding in found {
+      let of = |b: &ImportBinding| (b.module.clone(), b.imported.clone());
+      match given.get(&binding.local).copied() {
+        Some(_) if scope.gives_way() => continue,
+        Some(Some((at, false))) if scope == UseScope::Branch => {
+          if of(&out[at]) != of(&binding) {
+            given.insert(binding.local, None);
+          }
+          continue;
+        }
+        Some(None) if scope == UseScope::Branch => continue,
+        _ => {}
+      }
+      let at = (out.len(), scope.gives_way());
+      given.insert(binding.local.clone(), Some(at));
+      out.push(binding);
+    }
+  });
+  out.retain(|binding| given.get(&binding.local) != Some(&None));
+}
+
+/// Whether the statement `node` is `if __name__ == "__main__":`.
+fn _is_script<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  let condition = node
+    .field("condition")
+    .filter(|_| node.kind() == "if_statement");
+  let is_main = |c: &str| {
+    let has_both = c.contains("__name__") && c.contains("__main__");
+    has_both && !c.contains("!=")
+  };
+  condition.is_some_and(|c| is_main(&c.text()))
+}
+
+/// Visits the import statements of the module `root` in their order, each with
+/// where it stands.
+pub fn visit_imports<'a, D: Doc>(
+  root: &Node<'a, D>,
+  visit: &mut impl FnMut(&Node<'a, D>, UseScope),
+) {
+  let mut rest = vec![(root.clone(), UseScope::default())];
+  while let Some((node, scope)) = rest.pop() {
+    if matches!(
+      node.kind().as_ref(),
+      "import_statement" | "import_from_statement"
+    ) {
+      visit(&node, scope);
+      continue;
+    }
+    let first = rest.len();
+    let children = node.children().filter(|c| c.is_named());
+    rest.extend(children.filter_map(|c| _scope_of_imports(&c, &node, scope).map(|s| (c, s))));
+    rest[first..].reverse();
   }
+}
+
+/// The scope of the imports in `node`, if it can have any. `parent`, the node
+/// around it, is in `scope`.
+fn _scope_of_imports<'a, D: Doc>(
+  node: &Node<'a, D>,
+  parent: &Node<'a, D>,
+  scope: UseScope,
+) -> Option<UseScope> {
+  // What is no import of the module's stays so.
+  let below = |kind| match scope {
+    UseScope::Fallback if kind == UseScope::Branch => scope,
+    UseScope::Module(_) | UseScope::Branch | UseScope::Fallback => kind,
+    UseScope::Inline if kind == UseScope::Skipped => UseScope::Function,
+    _ => scope,
+  };
+  Some(match node.kind().as_ref() {
+    "import_statement" | "import_from_statement" => scope,
+    "function_definition" => UseScope::Function,
+    "class_definition" => below(UseScope::Inline),
+    "block" | "elif_clause" | "else_clause" if parent.kind() == "if_statement" => {
+      let condition = parent.field("condition").map(|n| n.text().to_string());
+      let condition = condition.unwrap_or_default();
+      let is_typing = |c: &str| c == "TYPE_CHECKING" || c.ends_with(".TYPE_CHECKING");
+      // The branch that other files do not come to.
+      let (is_then, why) = match condition.strip_prefix("not ") {
+        Some(c) if is_typing(c) => (false, UseScope::Skipped),
+        _ if is_typing(&condition) => (true, UseScope::Skipped),
+        _ if _is_script(parent) => (true, UseScope::Script),
+        _ => return Some(below(UseScope::Branch)),
+      };
+      match is_then == (node.kind() == "block") {
+        true => below(why),
+        false => scope,
+      }
+    }
+    "except_clause" | "except_group_clause" => below(UseScope::Fallback),
+    "case_clause" => below(UseScope::Branch),
+    kind if kind == "decorated_definition" || _is_compound(kind) => scope,
+    _ => return None,
+  })
 }
 
 fn _handle_import_statement<'a, D: Doc>(

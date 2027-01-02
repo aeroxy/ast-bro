@@ -105,22 +105,16 @@ pub fn apply_delta_to_deps(
   })
 }
 
-/// Whether a file's imports resolve to the same files in both edge lists.
+/// Whether a file's imports resolve to the same files in both edge lists, and run as
+/// late.
 fn same_targets(before: Option<&Vec<DepEdge>>, after: Option<&Vec<DepEdge>>) -> bool {
-  let targets = |edges: Option<&Vec<DepEdge>>| -> HashSet<PathBuf> {
-    edges
-      .into_iter()
-      .flatten()
-      .map(|e| e.target.clone())
-      .collect()
-  };
+  fn targets(edges: Option<&Vec<DepEdge>>) -> impl Iterator<Item = (&Path, bool)> {
+    let edges = edges.into_iter().flatten();
+    edges.map(|e| (e.target.as_path(), e.scope.is_late()))
+  }
   // The same imports resolve in the same order, so most files stop here.
-  let in_order = before
-    .into_iter()
-    .flatten()
-    .map(|e| &e.target)
-    .eq(after.into_iter().flatten().map(|e| &e.target));
-  in_order || targets(before) == targets(after)
+  targets(before).eq(targets(after))
+    || targets(before).collect::<HashSet<_>>() == targets(after).collect::<HashSet<_>>()
 }
 
 /// What an import resolves against after an update: the project's
@@ -471,8 +465,11 @@ pub fn apply_delta_to_calls(
     let by_scope =
       resolve::receiver_is_self_like(receiver) && !resolve::receiver_is_scope_shifting(receiver);
     // Most stand beside the caller.
-    let scope = |qn: &Qn| qn.as_str().len() - qn.name().len();
-    let is_beside = || qn.as_str()[..scope(qn)] == e.source.as_str()[..scope(&e.source)];
+    let scope = || resolve::scope_of(&e.source, &receiver_tables, &calls.callable_meta);
+    let is_beside = || {
+      let around = qn.as_str().rsplit_once("::").map(|(around, _)| around);
+      e.receiver_scope != ReceiverScope::Header && around == Some(scope())
+    };
     if !is_function(qn) || !on_base && (!by_scope || is_beside()) {
       return true;
     }
@@ -908,6 +905,7 @@ pub fn apply_delta_to_calls(
           kind: e.kind,
           line: e.line,
           implicit: e.receiver_scope == ReceiverScope::Implicit,
+          in_header: e.receiver_scope == ReceiverScope::Header,
         };
         let in_scope = if e.receiver_local {
           None

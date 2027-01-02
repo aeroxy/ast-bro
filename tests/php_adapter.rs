@@ -279,6 +279,53 @@ fn an_enum_is_outlined_and_its_methods_call() {
   assert!(found.contains("enum Suit"), "{found}");
 }
 
+/// `if (! function_exists('app')) { … }` is how a helper is declared (#394).
+#[test]
+fn what_an_if_declares_is_outlined() {
+  let r = common::Repo::new();
+  let text = "\
+<?php
+namespace Shop;
+/** The helpers. */
+if (! function_exists('app')) {
+    /** The application. */
+    function app($name = null) { return make($name); }
+} elseif (OLD) {
+    class Own {}
+} else {
+    if (NEW) { interface Face {} }
+}
+if (X):
+    enum Suit { case Hearts; }
+else:
+    function suit() {}
+endif;
+function make($name) { return app(); }
+";
+  r.write("helpers.php", text);
+  let map = ok(&r, &["map", "helpers.php"]);
+  for row in [
+    "/** The application. */",
+    "function app($name = null)  L6",
+    "class Own  L8",
+    "interface Face  L10",
+    "enum Suit  L13",
+    "function suit()  L15",
+    "function make($name)  L17",
+  ] {
+    let is_there = |l: &str| l.trim_start().starts_with(row);
+    assert!(map.lines().any(is_there), "{row}: {map}");
+  }
+  assert!(!map.contains("The helpers"), "{map}");
+  for (target, caller) in [
+    ("make", "Shop::app  (Exact)"),
+    ("app", "Shop::make  (Exact)"),
+  ] {
+    let out = ok(&r, &["callers", target, "."]);
+    assert!(out.contains(caller), "{target}: {out}");
+  }
+}
+
 #[test]
 fn a_constant_has_its_name() {
   let r = common::Repo::new();

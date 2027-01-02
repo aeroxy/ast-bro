@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use crate::deps::extract::UseScope;
 use crate::deps::graph::{DepEdge, DepGraph, ImportKind};
 
 #[derive(Debug, Clone)]
@@ -15,6 +16,8 @@ pub struct DepHit {
   pub kind: ImportKind,
   pub line: u32,
   pub local_name: Option<String>,
+  /// `UseScope::is_late`
+  pub late: bool,
 }
 
 /// A traversal plus the fact an agent can't otherwise see: whether the walk
@@ -65,12 +68,17 @@ pub fn reverse_info<F: Fn(&DepEdge) -> bool>(
       .cloned()
       .unwrap_or_default()
       .into_iter()
-      .map(|src| DepEdge {
-        target: src,
-        kind: ImportKind::Bare,
-        line: 0,
-        local_name: None,
-        raw_path: None,
+      .map(|src| {
+        let edges = graph.forward.get(&src).into_iter().flatten();
+        let scope = edges.filter(|e| e.target == p).map(|e| e.scope).next();
+        DepEdge {
+          target: src,
+          kind: ImportKind::Bare,
+          line: 0,
+          local_name: None,
+          raw_path: None,
+          scope: scope.unwrap_or_else(UseScope::default),
+        }
       })
       .collect::<Vec<_>>()
   };
@@ -124,6 +132,7 @@ where
           kind: e.kind,
           line: e.line,
           local_name: e.local_name,
+          late: e.scope.is_late(),
         });
       }
       if first_visit {

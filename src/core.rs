@@ -224,6 +224,14 @@ const MAX_VALUE: usize = 80;
 const MIN_VALUE: usize = 20;
 
 impl Declaration {
+  /// The value of a constant, a variable or a field, as its signature has it.
+  pub(crate) fn value(&self) -> Option<&str> {
+    let at = name_in(&self.signature, &self.name)?;
+    let behind = &self.signature[at + self.name.len()..];
+    let value = behind[_value_start(behind)?..].trim_start();
+    value.strip_prefix('=').map(str::trim_start)
+  }
+
   /// The signature as an outline shows it. The value of a constant, a variable
   /// or a field ends early where it is long: a table or a component is most of
   /// its file (#383).
@@ -552,6 +560,9 @@ pub enum ReceiverScope {
   /// `fun Foo.bar() = Tax()`), and a Scala star import in the body or the class
   /// another `Tax` (`{ import q._; Tax(1) }`), as can a Rust glob of an enum.
   Implicit,
+  /// There is none, and the call stands in the header of a class, which sees no method of
+  /// it, but those of a Kotlin companion: `own()` in `class Box(x: Int = own()) : Base(own())`.
+  Header,
   /// There is none, and the callee is a value that the code around the call binds
   /// itself, such as the parameter `cb` in `function f(cb) { cb(); }`. No function of
   /// that name is meant (#166). Nor is one where the receiver is the `this` of an
@@ -934,7 +945,8 @@ fn _native_kind(d: &Declaration, lang: &str) -> Option<String> {
         Some("case object".to_string())
       } else if starts_with_kw("object") {
         Some("object".to_string())
-      } else if starts_with_kw("trait") {
+      } else if d.kind == DeclarationKind::Interface {
+        // `sealed trait` too.
         Some("trait".to_string())
       } else {
         None

@@ -1,7 +1,9 @@
 use super::base::{collapse_ws, field_text, walk_back, without_comments, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
+use std::collections::HashSet;
 use std::path::Path;
+use std::rc::Rc;
 
 pub struct JavaAdapter;
 
@@ -198,6 +200,15 @@ fn _type_to_decl<'a, D: Doc>(
     }
   }
 
+  // Its initializer blocks, `static { … }` and `{ … }`.
+  let mut calls = Vec::new();
+  for part in node
+    .field("body")
+    .iter()
+    .flat_map(|b| super::base::loose(b, &children))
+  {
+    _walk_calls_in_body(&part, src, &mut calls);
+  }
   let range = node.range();
   Declaration {
     kind,
@@ -218,7 +229,7 @@ fn _type_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -258,8 +269,8 @@ fn _member_to_decl<'a, D: Doc>(
       _extract_calls(node, src)
     }
     // An enum constant's arguments run when the enum is initialized, and so
-    // do the field initializers of its class body. `_extract_calls` would
-    // walk the body alone; the whole constant stops at the body's methods.
+    // do the field initializers of its class body, whose methods are no
+    // declarations of their own. `_extract_calls` would walk the body alone.
     DeclarationKind::EnumMember => {
       let mut calls = Vec::new();
       _walk_calls_in_body(node, src, &mut calls);
@@ -582,37 +593,36 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   out
 }
 
+/// Every call below `node`. Nothing in a body is a declaration of its own, so the
+/// calls in a lambda (#179) and in a local or an anonymous class (#330) are the
+/// enclosing one's.
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
+  let mut around = super::base::Around::default();
   crate::adapters::base::walk_preorder(node, |node| {
-    let kind = node.kind();
-    let kind: &str = kind.as_ref();
-    if matches!(
-      kind,
-      "class_declaration"
-        | "interface_declaration"
-        | "annotation_type_declaration"
-        | "enum_declaration"
-        | "record_declaration"
-        | "method_declaration"
-        | "constructor_declaration"
-        | "compact_constructor_declaration"
-    ) {
-      // A lambda is walked through: an anonymous closure is no declaration of its own, so its calls
-      // are the enclosing one's (#179).
-      return false;
-    }
-
-    if kind == "method_invocation" {
-      if let Some(cs) = _call_site_from_method_invocation(node, src) {
-        out.push(cs);
+    around.reach(node);
+    let call = match node.kind().as_ref() {
+      "class_body" | "interface_body" | "enum_body" => {
+        around.enter(node, Some(("this", _method_names(node))));
+        None
       }
-    } else if kind == "object_creation_expression" {
-      if let Some(cs) = _call_site_from_object_creation(node, src) {
-        out.push(cs);
-      }
-    }
+      "method_invocation" => _call_site_from_method_invocation(node, src),
+      "object_creation_expression" => _call_site_from_object_creation(node, src),
+      _ => None,
+    };
+    out.extend(call.and_then(|cs| around.settle(cs, true)));
     true
   });
+}
+
+/// The names of the methods in `body`, that of a class.
+fn _method_names<'a, D: Doc>(body: &Node<'a, D>) -> Rc<HashSet<String>> {
+  // The members of an enum stand behind its constants, in a node of their own.
+  let of_enum = body
+    .children()
+    .find(|c| c.kind() == "enum_body_declarations");
+  let members = of_enum.as_ref().unwrap_or(body).children();
+  let methods = members.filter(|m| m.kind() == "method_declaration");
+  Rc::new(methods.filter_map(|m| field_text(&m, "name")).collect())
 }
 
 fn _call_site_from_method_invocation<'a, D: Doc>(

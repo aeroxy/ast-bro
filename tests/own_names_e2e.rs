@@ -401,8 +401,8 @@ fn a_python_statement_at_the_top_binds_names_of_the_file() {
   }
 }
 
-/// A star import may bind any name, but one that has its value behind it, and no function in
-/// a block is in the graph.
+/// A star import may bind any name, but one that has its value behind it. A function in a
+/// block is one of the file.
 #[test]
 fn a_python_name_that_a_block_binds() {
   let r = repo();
@@ -426,7 +426,7 @@ fn a_python_name_that_a_block_binds() {
     found,
     ["util.py::total (Exact)", "util.py::wait (Exact)", open]
   );
-  assert_eq!(callees(&r, "g", false), [open]);
+  assert_eq!(callees(&r, "g", false), ["other.py::render (Exact)"]);
   assert_eq!(callees(&r, "load", false), ["util.py::wait (Exact)"]);
   assert_eq!(callees(&r, "h", false), ["util.py::total (Exact)"]);
 }

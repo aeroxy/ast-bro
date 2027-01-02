@@ -511,9 +511,10 @@ pub fn render_callees_text(
       .unwrap_or(target)
   };
   // A type's callees are its ancestors, so an answer of types alone counts
-  // ancestors; one with a function in it counts callees, its type sections
-  // saying "ancestor" in their own headers.
-  let label = if !type_groups.is_empty() && groups.iter().all(|g| g.of_type) {
+  // ancestors; one with a function in it, or with what a class calls itself,
+  // counts callees, its type sections saying "ancestor" in their own headers.
+  let no_calls = groups.iter().all(|g| g.of_type && g.total == 0);
+  let label = if !type_groups.is_empty() && no_calls {
     "ancestor"
   } else {
     "callee"

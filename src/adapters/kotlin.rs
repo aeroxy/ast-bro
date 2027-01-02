@@ -5,9 +5,10 @@ use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult,
 use ast_grep_core::tree_sitter::StrDoc;
 use ast_grep_core::{AstGrep, Doc, Node};
 use ast_grep_language::SupportLang;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 
 pub struct KotlinAdapter;
 
@@ -539,6 +540,7 @@ fn _type_to_decl<'a, D: Doc>(
 
   let mut children = _primary_ctor_fields(node, src);
   children.extend(_collect_type_children(node, src, kind.as_str()));
+  let calls = _type_calls(node, src, &children);
 
   let range = node.range();
   Declaration {
@@ -560,7 +562,7 @@ fn _type_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -576,6 +578,7 @@ fn _object_to_decl<'a, D: Doc>(
   let signature = _type_signature(node, src);
 
   let children = _collect_type_children(node, src, DeclarationKind::Class.as_str());
+  let calls = _type_calls(node, src, &children);
 
   let range = node.range();
   Declaration {
@@ -597,7 +600,7 @@ fn _object_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -613,6 +616,7 @@ fn _companion_to_decl<'a, D: Doc>(
   let signature = _type_signature(node, src);
 
   let children = _collect_type_children(node, src, DeclarationKind::Class.as_str());
+  let calls = _type_calls(node, src, &children);
 
   let range = node.range();
   Declaration {
@@ -634,7 +638,7 @@ fn _companion_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -730,7 +734,12 @@ fn _class_parameter_to_field<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Opti
   // property's (#181).
   let mut calls = Vec::new();
   _walk_calls_in_body(node, src, &mut calls);
-  crate::adapters::base::mark_own_names(&mut calls, &_constructor_names(node.parent()));
+  let mut around = node.ancestors();
+  let constructor = around.find(|a| a.kind() == "primary_constructor");
+  super::base::mark_header(&mut calls);
+  if let Some(class) = constructor.and_then(|c| c.parent()) {
+    _mark_constructor_names(&class, &mut calls);
+  }
 
   let range = node.range();
   let mut decl = Declaration {
@@ -899,6 +908,9 @@ fn _enum_entry_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
   )))
   .trim_end_matches(',')
   .to_string();
+  // What it gives to the enum's constructor, and what its own body calls.
+  let mut calls = Vec::new();
+  _walk_calls_in_body(node, src, &mut calls);
 
   let range = node.range();
   Some(Declaration {
@@ -920,7 +932,7 @@ fn _enum_entry_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
     modifiers: Vec::new(),
     deprecated: false,
     children: Vec::new(),
-    calls: Vec::new(),
+    calls,
   })
 }
 
@@ -976,7 +988,8 @@ fn _type_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
 fn _callable_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
   let mut cut = None;
   for c in node.children() {
-    if c.kind() == "function_body" || c.kind() == "block" {
+    // A secondary constructor has its body right in it.
+    if matches!(c.kind().as_ref(), "function_body" | "block" | "{") {
       cut = Some(c.range().start);
       break;
     }
@@ -1094,7 +1107,10 @@ fn _strip_leading_annotations(text: &str) -> String {
 /// `@Of<Int>("x")`, `@[A B]`.
 fn _past_annotation(s: &str) -> Option<&str> {
   let s = s.strip_prefix('@')?;
-  let past_name = |s: &str| s.trim_start_matches(|c| _is_word(c) || c == '.').len();
+  let past_name = |s: &str| {
+    let is_of_name = |c| _is_word(c) || matches!(c, '.' | '`');
+    s.trim_start_matches(is_of_name).len()
+  };
   let mut rest = &s[s.len() - past_name(s)..];
   if let Some(behind) = rest.strip_prefix(':') {
     rest = &behind[behind.len() - past_name(behind)..];
@@ -1122,6 +1138,8 @@ fn _past_brackets(s: &str, open: u8, close: u8) -> &str {
           continue;
         }
       }
+      // The arrow of `@Of<(Int) -> Unit>` closes nothing.
+      b'-' if bytes.get(i + 1) == Some(&b'>') => i += 1,
       b if b == open => depth += 1,
       b if b == close => depth -= 1,
       _ => {}
@@ -1201,8 +1219,7 @@ fn _decl_name_or<'a, D: Doc>(node: &Node<'a, D>, fallback: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// The calls a property makes, as its own (#181): in its initializer or
-/// delegate, and in its getter's and setter's bodies, which the body walk
-/// stops at when it meets them inside a callable.
+/// delegate, and in its getter's and setter's bodies.
 fn _property_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
   for c in node.children() {
@@ -1216,47 +1233,93 @@ fn _property_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> 
   }
   // The parameters of the class's constructor are in scope in its initializers.
   let class = node.parent().and_then(|body| body.parent());
-  let constructor = class.and_then(|c| c.children().find(|c| c.kind() == "primary_constructor"));
-  crate::adapters::base::mark_own_names(&mut out, &_constructor_names(constructor));
+  if let Some(class) = class {
+    _mark_constructor_names(&class, &mut out);
+  }
   _mark_implicit(node, &mut out);
   out
 }
 
-/// The names of the parameters in a class's `constructor`, also of those that
-/// are no properties.
-fn _constructor_names<'a, D: Doc>(
-  constructor: Option<Node<'a, D>>,
-) -> std::collections::HashSet<String> {
-  let mut names = std::collections::HashSet::new();
+/// The calls that the class or object `node` makes itself: in the defaults of its
+/// plain parameters and in what it gives to its bases (#289), and in its `init`
+/// blocks (#294). Its declarations `children` have their own.
+fn _type_calls<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  children: &[Declaration],
+) -> Vec<CallSite> {
+  let constructor = node.children().find(|c| c.kind() == "primary_constructor");
+  let bases = node
+    .children()
+    .filter(|c| c.kind() == "delegation_specifier");
+  let parameters = constructor
+    .iter()
+    .flat_map(|n| super::base::loose(n, children));
+  let mut out = Vec::new();
+  for part in bases.chain(parameters) {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
+  super::base::mark_header(&mut out);
+  let body = _type_body(node);
+  for part in body.iter().flat_map(|n| super::base::loose(n, children)) {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
+  _mark_constructor_names(node, &mut out);
+  out
+}
+
+/// Notes the `calls` of what the parameters of the constructor of `class` bind, also of those
+/// that are no properties.
+fn _mark_constructor_names<'a, D: Doc>(class: &Node<'a, D>, calls: &mut [CallSite]) {
+  let (mut names, mut given) = (HashSet::new(), HashSet::new());
+  let constructor = class.children().find(|c| c.kind() == "primary_constructor");
   if let Some(constructor) = constructor {
     crate::adapters::base::walk_preorder(&constructor, |n| {
-      if n.kind() == "class_parameter" {
-        names.insert(_decl_name_or(n, ""));
+      if n.kind() != "class_parameter" {
+        return true;
       }
-      n.kind() != "class_parameter"
+      let name = _decl_name_or(n, "");
+      let mut bare = calls.iter().filter(|c| c.receiver.is_none());
+      if bare.any(|c| c.name == name) && _may_be_called(n, class) {
+        given.insert(name.clone());
+      }
+      names.insert(name);
+      false
     });
   }
-  names
+  crate::adapters::base::mark_own_names(calls, &names);
+  crate::adapters::base::mark_given(calls, &given);
 }
 
 fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
-  let body = _callable_body(node).unwrap_or_else(|| node.clone());
-  _walk_calls_in_body(&body, src, &mut out);
-  // The parameters stand outside the body.
-  let parameters: Vec<_> = node
+  for part in super::base::calling_parts(node, _callable_body(node), "function_value_parameters") {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
+  // What the parameters bind, which the walk of a body does not see.
+  let parameters = _parameters(node);
+  let bound = parameters.iter().map(|p| _decl_name_or(p, "")).collect();
+  crate::adapters::base::mark_own_names(&mut out, &bound);
+  _mark_implicit(node, &mut out);
+  crate::adapters::base::mark_given(&mut out, &_given(node));
+  out
+}
+
+fn _parameters<'a, D: Doc>(function: &Node<'a, D>) -> Vec<Node<'a, D>> {
+  function
     .children()
     .filter(|c| c.kind() == "function_value_parameters")
     .flat_map(|c| c.children().collect::<Vec<_>>())
     .filter(|c| c.kind() == "parameter")
-    .collect();
-  let bound = parameters.iter().map(|p| _decl_name_or(p, "")).collect();
-  crate::adapters::base::mark_own_names(&mut out, &bound);
-  _mark_implicit(node, &mut out);
+    .collect()
+}
+
+/// The parameters of `function` that a call in its body can mean.
+fn _given<'a, D: Doc>(function: &Node<'a, D>) -> HashSet<String> {
+  let body = _callable_body(function).unwrap_or_else(|| function.clone());
+  let parameters = _parameters(function);
   let may_be_called = parameters.iter().filter(|p| _may_be_called(p, &body));
-  let given = may_be_called.map(|p| _decl_name_or(p, "")).collect();
-  crate::adapters::base::mark_given(&mut out, &given);
-  out
+  may_be_called.map(|p| _decl_name_or(p, "")).collect()
 }
 
 /// Whether a call of its name in the `body` means the `parameter`. Kotlin passes over
@@ -1319,10 +1382,14 @@ pub(crate) const PLAIN_TYPES: [&str; 16] = [
 /// Notes on the calls of the extension `node` (`fun Foo.bar()`, `val Foo.x`)
 /// that they may have its receiver.
 fn _mark_implicit<'a, D: Doc>(node: &Node<'a, D>, calls: &mut [CallSite]) {
-  let extension = node.children().any(|c| c.kind() == ".");
+  let extension = _is_extension(node);
   for c in calls.iter_mut().filter(|_| extension) {
     c.receiver_scope = ReceiverScope::Implicit;
   }
+}
+
+fn _is_extension<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  node.children().any(|c| c.kind() == ".")
 }
 
 fn _callable_body<'a, D: Doc>(node: &Node<'a, D>) -> Option<Node<'a, D>> {
@@ -1331,22 +1398,21 @@ fn _callable_body<'a, D: Doc>(node: &Node<'a, D>) -> Option<Node<'a, D>> {
     .find(|c| c.kind() == "function_body" || c.kind() == "block")
 }
 
+/// Every call below `node`. Nothing in a body is a declaration of its own, so the
+/// calls in a lambda (#179), a local function and a local or anonymous class
+/// (#330) are the enclosing one's. `Tax(1)` beside a local `class Tax` builds no
+/// other `Tax`.
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
   let first = out.len();
-  // `Tax(1)` beside a local `class Tax` builds no other `Tax`.
-  let mut bound = std::collections::HashSet::new();
-  // Where the last lambda ends, inside which a call may have its receiver, and
-  // the last anonymous object, which sees what its base has.
-  let (mut lambda, mut object) = (0, 0);
+  let mut around = super::base::Around::default();
+  // Where the last scope ends in which a call may have a receiver that is not
+  // written, a lambda, an extension, a class with a supertype, and the last of
+  // these classes, which sees the classes that its base holds.
+  let (mut implicit, mut object) = (0, 0);
   crate::adapters::base::walk_preorder(node, |node| {
+    around.reach(node);
     let kind = node.kind();
     let kind: &str = kind.as_ref();
-    if matches!(kind, "lambda_literal" | "anonymous_function") {
-      lambda = lambda.max(node.range().end);
-    }
-    if kind == "class_body" {
-      object = object.max(node.range().end);
-    }
     if matches!(
       kind,
       "function_declaration"
@@ -1354,42 +1420,59 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
         | "object_declaration"
         | "variable_declaration"
         | "parameter"
+        | "class_parameter"
         | "catch_block"
     ) {
-      bound.insert(_decl_name_or(node, ""));
+      around.bind(&_decl_name_or(node, ""));
     }
-    if matches!(
-      kind,
-      // A lambda or an anonymous `fun` is walked through: an anonymous closure
-      // is no declaration of its own, so its calls are the enclosing one's
-      // (#179), which is most of the calls in `forEach { }` and scope-function
-      // code.
-      "function_declaration"
-        | "class_declaration"
-        | "object_declaration"
-        | "secondary_constructor"
-        // An accessor's calls are its property's, which `_property_calls`
-        // walks into. One met inside a callable or an initializer belongs to
-        // a local or anonymous object's property, which reaches no
-        // declaration of the graph: its calls are lost.
-        | "getter"
-        | "setter"
-    ) {
-      return false;
-    }
-
-    if kind == "call_expression" {
-      if let Some(mut cs) = _call_site_from_call_kt(node, src) {
-        if node.range().start < lambda {
-          cs.receiver_scope = ReceiverScope::Implicit;
-        }
-        cs.receiver_local = node.range().start < object;
-        out.push(cs);
+    match kind {
+      "class_body" | "enum_class_body" => {
+        around.enter(node, Some(("this", _method_names(node))));
       }
+      "function_declaration"
+      | "class_declaration"
+      | "object_literal"
+      | "secondary_constructor"
+      | "lambda_literal"
+      | "anonymous_function" => {
+        let is_function = kind == "function_declaration";
+        let is_extension = is_function && _is_extension(node);
+        around.enter(node, is_extension.then(|| ("this", Rc::default())));
+        if is_function {
+          _given(node).iter().for_each(|name| around.give(name));
+        }
+        let has_super = node.children().any(|c| c.kind() == "delegation_specifier");
+        if is_extension || has_super || matches!(kind, "lambda_literal" | "anonymous_function") {
+          implicit = implicit.max(node.range().end);
+        }
+        if has_super {
+          object = object.max(node.range().end);
+        }
+      }
+      "call_expression" => {
+        let call = _call_site_from_call_kt(node, src);
+        if let Some(mut cs) = call.and_then(|cs| around.settle(cs, true)) {
+          let at = node.range().start;
+          if at < implicit {
+            cs.receiver_scope = ReceiverScope::Implicit;
+          }
+          cs.receiver_local |= at < object && cs.first_name().starts_with(char::is_uppercase);
+          out.push(cs);
+        }
+      }
+      _ => {}
     }
     true
   });
-  crate::adapters::base::mark_own_names(&mut out[first..], &bound);
+  around.mark(&mut out[first..]);
+}
+
+/// The names of the methods in `body`, that of a class.
+fn _method_names<'a, D: Doc>(body: &Node<'a, D>) -> Rc<HashSet<String>> {
+  let methods = body
+    .children()
+    .filter(|m| m.kind() == "function_declaration");
+  Rc::new(methods.map(|m| _decl_name_or(&m, "")).collect())
 }
 
 fn _call_site_from_call_kt<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {

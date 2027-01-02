@@ -111,8 +111,8 @@ pub(crate) struct Reach<'a> {
   /// The numbers by the path a qn starts with. A file whose path below the
   /// root is not UTF-8 has none, as its qn names another path.
   names: HashMap<String, u32>,
-  /// By number, the files a file imports.
-  imports: Vec<Vec<u32>>,
+  /// By number, the files a file imports when it loads, and those that it imports later.
+  imports: Vec<[Vec<u32>; 2]>,
 }
 
 impl<'a> Reach<'a> {
@@ -122,15 +122,19 @@ impl<'a> Reach<'a> {
       let next = numbers.len() as u32;
       *numbers.entry(file).or_insert(next)
     };
-    let edges: Vec<(u32, Vec<u32>)> = deps
+    let edges: Vec<(u32, [Vec<u32>; 2])> = deps
       .forward
       .iter()
       .map(|(file, edges)| {
         let from = number(file);
-        (from, edges.iter().map(|e| number(&e.target)).collect())
+        let mut targets = [Vec::new(), Vec::new()];
+        for e in edges {
+          targets[usize::from(e.scope.is_late())].push(number(&e.target));
+        }
+        (from, targets)
       })
       .collect();
-    let mut imports = vec![Vec::new(); numbers.len()];
+    let mut imports = vec![[Vec::new(), Vec::new()]; numbers.len()];
     for (from, targets) in edges {
       imports[from as usize] = targets;
     }
@@ -147,19 +151,22 @@ impl<'a> Reach<'a> {
   }
 
   /// `from` and every file it reaches in at most 8 imports: the files of
-  /// `traverse::forward(deps, from, 8)`. That walk clones each file's edge
-  /// list and builds a hit per file, and resolved barrel imports put whole
-  /// packages in a closure.
+  /// `traverse::forward(deps, from, 8)`, but for what another file than `from`
+  /// imports in a function or later still, whose names are its own. That walk
+  /// clones each file's edge list and builds a hit per file, and resolved barrel
+  /// imports put whole packages in a closure.
   pub(crate) fn closure(&self, from: &Path) -> Closure {
     let mut seen = Closure(vec![0; self.imports.len().div_ceil(64)]);
     let mut frontier: Vec<u32> = self.numbers.get(from).copied().into_iter().collect();
     for &file in &frontier {
       seen.insert(file);
     }
-    for _ in 0..8 {
+    for step in 0..8 {
       let mut next = Vec::new();
       for file in frontier {
-        for &target in &self.imports[file as usize] {
+        let [now, late] = &self.imports[file as usize];
+        let late = late.iter().filter(|_| step == 0);
+        for &target in now.iter().chain(late) {
           if seen.insert(target) {
             next.push(target);
           }
@@ -222,6 +229,7 @@ mod tests {
     let edge = |target: PathBuf| crate::deps::DepEdge {
       target,
       kind: crate::deps::graph::ImportKind::Bare,
+      scope: crate::deps::extract::UseScope::default(),
       line: 1,
       local_name: None,
       raw_path: None,

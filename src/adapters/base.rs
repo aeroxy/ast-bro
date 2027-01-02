@@ -1,6 +1,9 @@
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
+use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::Path;
+use std::rc::Rc;
 
 pub trait LanguageAdapter {
   fn language_name(&self) -> &'static str;
@@ -51,9 +54,20 @@ pub fn walk_preorder<'r, D: Doc>(root: &Node<'r, D>, mut visit: impl FnMut(&Node
 /// calls around it; a call on a line that both see has no type.
 #[derive(Default)]
 pub struct ReceiverTypes {
-  outer: std::collections::HashMap<String, Option<String>>,
-  /// What closures bind, by name: type, first and last line.
-  scoped: std::collections::HashMap<String, Vec<(Option<String>, u32, u32)>>,
+  outer: HashMap<String, Option<String>>,
+  /// What closures bind, by name: the type, and the closure's lines.
+  scoped: HashMap<String, Vec<(Option<String>, Lines)>>,
+}
+
+/// The lines of a node, from 1.
+type Lines = RangeInclusive<u32>;
+
+fn lines_of<D: Doc>(node: &Node<'_, D>) -> Lines {
+  // An indented Scala block reaches to the next token.
+  let text = node.text();
+  let blank = text[text.trim_end().len()..].matches('\n').count();
+  let last = node.end_pos().line() - blank;
+  node.start_pos().line() as u32 + 1..=last as u32 + 1
 }
 
 impl ReceiverTypes {
@@ -77,10 +91,12 @@ impl ReceiverTypes {
 
   /// Record that a closure written over `node`'s lines binds `name`.
   pub fn bind_in<D: Doc>(&mut self, node: &Node<'_, D>, name: &str, ty: Option<String>) {
-    let first = node.start_pos().line() as u32 + 1;
-    let last = node.end_pos().line() as u32 + 1;
-    let all = self.scoped.entry(name.to_string()).or_default();
-    all.push((ty, first, last));
+    self.bind_on(lines_of(node), name, ty);
+  }
+
+  fn bind_on(&mut self, lines: Lines, name: &str, ty: Option<String>) {
+    let bound = self.scoped.entry(name.to_string()).or_default();
+    bound.push((ty, lines));
   }
 
   /// Take in what the function `node`, nested in this one, binds. Its names are
@@ -101,7 +117,7 @@ impl ReceiverTypes {
   pub fn forget_heads(&mut self, names: &[String]) {
     let names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
     let is_one = |t: &str| names.contains(t.split('.').next().unwrap_or(t));
-    let scoped = self.scoped.values_mut().flatten().map(|(ty, ..)| ty);
+    let scoped = self.scoped.values_mut().flatten().map(|(ty, _)| ty);
     for ty in self.outer.values_mut().chain(scoped) {
       if ty.as_deref().is_some_and(is_one) {
         *ty = None;
@@ -126,28 +142,46 @@ impl ReceiverTypes {
     self.outer.get(name).and_then(|t| t.as_deref())
   }
 
-  /// The type of `name` on `line`: a closure's binding where one covers
-  /// the line, else the function's.
+  /// What the closures on `line` bind as `name`, with the lines of each.
+  fn covering(&self, name: &str, line: u32) -> impl Iterator<Item = &(Option<String>, Lines)> {
+    let bound = self.scoped.get(name).into_iter().flatten();
+    bound.filter(move |(_, lines)| lines.contains(&line))
+  }
+
+  /// The type of `name` on `line`: that of the innermost closure around it which
+  /// binds the name, else the function's. On the first and the last line of one
+  /// a call can stand outside of it, so the types have to agree there. The field
+  /// of an object (`self.f`) has its type only where no closure further in binds
+  /// the object again.
   fn get_at(&self, name: &str, line: u32) -> Option<&str> {
-    let scoped = self.scoped.get(name).into_iter().flatten();
-    let mut covering = scoped.filter(|(_, first, last)| (*first..=*last).contains(&line));
-    match covering.next() {
-      None => self.get(name),
-      Some((ty, first, last)) => {
+    let width = |lines: &Lines| lines.end() - lines.start();
+    let (mut around, mut within, mut at_edge) = (None, u32::MAX, None);
+    for (ty, lines) in self.covering(name, line) {
+      if [*lines.start(), *lines.end()].contains(&line) {
         let ty = ty.as_deref()?;
-        // On its first and its last line a call can stand outside of it.
-        let is_inside = ![*first, *last].contains(&line) || !self.outer.contains_key(name);
-        let is_sure = is_inside || self.get(name) == Some(ty);
-        let is_one = covering.all(|(t, ..)| t.as_deref() == Some(ty));
-        (is_sure && is_one).then_some(ty)
+        if at_edge.is_some_and(|other| other != ty) {
+          return None;
+        }
+        at_edge = Some(ty);
+      } else if width(lines) <= within {
+        (around, within) = (Some(ty.as_deref()), width(lines));
       }
+    }
+    let object = name.split_once('.').map(|(object, _)| object);
+    let is_again = |object| self.covering(object, line).any(|(_, l)| width(l) < within);
+    if at_edge.is_none() && object.is_some_and(is_again) {
+      return None;
+    }
+    let of_function = || self.outer.contains_key(name).then(|| self.get(name));
+    match (around.or_else(of_function), at_edge) {
+      (Some(around), Some(at_edge)) => around.filter(|ty| *ty == at_edge),
+      (around, at_edge) => around.flatten().or(at_edge),
     }
   }
 
   /// Whether the function binds `name` on `line`, with a type or not.
   fn binds_at(&self, name: &str, line: u32) -> bool {
-    let mut scoped = self.scoped.get(name).into_iter().flatten();
-    self.outer.contains_key(name) || scoped.any(|(_, first, last)| (*first..=*last).contains(&line))
+    self.outer.contains_key(name) || self.covering(name, line).next().is_some()
   }
 
   /// Fill `receiver_type` of each call whose receiver is a name with a
@@ -186,14 +220,14 @@ pub enum Bound {
 }
 
 /// What the top of a file binds.
-pub type FileNames = std::rc::Rc<std::collections::HashMap<String, Bound>>;
+pub type FileNames = Rc<HashMap<String, Bound>>;
 
 /// What the code around a call binds itself, by name: where each binding holds, the
 /// innermost last. Asked in the order of the source.
 #[derive(Default)]
 pub struct OwnNames {
   file: FileNames,
-  bound: std::collections::HashMap<String, Vec<(Bytes, Bound)>>,
+  bound: HashMap<String, Vec<(Bytes, Bound)>>,
   /// The functions around, the innermost last.
   functions: Vec<Bytes>,
 }
@@ -272,13 +306,13 @@ impl OwnNames {
       let bound = all.iter().rev().find(holds_all)?.1;
       Some((name, bound))
     };
-    std::rc::Rc::new(self.bound.into_iter().filter_map(last).collect())
+    Rc::new(self.bound.into_iter().filter_map(last).collect())
   }
 }
 
 /// Notes the calls of what the function around them is `given`, its parameters by name
 /// ([`ReceiverScope::Own`]).
-pub fn mark_given(calls: &mut [CallSite], given: &std::collections::HashSet<String>) {
+pub fn mark_given(calls: &mut [CallSite], given: &HashSet<String>) {
   for cs in calls {
     if cs.receiver.is_none() && cs.kind == CallKind::Call && given.contains(&cs.name) {
       cs.receiver_scope = ReceiverScope::Own;
@@ -286,13 +320,21 @@ pub fn mark_given(calls: &mut [CallSite], given: &std::collections::HashSet<Stri
   }
 }
 
+/// Notes the calls in the header of a class ([`ReceiverScope::Header`]).
+pub fn mark_header(calls: &mut [CallSite]) {
+  let is_plain = |cs: &CallSite| cs.receiver.is_none() && cs.receiver_scope == ReceiverScope::None;
+  for cs in calls.iter_mut().filter(|cs| is_plain(cs)) {
+    cs.receiver_scope = ReceiverScope::Header;
+  }
+}
+
 /// Notes on each call whether the function itself binds the first name of it
 /// (`CallSite::receiver_local`): `Tax` of `Tax(1)`, `config` of
 /// `config.Item()`. `bound` are the names it binds, with `*` for a star import.
-pub fn mark_own_names(calls: &mut [CallSite], bound: &std::collections::HashSet<String>) {
+pub fn mark_own_names(calls: &mut [CallSite], bound: &HashSet<String>) {
   for cs in calls {
     cs.receiver_local |= bound.contains(cs.first_name());
-    if bound.contains("*") {
+    if bound.contains("*") && cs.receiver_scope == ReceiverScope::None {
       cs.receiver_scope = ReceiverScope::Implicit;
     }
   }
@@ -317,9 +359,9 @@ pub fn loose_calls<'a, D: Doc>(
   out
 }
 
-/// The outermost nodes in `root` that hold none of the declarations `declared` and
-/// stand in none.
-fn loose<'a, D: Doc>(root: &Node<'a, D>, declared: &[Declaration]) -> Vec<Node<'a, D>> {
+/// The outermost nodes in `root`, a file or the body of a type, that hold none of its
+/// declarations `declared` and stand in none.
+pub fn loose<'a, D: Doc>(root: &Node<'a, D>, declared: &[Declaration]) -> Vec<Node<'a, D>> {
   // What stands in a package beside its declarations is the file's. A Ruby module
   // runs its own.
   fn ranges_of(declared: &[Declaration], out: &mut Vec<(usize, usize)>) {
@@ -356,6 +398,120 @@ fn loose<'a, D: Doc>(root: &Node<'a, D>, declared: &[Declaration]) -> Vec<Node<'
     }
   }
   out
+}
+
+/// What of the callable `node` makes calls: its `body`, and before it the
+/// children of the kind `outside`, which hold the defaults of its parameters
+/// (#333) or what a constructor gives to its base. All of `node` where it has no
+/// body.
+pub fn calling_parts<'a, D: Doc>(
+  node: &Node<'a, D>,
+  body: Option<Node<'a, D>>,
+  outside: &str,
+) -> Vec<Node<'a, D>> {
+  let Some(body) = body else {
+    return vec![node.clone()];
+  };
+  let outside = node.children().filter(|c| c.kind() == outside);
+  outside.chain([body]).collect()
+}
+
+/// The functions and classes a body declares that are around the node its walk
+/// is at, innermost last. None is a declaration of its own, so their calls are
+/// the body's. What they bind is theirs: names, and the object that is `this`.
+#[derive(Default)]
+pub struct Around {
+  scopes: Vec<Scope>,
+  names: ReceiverTypes,
+  /// The parameters that a call can mean; see [`mark_given`].
+  given: ReceiverTypes,
+}
+
+struct Scope {
+  end: usize,
+  lines: Lines,
+  object: Option<Object>,
+}
+
+/// An object as the methods of a local class see it: what they call it, and the
+/// names of all its methods.
+pub type Object = (&'static str, Rc<HashSet<String>>);
+
+impl Around {
+  /// The walk has come to `node`: it has left each scope that ends before it.
+  pub fn reach<D: Doc>(&mut self, node: &Node<'_, D>) {
+    let at = node.range().start;
+    while self.scopes.last().is_some_and(|s| s.end <= at) {
+      self.scopes.pop();
+    }
+  }
+
+  /// The walk goes into `node`, which has an `object` of its own unless it is a
+  /// function that sees the one around it.
+  pub fn enter<D: Doc>(&mut self, node: &Node<'_, D>, object: Option<Object>) {
+    self.scopes.push(Scope {
+      end: node.range().end,
+      lines: lines_of(node),
+      object,
+    });
+  }
+
+  /// Whether the walk is in an object that is not the body's.
+  pub fn is_in_object(&self) -> bool {
+    self.scopes.iter().any(|s| s.object.is_some())
+  }
+
+  /// `name` is bound in the scope the walk is in.
+  pub fn bind(&mut self, name: &str) {
+    match self.scopes.last() {
+      Some(scope) => self.names.bind_on(scope.lines.clone(), name, None),
+      None => self.names.bind(name, None),
+    }
+  }
+
+  /// The function the walk is in is given `name`.
+  pub fn give(&mut self, name: &str) {
+    if let Some(scope) = self.scopes.last() {
+      self.given.bind_on(scope.lines.clone(), name, None);
+    }
+  }
+
+  /// The call `cs` of the scope the walk is in, as one of the declaration
+  /// around the body. There `this` is another object, so the receiver becomes
+  /// `(this)`, and `super` of a local class `(super)`. A call of a method that a local class has itself stays within
+  /// the body, and is none to record. `bare` says that a call without a
+  /// receiver can be one of a method.
+  pub fn settle(&self, mut cs: CallSite, bare: bool) -> Option<CallSite> {
+    let mut objects = self.scopes.iter().rev().filter_map(|s| s.object.as_ref());
+    let has = |(_, methods): &Object| methods.contains(&cs.name);
+    match cs.receiver.as_deref() {
+      None if bare && cs.kind == CallKind::Call && objects.any(has) => return None,
+      None => {}
+      Some("super") if objects.next().is_some() => cs.receiver = Some("(super)".to_string()),
+      Some(receiver) => match objects.find(|(name, _)| *name == receiver) {
+        Some(object) if has(object) => return None,
+        Some((name, _)) => cs.receiver = Some(format!("({name})")),
+        None => {}
+      },
+    }
+    Some(cs)
+  }
+
+  /// Notes on each call whether its first name is bound around it, as
+  /// [`mark_own_names`] and [`mark_given`] do.
+  pub fn mark(&self, calls: &mut [CallSite]) {
+    for cs in calls {
+      let is_plain = cs.receiver.is_none() && cs.kind == CallKind::Call;
+      if is_plain && self.given.binds_at(&cs.name, cs.line) {
+        cs.receiver_scope = ReceiverScope::Own;
+        continue;
+      }
+      cs.receiver_local |= self.names.binds_at(cs.first_name(), cs.line);
+      if self.names.binds_at("*", cs.line) {
+        cs.receiver_scope = ReceiverScope::Implicit;
+      }
+    }
+  }
 }
 
 /// Visits a C-family body in preorder, applying literal preprocessor rules.

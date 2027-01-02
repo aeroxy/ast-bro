@@ -356,7 +356,7 @@ pub(crate) fn add_type(types: &mut HashMap<Qn, TypeMeta>, qn: &Qn, meta: &TypeMe
       meta.by_call = true;
     }
     meta.self_types.append(&mut had.self_types);
-    if qn_lang(qn) == Some(Lang::Scala) {
+    if matches!(qn_lang(qn), Some(Lang::Scala | Lang::Python)) {
       meta.twins.append(&mut had.twins);
       meta.twins.push(had.line);
     }
@@ -622,6 +622,24 @@ fn walk(
       path
     });
 
+    // The scopes around what is in `d`.
+    let inner = |path: &[String]| {
+      let mut scopes = nesting.scopes.clone();
+      scopes.push(path.join("::"));
+      // `enum class Mode : (Int) -> Int` has no base that the outline knows.
+      let has_base = !d.bases.is_empty() || d.signature.contains("->");
+      let called_entries = has_base || d.children.iter().any(|c| c.name == "invoke");
+      Nesting {
+        scopes,
+        renamed,
+        test,
+        called_entries,
+      }
+    };
+    if d.kind == DeclarationKind::Namespace && !d.name.is_empty() {
+      namespaces.push(qn_from(rel_file, &next_parents));
+    }
+
     // A TypeScript `type X = …` is a field in the IR; its signature says so.
     let ts_alias = language == "typescript"
       && d.kind == DeclarationKind::Field
@@ -745,6 +763,13 @@ fn walk(
       }
     } else if is_type(d) && !d.name.is_empty() {
       let qn = qn_from(rel_file, &next_parents);
+      // A type makes calls itself: in a decorator, a base's arguments (#333), an
+      // `init` block (#294).
+      if !d.calls.is_empty() {
+        let inner = inner(&next_parents);
+        let edges = d.calls.iter();
+        raw_edges.extend(edges.map(|cs| call_to_raw(qn.clone(), cs, &inner, &[])));
+      }
       types.push((
         qn,
         TypeMeta {
@@ -764,12 +789,10 @@ fn walk(
           twins: Vec::new(),
         },
       ));
-    } else if d.kind == DeclarationKind::Namespace && !d.name.is_empty() {
-      namespaces.push(qn_from(rel_file, &next_parents));
     } else if !d.calls.is_empty() && !d.name.is_empty() {
       // A field, property, variable or constant whose initializer or
-      // accessors call something (#181): the source of those calls' edges,
-      // and no definition a call can bind to.
+      // accessors call something (#181), or a Ruby module whose body does: the
+      // source of those calls' edges, and no definition a call can bind to.
       let qn = qn_from(rel_file, &next_parents);
       members.push((
         qn.clone(),
@@ -786,27 +809,22 @@ fn walk(
         },
       ));
       let first = marks.self_types_at(d).unwrap_or_default();
+      let is_namespace = d.kind == DeclarationKind::Namespace;
+      let own = is_namespace.then(|| inner(&next_parents));
+      let nesting = own.as_ref().unwrap_or(nesting);
       for cs in &d.calls {
         raw_edges.push(call_to_raw(qn.clone(), cs, nesting, first));
       }
     }
 
     if !d.children.is_empty() {
-      let mut scopes = nesting.scopes.clone();
-      scopes.push(next_parents.join("::"));
-      // `enum class Mode : (Int) -> Int` has no base that the outline knows.
-      let has_base = !d.bases.is_empty() || d.signature.contains("->");
+      let inner = inner(&next_parents);
       walk(
         &d.children,
         rel_file,
         language,
         next_parents,
-        &Nesting {
-          scopes,
-          renamed,
-          test,
-          called_entries: has_base || d.children.iter().any(|c| c.name == "invoke"),
-        },
+        &inner,
         defined,
         callable_locations,
         raw_edges,
@@ -1018,7 +1036,7 @@ fn names_another(d: &Declaration) -> bool {
     let is_module = value.starts_with("require(") && !value.contains(')');
     is_module || owner.is_some_and(|owner| owner.ends_with('.'))
   };
-  let value = d.signature.split_once(" = ").map(|(_, value)| value);
+  let value = d.value();
   let before_type = value.and_then(|value| value.rsplit_once(" as "));
   value.is_some_and(is_one) || before_type.is_some_and(|(value, _)| is_one(value))
 }
