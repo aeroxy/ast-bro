@@ -68,7 +68,7 @@ fn _walk(
     out.push(SurfaceEntry {
       qualified_path: qname.clone(),
       kind: decl.kind,
-      signature: decl.signature.clone(),
+      signature: decl.shown_signature(),
       source_path: file.to_path_buf(),
       source_line: decl.start_line,
       source_name: decl.name.clone(),

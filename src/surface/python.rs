@@ -290,7 +290,7 @@ impl Walker {
     self.entries.push(SurfaceEntry {
       qualified_path: qpath,
       kind: decl.kind,
-      signature: decl.signature.clone(),
+      signature: decl.shown_signature(),
       source_path: source.to_path_buf(),
       source_line: decl.start_line,
       source_name: decl.name.clone(),

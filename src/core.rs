@@ -218,6 +218,108 @@ fn _is_false(b: &bool) -> bool {
   !*b
 }
 
+/// How many characters of a field's signature an outline shows behind the name, if its value
+/// is long, and how many of the value at least, behind a long type.
+const MAX_VALUE: usize = 80;
+const MIN_VALUE: usize = 20;
+
+impl Declaration {
+  /// The signature as an outline shows it. The value of a constant, a variable
+  /// or a field ends early where it is long: a table or a component is most of
+  /// its file (#383).
+  pub fn shown_signature(&self) -> String {
+    use DeclarationKind::*;
+    let sig = self.signature.as_str();
+    let at = name_in(sig, &self.name);
+    let (head, behind) = sig.split_at(at.map_or(0, |at| at + self.name.len()));
+    let value = match self.kind {
+      // `type Props = { … }` says what the type is.
+      _ if sig[..at.unwrap_or(0)].split_whitespace().last() == Some("type") => None,
+      // `ONE("a", 2)`: Scala's `Get(path: String = "/")` and Rust's `One(Method)` have types.
+      EnumMember if behind.contains('"') && _has_values(behind) => Some(0),
+      EnumMember | Field | Property | Indexer | Event => _value_start(behind),
+      _ => None,
+    };
+    let Some(at) = value else {
+      return sig.to_string();
+    };
+    let cut = (MAX_VALUE - 3).max(behind[..at].chars().count() + MIN_VALUE);
+    let mut ends = behind.char_indices().skip(cut).map(|(end, _)| end);
+    match (ends.next(), ends.nth(2)) {
+      (Some(end), Some(_)) => format!("{head}{}...", &behind[..end]),
+      _ => sig.to_string(),
+    }
+  }
+}
+
+/// Whether `behind` starts with arguments, and no parameters with a type.
+fn _has_values(behind: &str) -> bool {
+  let first = behind.strip_prefix('(').map(str::trim_start);
+  first.is_some_and(|first| {
+    let rest = first.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+    let rest = rest.trim_start();
+    !rest.starts_with(':') || rest.starts_with("::")
+  })
+}
+
+/// Where a declaration has its name: the last whole word of it before the parameters, the
+/// generics, a type or a value begin (the second one of `Widget Widget(int n)`, the first
+/// one of `def f(f)`), or else the first one.
+pub(crate) fn name_in(sig: &str, name: &str) -> Option<usize> {
+  if name.is_empty() {
+    return None;
+  }
+  let is_word = |c: char| c.is_alphanumeric() || c == '_';
+  let found = sig.match_indices(name).map(|(at, _)| at);
+  let is_whole =
+    |at: &usize| !sig[..*at].ends_with(is_word) && !sig[at + name.len()..].starts_with(is_word);
+  let words: Vec<usize> = found.filter(is_whole).collect();
+  let end = sig.find(['(', '<', '[', ':', '=', '{']);
+  let mut before = words.iter().rev();
+  let last = before.find(|at| *at + name.len() <= end.unwrap_or(sig.len()));
+  last.or(words.first()).copied()
+}
+
+/// Where the value starts in what stands behind a name: at the `=`, at Kotlin's ` by `, or at
+/// the `=>` of a C# property. The type before it can have such marks in brackets or quotes.
+fn _value_start(behind: &str) -> Option<usize> {
+  if behind.trim_start().starts_with("=>") {
+    return Some(0);
+  }
+  // `[u8; 1 << 8]`
+  let behind = behind.replace(" << ", "    ").replace(" >> ", "    ");
+  let (mut depth, mut previous, mut quote) = (0usize, ' ', None);
+  for (at, c) in behind.char_indices() {
+    // `&'a str`, `Foo<'a, 'b>`, and no `Set<'read' | 'sorted by name'>`.
+    let is_lifetime = || {
+      let word = behind[at + 1..].trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+      let is_apart = word.is_empty() || word.starts_with([',', '>', ')', ']', '+', ';']);
+      let is_word = word.len() < behind.len() - at - 1;
+      previous == '&' || is_word && is_apart || behind[at..].starts_with("'static ")
+    };
+    match c {
+      _ if quote.is_some() => {
+        quote = quote.filter(|q| *q != c || previous == '\\');
+        if c == '\\' && previous == '\\' {
+          previous = ' ';
+          continue;
+        }
+      }
+      '"' | '`' => quote = Some(c),
+      '\'' if !is_lifetime() => quote = Some(c),
+      '(' | '[' | '{' | '<' => depth += 1,
+      // No `->` and no `=>`.
+      '>' if matches!(previous, '-' | '=') => {}
+      ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
+      '=' if depth == 0 && !behind[at..].starts_with("=>") => return Some(at),
+      ' ' if depth == 0 && behind[at..].starts_with(" by ") => return Some(at),
+      _ => {}
+    }
+    previous = c;
+  }
+  None
+}
+
 /// A documented declaration group, as seen from one of its members.
 ///
 /// Go's `const ( … )`, `var ( … )` and `type ( … )` blocks take a comment
@@ -1393,10 +1495,8 @@ fn _render_decl(
       decl.name.magenta().bold()
     ));
   } else {
-    unit.push(format!(
-      "{}{}{}{}",
-      prefix, attrs_prefix, decl.signature, suffix
-    ));
+    let signature = decl.shown_signature();
+    unit.push(format!("{prefix}{attrs_prefix}{signature}{suffix}"));
   }
 
   if opts.include_docs && !decl.docs.is_empty() && decl.docs_inside {
@@ -2490,6 +2590,7 @@ fn _filter_one(d: &Declaration, opts: &MapOptions, dropped: &mut usize) -> Decla
     children.push(_filter_one(c, opts, dropped));
   }
   let mut clone = d.clone();
+  clone.signature = d.shown_signature();
   if !opts.include_docs {
     clone.docs = Vec::new();
     clone.group = None;

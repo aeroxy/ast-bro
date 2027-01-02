@@ -682,35 +682,13 @@ pub fn signature(d: &Declaration) -> String {
   collapse(&d.signature)
 }
 
-/// A signature with its declared name blanked and every other word kept:
-/// the name is the last whole-word occurrence before the parameters, the
-/// generics, a type or a value begin (`Widget \0(int n)` for `Widget
-/// Widget(int n)`, `def \0(f)` for `def f(f)`), or else the first one.
+/// A signature with its declared name blanked and every other word kept: `Widget \0(int n)`
+/// for `Widget Widget(int n)`.
 fn blank_name(sig: &str, name: &str) -> String {
-  if name.is_empty() {
-    return sig.to_string();
+  match crate::core::name_in(sig, name) {
+    Some(at) => format!("{}\u{0}{}", &sig[..at], &sig[at + name.len()..]),
+    None => sig.to_string(),
   }
-  let ident = |c: char| c.is_alphanumeric() || c == '_';
-  let words: Vec<usize> = sig
-    .match_indices(name)
-    .map(|(i, _)| i)
-    .filter(|&i| {
-      !sig[..i].chars().next_back().is_some_and(ident)
-        && !sig[i + name.len()..].chars().next().is_some_and(ident)
-    })
-    .collect();
-  let head_end = sig
-    .find(['(', '<', '[', ':', '=', '{'])
-    .unwrap_or(sig.len());
-  let Some(&at) = words
-    .iter()
-    .rev()
-    .find(|&&i| i + name.len() <= head_end)
-    .or(words.first())
-  else {
-    return sig.to_string();
-  };
-  format!("{}\u{0}{}", &sig[..at], &sig[at + name.len()..])
 }
 
 pub fn collapse(s: &str) -> String {
