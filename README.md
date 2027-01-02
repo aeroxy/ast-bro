@@ -731,7 +731,7 @@ Resolution is per-language but shares one suffix-index resolver:
 
 - **Rust**: `use crate::*` / `use super::*` / `mod foo;` (with `#[path]` attribute support).
 - **Python**: relative imports (`from .x import y`), `__init__.py` packages, bare `import a.b`.
-- **TypeScript / JavaScript**: relative paths with extension probing (`.ts → .tsx → .mts → .cts → .d.ts → .js → ... → .json`), `index.*` fallback, `tsconfig.json` `paths` aliases.
+- **TypeScript / JavaScript**: relative paths with extension probing (`.ts → .tsx → .mts → .cts → .d.ts → .js → ... → .json`), `index.*` fallback, nearest nested `tsconfig.json` / `jsconfig.json` `paths` and `baseUrl` (falling back to the root config), and monorepo workspace packages (`package.json` `"workspaces"` / `pnpm-workspace.yaml`, conditional `"exports"`, `module`/`main`/`types`, and `dist/`/`build/`/`lib/` → `src/` fallback).
 - **Java / Kotlin / Scala / C#**: FQN suffix index built from each file's `package` / `namespace` declaration. Inner classes resolve via strip-and-retry.
 - **Go**: `go.mod` `module` prefix is stripped; `import "mymod/pkg/foo"` resolves to `pkg/foo/*.go` (directory-as-package). Every `go.mod` in the repository counts, so a module in a subdirectory — or several modules side by side — resolves the same way.
 - **Elixir**: by module name, not path — directives and modules named without one (`Foo.Bar.baz()`) resolve to the file whose `defmodule` defines them. Stdlib, Erlang and dependency modules are `[external]`. A module named without a directive is a `ref` edge; `cycles` leaves those out by default, since runtime cycles are normal in Elixir, and `--include-refs` counts them.

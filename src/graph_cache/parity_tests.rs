@@ -4284,3 +4284,77 @@ fn a_rust_receiver_type_through_a_path_module_follows_the_attribute_s_edits() {
     ],
   );
 }
+
+#[test]
+fn ts_workspace_and_nested_tsconfig_edits_keep_call_graph_in_parity() {
+  let setup = |root: &Path| {
+    write(
+      root,
+      "package.json",
+      r#"{ "workspaces": ["packages/*", "apps/*"] }"#,
+    );
+    write(
+      root,
+      "packages/shared/package.json",
+      r#"{ "name": "shared", "main": "v1.ts" }"#,
+    );
+    write(
+      root,
+      "packages/shared/v1.ts",
+      "export class Logger {\n  log() { return 1; }\n}\n",
+    );
+    write(
+      root,
+      "packages/shared/v2.ts",
+      "export class Logger {\n  log() { return 2; }\n}\n",
+    );
+    write(
+      root,
+      "apps/web/tsconfig.json",
+      r#"{ "compilerOptions": { "paths": { "@ui/*": ["ui_v1/*"] } } }"#,
+    );
+    write(
+      root,
+      "apps/web/ui_v1/btn.ts",
+      "export function renderBtn() { return 1; }\n",
+    );
+    write(
+      root,
+      "apps/web/ui_v2/btn.ts",
+      "export function renderBtn() { return 2; }\n",
+    );
+    write(
+      root,
+      "apps/web/src/page.ts",
+      "import { Logger } from \"shared\";\nimport { renderBtn } from \"@ui/btn\";\nexport class Page {\n  constructor(private readonly logger: Logger) {}\n  show() {\n    this.logger.log();\n    return renderBtn();\n  }\n}\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "packages/shared/package.json",
+          r#"{ "name": "shared", "main": "v2.ts" }"#,
+        )
+      },
+      &|r| {
+        write(
+          r,
+          "apps/web/tsconfig.json",
+          r#"{ "compilerOptions": { "paths": { "@ui/*": ["ui_v2/*"] } } }"#,
+        )
+      },
+      &|r| write(r, "package.json", r#"{ "workspaces": ["apps/*"] }"#),
+      &|r| {
+        write(
+          r,
+          "package.json",
+          r#"{ "workspaces": ["packages/*", "apps/*"] }"#,
+        )
+      },
+      &|r| remove(r, "apps/web/tsconfig.json"),
+    ],
+  );
+}

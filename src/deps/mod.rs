@@ -47,8 +47,8 @@ pub fn build_graph(root: &Path) -> Result<DepGraph, DepError> {
     source: e,
   })?;
 
-  let aliases = detect_aliases(&root_canon);
   let idx = build_suffix_index(&root_canon);
+  let aliases = detect_aliases(&root_canon, &idx.ts_configs, &idx.package_jsons);
 
   // Per-file extract in parallel; the index has already filtered the walk.
   let mut g = DepGraph::empty(root_canon.clone());
@@ -132,19 +132,13 @@ pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &Pro
           top.then(|| name.clone())
         })
         .collect();
-      let ctx = ResolveCtx {
-        from_file: file,
-        lang: info.language,
-        path_aliases: &aliases.ts_path_aliases,
-        base_url: aliases.ts_base_url.as_deref(),
-        php_psr4: &aliases.php_psr4,
-        rust_crate_name: aliases.rust_crate_name.as_deref(),
-        rust_mods: Some(&rust_mods),
-        rust_path_mods: Some(&rust_path_mods),
-      };
+      let mut ctx = ResolveCtx::from_aliases(file, info.language, aliases, &idx.root);
+      ctx.rust_mods = Some(&rust_mods);
+      ctx.rust_path_mods = Some(&rust_path_mods);
       let mut edges = Vec::new();
       let mut external = Vec::new();
       for ri in imports {
+        ctx.is_require = ri.require;
         let target = match ri.kind {
           ImportKind::From => resolve_from_import(&ri.spec, &ctx, idx),
           ImportKind::Mod => resolve_mod(&ri.spec, &ctx, idx),

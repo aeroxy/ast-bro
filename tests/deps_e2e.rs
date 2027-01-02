@@ -3101,3 +3101,981 @@ fn rust_a_plain_mod_beside_a_path_arm_of_its_name_keeps_its_file() {
     "{edges}"
   );
 }
+
+#[test]
+fn ts_monorepo_resolves_package_json_workspaces_and_nested_tsconfig_paths() {
+  // Repro from #302: root `package.json` workspaces + nested `apps/web/tsconfig.json`
+  // `paths`, while root `tsconfig.json` declares no `paths`.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(
+    root,
+    "package.json",
+    r#"{ "name": "mono", "workspaces": ["packages/*", "apps/*", "services/*"] }"#,
+  );
+  write_in(root, "tsconfig.json", r#"{ "compilerOptions": {} }"#);
+  write_in(
+    root,
+    "packages/shared/package.json",
+    r#"{ "name": "shared" }"#,
+  );
+  write_in(
+    root,
+    "packages/shared/logger.ts",
+    "export class Logger {}\n",
+  );
+  write_in(
+    root,
+    "packages/ui-kit/package.json",
+    r#"{ "name": "ui-kit", "main": "src/index.ts" }"#,
+  );
+  write_in(
+    root,
+    "packages/ui-kit/src/index.ts",
+    "export const theme = 1;\n",
+  );
+  write_in(
+    root,
+    "packages/ui-kit/src/Button/index.tsx",
+    "export default function Button() { return null; }\n",
+  );
+  write_in(
+    root,
+    "services/api/package.json",
+    r#"{ "name": "api", "dependencies": { "shared": "workspace:*" } }"#,
+  );
+  write_in(
+    root,
+    "services/api/src/app.ts",
+    "import { Logger } from \"shared/logger\";\nexport const l = new Logger();\n",
+  );
+  write_in(
+    root,
+    "apps/web/tsconfig.json",
+    r#"{ "compilerOptions": { "paths": { "ui-kit/*": ["../../packages/ui-kit/src/*"] } } }"#,
+  );
+  write_in(
+    root,
+    "apps/web/src/Page.tsx",
+    "import Button from \"ui-kit/Button\";\nimport { theme } from \"ui-kit\";\nimport { Logger } from \"shared/logger\";\nexport { Button, theme, Logger };\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "services/api/src/d.ts", "\n"));
+  assert!(
+    has_edge(
+      &edges,
+      "services/api/src/app.ts",
+      "packages/shared/logger.ts"
+    ),
+    "{edges}"
+  );
+  assert!(
+    has_edge(
+      &edges,
+      "apps/web/src/Page.tsx",
+      "packages/ui-kit/src/Button/index.tsx"
+    ),
+    "{edges}"
+  );
+  assert!(
+    has_edge(
+      &edges,
+      "apps/web/src/Page.tsx",
+      "packages/ui-kit/src/index.ts"
+    ),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "apps/web/src/Page.tsx", "packages/shared/logger.ts"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn ts_workspaces_support_object_form_negations_and_pnpm_workspace_yaml() {
+  // Object form `{ "packages": [...] }` with negation, plus `pnpm-workspace.yaml`.
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(
+    root,
+    "package.json",
+    r#"{ "workspaces": { "packages": ["packages/*", "!packages/excluded"] } }"#,
+  );
+  write_in(
+    root,
+    "pnpm-workspace.yaml",
+    "packages:\n  - 'libs/*'\n  - '!libs/hidden'\n",
+  );
+  write_in(
+    root,
+    "packages/core/package.json",
+    r#"{ "name": "@acme/core" }"#,
+  );
+  write_in(root, "packages/core/index.ts", "export const core = 1;\n");
+  write_in(
+    root,
+    "packages/excluded/package.json",
+    r#"{ "name": "@acme/excluded" }"#,
+  );
+  write_in(root, "packages/excluded/index.ts", "export const ex = 1;\n");
+  write_in(
+    root,
+    "libs/math/package.json",
+    r#"{ "name": "@acme/math" }"#,
+  );
+  write_in(
+    root,
+    "libs/math/add.ts",
+    "export const add = (a: number, b: number) => a + b;\n",
+  );
+  write_in(
+    root,
+    "libs/hidden/package.json",
+    r#"{ "name": "@acme/hidden" }"#,
+  );
+  write_in(root, "libs/hidden/index.ts", "export const h = 1;\n");
+  write_in(
+    root,
+    "src/app.ts",
+    "import { core } from \"@acme/core\";\nimport { ex } from \"@acme/excluded\";\nimport { add } from \"@acme/math/add\";\nimport { h } from \"@acme/hidden\";\nexport { core, ex, add, h };\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "src/d.ts", "\n"));
+  assert!(
+    has_edge(&edges, "src/app.ts", "packages/core/index.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "src/app.ts", "libs/math/add.ts"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "src/app.ts", "packages/excluded/index.ts"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "src/app.ts", "libs/hidden/index.ts"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn ts_workspace_exports_handles_conditions_wildcards_dist_fallback_and_null_blocks() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(
+    root,
+    "packages/kit/package.json",
+    r#"{
+      "name": "@acme/kit",
+      "exports": {
+        ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+        "./utils": "./dist/utils.js",
+        "./*": "./src/*",
+        "./internal/*": null
+      }
+    }"#,
+  );
+  write_in(
+    root,
+    "packages/kit/src/index.ts",
+    "export const root = 1;\n",
+  );
+  write_in(
+    root,
+    "packages/kit/src/utils.ts",
+    "export const util = 2;\n",
+  );
+  write_in(
+    root,
+    "packages/kit/src/button.ts",
+    "export const btn = 3;\n",
+  );
+  write_in(
+    root,
+    "packages/kit/src/internal/secret.ts",
+    "export const secret = 4;\n",
+  );
+  write_in(
+    root,
+    "app.ts",
+    "import { root } from \"@acme/kit\";\nimport { util } from \"@acme/kit/utils\";\nimport { btn } from \"@acme/kit/button\";\nimport { secret } from \"@acme/kit/internal/secret\";\nexport { root, util, btn, secret };\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "d.ts", "\n"));
+  assert!(
+    has_edge(&edges, "app.ts", "packages/kit/src/index.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.ts", "packages/kit/src/utils.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.ts", "packages/kit/src/button.ts"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "app.ts", "packages/kit/src/internal/secret.ts"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn nested_tsconfigs_isolate_sibling_apps_and_invalidate_cache_on_edit() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(
+    root,
+    "apps/a/tsconfig.json",
+    r#"{ "compilerOptions": { "paths": { "@/*": ["src/*"] } } }"#,
+  );
+  write_in(root, "apps/a/src/util.ts", "export const a = 1;\n");
+  write_in(root, "apps/a/src/alt.ts", "export const a = 2;\n");
+  write_in(
+    root,
+    "apps/a/src/main.ts",
+    "import { a } from \"@/util\";\nexport const x = a;\n",
+  );
+  write_in(
+    root,
+    "apps/b/tsconfig.json",
+    r#"{ "compilerOptions": { "paths": { "@/*": ["lib/*"] } } }"#,
+  );
+  write_in(root, "apps/b/lib/util.ts", "export const b = 1;\n");
+  write_in(
+    root,
+    "apps/b/src/main.ts",
+    "import { b } from \"@/util\";\nexport const y = b;\n",
+  );
+
+  // Edit `apps/a/tsconfig.json` so `@/util` moves to `apps/a/src/alt.ts`.
+  let edges = incremental_matches_cold(root, |root| {
+    write_in(
+      root,
+      "apps/a/tsconfig.json",
+      r#"{ "compilerOptions": { "paths": { "@/util": ["src/alt.ts"] } } }"#,
+    )
+  });
+  assert!(
+    has_edge(&edges, "apps/a/src/main.ts", "apps/a/src/alt.ts"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "apps/a/src/main.ts", "apps/a/src/util.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "apps/b/src/main.ts", "apps/b/lib/util.ts"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn incremental_update_sees_edits_to_workspace_manifests_and_nested_extends() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(
+    root,
+    "packages/shared/package.json",
+    r#"{ "name": "shared", "main": "a.ts" }"#,
+  );
+  write_in(root, "packages/shared/a.ts", "export const v = 1;\n");
+  write_in(root, "packages/shared/b.ts", "export const v = 2;\n");
+  write_in(
+    root,
+    "configs/base.json",
+    r#"{ "compilerOptions": { "paths": { "@cfg/*": ["../apps/web/v1/*"] } } }"#,
+  );
+  write_in(
+    root,
+    "apps/web/tsconfig.json",
+    r#"{ "extends": "../../configs/base.json" }"#,
+  );
+  write_in(root, "apps/web/v1/item.ts", "export const item = 1;\n");
+  write_in(root, "apps/web/v2/item.ts", "export const item = 2;\n");
+  write_in(
+    root,
+    "apps/web/src/app.ts",
+    "import { v } from \"shared\";\nimport { item } from \"@cfg/item\";\nexport { v, item };\n",
+  );
+
+  // Edit both the workspace member `package.json` and the config extended by
+  // the nested `apps/web/tsconfig.json`.
+  let edges = incremental_matches_cold(root, |root| {
+    write_in(
+      root,
+      "packages/shared/package.json",
+      r#"{ "name": "shared", "main": "b.ts" }"#,
+    );
+    write_in(
+      root,
+      "configs/base.json",
+      r#"{ "compilerOptions": { "paths": { "@cfg/*": ["../apps/web/v2/*"] } } }"#,
+    );
+  });
+  assert!(
+    has_edge(&edges, "apps/web/src/app.ts", "packages/shared/b.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "apps/web/src/app.ts", "apps/web/v2/item.ts"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn ts_workspace_wildcard_exports_break_equal_prefix_ties_by_suffix_length() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(
+    root,
+    "packages/kit/package.json",
+    r#"{
+      "name": "kit",
+      "exports": {
+        "./*": "./src/*",
+        "./*.js": null,
+        "./features/*": "./broad/*",
+        "./features/*.js": "./specific/*.js"
+      }
+    }"#,
+  );
+  write_in(root, "packages/kit/src/foo.ts", "export const foo = 1;\n");
+  write_in(root, "packages/kit/broad/a.js", "export const a = 1;\n");
+  write_in(root, "packages/kit/specific/a.js", "export const a = 2;\n");
+  write_in(
+    root,
+    "app.ts",
+    "import { foo } from \"kit/foo.js\";\nimport { a } from \"kit/features/a.js\";\nexport { foo, a };\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "d.ts", "\n"));
+  // `./*.js: null` is more specific than `./*`, so `kit/foo.js` stays blocked.
+  assert!(
+    !has_edge(&edges, "app.ts", "packages/kit/src/foo.ts"),
+    "{edges}"
+  );
+  // `./features/*.js` beats `./features/*`.
+  assert!(
+    has_edge(&edges, "app.ts", "packages/kit/specific/a.js"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "app.ts", "packages/kit/broad/a.js"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn nested_tsconfig_without_matching_alias_falls_back_to_root_config() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(
+    root,
+    "tsconfig.json",
+    r#"{ "compilerOptions": { "paths": { "@shared/*": ["shared/*"], "@dup/*": ["root-dup/*"] } } }"#,
+  );
+  write_in(root, "shared/util.ts", "export const u = 1;\n");
+  write_in(root, "root-dup/item.ts", "export const r = 1;\n");
+  write_in(
+    root,
+    "apps/web/tsconfig.json",
+    r#"{ "compilerOptions": { "strict": true, "paths": { "@dup/*": ["local-dup/*"] } } }"#,
+  );
+  write_in(root, "apps/web/local-dup/item.ts", "export const l = 1;\n");
+  write_in(
+    root,
+    "apps/web/src/page.ts",
+    "import { u } from \"@shared/util\";\nimport { l } from \"@dup/item\";\nexport { u, l };\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "apps/web/src/d.ts", "\n"));
+  // Nested config has no `@shared/*`, so root config fallback applies.
+  assert!(
+    has_edge(&edges, "apps/web/src/page.ts", "shared/util.ts"),
+    "{edges}"
+  );
+  // Nested override still beats root.
+  assert!(
+    has_edge(&edges, "apps/web/src/page.ts", "apps/web/local-dup/item.ts"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "apps/web/src/page.ts", "root-dup/item.ts"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn ts_workspace_dist_fallback_handles_js_importers_and_dts_targets() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(
+    root,
+    "packages/js-exp/package.json",
+    r#"{ "name": "@acme/js-exp", "exports": "./dist/index.js" }"#,
+  );
+  write_in(
+    root,
+    "packages/js-exp/src/index.ts",
+    "export const a = 1;\n",
+  );
+  write_in(
+    root,
+    "packages/dts-exp/package.json",
+    r#"{ "name": "@acme/dts-exp", "exports": "./dist/index.d.ts" }"#,
+  );
+  write_in(
+    root,
+    "packages/dts-exp/src/index.ts",
+    "export const b = 2;\n",
+  );
+  write_in(
+    root,
+    "app.js",
+    "import { a } from \"@acme/js-exp\";\nimport { b } from \"@acme/dts-exp\";\nexport { a, b };\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "d.js", "\n"));
+  assert!(
+    has_edge(&edges, "app.js", "packages/js-exp/src/index.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.js", "packages/dts-exp/src/index.ts"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn ts_workspace_prefers_runtime_implementation_over_types_declarations() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(
+    root,
+    "packages/both-exp/package.json",
+    r#"{ "name": "both-exp", "exports": { ".": { "types": "./index.d.ts", "import": "./index.js" } } }"#,
+  );
+  write_in(
+    root,
+    "packages/both-exp/index.d.ts",
+    "export declare const x: number;\n",
+  );
+  write_in(root, "packages/both-exp/index.js", "export const x = 1;\n");
+  write_in(
+    root,
+    "packages/both-fields/package.json",
+    r#"{ "name": "both-fields", "types": "./index.d.ts", "main": "./index.js" }"#,
+  );
+  write_in(
+    root,
+    "packages/both-fields/index.d.ts",
+    "export declare const y: number;\n",
+  );
+  write_in(
+    root,
+    "packages/both-fields/index.js",
+    "export const y = 2;\n",
+  );
+  write_in(
+    root,
+    "packages/types-only/package.json",
+    r#"{ "name": "types-only", "exports": { ".": { "types": "./index.d.ts" } } }"#,
+  );
+  write_in(
+    root,
+    "packages/types-only/index.d.ts",
+    "export declare const z: number;\n",
+  );
+  write_in(
+    root,
+    "app.ts",
+    "import { x } from \"both-exp\";\nimport { y } from \"both-fields\";\nimport { z } from \"types-only\";\nexport { x, y, z };\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "d.ts", "\n"));
+  assert!(
+    has_edge(&edges, "app.ts", "packages/both-exp/index.js"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "app.ts", "packages/both-exp/index.d.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.ts", "packages/both-fields/index.js"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "app.ts", "packages/both-fields/index.d.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.ts", "packages/types-only/index.d.ts"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn ts_workspace_conditional_exports_preserve_order_require_and_null_blocks() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(
+    root,
+    "packages/dual/package.json",
+    r#"{ "name": "dual", "exports": { "import": "./import.js", "require": "./require.js" } }"#,
+  );
+  write_in(root, "packages/dual/import.js", "export const m = 1;\n");
+  write_in(
+    root,
+    "packages/dual/require.js",
+    "module.exports = { m: 2 };\n",
+  );
+  write_in(
+    root,
+    "packages/order-node/package.json",
+    r#"{ "name": "order-node", "exports": { "node": "./node.js", "default": "./default.js" } }"#,
+  );
+  write_in(root, "packages/order-node/node.js", "export const n = 1;\n");
+  write_in(
+    root,
+    "packages/order-node/default.js",
+    "export const n = 2;\n",
+  );
+  write_in(
+    root,
+    "packages/order-default/package.json",
+    r#"{ "name": "order-default", "exports": { "default": "./default.js", "node": "./node.js" } }"#,
+  );
+  write_in(
+    root,
+    "packages/order-default/node.js",
+    "export const d = 1;\n",
+  );
+  write_in(
+    root,
+    "packages/order-default/default.js",
+    "export const d = 2;\n",
+  );
+  write_in(
+    root,
+    "packages/null-cond/package.json",
+    r#"{ "name": "null-cond", "exports": { "import": null, "default": "./fallback.js" } }"#,
+  );
+  write_in(
+    root,
+    "packages/null-cond/fallback.js",
+    "module.exports = { f: 1 };\n",
+  );
+  write_in(
+    root,
+    "packages/cjs-only/package.json",
+    r#"{ "name": "cjs-only", "exports": { "require": "./cjs.js" } }"#,
+  );
+  write_in(
+    root,
+    "packages/cjs-only/cjs.js",
+    "module.exports = { c: 1 };\n",
+  );
+  write_in(
+    root,
+    "esm.mjs",
+    "import { m } from \"dual\";\nimport { n } from \"order-node\";\nimport { d } from \"order-default\";\nimport { f } from \"null-cond\";\nexport { m, n, d, f };\n",
+  );
+  write_in(
+    root,
+    "cjs.cjs",
+    "const dual = require(\"dual\");\nconst nc = require(\"null-cond\");\nmodule.exports = { dual, nc };\n",
+  );
+  write_in(
+    root,
+    "standalone.cjs",
+    "require(\"dual\");\nrequire(\"cjs-only\");\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "d.js", "\n"));
+  assert!(
+    has_edge(&edges, "esm.mjs", "packages/dual/import.js"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "esm.mjs", "packages/dual/require.js"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "cjs.cjs", "packages/dual/require.js"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "cjs.cjs", "packages/dual/import.js"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "esm.mjs", "packages/order-node/node.js"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "esm.mjs", "packages/order-default/default.js"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "esm.mjs", "packages/null-cond/fallback.js"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "cjs.cjs", "packages/null-cond/fallback.js"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "standalone.cjs", "packages/dual/require.js"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "standalone.cjs", "packages/dual/import.js"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "standalone.cjs", "packages/cjs-only/cjs.js"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn ts_workspace_nested_custom_export_conditions_under_active_branch() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(
+    root,
+    "packages/nested-custom/package.json",
+    r#"{
+      "name": "nested-custom",
+      "exports": {
+        ".": {
+          "import": { "@acme/source": "./src/esm.ts" },
+          "require": { "@acme/source": "./src/cjs.ts" }
+        },
+        "./browser-null": {
+          "import": {
+            "browser": null,
+            "@acme/source": "./src/custom.ts"
+          }
+        },
+        "./cjs-only": {
+          "require": { "@acme/source": "./src/only-cjs.ts" }
+        }
+      }
+    }"#,
+  );
+  write_in(
+    root,
+    "packages/nested-custom/src/esm.ts",
+    "export const v = 1;\n",
+  );
+  write_in(
+    root,
+    "packages/nested-custom/src/cjs.ts",
+    "export const v = 2;\n",
+  );
+  write_in(
+    root,
+    "packages/nested-custom/src/custom.ts",
+    "export const c = 3;\n",
+  );
+  write_in(
+    root,
+    "packages/nested-custom/src/only-cjs.ts",
+    "export const only = 4;\n",
+  );
+  write_in(
+    root,
+    "esm.mts",
+    "import { v } from \"nested-custom\";\nimport { c } from \"nested-custom/browser-null\";\nimport { only } from \"nested-custom/cjs-only\";\nexport { v, c, only };\n",
+  );
+  write_in(
+    root,
+    "cjs.cjs",
+    "require(\"nested-custom\");\nconst only = require(\"nested-custom/cjs-only\");\nmodule.exports = { only };\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "d.ts", "\n"));
+  assert!(
+    has_edge(&edges, "esm.mts", "packages/nested-custom/src/esm.ts"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "esm.mts", "packages/nested-custom/src/cjs.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "esm.mts", "packages/nested-custom/src/custom.ts"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "esm.mts", "packages/nested-custom/src/only-cjs.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "cjs.cjs", "packages/nested-custom/src/cjs.ts"),
+    "{edges}"
+  );
+  assert!(
+    !has_edge(&edges, "cjs.cjs", "packages/nested-custom/src/esm.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "cjs.cjs", "packages/nested-custom/src/only-cjs.ts"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn ts_workspace_supports_multiple_wildcards_and_blocks_package_escapes() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(root, "outside.ts", "export const secret = 1;\n");
+  write_in(
+    root,
+    "packages/multi/package.json",
+    r#"{ "name": "multi", "exports": { "./*": "./src/*/index-*.ts", "./escape": "../../outside.ts" } }"#,
+  );
+  write_in(
+    root,
+    "packages/multi/src/foo/index-foo.ts",
+    "export const foo = 1;\n",
+  );
+  write_in(root, "packages/open/package.json", r#"{ "name": "open" }"#);
+  write_in(
+    root,
+    "app.ts",
+    "import { foo } from \"multi/foo\";\nimport { secret as s1 } from \"multi/escape\";\nimport { secret as s2 } from \"open/../../outside\";\nexport { foo, s1, s2 };\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "d.ts", "\n"));
+  assert!(
+    has_edge(&edges, "app.ts", "packages/multi/src/foo/index-foo.ts"),
+    "{edges}"
+  );
+  assert!(!has_edge(&edges, "app.ts", "outside.ts"), "{edges}");
+}
+
+#[test]
+fn ts_workspace_lib_output_falls_back_to_src_and_keeps_indexed_lib() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(
+    root,
+    "packages/docs-like/package.json",
+    r#"{ "name": "docs-like", "exports": { "./client": "./lib/client/index.js", "./types": "./lib/types/index.d.ts" } }"#,
+  );
+  write_in(
+    root,
+    "packages/docs-like/src/client/index.ts",
+    "export const client = 1;\n",
+  );
+  write_in(
+    root,
+    "packages/docs-like/src/types/index.ts",
+    "export type DocType = string;\n",
+  );
+  write_in(
+    root,
+    "packages/indexed-lib/package.json",
+    r#"{ "name": "indexed-lib", "exports": { "./client": "./lib/client/index.js" } }"#,
+  );
+  write_in(
+    root,
+    "packages/indexed-lib/lib/client/index.js",
+    "export const client = 2;\n",
+  );
+  write_in(
+    root,
+    "packages/indexed-lib/src/client/index.ts",
+    "export const client = 3;\n",
+  );
+  write_in(
+    root,
+    "app.ts",
+    "import { client as c1 } from \"docs-like/client\";\nimport type { DocType } from \"docs-like/types\";\nimport { client as c2 } from \"indexed-lib/client\";\nexport { c1, c2 };\nexport type { DocType };\n",
+  );
+  write_in(
+    root,
+    "app.js",
+    "import { client as c1 } from \"docs-like/client\";\nimport { client as c2 } from \"indexed-lib/client\";\nexport { c1, c2 };\n",
+  );
+
+  let edges = incremental_matches_cold(root, |root| write_in(root, "d.ts", "\n"));
+  assert!(
+    has_edge(&edges, "app.ts", "packages/docs-like/src/client/index.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.ts", "packages/docs-like/src/types/index.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.ts", "packages/indexed-lib/lib/client/index.js"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.js", "packages/docs-like/src/client/index.ts"),
+    "{edges}"
+  );
+  assert!(
+    has_edge(&edges, "app.js", "packages/indexed-lib/lib/client/index.js"),
+    "{edges}"
+  );
+}
+
+#[test]
+fn ts_workspace_incremental_refresh_tracks_new_and_upgraded_manifests() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  std::fs::create_dir_all(root.join(".git")).unwrap();
+
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/a"] }"#);
+  write_in(
+    root,
+    "packages/a/package.json",
+    r#"{ "name": "pkg-a", "exports": { ".": "./src/index.ts" } }"#,
+  );
+  write_in(root, "packages/a/src/index.ts", "export const a = 1;\n");
+
+  // Pre-existing package outside initial workspaces.
+  write_in(
+    root,
+    "packages/late/package.json",
+    r#"{ "name": "late", "exports": { ".": "./src/v1.ts" } }"#,
+  );
+  write_in(root, "packages/late/src/v1.ts", "export const late = 1;\n");
+  write_in(root, "packages/late/src/v2.ts", "export const late = 2;\n");
+
+  // Nested tsconfig extending a base config outside tsconfig.json naming.
+  write_in(
+    root,
+    "configs/base.json",
+    r#"{ "compilerOptions": { "baseUrl": "../src1" } }"#,
+  );
+  write_in(root, "src1/util.ts", "export const u = 1;\n");
+  write_in(root, "src2/util.ts", "export const u = 2;\n");
+  write_in(root, "src3/util.ts", "export const u = 3;\n");
+  write_in(
+    root,
+    "apps/web/tsconfig.json",
+    r#"{ "extends": "../../configs/base.json" }"#,
+  );
+  write_in(
+    root,
+    "apps/web/main.ts",
+    "import { u } from \"util\";\nimport { a } from \"pkg-a\";\nimport { late } from \"late\";\nimport { f } from \"fresh\";\nexport { u, a, late, f };\n",
+  );
+
+  // Cold build.
+  let cold0 = graph_answer(root, true);
+  assert!(
+    has_edge(&cold0.1, "apps/web/main.ts", "src1/util.ts"),
+    "{}",
+    cold0.1
+  );
+  assert!(
+    !has_edge(&cold0.1, "apps/web/main.ts", "packages/late/src/v1.ts"),
+    "{}",
+    cold0.1
+  );
+
+  // Step 1: add brand-new workspace member `fresh`, widen workspaces to include `late`,
+  // and update `configs/base.json` (while `apps/web/tsconfig.json` stays untouched).
+  write_in(root, "package.json", r#"{ "workspaces": ["packages/*"] }"#);
+  write_in(
+    root,
+    "packages/fresh/package.json",
+    r#"{ "name": "fresh", "exports": { ".": "./src/v1.ts" } }"#,
+  );
+  write_in(root, "packages/fresh/src/v1.ts", "export const f = 1;\n");
+  write_in(root, "packages/fresh/src/v2.ts", "export const f = 2;\n");
+  write_in(
+    root,
+    "configs/base.json",
+    r#"{ "compilerOptions": { "baseUrl": "../src2" } }"#,
+  );
+
+  // Do NOT rebuild between step 1 and step 2 so step 2 exercises the records
+  // written by `refresh_records` during step 1.
+  let inc1 = graph_answer(root, false);
+  assert!(
+    has_edge(&inc1.1, "apps/web/main.ts", "packages/fresh/src/v1.ts"),
+    "{}",
+    inc1.1
+  );
+  assert!(
+    has_edge(&inc1.1, "apps/web/main.ts", "packages/late/src/v1.ts"),
+    "{}",
+    inc1.1
+  );
+  assert!(
+    has_edge(&inc1.1, "apps/web/main.ts", "src2/util.ts"),
+    "{}",
+    inc1.1
+  );
+
+  // Step 2: edit `fresh/package.json`, `late/package.json`, and `configs/base.json` again
+  // (refresh_records must have kept/promoted all three as content-tracked without re-walking).
+  write_in(
+    root,
+    "packages/fresh/package.json",
+    r#"{ "name": "fresh", "exports": { ".": "./src/v2.ts" } }"#,
+  );
+  write_in(
+    root,
+    "packages/late/package.json",
+    r#"{ "name": "late", "exports": { ".": "./src/v2.ts" } }"#,
+  );
+  write_in(
+    root,
+    "configs/base.json",
+    r#"{ "compilerOptions": { "baseUrl": "../src3" } }"#,
+  );
+
+  let inc2 = graph_answer(root, false);
+  let cold2 = graph_answer(root, true);
+  assert_eq!(inc2, cold2, "step 2 incremental differs from cold");
+  assert!(
+    has_edge(&inc2.1, "apps/web/main.ts", "packages/fresh/src/v2.ts"),
+    "{}",
+    inc2.1
+  );
+  assert!(
+    !has_edge(&inc2.1, "apps/web/main.ts", "packages/fresh/src/v1.ts"),
+    "{}",
+    inc2.1
+  );
+  assert!(
+    has_edge(&inc2.1, "apps/web/main.ts", "packages/late/src/v2.ts"),
+    "{}",
+    inc2.1
+  );
+  assert!(
+    !has_edge(&inc2.1, "apps/web/main.ts", "packages/late/src/v1.ts"),
+    "{}",
+    inc2.1
+  );
+  assert!(
+    has_edge(&inc2.1, "apps/web/main.ts", "src3/util.ts"),
+    "{}",
+    inc2.1
+  );
+  assert!(
+    !has_edge(&inc2.1, "apps/web/main.ts", "src2/util.ts"),
+    "{}",
+    inc2.1
+  );
+}

@@ -38,9 +38,13 @@ use crate::calls::receiver::Narrowed;
 use crate::calls::resolve;
 use crate::core::ImportBinding;
 use crate::deps::extract::{extract, RawImport};
-use crate::deps::manifest::{detect_aliases, ProjectAliases};
+use crate::deps::manifest::{
+  alias_sources, detect_aliases, ProjectAliases, JSCONFIG_JSON, PACKAGE_JSON, TSCONFIG_JSON,
+};
+use crate::deps::resolver::build::is_deps_input;
 use crate::deps::resolver::{build_suffix_index, SuffixIndex};
 use crate::deps::{resolve_all, DepEdge, DepError, DepGraph};
+use crate::file_filter::should_skip_path;
 use crate::search::cache::{hash_file, Delta, FileRecord};
 
 /// Parse the added and modified files again, keep the cached imports of
@@ -58,8 +62,8 @@ pub fn apply_delta_to_deps(
   delta: &Delta,
 ) -> Result<ImportResolver, DepError> {
   let changed: HashSet<PathBuf> = changed_abs_paths(root, delta).into_iter().collect();
-  let aliases = detect_aliases(root);
   let idx = build_suffix_index(root);
+  let aliases = detect_aliases(root, &idx.ts_configs, &idx.package_jsons);
 
   // The index decides which files the graph holds, as in a cold build, so
   // a removed file drops out here.
@@ -969,7 +973,6 @@ pub fn refresh_records(prev: Vec<FileRecord>, root: &Path, delta: &Delta) -> Vec
     .map(|t| (rel_posix(root, &t.path), (t.mtime_ns, t.size)))
     .collect();
 
-  let sources = crate::deps::manifest::alias_sources(root);
   let mut out: Vec<FileRecord> = prev
     .into_iter()
     .filter(|r| !removed.contains(r.path.as_str()) && !touched.contains(&r.path))
@@ -981,6 +984,47 @@ pub fn refresh_records(prev: Vec<FileRecord>, root: &Path, delta: &Delta) -> Vec
       r
     })
     .collect();
+
+  let needs_sources = delta
+    .added
+    .iter()
+    .chain(delta.modified.iter())
+    .any(|p| !is_deps_input(p, root) && p.file_name().is_none_or(|n| n != "Cargo.toml"));
+  let sources: Vec<PathBuf> = if needs_sources {
+    let mut walked_tsconfigs = Vec::new();
+    let mut walked_pkg_jsons = Vec::new();
+    for r in &out {
+      let name = r.path.rsplit('/').next().unwrap_or(r.path.as_str());
+      match name {
+        TSCONFIG_JSON | JSCONFIG_JSON => {
+          let abs = join_rel_posix(root, &r.path);
+          if !should_skip_path(&abs, root) {
+            walked_tsconfigs.push(abs);
+          }
+        }
+        PACKAGE_JSON => {
+          let abs = join_rel_posix(root, &r.path);
+          if !should_skip_path(&abs, root) {
+            walked_pkg_jsons.push(abs);
+          }
+        }
+        _ => {}
+      }
+    }
+    for path in delta.added.iter().chain(delta.modified.iter()) {
+      if should_skip_path(path, root) {
+        continue;
+      }
+      match path.file_name().and_then(|n| n.to_str()) {
+        Some(TSCONFIG_JSON | JSCONFIG_JSON) => walked_tsconfigs.push(path.clone()),
+        Some(PACKAGE_JSON) => walked_pkg_jsons.push(path.clone()),
+        _ => {}
+      }
+    }
+    alias_sources(root, &walked_tsconfigs, &walked_pkg_jsons)
+  } else {
+    Vec::new()
+  };
 
   for path in delta.added.iter().chain(delta.modified.iter()) {
     let rel = rel_posix(root, path);
@@ -1006,6 +1050,14 @@ pub fn refresh_records(prev: Vec<FileRecord>, root: &Path, delta: &Delta) -> Vec
   }
 
   out.sort_by(|a, b| a.path.cmp(&b.path));
+  out
+}
+
+fn join_rel_posix(root: &Path, rel: &str) -> PathBuf {
+  let mut out = root.to_path_buf();
+  for seg in rel.split('/').filter(|s| !s.is_empty()) {
+    out.push(seg);
+  }
   out
 }
 
