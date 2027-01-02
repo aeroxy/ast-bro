@@ -637,20 +637,19 @@ fn _call_site_from_scoped_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
   }
   // Strip a leading `\` from the namespaced scope so `\Foo\Greeter` and
   // `Foo\Greeter` normalise to the same receiver — otherwise the resolver
-  // sees them as two distinct receiver types. Also drop the late-binding
-  // keywords (`self`, `static`) — they aren't class names, so the
-  // resolver should treat the call as having no receiver. `parent` is what
-  // other languages call `super`.
-  let receiver = scope.and_then(|s| {
+  // sees them as two distinct receiver types. The late-binding keywords
+  // (`self`, `static`) are no class names but the class around the call, and
+  // `parent` is what other languages call `super`.
+  let receiver = scope.map(|s| {
     let text = collapse_ws(&String::from_utf8_lossy(&src[s.range()]))
       .trim_start_matches('\\')
       .to_string();
     // PHP keywords are case-insensitive: `SELF::` / `Static::` are the
     // same late-binding scopes as their lowercase forms.
     match text.to_ascii_lowercase().as_str() {
-      "parent" => Some("super".to_string()),
-      "self" | "static" => None,
-      _ => Some(text),
+      "parent" => "super".to_string(),
+      "self" | "static" => "self".to_string(),
+      _ => text,
     }
   });
   let line = node.start_pos().line() as u32 + 1;
