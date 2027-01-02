@@ -157,6 +157,9 @@ pub fn parse_markdown(path: &Path, source: &[u8]) -> Option<ParseResult> {
     inner_imports: Vec::new(),
     self_types: Vec::new(),
     calls: Vec::new(),
+    hierarchy_imports: Default::default(),
+    java_imports: Vec::new(),
+    type_parameter_counts: Default::default(),
   })
 }
 

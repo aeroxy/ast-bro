@@ -56,6 +56,7 @@ mod graph_cache;
 mod history;
 mod hook;
 mod impact;
+mod implements;
 mod installers;
 mod main_helpers;
 mod mcp;
@@ -73,6 +74,7 @@ mod show;
 mod squeeze;
 mod surface;
 mod test_marks;
+mod type_reference;
 
 use crate::core::{DigestOptions, MapOptions, ParseResult};
 
@@ -1131,6 +1133,13 @@ pub(crate) fn dedup_walk_results_ranked<T>(
 
 pub(crate) fn walk_and_parse(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<ParseResult> {
   walk_and_parse_where(paths, glob_str, None).0
+}
+
+pub(crate) fn walk_for_implements(paths: &[PathBuf]) -> Vec<ParseResult> {
+  walk_and_parse_with(paths, None, |path| {
+    main_helpers::parse_hierarchy_file(path).map_or(Read::Nothing, Read::Parsed)
+  })
+  .0
 }
 
 pub(crate) fn walk_map_files(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<ParseResult> {
@@ -2469,14 +2478,15 @@ pub fn run() {
       compact,
     } => {
       let paths = require_paths("implements", paths, *json);
-      let results = walk_and_parse(&paths, None);
+      let results = walk_for_implements(&paths);
       let transitive = !direct;
-      let matches = crate::core::find_implementations(&results, target, transitive);
+      let report = crate::implements::find_implementations(&results, target, transitive);
+      let matches = &report.matches;
       if matches.is_empty() {
         // Distinguish "this type has no implementations" (a real,
         // interesting answer: exit 0) from "no such type anywhere"
         // (the query could not run as asked: exit 2) — issue #36.
-        if !crate::core::implements_target_exists(&results, target) {
+        if !crate::implements::target_exists(&results, &report, target) {
           let generic = "A 0-match answer is only reported for types that exist. Check the spelling or widen the search path.";
           let near = crate::core::implements_near_misses(&results, target);
           let mut err = crate::cli_error::CliError::new(
@@ -2494,10 +2504,15 @@ pub fn run() {
           err.exit(*json);
         }
       }
+      for note in
+        crate::implements::implements_notes(&report, target, crate::implements::NoteSurface::Cli)
+      {
+        eprintln!("{}", note);
+      }
       if *json {
         println!(
           "{}",
-          crate::core::render_json_implements(target, &matches, transitive, !(*compact),)
+          crate::implements::render_json_implements(target, &report, transitive, !(*compact),)
         );
       } else {
         // Same header as the MCP tool: "(incl. transitive)" only when the
@@ -2513,12 +2528,10 @@ pub fn run() {
           }
         );
         for m in matches {
-          let via = if m.via.is_empty() {
-            String::new()
-          } else {
-            format!(" [via {}]", m.via.last().unwrap())
-          };
-          println!("{}:{}  {} {}{}", m.path, m.start_line, m.kind, m.name, via);
+          println!(
+            "{}",
+            crate::implements::render_implements_match(m, crate::implements::NoteSurface::Cli)
+          );
         }
       }
     }

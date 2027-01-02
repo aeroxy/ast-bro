@@ -103,6 +103,9 @@ impl LanguageAdapter for GoAdapter {
       inner_imports: Vec::new(),
       self_types: Vec::new(),
       calls: Vec::new(),
+      hierarchy_imports: Default::default(),
+      java_imports: Vec::new(),
+      type_parameter_counts: Default::default(),
     }
   }
 }
@@ -550,8 +553,11 @@ fn _interface_members_and_bases<'a, D: Doc>(
       }
     } else if c.kind() == "type_elem" {
       for cc in c.children() {
-        if cc.kind() == "type_identifier" {
-          bases.push(cc.text().into_owned());
+        if !cc.is_named() {
+          continue;
+        }
+        if let Some(base) = _embedded_type_name(&cc) {
+          bases.push(base);
           break;
         }
       }
@@ -565,14 +571,22 @@ fn _embedded_base_name<'a, D: Doc>(fd: &Node<'a, D>) -> Option<String> {
     if !c.is_named() {
       continue;
     }
-    if let Some(name) = _drill_to_type_identifier(&c) {
+    if let Some(name) = _embedded_type_name(&c) {
       return Some(name);
-    }
-    if matches!(c.kind().as_ref(), "qualified_type" | "generic_type") {
-      return Some(collapse_ws(&c.text()));
     }
   }
   None
+}
+
+fn _embedded_type_name<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
+  match node.kind().as_ref() {
+    "type_identifier" | "qualified_type" | "generic_type" => Some(collapse_ws(&node.text())),
+    "pointer_type" => node
+      .children()
+      .filter(|c| c.is_named())
+      .find_map(|c| _embedded_type_name(&c)),
+    _ => None,
+  }
 }
 
 fn _function_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
