@@ -1,8 +1,8 @@
 //! A call inside an anonymous closure belongs to the declaration around it
 //! (#179, #130): `.map(|x| helper(x))`, `forEach { helper(it) }`, a Java,
-//! Scala, C# or C++ lambda and a Go function literal each give `helper` a
-//! caller. No adapter makes a declaration of a closure, so the walk goes
-//! through it, as the TypeScript walker already did (#23).
+//! Scala, C#, C++ or Python lambda, a PHP closure and a Go function literal
+//! each give `helper` a caller. No adapter makes a declaration of a closure,
+//! so the walk goes through it, as the TypeScript walker already did (#23).
 
 mod common;
 
@@ -55,6 +55,18 @@ const CASES: &[(&str, &str, &[&str])] = &[
      func each(ids []string, f func(string)) { f(ids[0]) }\n",
     &["viaClosure", "viaArgument"],
   ),
+  (
+    "list.php",
+    "<?php\nfunction helper($x) { return $x; }\n\
+     function closure($v) { return array_map(function ($x) { return helper($x); }, $v); }\n\
+     class Lists {\n  function arrow($v) { return array_map(fn($x) => helper($x), $v); }\n}\n",
+    &["closure", "Lists::arrow"],
+  ),
+  (
+    "lists.py",
+    "def helper(x):\n    return x\n\n\ndef outer(v):\n    return sorted(v, key=lambda x: helper(x))\n",
+    &["outer"],
+  ),
 ];
 
 #[test]
@@ -72,6 +84,81 @@ fn a_call_in_a_closure_belongs_to_the_function_around_it() {
       );
     }
   }
+}
+
+/// What a lambda is given is no function, and hides nothing outside of it.
+#[test]
+fn a_parameter_of_a_lambda_is_what_it_calls() {
+  let r = Repo::new();
+  r.write("util.py", "def helper():\n    return 1\n");
+  r.write(
+    "lists.py",
+    "def outer(v):\n    each(v, lambda helper, n=1: helper(n))\n\n\ndef each(v, f):\n    pass\n",
+  );
+  let found = stdout(&r.run(&["callees", "outer", "."]));
+  assert!(
+    found.contains("[unresolved] helper  (Ambiguous)"),
+    "{found}"
+  );
+  assert!(!found.contains("util.py"), "{found}");
+  r.write(
+    "lists.py",
+    "from util import helper\n\n\nclass Box:\n    def items(self):\n        return []\n\n\n\
+     def outer(x: Box):\n    helper(x.items(), key=lambda x, n=helper(): x.key())\n    \
+     each(lambda helper: helper(1))\n",
+  );
+  let found = stdout(&r.run(&["callees", "outer", "."]));
+  assert!(found.contains("lists.py::Box::items  (Exact)"), "{found}");
+  assert!(
+    found.contains("lists.py:10    util.py::helper  (Exact)"),
+    "{found}"
+  );
+  assert!(
+    found.contains("lists.py:11    [unresolved] helper  (Ambiguous)"),
+    "{found}"
+  );
+}
+
+/// A name that it binds itself is no function of the file.
+#[test]
+fn a_name_that_a_lambda_binds_is_its_own() {
+  let r = Repo::new();
+  r.write(
+    "lists.py",
+    "def helper():\n    return 1\n\n\ndef outer(v):\n    \
+     each(v, lambda: (helper := make(), helper()))\n    helper()\n",
+  );
+  let found = stdout(&r.run(&["callees", "outer", "."]));
+  let words = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+  let rows: Vec<String> = found.lines().map(words).collect();
+  for row in [
+    "lists.py:6 [unresolved] helper (Ambiguous)",
+    "lists.py:7 lists.py::helper (Exact)",
+  ] {
+    assert!(rows.iter().any(|r| r == row), "{row}: {found}");
+  }
+}
+
+/// Nor is its `self` the object of the method around it. In the body of a class it is.
+#[test]
+fn the_self_of_a_lambda_is_another_object() {
+  let r = Repo::new();
+  r.write(
+    "lists.py",
+    "class Box:\n    def run(self):\n        pass\n\n    def outer(self, v):\n        \
+     each(v, lambda self: self.run())\n\n    at = property(lambda self: self.run())\n\n\n\
+     class Cart:\n    def run(self):\n        pass\n\n\ndef each(v, f):\n    pass\n",
+  );
+  let found = stdout(&r.run(&["callers", "Box.run", "."]));
+  assert!(found.contains("lists.py::Box::at  (Exact)"), "{found}");
+  assert!(!found.contains("lists.py::Box::outer"), "{found}");
+  // It has what the class inherits.
+  r.write(
+    "boxes.py",
+    "from lists import Box, Cart\n\n\nclass Big(Box):\n    at = property(lambda self: self.run())\n",
+  );
+  let found = stdout(&r.run(&["callers", "Box.run", "."]));
+  assert!(found.contains("boxes.py::Big::at  (Exact)"), "{found}");
 }
 
 /// And `callees` of the enclosing function lists the call beside the ones

@@ -44,6 +44,7 @@ class Box:
 
     made = _make()
     each = [_make() for _ in range(2)]
+    both = (_make(), lambda: _make())
     at: int = now()
 
     def go(self):
@@ -57,10 +58,10 @@ def _make():
 #[test]
 fn a_python_value_is_a_caller() {
   assert_eq!(callers("a.py", PY, "now"), ["API", "Box::at", "now"]);
-  // The body of a class sees what it has bound by then. A comprehension in it and its
-  // methods do not.
-  assert_eq!(callers("a.py", PY, "Box._make"), ["Box::made"]);
-  let of_file = ["Box::each", "Box::first", "Box::go"];
+  // The body of a class sees what it has bound by then. A comprehension and a lambda in it
+  // and its methods do not.
+  assert_eq!(callers("a.py", PY, "Box._make"), ["Box::both", "Box::made"]);
+  let of_file = ["Box::both", "Box::each", "Box::first", "Box::go"];
   assert_eq!(callers("a.py", PY, "a.py::_make"), of_file);
 }
 
@@ -85,6 +86,7 @@ class Box:
         return 1
 
     each = [x for x in make()]
+    late = lambda at=make(): make()
     make = other
     after = make()
 
@@ -93,9 +95,20 @@ class Box:
 
     last = rate()
 ";
-  assert_eq!(callers("a.py", text, "Box.make"), ["Box::each"]);
-  assert_eq!(callers("a.py", text, "a.py::make"), ["Box::before"]);
+  assert_eq!(
+    callers("a.py", text, "Box.make"),
+    ["Box::each", "Box::late"]
+  );
+  let of_file = ["Box::before", "Box::late"];
+  assert_eq!(callers("a.py", text, "a.py::make"), of_file);
   assert!(callers("a.py", text, "a.py::rate").is_empty());
+}
+
+/// The default of a lambda is read where the lambda stands.
+#[test]
+fn a_default_of_a_lambda_is_a_call_of_the_value() {
+  let text = "def helper():\n    return 1\n\n\nrun = lambda helper=helper(): helper()\n";
+  assert_eq!(callers("a.py", text, "helper"), ["run"]);
 }
 
 const JS: &str = "\
