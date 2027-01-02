@@ -36,8 +36,9 @@ use crate::calls::graph::{
   add_callable, type_key, type_key_of, CallEdge, CallGraph, CallKindCompat, CallTarget, Candidates,
   Qn,
 };
+use crate::calls::own_file::{only_one, OwnCall};
 use crate::calls::pass::{file_rel, FilePass};
-use crate::calls::receiver::Narrowed;
+use crate::calls::receiver::{self, Narrowed};
 use crate::calls::resolve;
 use crate::core::{ImportBinding, ReceiverScope};
 use crate::deps::extract::{extract, RawImport};
@@ -437,6 +438,42 @@ pub fn apply_delta_to_calls(
   // The test files among the targets', which every call below asks about.
   let mut test_files: HashSet<&str> = known_targets.iter().map(Qn::file).collect();
   test_files.retain(|file| marks.is_test_file(Path::new(file)));
+  // What pass A answers to a call of `name` without a receiver or on `self`, from the
+  // caller's own file (#380).
+  let own_target = |e: &crate::calls::graph::CallEdge, name: &str| {
+    let is_defined = |want: &str| is_function(&Qn::new(want));
+    let only = |callable| {
+      let named = calls.symbol_table.get(name).into_iter().flatten();
+      let here = named.filter(|q| q.file() == e.source.file());
+      only_one(here, callable, &calls.callable_meta)
+    };
+    let call = OwnCall::of(e, name);
+    let found = call.target(&receiver_tables, &calls.callable_meta, is_defined, only)?;
+    let named = symbols.named(name);
+    let is_test = || marks.is_marked(&e.source) || test_files.contains(e.source.file());
+    let is_sure = || !receiver::is_overridden(&e.source, &found, named, is_test, &receiver_tables);
+    (e.receiver.is_none() || is_sure()).then_some(found)
+  };
+  // A class below can override what is called on `cls` too, which has no type.
+  let is_typed = |e: &crate::calls::graph::CallEdge| {
+    let is_python = || Lang::from_path(&e.file) == Some(Lang::Python);
+    e.receiver_type.is_some() || e.receiver.as_deref() == Some("cls") && is_python()
+  };
+  // Whether an `Exact` match in the caller's own file is pass A's, which no
+  // other file changes but by a class below the caller's, and not pass B's by
+  // the name or the type of `self`.
+  let is_own_match = |e: &crate::calls::graph::CallEdge, qn: &Qn| {
+    let receiver = e.receiver.as_deref();
+    let by_scope = resolve::receiver_is_self_like(receiver)
+      && !resolve::receiver_is_scope_shifting(receiver)
+      && is_function(qn);
+    // Most stand beside the caller.
+    let scope = |qn: &Qn| qn.as_str().len() - qn.name().len();
+    if !by_scope || qn.as_str()[..scope(qn)] == e.source.as_str()[..scope(&e.source)] {
+      return true;
+    }
+    own_target(e, qn.name()).as_ref() == Some(qn)
+  };
   //    An edge pass A looked up through an import resolves that import
   //    again, stale or not, as a cold build does: the module may since
   //    declare the name, no longer declare it, be gone, or be back. While
@@ -540,10 +577,11 @@ pub fn apply_delta_to_calls(
             // the cold rules. Only a name the changed files define more
             // often than before, and one with another candidate, so an edit
             // to a file many call stays cheap; an Exact match in the caller's
-            // own file is pass A's, and an import was handled above.
-            || ((Path::new(qn.file()) != e.file
-              || e.confidence == crate::calls::graph::Confidence::Inferred)
-              && gained.contains(qn.name())
+            // own file is mostly pass A's, and an import was handled above.
+            || (gained.contains(qn.name())
+              && (Path::new(qn.file()) != e.file
+                || e.confidence == crate::calls::graph::Confidence::Inferred
+                || !is_own_match(e, qn))
               && calls
                 .symbol_table
                 .get(qn.name())
@@ -580,11 +618,12 @@ pub fn apply_delta_to_calls(
             // changes what a cold build sees (#277). Step 9 resolves it
             // again by the cold rules. Pass A's match on `self` in the
             // caller's own file stays: step 9 does not repeat pass A.
-            || (e.receiver_type.is_some()
+            || (is_typed(e)
               && !e.receiver_scope.is_path()
               && !(e.confidence == crate::calls::graph::Confidence::Exact
                 && Path::new(qn.file()) == e.file
-                && resolve::receiver_is_self_like(e.receiver.as_deref())))
+                && resolve::receiver_is_self_like(e.receiver.as_deref())
+                && is_own_match(e, qn)))
             // A call whose receiver names an import binding: whether the
             // binding's module is external can change with this update
             // (`vendor.py` added or removed), and so can the candidates a
@@ -600,12 +639,14 @@ pub fn apply_delta_to_calls(
             // resolves (`pkg.sub.helper()` after `pkg/sub.py` is deleted,
             // where `helper` is a re-export of another file's). A cold
             // build would not reach it, so step 9 resolves it again.
-            || (resolve::on_object(
-              e.object_receiver,
-              e.receiver_import.as_deref(),
-              deps,
-        &root.join(&e.file),
-            ) && !e.receiver_scope.is_path()
+            || ((resolve::is_on_self(e.receiver.as_deref(), e.through_path)
+              || resolve::on_object(
+                e.object_receiver,
+                e.receiver_import.as_deref(),
+                deps,
+                &root.join(&e.file),
+              ))
+              && !e.receiver_scope.is_path()
               && !resolve::admits_on_object(
                 crate::deps::resolver::Lang::from_path(&e.file),
                 e.receiver.as_deref(),
@@ -841,7 +882,7 @@ pub fn apply_delta_to_calls(
         matches!(&e.target, CallTarget::Resolved(qn)
           if e.confidence == crate::calls::graph::Confidence::Exact
             && Path::new(qn.file()) == e.file
-            && (own || is_function(qn) || !hides()))
+            && (own || is_function(qn) && is_own_match(e, qn) || !hides()))
       };
       let receiver = construct::scope_written(e.receiver.as_deref(), e.through_path);
       if construct::may_be_unbound(lang, receiver)
@@ -922,7 +963,8 @@ pub fn apply_delta_to_calls(
         e.receiver_import.as_deref(),
         deps,
         &root.join(&e.file),
-      ) {
+      ) || resolve::is_on_self(e.receiver.as_deref(), e.through_path) && !held_import
+      {
         crate::calls::resolve::drop_free_functions(
           lang,
           crate::calls::resolve::module_receiver(e.receiver.as_deref(), held_import),
@@ -937,6 +979,21 @@ pub fn apply_delta_to_calls(
       });
       // The cold build's receiver rule; see `calls::receiver`.
       let recv = e.receiver.as_deref();
+      let on_self = recv.is_some()
+        && crate::calls::resolve::receiver_is_self_like(recv)
+        && !crate::calls::resolve::receiver_is_scope_shifting(recv);
+      // Pass A has the method of a base again where no class below the caller's
+      // has one of the name any more.
+      let is_here = |c: &crate::calls::candidates::Cand| c.qn.file() == e.source.file();
+      let is_method = resolve::is_on_self(recv, e.through_path) && e.import.is_none();
+      if is_method && !held_import && symbols.named(name).iter().any(is_here) {
+        if let Some(qn) = own_target(e, name) {
+          e.target = CallTarget::Resolved(qn);
+          e.confidence = crate::calls::graph::Confidence::Exact;
+          e.candidates.clear();
+          continue;
+        }
+      }
       let caller_file = crate::calls::pass::file_rel(root, &root.join(&e.file));
       let call = crate::calls::receiver::Call {
         lang,
@@ -944,9 +1001,7 @@ pub fn apply_delta_to_calls(
         receiver: recv,
         receiver_type: e.receiver_type.as_deref(),
         on_value: e.object_receiver && e.receiver_import.is_none() && !held_import,
-        on_self: recv.is_some()
-          && crate::calls::resolve::receiver_is_self_like(recv)
-          && !crate::calls::resolve::receiver_is_scope_shifting(recv),
+        on_self,
         path: e.path_root.is_some() || e.through_path,
         type_origin: crate::calls::receiver::type_origin(
           lang,
@@ -991,7 +1046,7 @@ pub fn apply_delta_to_calls(
       let has_receiver = !crate::calls::resolve::receiver_is_self_like_for(lang, recv)
         || crate::calls::resolve::receiver_is_scope_shifting(recv)
         || held_import;
-      if cands.len() == 1 && !has_receiver {
+      if cands.len() == 1 && !has_receiver && !hold {
         // Same tag pass B gives this case on a cold build
         // (`resolve.rs`, single global match, no receiver) — parity
         // is the whole point of this step, and confidence is part of

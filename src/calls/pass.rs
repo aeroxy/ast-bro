@@ -74,7 +74,9 @@ pub struct RawEdge {
   /// The scopes a `ReceiverScope::Lexical` receiver is looked up in,
   /// innermost first, where they are not the scopes enclosing `source`:
   /// inside Ruby's `class ::Top` in `module Outer`, `Top` and then
-  /// `Outer`. Empty otherwise.
+  /// `Outer`. For a call without a receiver or on `this`, the types of its file
+  /// whose members it sees before those scopes: `Foo` in the Kotlin extension
+  /// `fun Foo.bar()` (`ParseResult::self_types`). Empty otherwise.
   pub nesting: Vec<String>,
   /// The import binding pass A resolved the call through; see
   /// `CallEdge::import`.

@@ -89,6 +89,8 @@ class Box:
     late = lambda at=make(): make()
     make = other
     after = make()
+    del make
+    again = make()
 
     class rate:
         pass
@@ -99,7 +101,7 @@ class Box:
     callers("a.py", text, "Box.make"),
     ["Box::each", "Box::late"]
   );
-  let of_file = ["Box::before", "Box::late"];
+  let of_file = ["Box::again", "Box::before", "Box::late"];
   assert_eq!(callers("a.py", text, "a.py::make"), of_file);
   assert!(callers("a.py", text, "a.py::rate").is_empty());
 }
@@ -229,6 +231,10 @@ fn an_imported_variable_is_no_function_elsewhere() {
       "import * as dom from './dom';\nexport const render = dom.render;\n",
       "dom.ts::render  (Exact)",
     ),
+    (
+      "import * as dom from './dom';\nexport const render = (dom.render) as Render;\n",
+      "dom.ts::render  (Exact)",
+    ),
   ] {
     r.write("test.ts", module);
     let updated = ok(&r, &["callees", "go", "."]);
@@ -236,6 +242,30 @@ fn an_imported_variable_is_no_function_elsewhere() {
     let built = ok(&r, &["callees", "go", ".", "--rebuild"]);
     assert_eq!(updated, built, "{module}");
   }
+}
+
+/// Nor is the variable that holds a module what the module exports.
+#[test]
+fn a_module_in_a_variable_is_what_it_exports() {
+  let r = Repo::new();
+  for (file, text) in [
+    (
+      "total.js",
+      "function total() { return 1; }\nmodule.exports = total;\n",
+    ),
+    (
+      "index.js",
+      "const total = require('./total');\nmodule.exports = { total };\n",
+    ),
+    (
+      "app.js",
+      "const { total } = require('./index');\nfunction go() { total(); }\n",
+    ),
+  ] {
+    r.write(file, text);
+  }
+  let found = ok(&r, &["callees", "go", "."]);
+  assert!(found.contains("total.js::total"), "{found}");
 }
 
 #[test]

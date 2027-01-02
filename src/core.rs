@@ -748,8 +748,10 @@ pub struct ParseResult {
   #[serde(skip)]
   pub inner_imports: Vec<ImportBinding>,
   /// What the self type of a Scala type names, by the byte the type starts at:
-  /// `B` and `C` for `trait A { self: B with C => … }`. In Kotlin nothing, by where
-  /// each extension starts (`fun Foo.bar()`). Resolver input only.
+  /// `B` and `C` for `trait A { self: B with C => … }`. In Kotlin `Foo`, by where
+  /// each extension starts (`fun Foo.bar()`), and in C++ `Cart` for the method
+  /// `int Cart::total() { … }` and `CartTest` for `TEST_F(CartTest, Adds) { … }`.
+  /// In the order of the source. Resolver input only.
   #[serde(skip)]
   pub self_types: Vec<(usize, Vec<String>)>,
   /// The calls that stand in no declaration: in a statement at the top of the
@@ -2444,6 +2446,23 @@ fn _impl_match(path: &std::path::Path, d: &Declaration, via: Vec<String>) -> Imp
 /// `Map` (#212). Cutting at the first `<` instead kept the outer type and lost
 /// the segment that names the base, so the base matched the wrong type.
 pub(crate) fn normalize_type_name(name: &str) -> String {
+  let flat = strip_type_arguments(name);
+  let flat = flat.trim();
+  let start = [
+    flat.rfind('.').map(|i| i + 1),
+    flat.rfind("::").map(|i| i + 2),
+    flat.rfind('\\').map(|i| i + 1),
+    flat.rfind('#').map(|i| i + 1),
+  ]
+  .into_iter()
+  .flatten()
+  .max()
+  .unwrap_or(0);
+  flat[start..].trim().to_string()
+}
+
+/// `Outer.Base` of `Outer<() -> Unit>.Base`.
+pub(crate) fn strip_type_arguments(name: &str) -> String {
   let mut flat = String::with_capacity(name.len());
   // Inside the arguments, a `>` that ends an arrow (`fn() -> u32`, `Int =>
   // Int`) closes nothing, and neither does a comparison in parentheses, which
@@ -2486,18 +2505,7 @@ pub(crate) fn normalize_type_name(name: &str) -> String {
     prev = c;
     i += 1;
   }
-  let flat = flat.trim();
-  let start = [
-    flat.rfind('.').map(|i| i + 1),
-    flat.rfind("::").map(|i| i + 2),
-    flat.rfind('\\').map(|i| i + 1),
-    flat.rfind('#').map(|i| i + 1),
-  ]
-  .into_iter()
-  .flatten()
-  .max()
-  .unwrap_or(0);
-  flat[start..].trim().to_string()
+  flat
 }
 
 fn _digest_markdown(

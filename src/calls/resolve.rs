@@ -31,6 +31,7 @@ use crate::calls::construct::{self, Built, Lookup, Reexports};
 use crate::calls::graph::{
   CallEdge, CallKindCompat, CallTarget, CallableMeta, Candidates, Confidence, ModuleRef, Qn,
 };
+use crate::calls::own_file::{only_one, Callable, OwnCall};
 use crate::calls::pass::{file_rel, raw_to_edge, FilePass, RawEdge};
 use crate::calls::receiver::{self, Narrowed, TypeTables};
 use crate::core::{ImportBinding, ImportOnly, ReceiverScope};
@@ -176,17 +177,20 @@ pub fn run_with_table(
     // graph quadratic (#197).
     let defined_qns: HashSet<&str> = fp.defined.iter().map(Qn::as_str).collect();
     let mut defined_by_name: HashMap<&str, Vec<&Qn>> = HashMap::new();
-    // The file's last definition of each name, and its last that is no
-    // method, for the fallback below: one lookup per call (#197).
-    let mut last_by_name: HashMap<&str, &Qn> = HashMap::new();
-    let mut last_non_method_by_name: HashMap<&str, &Qn> = HashMap::new();
     for q in &fp.defined {
       defined_by_name.entry(q.name()).or_default().push(q);
-      last_by_name.insert(q.name(), q);
-      if callable_meta.get(q).is_none_or(|m| m.kind != "method") {
-        last_non_method_by_name.insert(q.name(), q);
-      }
     }
+    // The file's one function and its one constructor of a name, for a call
+    // in none of its scopes: one lookup per call (#197).
+    let kinds = [Callable::Function, Callable::Constructor];
+    let only_ones: HashMap<(Callable, &str), &Qn> = defined_by_name
+      .iter()
+      .flat_map(|named| kinds.map(|callable| (callable, named)))
+      .filter_map(|(callable, (name, all))| {
+        let only = only_one(all.iter().copied(), callable, callable_meta)?;
+        Some(((callable, *name), only))
+      })
+      .collect();
     let local = |want: String| defined_qns.contains(want.as_str()).then(|| Qn::new(want));
 
     let lang = Lang::from_path(&fp.file);
@@ -490,27 +494,25 @@ pub fn run_with_table(
       let literal = construct::is_literal(lang, raw.kind, raw.receiver.as_deref());
       if held.is_none() && !literal && defined_by_name.contains_key(raw.bare_name.as_str()) {
         let local_target = if self_like && !scope_shifting {
-          // A call without a receiver reaches no method where the language
-          // calls a method only through one; see `bare_call_reaches_methods`.
-          let no_method = raw.receiver.is_none() && !bare_call_reaches_methods(lang);
-          // Prefer the sibling under the caller's own scope:
-          // `self.shared()` inside `Greeter::caller` is
-          // `Greeter::shared`, not a same-file homonym from
-          // another class. Otherwise the file's last definition of the
-          // name.
-          let fallback = if no_method {
-            &last_non_method_by_name
-          } else {
-            &last_by_name
+          let call = OwnCall {
+            lang,
+            source: &raw.source,
+            name: &raw.bare_name,
+            kind: raw.kind,
+            receiver: raw.receiver.as_deref(),
+            through_path: raw.through_path,
+            is_typed: raw.receiver_type.is_some(),
+            nesting: &raw.nesting,
           };
-          raw
-            .source
-            .0
-            .rfind("::")
-            .map(|i| format!("{}::{}", &raw.source.0[..i], raw.bare_name))
-            .and_then(local)
-            .filter(|q| admits_by_method_rule(lang, raw.receiver.as_deref(), callable_meta.get(q)))
-            .or_else(|| fallback.get(raw.bare_name.as_str()).map(|q| (*q).clone()))
+          let only = |callable| only_ones.get(&(callable, call.name)).copied();
+          let found = call.target(types, callable_meta, |qn| defined_qns.contains(qn), only);
+          let named = symbols.named(&raw.bare_name);
+          let is_test = || {
+            marks.is_marked(&raw.source)
+              || *file_is_test.get_or_init(|| marks.is_test_file(&fp.file))
+          };
+          let is_sure = |qn: &Qn| !receiver::is_overridden(&raw.source, qn, named, is_test, types);
+          found.filter(|qn| call.receiver.is_none() || is_sure(qn))
         } else if raw.receiver_type.is_some() {
           // A receiver with a type is a value, also where a local binding
           // shadows a class of its name (`go(Service: Other)`, then
@@ -742,14 +744,15 @@ pub fn run_with_table(
 
       // -------- Pass A (cont): import resolution -------- //
       // Same gate: `obj.parse()` must not bind to an imported free
-      // function `parse`. Scope-shifting receivers bypass imports too:
-      // `crate::helper()` explicitly names a path, not the imported
-      // `helper` binding. A property of a module-level object that holds
-      // an import passes it (`held`). A name that a Python function binds
-      // itself is not the one the file imports.
+      // function `parse`, nor `self.parse()` (#167). Scope-shifting
+      // receivers bypass imports too: `crate::helper()` explicitly names a
+      // path, not the imported `helper` binding. A property of a
+      // module-level object that holds an import passes it (`held`). A name
+      // that a Python function binds itself is not the one the file imports.
       let python = lang == Some(Lang::Python);
       let own_name = python && raw.receiver.is_none() && raw.receiver_local;
-      if (self_like && !scope_shifting && !own_name) || held.is_some() {
+      let on_self = is_on_self(raw.receiver.as_deref(), raw.through_path);
+      if (self_like && !scope_shifting && !own_name && !on_self) || held.is_some() {
         if let Some(binding) = import_lookup.get(&raw.bare_name) {
           let bare = !raw.receiver_local && (raw.receiver.is_none() || raw.through_path);
           let key = (raw.bare_name.clone(), bare, raw.kind);
@@ -903,7 +906,8 @@ pub fn run_with_table(
         raw.receiver_import.as_deref(),
         deps,
         &fp.file,
-      ) {
+      ) || on_self && !held_import
+      {
         drop_free_functions(
           lang,
           module_receiver(raw.receiver.as_deref(), held_import),
@@ -965,7 +969,7 @@ pub fn run_with_table(
         Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => (cands, false),
         Narrowed::Hold(cands) => (cands, true),
       };
-      if cands.len() == 1 && !has_receiver {
+      if cands.len() == 1 && !has_receiver && !hold {
         let edge = raw_to_edge(
           raw,
           CallTarget::Resolved(cands[0].qn.clone()),
@@ -1162,6 +1166,14 @@ pub(crate) fn receiver_is_self_like(recv: Option<&str>) -> bool {
       | Some("this")
       | Some("$this")
   )
+}
+
+/// Whether a call is on the caller's own object or type, `self.run()` or
+/// Rust's `Self::run()`, which has methods and no functions. `self::run()`
+/// is one of the module (`through_path`).
+pub(crate) fn is_on_self(recv: Option<&str>, through_path: bool) -> bool {
+  let of_module = through_path && recv != Some("Self");
+  recv.is_some() && !of_module && receiver_is_self_like(recv) && !receiver_is_scope_shifting(recv)
 }
 
 /// Language-aware [`receiver_is_self_like`]: C has no `self`/`this`/`cls`
@@ -1518,7 +1530,8 @@ pub(crate) fn has_star_import(deps: &DepGraph, file: &Path) -> bool {
 /// extension functions are free functions called on an object, Elixir
 /// has no methods, and a C++ method defined outside its class
 /// (`void Redirector::Close() {}`) is a `function` in the IR, so their
-/// candidates stay as they are.
+/// candidates stay as they are. Only Kotlin's `this.load()` is no plain
+/// function for sure, as the object is known.
 pub(crate) fn drop_free_functions<'a>(
   lang: Option<Lang>,
   recv: Option<&str>,
@@ -1546,8 +1559,10 @@ pub(crate) fn admits_on_object<'r>(
     lang,
     Some(Lang::Kotlin | Lang::Scala | Lang::Elixir | Lang::Cpp)
   ) || (!none && resolved_alias(head));
+  let is_this = lang == Some(Lang::Kotlin) && head == "this";
   move |qn, meta| {
-    all || (!none && (meta.is_none_or(|m| m.kind != "function") || names_module_of(head, qn)))
+    let is_method = meta.is_none_or(|m| m.kind != "function" || is_this && m.extension);
+    all && !is_this || (!none && (is_method || names_module_of(head, qn)))
   }
 }
 

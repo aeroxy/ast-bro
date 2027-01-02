@@ -35,8 +35,8 @@ impl LanguageAdapter for KotlinAdapter {
   }
 }
 
-/// Where each extension (`fun Foo.bar()`, `val Foo.x`) starts; see
-/// `ParseResult::self_types`.
+/// Where each extension (`fun Foo.bar()`, `val Foo.x`) starts, with the type it is
+/// one of; see `ParseResult::self_types`.
 fn _extensions<'a, D: Doc>(root: &Node<'a, D>) -> Vec<(usize, Vec<String>)> {
   let mut out = Vec::new();
   crate::adapters::base::walk_preorder(root, |n| {
@@ -44,9 +44,11 @@ fn _extensions<'a, D: Doc>(root: &Node<'a, D>) -> Vec<(usize, Vec<String>)> {
     if matches!(
       kind.as_ref(),
       "function_declaration" | "property_declaration"
-    ) && n.children().any(|c| c.kind() == ".")
-    {
-      out.push((n.range().start, Vec::new()));
+    ) {
+      let parts: Vec<_> = n.children().collect();
+      let ty = parts.windows(2).find(|two| two[1].kind() == ".");
+      let ty = ty.map(|two| two[0].text().trim_end_matches('?').to_string());
+      out.extend(ty.map(|ty| (n.range().start, vec![ty])));
     }
     kind != "function_body"
   });

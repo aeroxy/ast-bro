@@ -378,6 +378,10 @@ pub struct CallableMeta {
   /// emitted as `kind == "function"` in the IR, unreachable from bare C calls.
   #[serde(default)]
   pub cpp_member: bool,
+  /// The classes whose members these definitions are, as written: `Clock`. A class that
+  /// declares the method (`void tick();`) has one of that name too.
+  #[serde(default)]
+  pub classes: Vec<String>,
   /// Unreachable from a bare C call in another file: true when every
   /// definition of this qn is `file_local`, `cpp_member`, or a non-`extern "C"`
   /// C++ function inside a namespace. Tracked separately so merging a `static`
@@ -431,6 +435,9 @@ pub(crate) fn add_callable(
     meta.file_local &= old.file_local;
     meta.extension |= old.extension;
     meta.cpp_member &= old.cpp_member;
+    let more = old.classes.iter().filter(|c| !meta.classes.contains(c));
+    let more: Vec<_> = more.cloned().collect();
+    meta.classes.extend(more);
     meta.c_unreachable_external &= old.c_unreachable_external;
   }
   callable_meta.insert(qn.clone(), meta);

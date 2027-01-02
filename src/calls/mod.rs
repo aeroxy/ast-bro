@@ -8,9 +8,9 @@
 //!    `CallEdge`s with bare-name targets plus a global `symbol_table` of
 //!    every callable's qualified name.
 //! 2. **Resolve** (`resolve.rs`):
-//!    - Pass A — same-file: `defined_names` + `ImportBinding` → qn via the
-//!      existing `src/deps/resolver` suffix-index, then the type a plain
-//!      call builds (`construct.rs`).
+//!    - Pass A — same-file: the scopes around the call (`own_file.rs`), then
+//!      `ImportBinding` → qn via the existing `src/deps/resolver`
+//!      suffix-index, then the type a plain call builds (`construct.rs`).
 //!    - Pass B — global: bare names with exactly one global match promote to
 //!      `Resolved`; ambiguous defer to pass C.
 //!    - Pass C — disambiguation: filter ambiguous candidates by the source
@@ -31,6 +31,7 @@ pub mod elixir;
 pub mod go;
 pub mod graph;
 pub mod mcp;
+pub(crate) mod own_file;
 pub mod pass;
 pub mod receiver;
 pub mod render;
