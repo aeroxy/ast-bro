@@ -294,3 +294,24 @@ fn an_enum_implements_too() {
   assert_eq!(names("Shape"), ["Dot", "Solid"]);
   assert_eq!(names("HasLabel"), ["Kind", "Suit", "Tag"]);
 }
+
+#[test]
+fn a_declared_csharp_enum_is_a_valid_query_target() {
+  let repo = Repo::new();
+  repo.write("Enums.cs", "namespace P { enum Small : byte { A } }");
+
+  let out = repo.run(&["implements", "P.Small", "Enums.cs", "--json"]);
+  assert_eq!(match_names(&out), Vec::<String>::new());
+}
+
+#[test]
+fn java_enum_is_a_subtype_of_an_interface_it_implements() {
+  let repo = Repo::new();
+  repo.write(
+    "Choice.java",
+    "package p; interface Root {} enum Choice implements Root { FIRST }",
+  );
+
+  let out = repo.run(&["implements", "p.Root", "Choice.java", "--json"]);
+  assert_eq!(match_names(&out), ["Choice"]);
+}

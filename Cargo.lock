@@ -108,6 +108,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "similar",
+ "syn",
  "tempfile",
  "tokenizers",
  "toml_edit",
