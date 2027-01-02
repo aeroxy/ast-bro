@@ -573,15 +573,21 @@ fn _mark_extern_c(decls: &mut [Declaration]) {
   }
 }
 
-/// What a template declaration declares or defines, or `item` itself.
+/// What the one template declaration `item` is of, or `None` for any other node.
+fn _template_of<'a, D: Doc>(item: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let named = item.children().filter(|c| c.is_named() && !c.is_error());
+  let inner = named.filter(|c| c.kind() != "comment").last();
+  inner.filter(|_| item.kind() == "template_declaration")
+}
+
+/// What a template declaration declares or defines, or `item` itself. A member
+/// template of a class template has two lists: `template <class T> template <class U>`.
 fn _templated<'a, D: Doc>(item: &Node<'a, D>) -> Node<'a, D> {
-  if item.kind() != "template_declaration" {
-    return item.clone();
+  let mut item = item.clone();
+  while let Some(inner) = _template_of(&item) {
+    item = inner;
   }
   item
-    .children()
-    .find(|c| matches!(c.kind().as_ref(), "declaration" | "function_definition"))
-    .unwrap_or_else(|| item.clone())
 }
 
 /// What tells the function `declarator` declares or defines, in the
@@ -1394,18 +1400,12 @@ fn _function_to_decl<'a, D: Doc>(
 }
 
 fn _template_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
-  for child in node.children() {
-    if !child.is_named() {
-      continue;
-    }
-    let kind = child.kind();
-    if kind == "class_specifier" || kind == "struct_specifier" || kind == "union_specifier" {
-      return _class_to_decl(&child, src);
-    } else if kind == "function_definition" {
-      return _function_to_decl(&child, src, false);
-    }
+  let item = _templated(node);
+  match item.kind().as_ref() {
+    "class_specifier" | "struct_specifier" | "union_specifier" => _class_to_decl(&item, src),
+    "function_definition" => _function_to_decl(&item, src, false),
+    _ => None,
   }
-  None
 }
 
 fn _enum_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declaration> {
