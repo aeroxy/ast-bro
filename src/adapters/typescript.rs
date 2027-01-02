@@ -8,6 +8,7 @@ use crate::core::{
 use ast_grep_core::{Doc, Node};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 pub struct TypeScriptAdapter;
 
@@ -1049,35 +1050,60 @@ fn _leading_doc_start_byte<'a, D: Doc>(node: &Node<'a, D>) -> Option<usize> {
 /// initializer, or a constructor parameter property. Any other binding (a
 /// callback parameter, a loop or `catch` variable, a local of another
 /// value) binds the name with no type. `func` is the function node (a
-/// declaration, a method, or the arrow a `const` holds). What a method of an
-/// object binds is its own, on its lines.
+/// declaration, a method, or the arrow a `const` holds).
+///
+/// What an inner function or a method of a local class or an object binds is its
+/// own, on its lines.
 fn _receiver_types<'a, D: Doc>(
   func: &Node<'a, D>,
   body: &Node<'a, D>,
 ) -> super::base::ReceiverTypes {
-  let (mut methods, mut local_classes) = (Vec::new(), Vec::new());
-  let mut out = _own_types(func, body, &mut methods, &mut local_classes);
-  while let Some(method) = methods.pop() {
-    if let Some(body) = method.field("body") {
-      let mut inner_classes = Vec::new();
-      let mut inner = _own_types(&method, &body, &mut methods, &mut inner_classes);
-      inner.forget_heads(&inner_classes);
-      out.nest(&method, inner);
+  let OwnTypes {
+    types: mut out,
+    mut nested,
+    local_classes,
+  } = _own_types(func, body);
+  while let Some(f) = nested.pop() {
+    let Some(body) = f.field("body") else {
+      continue;
+    };
+    let mut inner = _own_types(&f, &body);
+    match _ts_enclosing_class(&f) {
+      // `settle` names the `this` of a local class so. What the class it
+      // extends has, it has too.
+      Some(class) => {
+        inner.types.bind("(this)", _ts_base(&class));
+        inner.types.bind("(super)", _ts_base(&class));
+      }
+      None => {
+        inner.types.bind("this", None);
+        inner.types.bind("(this)", None);
+      }
     }
+    inner.types.forget_heads(&inner.local_classes);
+    out.nest(&f, inner.types);
+    nested.extend(inner.nested);
   }
   out.forget_heads(&local_classes);
   out
 }
 
-/// [`_receiver_types`] but for the methods of the objects in `body`, which go to
-/// `methods`. `local_classes` gets the names that are no types of the project.
-fn _own_types<'a, D: Doc>(
-  func: &Node<'a, D>,
-  body: &Node<'a, D>,
-  methods: &mut Vec<Node<'a, D>>,
-  local_classes: &mut Vec<String>,
-) -> super::base::ReceiverTypes {
+/// What one function binds itself, with its callbacks.
+struct OwnTypes<'a, D: Doc> {
+  types: super::base::ReceiverTypes,
+  /// The inner functions directly in it, and the methods of its classes and
+  /// object literals.
+  nested: Vec<Node<'a, D>>,
+  /// The classes and functions its body declares, which name no type of the
+  /// project.
+  local_classes: Vec<String>,
+}
+
+/// [`_receiver_types`] of `func` alone.
+fn _own_types<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> OwnTypes<'a, D> {
   let mut out = super::base::ReceiverTypes::default();
+  let mut nested = Vec::new();
+  let mut local_classes = Vec::new();
   let generics = _ts_generics(func);
   let ty = |t: &Node<'a, D>| _ts_type_name(t, &generics);
   if let Some(params) = func.field("parameters") {
@@ -1101,6 +1127,7 @@ fn _own_types<'a, D: Doc>(
           local_classes.push(name.text().to_string());
           out.bind(&name.text(), None);
         }
+        _functions_in(n, &mut nested);
         return false;
       }
       // A function the body declares binds its name again.
@@ -1109,9 +1136,14 @@ fn _own_types<'a, D: Doc>(
           local_classes.push(name.text().to_string());
           out.bind(&name.text(), None);
         }
+        nested.push(n.clone());
         return false;
       }
-      "class" | "module_declaration" => return false,
+      "class" => {
+        _functions_in(n, &mut nested);
+        return false;
+      }
+      "module_declaration" => return false,
       "variable_declarator" => {
         let t = match n.field("type") {
           Some(t) => ty(&t),
@@ -1140,13 +1172,13 @@ fn _own_types<'a, D: Doc>(
       // An object's method has a `this` of its own, and its own names.
       "method_definition" => {
         plain.push(n.clone());
-        methods.push(n.clone());
+        nested.push(n.clone());
         return false;
       }
       "arrow_function" | "function_expression" | "function" | "generator_function" => {
-        // A plain function has a `this` of its own; an arrow keeps the
-        // method's.
-        if n.kind() != "arrow_function" {
+        // A plain function has a `this` of its own; an arrow keeps the one
+        // around it.
+        if n.kind() != "arrow_function" && !_ts_is_given_this(n) {
           plain.push(n.clone());
         }
         // A callback's parameters bind in its lines only.
@@ -1208,12 +1240,10 @@ fn _own_types<'a, D: Doc>(
     let class_generics = _ts_generics(&class);
     for (field, t) in _ts_class_fields_once(&class, &class_generics) {
       out.bind(&format!("this.{field}"), t);
-      for f in &plain {
-        out.bind_in(f, &format!("this.{field}"), None);
-      }
     }
     for f in &plain {
       out.bind_in(f, "this", None);
+      out.bind_in(f, "(this)", None);
     }
   }
   // A class name the function constructs and binds again (`const Make =
@@ -1225,7 +1255,32 @@ fn _own_types<'a, D: Doc>(
       .filter(|n| called.contains(*n))
       .map(str::to_string),
   );
-  out
+  OwnTypes {
+    types: out,
+    nested,
+    local_classes,
+  }
+}
+
+/// The functions at or below `node` that no other one is around.
+fn _functions_in<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<Node<'a, D>>) {
+  crate::adapters::base::walk_preorder(node, |n| {
+    let is_function = n.kind() == "arrow_function" || _ts_binds_this(&n.kind());
+    out.extend(is_function.then(|| n.clone()));
+    !is_function
+  });
+}
+
+/// The class that `class` extends, as written.
+fn _ts_base<'a, D: Doc>(class: &Node<'a, D>) -> Option<String> {
+  let heritage = class.children().find(|c| c.kind() == "class_heritage")?;
+  let clause = heritage.children().find(|c| c.kind() == "extends_clause");
+  // JavaScript has the base right in the heritage.
+  let names = clause.unwrap_or(heritage);
+  let base = names
+    .children()
+    .find(|c| matches!(c.kind().as_ref(), "identifier" | "member_expression"))?;
+  Some(collapse_ws(&base.text()).to_string())
 }
 
 fn _ts_bind_params<'a, D: Doc>(
@@ -1422,9 +1477,15 @@ fn _ts_new_type<'a, D: Doc>(value: &Node<'a, D>) -> Option<String> {
   }
 }
 
-/// The class around a method or a field's arrow.
+/// The class whose instance the `this` of a function is: a method, a field's
+/// arrow, or a callback in one. An inner `function` has another, and so has the
+/// method of an object literal.
 fn _ts_enclosing_class<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
   let mut n = func.parent();
+  let of_object = n.as_ref().is_some_and(|p| p.kind() == "object");
+  if func.kind().ends_with("function_declaration") || of_object {
+    return None;
+  }
   while let Some(cur) = n {
     match cur.kind().as_ref() {
       "class_declaration" | "abstract_class_declaration" | "class" => return Some(cur),
@@ -1797,6 +1858,14 @@ fn _calls_of<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>, src: &[u8]) -> 
   _walk_calls_in_body(func, body, src, &mut calls);
   let on_value = calls.iter_mut().filter(|c| c.receiver.is_some());
   _receiver_types(func, body).fill(on_value);
+  // The `this` of an object or of a `function`, and of a class that extends none.
+  let is_unknown = |c: &&mut CallSite| {
+    let on_object = matches!(c.receiver.as_deref(), Some("(this)" | "(super)"));
+    on_object && c.receiver_type.is_none()
+  };
+  for cs in calls.iter_mut().filter(is_unknown) {
+    cs.receiver_scope = ReceiverScope::Own;
+  }
   calls
 }
 
@@ -2153,6 +2222,9 @@ fn _ts_is_given_a_module<'a, D: Doc>(own: &mut OwnNames, node: &Node<'a, D>) -> 
   object.is_some_and(|o| _ts_held(own, &o, false) == Bound::Module)
 }
 
+/// Every call below `body`. Nothing in there is a declaration of its own, so the calls in a
+/// nested function (`a => b => f()`, `xs.map(x => f(x))`, an inner `function`) and in the
+/// methods of a class or an object are those of the declaration around it (#330).
 fn _walk_calls_in_body<'a, D: Doc>(
   func: &Node<'a, D>,
   body: &Node<'a, D>,
@@ -2161,58 +2233,112 @@ fn _walk_calls_in_body<'a, D: Doc>(
 ) {
   let mut own = OwnNames::of_file(FILE_NAMES.with(|c| c.borrow().clone()));
   _ts_open_scope(&mut own, func);
-  // Where the last method of an object ends, `{ run() { … } }`.
-  let mut object = 0;
+  let mut around = super::base::Around::default();
+  let mut methods = HashMap::new();
   crate::adapters::base::walk_preorder(body, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
-    // Stop at *named* nested scopes (they are — or should be — their own graph
-    // nodes), but descend *through* anonymous closures so their calls are
-    // attributed to the enclosing declaration. This is what makes curried
-    // arrows (`a => b => f()`), returned closures, and inline callbacks
-    // (`.map(x => f(x))`) show up in the call graph. Anonymous closures are
-    // never extracted as separate declarations, so there is no double-count.
-    // Nor is a method of an object (`{ run() { … } }`).
-    //
-    // `arrow_function`, `function_expression`, `generator_function` and
-    // `function` (the legacy grammar name for a function expression) are
-    // intentionally NOT in this list — see _walk_calls_in_body's callers,
-    // which pass a body node, so the root of a walk is never one of these for
-    // its own declaration. They are also what `_ts_function` takes for a value
-    // that declares a function, so the two sites must agree on the set.
     if matches!(
       kind,
-      "function_declaration"
-        | "class_declaration"
-        | "class"
-        | "interface_declaration"
-        | "type_alias_declaration"
-        | "enum_declaration"
-        | "module_declaration"
+      "interface_declaration" | "type_alias_declaration" | "module_declaration"
     ) {
       return false;
     }
-
+    around.reach(node);
     _ts_open_scope(&mut own, node);
-    let at = node.range();
-    if kind == "method_definition" {
-      object = object.max(at.end);
-    }
-    if matches!(kind, "call_expression" | "new_expression") {
+    if kind == "class_body" {
+      around.enter(node, Some(("this", Rc::new(_method_names(node)))));
+    } else if _ts_binds_this(kind) {
+      around.enter(node, _own_object(node, &mut methods));
+    } else if matches!(kind, "call_expression" | "new_expression") {
       let mut call = _call_site_from_call(node, src, kind == "new_expression");
-      let on_this = |cs: &&mut CallSite| cs.receiver.as_deref() == Some("this");
-      // Its `this` is the object, and no class around it.
-      if let Some(cs) = call.as_mut().filter(|_| at.start < object).filter(on_this) {
-        cs.receiver = Some("(this)".to_string());
-        cs.receiver_scope = ReceiverScope::Own;
-      }
       if let Some(cs) = call.as_mut().filter(|_| _ts_on_global(&mut own, node)) {
         cs.receiver_scope = ReceiverScope::Runtime;
       }
-      out.extend(call.and_then(|cs| own.mark(cs, at.start)));
+      let call = call.and_then(|cs| around.settle(cs, false));
+      out.extend(call.and_then(|cs| own.mark(cs, node.range().start)));
     }
     true
   });
+}
+
+/// Whether a function of this `kind` has a `this` of its own. An arrow sees the
+/// one around it.
+fn _ts_binds_this(kind: &str) -> bool {
+  matches!(
+    kind,
+    "function_declaration"
+      | "generator_function_declaration"
+      | "function_expression"
+      | "function"
+      | "generator_function"
+      | "method_definition"
+  )
+}
+
+/// Whether the function `f` gets the `this` around it: `function () { … }.bind(this)` or
+/// `xs.forEach(function () { … }, this)`.
+fn _ts_is_given_this<'a, D: Doc>(f: &Node<'a, D>) -> bool {
+  let is_this = |n: Node<'a, D>| n.kind() == "this";
+  let is_wrapper = |n: &Node<'a, D>| n.kind() == "parenthesized_expression";
+  let Some(around) = f.ancestors().find(|n| !is_wrapper(n)) else {
+    return false;
+  };
+  if around.kind() == "arguments" {
+    // Not `setTimeout(f, 0, this)` or `on(this, f)`.
+    let is_behind =
+      |a: &Node<'a, D>| a.is_named() && a.kind() != "comment" && a.range().start >= f.range().end;
+    return around.children().find(is_behind).is_some_and(is_this);
+  }
+  let method = around
+    .field("property")
+    .filter(|_| around.kind() == "member_expression");
+  let binds = method.is_some_and(|m| matches!(m.text().as_ref(), "bind" | "call" | "apply"));
+  let given = around.parent().and_then(|call| call.field("arguments"));
+  let first = given.and_then(|given| given.children().find(|c| c.is_named()));
+  binds && first.is_some_and(is_this)
+}
+
+/// The `this` of the function `f`: the object literal it is a method of, or one
+/// whose methods are not known. In a class it is that of the class body around
+/// it, and so it is for one that gets it. `methods` holds those of each object
+/// literal already read.
+fn _own_object<'a, D: Doc>(
+  f: &Node<'a, D>,
+  methods: &mut HashMap<usize, Rc<HashSet<String>>>,
+) -> Option<super::base::Object> {
+  if _ts_is_given_this(f) {
+    return None;
+  }
+  let holder = f.parent()?;
+  let holder = match holder.kind().as_ref() {
+    "pair" => holder.parent()?,
+    "class_body" | "public_field_definition" | "field_definition" => return None,
+    _ => holder,
+  };
+  if holder.kind() != "object" {
+    return Some(("this", Rc::default()));
+  }
+  let read = methods.entry(holder.range().start);
+  let methods = read.or_insert_with(|| Rc::new(_method_names(&holder)));
+  Some(("this", methods.clone()))
+}
+
+/// The names of the methods in `body`, that of a class or an object literal, and
+/// of its fields that hold a function.
+fn _method_names<'a, D: Doc>(body: &Node<'a, D>) -> HashSet<String> {
+  let holds_function = |m: &Node<'a, D>| {
+    let value = m.field("value");
+    value.is_some_and(|v| v.kind() == "arrow_function" || _ts_binds_this(&v.kind()))
+  };
+  let methods = body
+    .children()
+    .filter(|m| m.kind() == "method_definition" || holds_function(m));
+  let name = |m: &Node<'a, D>| {
+    let names = ["name", "property", "key"];
+    names.into_iter().find_map(|n| field_text(m, n))
+  };
+  methods.filter_map(|m| name(&m)).collect()
 }
 
 fn _call_site_from_call<'a, D: Doc>(

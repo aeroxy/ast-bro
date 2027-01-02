@@ -871,21 +871,72 @@ fn _receiver_types_with<'a, D: Doc>(
 
 /// The calls in the `body` of the function `func`, or in a statement of no function, which is
 /// both where it `is_top`. A lambda or a comprehension has names of its own, which hide the
-/// others there. It is no declaration, so its calls are among them (#179).
+/// others there. It is no declaration, so its calls are among them (#179), and so are those of
+/// a function in the body (#330).
 fn _calls_of<'a, D: Doc>(
   func: &Node<'a, D>,
   body: &Node<'a, D>,
   src: &[u8],
   is_top: bool,
 ) -> Vec<CallSite> {
+  let mut out = Vec::new();
+  // The function, and behind it the ones in its body, each with the one around it.
+  let mut functions = vec![(func.clone(), body.clone(), 0)];
+  let mut found = Vec::new();
+  while let Some((func, body, _)) = functions.get(found.len()).cloned() {
+    let (calls, inner) = _calls_in_scopes(&func, &body, src, &mut out);
+    let around = found.len();
+    let inner = inner.into_iter().filter(|_| !is_top);
+    functions.extend(inner.filter_map(|f| f.field("body").map(|body| (f, body, around))));
+    found.push(calls);
+  }
+  // What an inner one does not bind itself, the one around it may.
+  while let (Some((func, body, around)), Some(mut calls)) = (functions.pop(), found.pop()) {
+    let is_inner = !functions.is_empty();
+    let mut types = _receiver_types(&func, &body);
+    if is_inner {
+      let base = _on_own_self(&func, &mut calls);
+      types.bind("(self)", base.clone());
+      types.bind("(super)", base);
+    }
+    types.fill(&mut calls);
+    _mark_own_names(&body, &mut calls, is_top, is_inner);
+    let names: HashSet<&str> = types.names().collect();
+    let is_bound = |c: &CallSite| {
+      let is_own = c.receiver_local || c.receiver_scope == ReceiverScope::Own;
+      is_own || names.contains(c.first_name())
+    };
+    let (bound, free): (Vec<_>, Vec<_>) = calls.into_iter().partition(|c| !is_inner || is_bound(c));
+    out.extend(bound);
+    if let Some(calls) = found.get_mut(around) {
+      calls.extend(free);
+    }
+  }
+  out
+}
+
+/// The calls in the `body` of `func`, and the functions in it. The calls of what a lambda or a
+/// comprehension binds itself go to `own`.
+fn _calls_in_scopes<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  src: &[u8],
+  own: &mut Vec<CallSite>,
+) -> (Vec<CallSite>, Vec<Node<'a, D>>) {
   let statement = func.parent().filter(|_| func.kind() == "assignment");
   let class_body = statement.and_then(|s| _enclosing_class(&s));
-  let (mut calls, mut own) = (Vec::new(), Vec::new());
+  let (mut calls, mut functions) = (Vec::new(), Vec::new());
   let mut parts = vec![(body.clone(), HashSet::new())];
   while let Some((part, given)) = parts.pop() {
     let (found, scopes) = _walk_calls_in_body(&part, src);
     for scope in scopes {
-      parts.extend(_py_scope_parts(&scope, &given));
+      if scope.kind() == "function_definition" {
+        // Its defaults are read outside of it.
+        parts.extend(scope.field("parameters").map(|ps| (ps, given.clone())));
+        functions.push(scope);
+      } else {
+        parts.extend(_py_scope_parts(&scope, &given));
+      }
     }
     for mut cs in found {
       if !given.contains(cs.first_name()) {
@@ -912,10 +963,44 @@ fn _calls_of<'a, D: Doc>(
       own.push(cs);
     }
   }
-  _receiver_types(func, body).fill(&mut calls);
-  _mark_own_names(body, &mut calls, is_top);
-  calls.append(&mut own);
-  calls
+  (calls, functions)
+}
+
+/// Names the `self` that the function `func` in a body takes `(self)`, as it is another object
+/// than the one around, and the `super()` of a local class `(super)`, and leaves out the `calls` of a method that its local class has
+/// itself. Returns the class's one base, whose methods it has too.
+fn _on_own_self<'a, D: Doc>(func: &Node<'a, D>, calls: &mut Vec<CallSite>) -> Option<String> {
+  let parameters = func.field("parameters")?;
+  let first = parameters.children().find(|c| c.is_named())?;
+  // `self: Cart` and `self=None` too.
+  let is_name = |n: &Node<'a, D>| n.kind() == "identifier";
+  let name = first.children().find(is_name).filter(|_| !is_name(&first));
+  let first = name.unwrap_or(first).text().to_string();
+  if !matches!(first.as_str(), "self" | "cls") {
+    return None;
+  }
+  let class = _enclosing_class(func);
+  let members = class.iter().filter_map(|c| c.field("body"));
+  let members = members.flat_map(|b| b.children().collect::<Vec<_>>());
+  let defined = members.filter_map(|m| m.field("definition").unwrap_or(m).field("name"));
+  let defined: HashSet<String> = defined.map(|n| n.text().to_string()).collect();
+  calls.retain_mut(|c| {
+    // `cls()` builds one of the local class.
+    if c.receiver.is_none() && c.name == "cls" && first == "cls" {
+      c.receiver_local = true;
+      c.receiver_scope = ReceiverScope::Own;
+    }
+    let receiver = c.receiver.as_deref().unwrap_or_default();
+    let is_own = receiver == first;
+    if is_own {
+      c.receiver = Some(format!("({first})"));
+    } else if receiver.starts_with("super(") && class.is_some() {
+      c.receiver = Some("(super)".to_string());
+    }
+    !(is_own && defined.contains(&c.name))
+  });
+  let mut bases = _class_bases(&class?, &[]);
+  bases.pop().filter(|_| bases.is_empty())
 }
 
 /// What the lambda or the comprehension `scope` has that is read outside of it, its defaults
@@ -975,8 +1060,14 @@ fn _py_scope_parts<'a, D: Doc>(
 /// Notes the calls of a value that the function around them binds, in its `body`, or the
 /// file ([`ReceiverScope::Own`]), and leaves out those of a function or a class that the
 /// function declares, which the graph does not hold. What `body` binds is the file's if it
-/// `is_top`, a statement of no function.
-fn _mark_own_names<'a, D: Doc>(body: &Node<'a, D>, calls: &mut Vec<CallSite>, is_top: bool) {
+/// `is_top`, a statement of no function. Of one that `is_inner`, the names that it does not
+/// bind are left to the function around it.
+fn _mark_own_names<'a, D: Doc>(
+  body: &Node<'a, D>,
+  calls: &mut Vec<CallSite>,
+  is_top: bool,
+  is_inner: bool,
+) {
   let file = FILE_NAMES.with(|c| c.borrow().clone());
   let has_own = calls
     .iter()
@@ -993,6 +1084,7 @@ fn _mark_own_names<'a, D: Doc>(body: &Node<'a, D>, calls: &mut Vec<CallSite>, is
       (Some(bound), None) => Some(*bound),
       // A parameter, which no statement binds.
       (None, None) if c.receiver_local => Some(Bound::Value),
+      (None, None) if is_inner => None,
       (None, None) => of_file,
     };
     if bound == Some(Bound::Value) {
@@ -1591,8 +1683,8 @@ fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
   }
 }
 
-/// The calls in `node`, and the lambdas and comprehensions in it, whose calls are not among
-/// them.
+/// The calls in `node`, and the functions, lambdas and comprehensions in it, whose calls are
+/// not among them.
 fn _walk_calls_in_body<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
@@ -1600,8 +1692,8 @@ fn _walk_calls_in_body<'a, D: Doc>(
   let (mut out, mut scopes) = (Vec::new(), Vec::new());
   crate::adapters::base::walk_preorder(node, |node| {
     match node.kind().as_ref() {
-      "function_definition" | "class_definition" | "decorated_definition" => return false,
-      "lambda"
+      "function_definition"
+      | "lambda"
       | "list_comprehension"
       | "set_comprehension"
       | "dictionary_comprehension"

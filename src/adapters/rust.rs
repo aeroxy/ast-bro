@@ -5,6 +5,7 @@ use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, ParseResult, ReceiverScope,
 };
 use ast_grep_core::{Doc, Node};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub struct RustAdapter;
@@ -19,11 +20,13 @@ impl LanguageAdapter for RustAdapter {
     SCOPE_USES.with(|c| c.borrow_mut().clear());
     SUPER_GLOBS.with(|c| c.borrow_mut().clear());
     MODULE_NAMES.with(|c| c.borrow_mut().clear());
+    BODY_NAMES.with(|c| c.borrow_mut().clear());
     let mut decls = Vec::new();
     _walk_mod(&root, source, &mut decls);
     SCOPE_USES.with(|c| c.borrow_mut().clear());
     SUPER_GLOBS.with(|c| c.borrow_mut().clear());
     MODULE_NAMES.with(|c| c.borrow_mut().clear());
+    BODY_NAMES.with(|c| c.borrow_mut().clear());
     let mut imports = Vec::new();
     _walk_imports(&root, source, &mut imports);
     let mut inner_imports = Vec::new();
@@ -542,28 +545,8 @@ fn _function_to_decl<'a, D: Doc>(
     .trim_end_matches(&[' ', '{', ';'][..])
     .to_string();
 
-  let mut calls = Vec::new();
-  if let Some(body) = node.field("body") {
-    _walk_calls_in_body(&body, src, &mut calls);
-    _settle_path_roots(node, &body, src, &mut calls);
-    let local = _local_type_names(node, &body);
-    // A `use` in the body binds a name a type there may mean, which the
-    // file's own `use`s do not say: such a type has none. So does a `use`
-    // of an inline module around the function.
-    let mut typed_local = local;
-    typed_local.extend(_body_use_names(&body, src));
-    _mark_own_names(node, &body, &typed_local, src, &mut calls);
-    typed_local.extend(_inline_module_use_names(node, src));
-    // No value of the function hides the struct that a literal builds.
-    let is_literal = |cs: &CallSite| cs.kind == CallKind::Construct && cs.receiver.is_none();
-    let rest = calls.iter_mut().filter(|cs| !is_literal(cs));
-    _receiver_types(node, &body, src, &typed_local, owner).fill(rest);
-    let parameters = node.field("parameters");
-    let names = parameters.iter().flat_map(|ps| ps.children());
-    let given = names.filter_map(|p| p.field("pattern"));
-    let given = given.flat_map(|p| _pattern_names(&p)).collect();
-    super::base::mark_given(&mut calls, &given);
-  }
+  let body = node.field("body");
+  let calls = body.map_or_else(Vec::new, |b| _calls_of(node, &b, src, owner));
 
   Declaration {
     kind: if is_method {
@@ -739,7 +722,7 @@ fn _walk_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSit
         | "mod_item"
         | "macro_definition"
     ) {
-      // Owned by another Declaration; skip recursion.
+      // No part of this body's scope: `_calls_of` reads its functions.
       return false;
     }
 
@@ -961,6 +944,99 @@ fn _path_root<'a, D: Doc>(callee: &Node<'a, D>, src: &[u8]) -> Option<String> {
   Some(head.to_string())
 }
 
+/// The calls in the `body` of the function `node`, and those of the functions
+/// that it declares, also in an `impl` in there. None of these is a declaration
+/// of its own. They see no local of the function around them, and no `self`.
+fn _calls_of<'a, D: Doc>(
+  node: &Node<'a, D>,
+  body: &Node<'a, D>,
+  src: &[u8],
+  owner: Option<&SelfScope<'a, D>>,
+) -> Vec<CallSite> {
+  let mut calls = _own_calls(node, body, src, owner);
+  let mut bodies = vec![body.clone()];
+  while let Some(body) = bodies.pop() {
+    let nested = _functions_in(&body);
+    let mut methods: HashMap<String, HashSet<String>> = HashMap::new();
+    for f in &nested {
+      if let (Some(ty), Some(name)) = (_self_type(f, src), field_text(f, "name")) {
+        methods.entry(ty).or_default().insert(name);
+      }
+    }
+    for f in nested {
+      let Some(body) = f.field("body") else {
+        continue;
+      };
+      let mut inner = _own_calls(&f, &body, src, None);
+      let ty = _self_type(&f, src);
+      if let Some((ty, methods)) = ty.as_ref().and_then(|ty| methods.get_key_value(ty)) {
+        inner.retain_mut(|cs| _on_own_type(cs, ty, methods));
+      }
+      calls.append(&mut inner);
+      bodies.push(body);
+    }
+  }
+  calls.sort_by_key(|c| c.line);
+  calls
+}
+
+/// The call `cs` in a method of `ty` in a body, where `self` and `Self` are not
+/// those of the function around the body. Whether it is one to record: a call of
+/// a method that the type has there itself stays within the body.
+fn _on_own_type(cs: &mut CallSite, ty: &str, methods: &HashSet<String>) -> bool {
+  let receiver = match cs.receiver.as_deref() {
+    Some("self") => "(self)",
+    Some("Self") => ty,
+    None if cs.name == "Self" => {
+      cs.name = ty.to_string();
+      return true;
+    }
+    _ => return true,
+  };
+  cs.receiver = Some(receiver.to_string());
+  !methods.contains(&cs.name)
+}
+
+/// The functions directly in `body`, also those of an `impl` or a `mod` there.
+fn _functions_in<'a, D: Doc>(body: &Node<'a, D>) -> Vec<Node<'a, D>> {
+  let mut out = Vec::new();
+  crate::adapters::base::walk_preorder(body, |n| {
+    let is_function = n.kind() == "function_item";
+    out.extend(is_function.then(|| n.clone()));
+    !is_function
+  });
+  out
+}
+
+fn _own_calls<'a, D: Doc>(
+  node: &Node<'a, D>,
+  body: &Node<'a, D>,
+  src: &[u8],
+  owner: Option<&SelfScope<'a, D>>,
+) -> Vec<CallSite> {
+  let mut calls = Vec::new();
+  _walk_calls_in_body(body, src, &mut calls);
+  _settle_path_roots(node, body, src, &mut calls);
+  let local = _local_type_names(node, body, src);
+  // A `use` in the body binds a name a type there may mean, which the
+  // file's own `use`s do not say: such a type has none. So does a `use`
+  // of an inline module around the function.
+  let mut typed_local = local;
+  typed_local.extend(_body_use_names(body, src));
+  _mark_own_names(node, body, &typed_local, src, &mut calls);
+  typed_local.extend(_inline_module_use_names(node, src));
+  // No value of the function hides the struct that a literal builds.
+  let is_literal = |cs: &CallSite| cs.kind == CallKind::Construct && cs.receiver.is_none();
+  let rest = calls.iter_mut().filter(|cs| !is_literal(cs));
+  _receiver_types(node, body, src, &typed_local, owner).fill(rest);
+  let parameters = node.field("parameters");
+  let names = parameters.iter().flat_map(|ps| ps.children());
+  let given = names.filter_map(|p| p.field("pattern"));
+  let given = given.flat_map(|p| _pattern_names(&p)).collect();
+  super::base::mark_given(&mut calls, &given);
+  calls
+}
+
 /// The path roots of a body's calls as the code around the body binds
 /// them. A name the body declares rules its root out
 /// (`_local_type_names`). A `use` in the inline module the body is in
@@ -981,7 +1057,7 @@ fn _settle_path_roots<'a, D: Doc>(
   if calls.iter().all(|cs| cs.path_root.is_none()) {
     return;
   }
-  let mut local = _local_type_names(func, body);
+  let mut local = _local_type_names(func, body, src);
   crate::adapters::base::walk_preorder(body, |n| match n.kind().as_ref() {
     "use_declaration" => {
       if let Some(arg) = n.field("argument") {
@@ -1451,12 +1527,16 @@ type SuperGlobs = std::collections::HashMap<(usize, usize), Option<Vec<String>>>
 
 /// The names of each inline module, by the byte range of its body.
 type ModulesNames = std::collections::HashMap<(usize, usize), std::rc::Rc<ModuleNames>>;
+type BodiesNames = std::collections::HashMap<(usize, usize), std::rc::Rc<BodyNames>>;
 
 thread_local! {
   /// [`_super_glob_items`] of each module of the file being parsed, read
   /// once per module as [`SCOPE_USES`] is.
   static SUPER_GLOBS: std::cell::RefCell<SuperGlobs> = std::cell::RefCell::default();
   static MODULE_NAMES: std::cell::RefCell<ModulesNames> = std::cell::RefCell::default();
+  /// [`BodyNames`] of each function body that another function is in, read
+  /// once per body.
+  static BODY_NAMES: std::cell::RefCell<BodiesNames> = std::cell::RefCell::default();
 }
 
 /// [`_super_glob_items`], scanned once per module of the file.
@@ -1547,11 +1627,20 @@ fn _scope_uses<'a, D: Doc>(scope: &Node<'a, D>, src: &[u8]) -> Vec<ImportBinding
 /// declared inside the body (an `enum Step` in it). A path through one
 /// (`T::default()`, `Step::Visit(n)`) may name a project type that no
 /// declaration of the project gives, so the call is not taken for a call
-/// outside the project.
-fn _local_type_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<String> {
-  let mut out = Vec::new();
+/// outside the project. For a function in the body of another they are also
+/// what that body declares or `use`s.
+fn _local_type_names<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  src: &[u8],
+) -> Vec<String> {
+  let mut out = _body_types(body);
   let mut node = Some(func.clone());
   while let Some(n) = node {
+    let around = n.field("body").filter(|_| n.kind() == "function_item");
+    if let Some(around) = around.filter(|b| b.range() != body.range()) {
+      out.extend(_body_names_once(&around, src).types.iter().cloned());
+    }
     if matches!(
       n.kind().as_ref(),
       "function_item" | "impl_item" | "trait_item"
@@ -1574,16 +1663,50 @@ fn _local_type_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<
     }
     node = n.parent();
   }
+  out
+}
+
+/// What a function body gives the functions in it: the types that it declares
+/// or `use`s, and its functions.
+struct BodyNames {
+  types: Vec<String>,
+  functions: HashSet<String>,
+}
+
+fn _body_names_once<'a, D: Doc>(body: &Node<'a, D>, src: &[u8]) -> std::rc::Rc<BodyNames> {
+  let range = body.range();
+  let id = (range.start, range.end);
+  if let Some(found) = BODY_NAMES.with(|c| c.borrow().get(&id).cloned()) {
+    return found;
+  }
+  let mut types = _body_types(body);
+  types.extend(_body_use_names(body, src));
+  let mut functions = HashSet::new();
+  crate::adapters::base::walk_preorder(body, |n| {
+    let kind = n.kind();
+    let name = n.field("name").filter(|_| kind == "function_item");
+    functions.extend(name.map(|n| n.text().to_string()));
+    !matches!(
+      kind.as_ref(),
+      "function_item" | "impl_item" | "trait_item" | "mod_item"
+    )
+  });
+  let found = std::rc::Rc::new(BodyNames { types, functions });
+  BODY_NAMES.with(|c| c.borrow_mut().insert(id, found.clone()));
+  found
+}
+
+/// The types that `body` declares. What an inner function declares is its own.
+fn _body_types<'a, D: Doc>(body: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
   crate::adapters::base::walk_preorder(body, |n| {
     if matches!(
       n.kind().as_ref(),
       "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item" | "mod_item"
     ) {
-      if let Some(name) = n.field("name") {
-        out.push(name.text().to_string());
-      }
+      out.extend(field_text(n, "name"));
     }
-    true
+    n.kind() != "function_item"
   });
   out
 }
@@ -1637,17 +1760,19 @@ fn _inline_module_use_names<'a, D: Doc>(func: &Node<'a, D>, src: &[u8]) -> Vec<S
 
 /// Notes on each call without a receiver whether its name is none of the
 /// file's own module (`CallSite::receiver_local`): `own` are the types `body`
-/// declares and the names it `use`s, its functions and constants hide the name
-/// from a call, and an inline module around `item` can hide the rest
-/// ([`_is_hidden`]). `Self` is the type that the `impl` around `item` names.
+/// declares and the names it `use`s, its constants hide the name from a call,
+/// and an inline module around `item` can hide the rest ([`_is_hidden`]).
+/// `Self` is the type that the `impl` around `item` names. A call of a function
+/// that `body` or one around it declares is none to record, as the graph does
+/// not hold that function.
 fn _mark_own_names<'a, D: Doc>(
   item: &Node<'a, D>,
   body: &Node<'a, D>,
   own: &[String],
   src: &[u8],
-  calls: &mut [CallSite],
+  calls: &mut Vec<CallSite>,
 ) {
-  let mut values = Vec::new();
+  let (mut values, mut functions) = (Vec::new(), HashSet::new());
   // `use a::b::*;` may bind any name, and `use Color::*;` binds variants.
   let (mut any, mut variants) = (false, false);
   crate::adapters::base::walk_preorder(body, |n| {
@@ -1657,7 +1782,11 @@ fn _mark_own_names<'a, D: Doc>(
       "function_item" | "const_item" | "static_item"
     );
     let name = n.field("name").filter(|_| is_value);
-    values.extend(name.map(|n| n.text().to_string()));
+    let name = name.map(|n| n.text().to_string());
+    match kind == "function_item" {
+      true => functions.extend(name),
+      false => values.extend(name),
+    }
     if kind == "use_wildcard" {
       let path = n.text();
       let of = path.trim_end_matches('*').trim_end_matches("::");
@@ -1673,6 +1802,14 @@ fn _mark_own_names<'a, D: Doc>(
     .find(|a| a.kind() == "impl_item")
     .and_then(|i| i.field("type"));
   let owner = owner.map(|t| t.text().split('<').next().unwrap_or("").to_string());
+  let around = item.ancestors().filter(|a| a.kind() == "function_item");
+  let around = around.filter_map(|a| a.field("body"));
+  let around: Vec<_> = around.map(|body| _body_names_once(&body, src)).collect();
+  let is_inner = |name: &String| {
+    functions.contains(name) || around.iter().any(|body| body.functions.contains(name))
+  };
+  let is_bare = |cs: &CallSite| cs.kind == CallKind::Call && cs.receiver.is_none();
+  calls.retain(|cs| !is_bare(cs) || !is_inner(&cs.name));
   for cs in calls {
     let name = match (cs.name.as_str(), owner.as_deref()) {
       ("Self", Some(owner)) => owner,
@@ -1681,7 +1818,7 @@ fn _mark_own_names<'a, D: Doc>(
     // No function and no constant builds a struct literal.
     let is_call = cs.kind == CallKind::Call;
     let in_body = match cs.receiver.as_deref() {
-      None => any || own.contains(&cs.name) || is_call && values.contains(&cs.name),
+      None => any || own.iter().any(|o| o == name) || is_call && values.contains(&cs.name),
       // `self::Tax(1)` starts at the module.
       Some("self") if cs.through_path => false,
       Some(_) => continue,
@@ -2213,7 +2350,7 @@ fn _const_or_static_to_field<'a, D: Doc>(
   if let Some(value) = node.field("value") {
     _walk_calls_in_body(&value, src, &mut calls);
     _settle_path_roots(node, &value, src, &mut calls);
-    let mut own = _local_type_names(node, &value);
+    let mut own = _local_type_names(node, &value, src);
     own.extend(_body_use_names(&value, src));
     _mark_own_names(node, &value, &own, src, &mut calls);
   }

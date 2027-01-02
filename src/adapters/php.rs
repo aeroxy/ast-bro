@@ -1,7 +1,9 @@
 use super::base::{code_text, collapse_ws, document, field_text, is_block_doc, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
+use std::collections::HashSet;
 use std::path::Path;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PhpAdapter {
@@ -535,49 +537,41 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   out
 }
 
+/// Every call below `node`. Nothing in a body is a declaration of its own, so the
+/// calls in a closure, an arrow function and the methods of an anonymous class
+/// are the enclosing one's (#330).
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
+  let mut around = super::base::Around::default();
   crate::adapters::base::walk_preorder(node, |node| {
-    let kind = node.kind();
-    let kind: &str = kind.as_ref();
-    if matches!(
-      kind,
-      // A closure is walked through: it is no declaration of its own and keeps the
-      // `$this` around it, so its calls are the enclosing one's (#179).
-      "function_definition"
-        | "method_declaration"
-        | "class_declaration"
-        | "interface_declaration"
-        | "trait_declaration"
-        | "enum_declaration"
-    ) {
-      return false;
-    }
-
-    match kind {
-      "function_call_expression" => {
-        if let Some(cs) = _call_site_from_function_call_php(node, src) {
-          out.push(cs);
-        }
+    around.reach(node);
+    let call = match node.kind().as_ref() {
+      "declaration_list" | "enum_declaration_list" => {
+        around.enter(node, Some(("$this", _method_names(node))));
+        None
       }
+      "function_call_expression" => _call_site_from_function_call_php(node, src),
       "member_call_expression" | "nullsafe_member_call_expression" => {
-        if let Some(cs) = _call_site_from_member_call_php(node, src) {
-          out.push(cs);
-        }
+        _call_site_from_member_call_php(node, src)
       }
-      "scoped_call_expression" => {
-        if let Some(cs) = _call_site_from_scoped_call_php(node, src) {
-          out.push(cs);
+      "scoped_call_expression" => _call_site_from_scoped_call_php(node, src).map(|mut cs| {
+        // `self::` in an anonymous class is that one.
+        if cs.receiver.as_deref() == Some("self") && around.is_in_object() {
+          cs.receiver = Some("$this".to_string());
         }
-      }
-      "object_creation_expression" => {
-        if let Some(cs) = _call_site_from_object_creation_php(node, src) {
-          out.push(cs);
-        }
-      }
-      _ => {}
-    }
+        cs
+      }),
+      "object_creation_expression" => _call_site_from_object_creation_php(node, src),
+      _ => None,
+    };
+    out.extend(call.and_then(|cs| around.settle(cs, false)));
     true
   });
+}
+
+/// The names of the methods in `body`, that of a class.
+fn _method_names<'a, D: Doc>(body: &Node<'a, D>) -> Rc<HashSet<String>> {
+  let methods = body.children().filter(|m| m.kind() == "method_declaration");
+  Rc::new(methods.filter_map(|m| field_text(&m, "name")).collect())
 }
 
 fn _call_site_from_function_call_php<'a, D: Doc>(

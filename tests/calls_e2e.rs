@@ -349,9 +349,8 @@ fn typescript_callees_bubbles_block_local_const_closure() {
 }
 
 #[test]
-fn typescript_callees_still_stops_at_named_nested_scope() {
-  // A *named* nested function is its own scope: calls inside it must NOT
-  // bubble up to the enclosing declaration.
+fn typescript_callees_include_those_of_a_named_nested_function() {
+  // It is no declaration of its own, so nothing else would have them (#330).
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path();
   write(
@@ -368,8 +367,8 @@ fn typescript_callees_still_stops_at_named_nested_scope() {
   let (out, code) = run_in(root, &["callees", "outer", ".", "--rebuild"]);
   assert_eq!(code, 0, "callees exited non-zero: {}", out);
   assert!(
-    !out.contains("beta"),
-    "beta should NOT be a callee of outer (it is inside named `nested`), got:\n{}",
+    out.contains("beta"),
+    "expected `beta` to bubble up to outer from `nested`, got:\n{}",
     out
   );
 }

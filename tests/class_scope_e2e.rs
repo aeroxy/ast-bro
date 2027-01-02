@@ -3125,7 +3125,8 @@ pub mod other {
 }
 ",
     &[
-      ("by_fn", &["-"]),
+      // A call of the function in the body, which the graph does not hold.
+      ("by_fn", &[]),
       ("by_const", &["-"]),
       ("kept", &["src/lib.rs::Tax"]),
       ("by_use", &["src/lib.rs::Tax"]),

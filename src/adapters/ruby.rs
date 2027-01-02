@@ -1,7 +1,9 @@
 use super::base::{code_text, collapse_ws, document, field_text, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
+use std::collections::HashSet;
 use std::path::Path;
+use std::rc::Rc;
 
 pub struct RubyAdapter;
 
@@ -824,40 +826,83 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   out
 }
 
+/// Every call below `node`. A block, a lambda (#88) and a nested `def` (#330) are
+/// no declarations of their own, so their calls are the enclosing method's.
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
+  let mut around = super::base::Around::default();
+  // Where the last class in the body ends.
+  let mut class = 0;
   crate::adapters::base::walk_preorder(node, |node| {
+    around.reach(node);
     let kind = node.kind();
     let kind: &str = kind.as_ref();
-    // A nested definition is its own scope. A `-> { }` lambda literal is
-    // not: like a `lambda { }` or `proc { }` block it is a closure over the
-    // enclosing method, so its calls count for that method (#88).
-    if matches!(kind, "method" | "singleton_method" | "class" | "module") {
-      return false;
+    let at = node.range();
+    let is_class = matches!(kind, "class" | "module" | "singleton_class") || _is_class_block(node);
+    if is_class || matches!(kind, "do_block" | "block") {
+      // A `def` in the block of `describe` is a method of no class here either.
+      let methods = _method_names(node);
+      if is_class || !methods.is_empty() {
+        around.enter(node, Some(("self", Rc::new(methods))));
+      }
     }
-
-    if kind == "call" {
-      // The setter a write runs: `Conf.level = 3` runs `level=`, not the
-      // getter (#87), and `Factory.new = x` runs `new=`, not a construction.
-      let setter = || {
-        _call_site_from_call_ruby(node, src, true).map(|cs| CallSite {
-          name: format!("{}=", cs.name),
-          ..cs
-        })
+    if is_class {
+      class = class.max(at.end);
+    }
+    if kind != "call" {
+      return true;
+    }
+    let mut settle = |call: Option<CallSite>| {
+      let Some(mut cs) = call else {
+        return;
       };
-      match _attribute_write(node) {
-        None => out.extend(_call_site_from_call_ruby(node, src, false)),
-        Some(AttributeWrite::Set) => out.extend(setter()),
-        // `Conf.level += 1` reads through the getter, then writes through
-        // the setter; the read keeps its own reading, so
-        // `Factory.new ||= x` still constructs a `Factory`.
-        Some(AttributeWrite::Update) => {
-          out.extend(_call_site_from_call_ruby(node, src, false));
-          out.extend(setter());
-        }
+      if cs.receiver.is_none() && at.start < class {
+        cs.receiver = Some("self".to_string());
+      }
+      out.extend(around.settle(cs, true));
+    };
+    // The setter a write runs: `Conf.level = 3` runs `level=`, not the
+    // getter (#87), and `Factory.new = x` runs `new=`, not a construction.
+    let setter = || {
+      _call_site_from_call_ruby(node, src, true).map(|cs| CallSite {
+        name: format!("{}=", cs.name),
+        ..cs
+      })
+    };
+    match _attribute_write(node) {
+      None => settle(_call_site_from_call_ruby(node, src, false)),
+      Some(AttributeWrite::Set) => settle(setter()),
+      // `Conf.level += 1` reads through the getter, then writes through
+      // the setter; the read keeps its own reading, so
+      // `Factory.new ||= x` still constructs a `Factory`.
+      Some(AttributeWrite::Update) => {
+        settle(_call_site_from_call_ruby(node, src, false));
+        settle(setter());
       }
     }
     true
   });
+}
+
+/// Whether the block `node` is the body of a class: `Class.new do … end`.
+fn _is_class_block<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  let call = node.parent().filter(|p| p.kind() == "call");
+  let Some(call) = call.filter(|_| matches!(node.kind().as_ref(), "do_block" | "block")) else {
+    return false;
+  };
+  let class = field_text(&call, "receiver").unwrap_or_default();
+  let method = field_text(&call, "method").unwrap_or_default();
+  matches!(
+    (class.trim_start_matches("::"), method.as_str()),
+    ("Class" | "Module" | "Struct", "new") | ("Data", "define")
+  )
+}
+
+/// The names of the methods that stand directly in `block`.
+fn _method_names<'a, D: Doc>(block: &Node<'a, D>) -> HashSet<String> {
+  let body = block.field("body");
+  let members = body.iter().flat_map(|b| b.children());
+  let methods = members.filter(|m| m.kind() == "method");
+  methods.filter_map(|m| field_text(&m, "name")).collect()
 }
 
 /// How an attribute call is written to, if it is the target of an
