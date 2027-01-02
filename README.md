@@ -767,6 +767,8 @@ Both commands are **kind-aware**:
 | function / method / constructor | call sites that invoke `X` | call sites inside `X`'s body |
 | class / struct / trait / interface / enum / record | implementors + constructions (covers `Foo()`, `new Foo()`, `Foo {}`, `Foo::new()`) | ancestor types and the methods they declare (transitive via `--depth N`) |
 
+A call outside of every declaration, such as one in a test's `describe(…)`, has its file as the caller: `src/cart.test.ts::<module>`.
+
 Symbol forms accepted by both: bare suffix (`TakeDamage`), dotted (`Player.TakeDamage`), file-scoped (`src/Player.cs:TakeDamage`), or flag form (`--file src/Player.cs --symbol TakeDamage`).
 
 **A name several definitions share** is answered one section per definition, each under its own qualified name with its own count, and the header says so:

@@ -22,6 +22,9 @@ impl LanguageAdapter for TypeScriptAdapter {
     OUTER_NAMES.with(|c| c.borrow_mut().clear());
     FILE_NAMES.with(|c| c.replace(_ts_file_names(&root)));
     _walk_module(&root, source, &mut decls);
+    let calls = super::base::loose_calls(&root, &decls, |part, calls| {
+      calls.extend(_calls_of(part, part, source));
+    });
     CLASS_FIELDS.with(|c| c.borrow_mut().clear());
     OUTER_NAMES.with(|c| c.borrow_mut().clear());
     FILE_NAMES.with(|c| c.take());
@@ -42,6 +45,7 @@ impl LanguageAdapter for TypeScriptAdapter {
       local_classes,
       inner_imports: Vec::new(),
       self_types: Vec::new(),
+      calls,
     }
   }
 }

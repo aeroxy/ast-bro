@@ -20,6 +20,9 @@ impl LanguageAdapter for PythonAdapter {
     let names = _py_names(&root, &HashMap::new(), Bound::Open);
     FILE_NAMES.with(|c| c.replace(FileNames::new(names)));
     _walk_module(&root, source, &mut decls);
+    let calls = super::base::loose_calls(&root, &decls, |part, calls| {
+      calls.extend(_calls_of(part, part, source, true));
+    });
     CLASS_ATTRS.with(|c| c.borrow_mut().clear());
     FILE_NAMES.with(|c| c.take());
     let mut imports = Vec::new();
@@ -37,6 +40,7 @@ impl LanguageAdapter for PythonAdapter {
       local_classes,
       inner_imports: Vec::new(),
       self_types: Vec::new(),
+      calls,
     }
   }
 }
@@ -444,7 +448,7 @@ fn _function_to_decl<'a, D: Doc>(
   let range = node.range();
   let mut calls = Vec::new();
   if let Some(b) = body.as_ref() {
-    calls = _calls_of(node, b, src);
+    calls = _calls_of(node, b, src, false);
     // `cls(..)` builds the class around the method, as `new` does elsewhere.
     if _py_takes_its_class(node) {
       let own = |c: &&mut CallSite| c.receiver.is_none() && c.name == "cls" && !c.receiver_local;
@@ -801,9 +805,14 @@ fn _receiver_types_with<'a, D: Doc>(
   out
 }
 
-/// The calls in the `body` of the function `func`. A comprehension in it has names of its
-/// own, which hide the function's there.
-fn _calls_of<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
+/// The calls in the `body` of the function `func`, or in a statement of no function, which is
+/// both where it `is_top`. A comprehension has names of its own, which hide the others there.
+fn _calls_of<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  src: &[u8],
+  is_top: bool,
+) -> Vec<CallSite> {
   let (mut calls, mut own) = (Vec::new(), Vec::new());
   let mut parts = vec![(body.clone(), HashSet::new())];
   while let Some((part, given)) = parts.pop() {
@@ -824,7 +833,7 @@ fn _calls_of<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>, src: &[u8]) -> 
     }
   }
   _receiver_types(func, body).fill(&mut calls);
-  _mark_own_names(body, &mut calls);
+  _mark_own_names(body, &mut calls, is_top);
   calls.append(&mut own);
   calls
 }
@@ -855,8 +864,9 @@ fn _py_scope_parts<'a, D: Doc>(
 
 /// Notes the calls of a value that the function around them binds, in its `body`, or the
 /// file ([`ReceiverScope::Own`]), and leaves out those of a function or a class that the
-/// function declares, which the graph does not hold.
-fn _mark_own_names<'a, D: Doc>(body: &Node<'a, D>, calls: &mut Vec<CallSite>) {
+/// function declares, which the graph does not hold. What `body` binds is the file's if it
+/// `is_top`, a statement of no function.
+fn _mark_own_names<'a, D: Doc>(body: &Node<'a, D>, calls: &mut Vec<CallSite>, is_top: bool) {
   let file = FILE_NAMES.with(|c| c.borrow().clone());
   let has_own = calls
     .iter()
@@ -869,6 +879,7 @@ fn _mark_own_names<'a, D: Doc>(body: &Node<'a, D>, calls: &mut Vec<CallSite>) {
     let of_file = file.get(&c.name).copied();
     let bound = match (own.get(&c.name), &c.receiver) {
       (_, Some(_)) => None,
+      (Some(_), None) if is_top => of_file,
       (Some(bound), None) => Some(*bound),
       // A parameter, which no statement binds.
       (None, None) if c.receiver_local => Some(Bound::Value),

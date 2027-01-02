@@ -23,6 +23,9 @@ impl LanguageAdapter for RubyAdapter {
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
     _walk_module(&root, source, &mut decls);
+    let calls = super::base::loose_calls(&root, &decls, |part, calls| {
+      _walk_calls_in_body(part, source, calls)
+    });
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -35,6 +38,7 @@ impl LanguageAdapter for RubyAdapter {
       local_classes: Vec::new(),
       inner_imports: Vec::new(),
       self_types: Vec::new(),
+      calls,
     }
   }
 }

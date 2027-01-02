@@ -146,6 +146,10 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   graph
 }
 
+/// The name of a file as the caller of what its statements call outside of every
+/// declaration, as Python has it.
+pub(crate) const TOP_LEVEL: &str = "<module>";
+
 /// Phase 1 per-file: parse, walk Declarations, emit qns + raw edges + types.
 /// Public so the incremental updater in `crate::graph_cache::delta` can
 /// re-extract individual files without re-walking the project.
@@ -179,6 +183,23 @@ pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePas
     &mut members,
     &mut marks,
   );
+  // The calls of no declaration (#345).
+  if !parse.calls.is_empty() {
+    let qn = Qn::new(format!("{rel}::{TOP_LEVEL}"));
+    let meta = CallableMeta {
+      file: PathBuf::from(&rel),
+      line: 1,
+      kind: "module".to_string(),
+      arities: Vec::new(),
+      file_local: false,
+      extension: false,
+      cpp_member: false,
+      c_unreachable_external: false,
+    };
+    members.push((qn.clone(), meta));
+    let edges = parse.calls.iter();
+    raw_edges.extend(edges.map(|cs| call_to_raw(qn.clone(), cs, &Nesting::default())));
+  }
   // Two definitions can share a qn (`#[cfg(test)] fn now()` beside
   // `#[cfg(not(test))] fn now()`), and the graph holds them as one node; it
   // is test code only when every one of them is. A qn names its file, so

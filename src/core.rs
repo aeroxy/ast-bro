@@ -649,6 +649,11 @@ pub struct ParseResult {
   /// each extension starts (`fun Foo.bar()`). Resolver input only.
   #[serde(skip)]
   pub self_types: Vec<(usize, Vec<String>)>,
+  /// The calls that stand in no declaration: in a statement at the top of the
+  /// file, and so in a whole `describe("…", () => { … })` (#345). Resolver input
+  /// only.
+  #[serde(skip)]
+  pub calls: Vec<CallSite>,
 }
 
 /// A class with a base declared inside a function (Python and

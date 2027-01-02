@@ -122,6 +122,9 @@ pub struct FileDiff {
   /// where nothing replaced them.
   pub outside: Vec<(usize, usize)>,
   pub outside_base: Vec<(usize, usize)>,
+  /// Of a file that calls something in no declaration (#345): see
+  /// [`compare::changed_calls`].
+  pub changed_calls: HashMap<usize, Vec<(String, bool)>>,
   /// The names the file imports, at the head and then at the base: what a
   /// call's receiver can be an alias of (`Settings` for `Config`).
   pub imports: Vec<crate::core::ImportBinding>,
@@ -278,6 +281,10 @@ pub fn compute(repo: &Repo, range: Range, paths: &[String]) -> Result<ChangeSet,
         _ => {}
       }
     }
+    let changed_calls = match hv {
+      Some(hv) if !hv.result.calls.is_empty() => compare::changed_calls(hv, &change.hunks),
+      _ => HashMap::new(),
+    };
     let imports = hv
       .iter()
       .chain(bv.iter())
@@ -290,6 +297,7 @@ pub fn compute(repo: &Repo, range: Range, paths: &[String]) -> Result<ChangeSet,
       rows,
       outside,
       outside_base,
+      changed_calls,
       imports,
     });
   }

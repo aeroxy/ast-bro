@@ -23,6 +23,7 @@ use ast_grep_core::tree_sitter::StrDoc;
 use ast_grep_core::{AstGrep, Doc, Node};
 use ast_grep_language::SupportLang;
 
+use super::range::Hunk;
 use crate::core::{Declaration, DeclarationKind, ParseResult};
 
 /// One file as it is on one side, parsed.
@@ -1132,6 +1133,77 @@ pub fn uncovered(
     }
   }
   out
+}
+
+/// The calls in `v` by the line they start at, each with what it calls and whether the
+/// `hunks` changed it: in any line up to the end of its arguments, but those inside the body
+/// of a function there. A change in a test is none of the `describe(…)` around it.
+pub fn changed_calls(v: &Version, hunks: &[Hunk]) -> HashMap<usize, Vec<(String, bool)>> {
+  let Some(tree) = &v.tree else {
+    return HashMap::new();
+  };
+  // Each line counts twice, so that what is gone between two of them has a place too.
+  let (mut changed, mut shift) = (Vec::new(), 0);
+  let count = |lines: Option<(usize, usize)>| {
+    lines.map_or(0, |(first, last)| last as isize + 1 - first as isize)
+  };
+  for h in hunks {
+    let gone_at = h
+      .base
+      .map_or(0, |(first, _)| 2 * (first as isize + shift) - 1);
+    let lines = h
+      .head
+      .map(|(first, last)| (2 * first as isize, 2 * last as isize));
+    changed.push(lines.unwrap_or((gone_at, gone_at)));
+    shift += count(h.head) - count(h.base);
+  }
+  type Bytes = std::ops::Range<usize>;
+  let (mut calls, mut bodies) = (Vec::<(usize, Bytes, String)>::new(), Vec::<Bytes>::new());
+  crate::adapters::base::walk_preorder(&tree.root(), |n| {
+    bodies.extend(n.field("body").map(|b| b.range()));
+    let call = |a: Node<_>| (n.range().start, a.range(), called_name(n));
+    calls.extend(n.field("arguments").map(call));
+    true
+  });
+  bodies.sort_by_key(|b| b.start);
+  let line = |byte: usize| 2 * v.line_of(byte) as isize;
+  let mut out: HashMap<usize, Vec<(String, bool)>> = HashMap::new();
+  for (start, arguments, name) in calls {
+    let (mut from, mut is_changed) = (start, false);
+    while from < arguments.end && !is_changed {
+      // The call can be the body of a function itself: `() => total(1)`.
+      let body = bodies.get(bodies.partition_point(|b| b.start <= from));
+      let body = body.filter(|b| b.start < arguments.end);
+      let to = body.map_or(arguments.end, |b| b.start);
+      let (first, last) = (line(from), line(to));
+      is_changed = changed.iter().any(|(s, e)| *s <= last && first <= *e);
+      from = body.map_or(to, |b| b.end.max(to + 1));
+    }
+    let at = out.entry(v.line_of(start)).or_default();
+    at.push((name, is_changed));
+  }
+  out
+}
+
+/// The name of what the call `n` calls, `add` of `cart.add(1)`, or none.
+fn called_name<D: Doc>(n: &Node<D>) -> String {
+  const PARTS: [&str; 7] = [
+    "function",
+    "constructor",
+    "method",
+    "property",
+    "attribute",
+    "field",
+    "name",
+  ];
+  let mut n = n.clone();
+  while let Some(part) = PARTS.iter().find_map(|part| n.field(part)) {
+    n = part;
+  }
+  match n.is_leaf() {
+    true => n.text().to_string(),
+    false => String::new(),
+  }
 }
 
 /// The calls a declaration makes that can name another declaration of the

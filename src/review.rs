@@ -22,7 +22,7 @@ use crate::adapters::cpp::PROTOTYPE;
 use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Qn};
 use crate::changes::compare::Part;
 use crate::changes::range::Side;
-use crate::changes::{Change, ChangeSet, Section, Status};
+use crate::changes::{Change, ChangeSet, FileDiff, Section, Status};
 use crate::core::{DeclarationKind, ReceiverScope};
 use crate::git::Repo;
 use crate::graph_cache::UnifiedGraph;
@@ -268,11 +268,37 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
     .map(|(f, r)| format!("{}::", qn(f.path(), &r.scope).0))
     .collect();
   let is_touched = |q: &str| touched.contains(q) || added.iter().any(|a| q.starts_with(a.as_str()));
-  let site = |e: &CallEdge| Site {
-    file: e.file.to_string_lossy().replace('\\', "/"),
-    line: e.line,
-    caller: after_file(&e.source),
-    changed: is_touched(e.source.as_str()),
+  // Whether the change touched a call in no declaration, where a file itself calls (#345).
+  let files: HashMap<&str, &FileDiff> = cs.files.iter().map(|f| (f.path(), f)).collect();
+  let is_changed_call = |file: &str, e: &CallEdge| {
+    let name = e.target.name_or_raw();
+    let name = name.rsplit([':', '.']).next().unwrap_or_default();
+    let line = e.line as usize;
+    files.get(file).is_some_and(|f| {
+      let here = f.changed_calls.get(&line).into_iter().flatten();
+      let named = here.clone().filter(|(n, _)| n == name);
+      let named: Vec<bool> = named.map(|(_, is_changed)| *is_changed).collect();
+      if !named.is_empty() {
+        return named.contains(&true);
+      }
+      // Under another name, as `sum` after `import { total as sum }`, it is any of the line.
+      let mut lines = f.outside.iter();
+      here.clone().any(|(_, is_changed)| *is_changed)
+        || lines.any(|(first, last)| (*first..=*last).contains(&line))
+    })
+  };
+  let site = |e: &CallEdge| {
+    let file = e.file.to_string_lossy().replace('\\', "/");
+    let changed = match e.source.name() == crate::calls::build::TOP_LEVEL {
+      true => is_changed_call(&file, e),
+      false => is_touched(e.source.as_str()),
+    };
+    Site {
+      file,
+      line: e.line,
+      caller: after_file(&e.source),
+      changed,
+    }
   };
 
   let code = |r: &Change| r.section == Section::Code;
