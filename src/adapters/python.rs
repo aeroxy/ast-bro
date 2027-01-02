@@ -1735,7 +1735,8 @@ const PY_WRAPPERS: &[&str] = &[
 
 /// An annotation as a type name: `Foo` for `Foo` and `Foo[int]`, `mod.Foo`
 /// for `mod.Foo` (the module's import decides the type);
-/// `list` for `list[str]`. `None` for a string annotation, a union
+/// `list` for `list[str]`, and all of these in quotes, as a file writes a name
+/// that it imports for type checkers only. `None` for a union
 /// (`Foo | None`), `Optional[Foo]` and the other wrappers.
 fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
   // Peel in a loop: a frame per level overflowed the stack on deeply
@@ -1754,6 +1755,32 @@ fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
       "attribute" => {
         let name = ty.field("attribute")?.text().to_string();
         return (!PY_WRAPPERS.contains(&name.as_str())).then(|| ty.text().to_string());
+      }
+      "string" => {
+        let text = ty.text();
+        let text = text.trim_matches(['"', '\'']).trim();
+        let (name, given) = text.split_at(text.find('[').unwrap_or(text.len()));
+        let name = name.trim();
+        // `Box[int]`, and no `Box[int] | None`.
+        let mut depth = 0;
+        let closes = |(_, c): &(usize, char)| {
+          depth += i32::from(*c == '[') - i32::from(*c == ']');
+          depth == 0
+        };
+        let end = given.char_indices().find(closes);
+        if end.map_or(!given.is_empty(), |(at, _)| at + 1 < given.len()) {
+          return None;
+        }
+        let is_word = |part: &str| {
+          let is_part = |c: char| c.is_alphanumeric() || c == '_';
+          let is_number = part.starts_with(|c: char| c.is_ascii_digit());
+          !part.is_empty() && !is_number && part.chars().all(is_part)
+        };
+        let is_wrapper = name
+          .rsplit('.')
+          .next()
+          .is_some_and(|n| PY_WRAPPERS.contains(&n));
+        return (name.split('.').all(is_word) && !is_wrapper).then(|| name.to_string());
       }
       "generic_type" | "subscript" => {
         let base = ty

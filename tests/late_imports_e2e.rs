@@ -342,3 +342,37 @@ fn a_call_goes_through_an_import_below_the_top() {
     assert!(found[1].ends_with(target), "{source}: {found:#?}");
   }
 }
+
+/// An annotation in quotes names the type as one without them does.
+#[test]
+fn an_annotation_in_quotes_is_a_type() {
+  let r = repo(&[
+    (
+      "b.py",
+      "class Console:\n    def render(self): pass\n\n\nclass Other:\n    def render(self): pass\n",
+    ),
+    (
+      "a.py",
+      "from typing import TYPE_CHECKING, Optional\n\nif TYPE_CHECKING:\n    import b\n    from b import Console\n\n\n\
+       def plain(c: Console):\n    c.render()\n\n\ndef quoted(c: \"Console\"):\n    c.render()\n\n\n\
+       def dotted(c: 'b.Console'):\n    c.render()\n\n\n\
+       def local():\n    c: \"Console\" = make()\n    c.render()\n\n\n\
+       class Own:\n    c: \"Console\"\n\n    def field(self):\n        self.c.render()\n\n\n\
+       def maybe(c: \"Optional[Console]\"):\n    c.render()\n\n\n\
+       def either(c: \"Console | None\"):\n    c.render()\n\n\n\
+       def generic(c: \"Console[int]\"):\n    c.render()\n\n\n\
+       def both(c: \"Console[int] | Other[str]\"):\n    c.render()\n",
+    ),
+  ]);
+  for source in ["plain", "quoted", "dotted", "local", "field", "generic"] {
+    let found = lines(&r, &["callees", source, "."]).concat();
+    assert!(
+      found.contains("b.py::Console::render  (Exact)"),
+      "{source}: {found}"
+    );
+  }
+  for source in ["maybe", "either", "both"] {
+    let found = lines(&r, &["callees", source, "."]).concat();
+    assert!(!found.contains("(Exact)"), "{source}: {found}");
+  }
+}
