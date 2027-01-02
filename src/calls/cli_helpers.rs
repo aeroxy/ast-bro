@@ -26,13 +26,31 @@ pub struct ResolvedTarget {
   pub kind: SymbolKind,
 }
 
-/// Does a callable match stand for a type? A TS `new Foo()`, a Rust
-/// tuple-struct call or an import-bound construction targets the type's qn,
-/// so `Foo` also matches on the function side; when no function of that qn
-/// is declared, that match is the type itself, not a second definition. A
-/// PHP `function Foo` beside `class Foo` declares one, and stays apart.
+/// Does a callable match stand for a type? A TS `new Foo()` and a Python or
+/// Kotlin `Foo()` target the type's qn, so `Foo` also matches on the function
+/// side; when no function of that qn is declared, that match is the type
+/// itself, not a second definition. A PHP `function Foo` beside `class Foo`
+/// declares one, and stays apart.
 pub fn stands_for_type(calls: &CallGraph, qn: &Qn) -> bool {
   calls.types.contains_key(qn) && !calls.callable_meta.contains_key(qn)
+}
+
+/// `candidates` without a callable match that stands for a type matched too.
+/// `impact` and `context` report such a type once, by its own match: that one
+/// covers the constructions, which are all the function side would add (#100).
+pub fn without_function_sides(
+  calls: &CallGraph,
+  candidates: Vec<ResolvedTarget>,
+) -> Vec<ResolvedTarget> {
+  let types: std::collections::HashSet<Qn> = candidates
+    .iter()
+    .filter(|c| c.kind == SymbolKind::Type)
+    .map(|c| c.qn.clone())
+    .collect();
+  let side = |c: &ResolvedTarget| {
+    c.kind == SymbolKind::Callable && types.contains(&c.qn) && stands_for_type(calls, &c.qn)
+  };
+  candidates.into_iter().filter(|c| !side(c)).collect()
 }
 
 /// Suffix-match `target` against every qn in the graph, mirroring the
@@ -143,6 +161,12 @@ pub fn is_member(calls: &CallGraph, qn: &Qn) -> bool {
     .is_some_and(|defs| defs.contains(qn))
 }
 
+/// Whether a function is declared under `qn`, which a call finds before a
+/// type of the same qn. A member is no function.
+pub fn is_function(calls: &CallGraph, qn: &Qn) -> bool {
+  calls.callable_meta.contains_key(qn) && !is_member(calls, qn)
+}
+
 fn resolve_with(calls: &CallGraph, target: &str, members: bool) -> Vec<ResolvedTarget> {
   let (file_filter, symbol) = split_file_filter(target);
   let out = resolve_in(calls, file_filter, symbol, members);
@@ -203,11 +227,11 @@ fn resolve_in(
 /// share it, so a suggested name always resolves.
 ///
 /// A Go or Elixir struct literal's edge targets its type, which stays a
-/// type: the type's constructions list the literal. (An import-bound Rust
-/// literal, a tuple-struct call or a TS `new` also targets its type, and
-/// `context`, `trace` and `--depth` still reach those through the
-/// function side.) A function and a type may share a qn (PHP `function
-/// Foo` beside `class Foo`), and then both are listed.
+/// type: the type's constructions list the literal. (A Rust literal, a TS
+/// `new` and a Python `Foo()` also target their type, and `trace` and
+/// `--depth` still reach those through the function side.) A function and a
+/// type may share a qn (PHP `function Foo` beside `class Foo`), and then
+/// both are listed.
 /// `keep` turns away the others before anything else is asked of them.
 fn candidates<'a>(
   calls: &'a CallGraph,

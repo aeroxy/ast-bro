@@ -1144,7 +1144,9 @@ pub(crate) fn walk_map_files(paths: &[PathBuf], glob_str: Option<&str>) -> Vec<P
 /// alone shows the file holds nothing the caller wants (#298).
 pub(crate) type TextTest<'a> = &'a (dyn Fn(&Path, &str) -> bool + Sync);
 
-/// What reading one file under a [`TextTest`] came to.
+/// What reading one file under a [`TextTest`] came to. It is taken apart where it is
+/// made, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Read {
   Parsed(ParseResult),
   /// A file the parser takes, whose text the test turned away unparsed.

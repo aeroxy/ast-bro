@@ -59,9 +59,10 @@ fn a_function_sharing_the_class_s_name_keeps_its_callers() {
 }
 
 #[test]
-fn two_uses_on_one_line_stay_two() {
-  // `Foo.ping()` is a use of the class among its constructions and `Foo()`
-  // a call of its function side: the same line, two different calls.
+fn two_uses_on_one_line_are_one_row() {
+  // `Foo.ping()` and `Foo()` are both uses of the class among its
+  // constructions, which give a caller one row a line. So does TS's
+  // `new Foo()`.
   let r = Repo::new();
   r.write(
     "models.py",
@@ -72,8 +73,8 @@ fn two_uses_on_one_line_stay_two() {
     "from models import Foo\n\n\ndef make():\n    Foo.ping(); return Foo()\n",
   );
   let out = ok(&r, &["callers", "Foo", "."]);
-  assert!(out.starts_with("# 2 caller(s) for 'Foo':\n"), "{out}");
+  assert!(out.starts_with("# 1 caller(s) for 'Foo':\n"), "{out}");
   let doc: serde_json::Value =
     serde_json::from_str(&ok(&r, &["callers", "Foo", "--json", "."])).unwrap();
-  assert_eq!(doc["total"], 2, "{doc}");
+  assert_eq!(doc["total"], 1, "{doc}");
 }

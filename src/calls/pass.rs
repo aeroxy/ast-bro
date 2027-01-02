@@ -52,6 +52,8 @@ pub struct FilePass {
   pub members: Vec<(Qn, CallableMeta)>,
   /// The type aliases; see `CallGraph::type_aliases`.
   pub type_aliases: Vec<Qn>,
+  /// See `CallGraph::values`.
+  pub values: Vec<(Qn, bool)>,
   /// See `CallGraph::local_classes`.
   pub local_classes: Vec<crate::core::LocalClass>,
   /// The module-level names of a Python `__init__.py`; see
@@ -94,7 +96,8 @@ pub struct RawEdge {
   /// See `CallEdge::receiver_type_import`; the resolver sets it.
   pub receiver_type_import: Option<Box<ImportBinding>>,
   /// `CallSite::receiver_local`: the receiver is a value the caller binds,
-  /// so it names no module.
+  /// so it names no module. Without a receiver, the callee's name is, so it
+  /// names no class in scope.
   pub receiver_local: bool,
   /// `CallSite::path_in_project`.
   pub path_in_project: bool,
@@ -148,5 +151,6 @@ pub(crate) fn raw_to_edge(
     through_path: raw.through_path,
     receiver_type_import: raw.receiver_type_import,
     ruled_out_by_type: false,
+    receiver_local: raw.receiver_local,
   }
 }

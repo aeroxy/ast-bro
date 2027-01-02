@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use super::build::SuffixIndex;
 use super::resolve::{pick_closest, ResolveCtx};
+use crate::core::Visible;
 
 /// A module: the file that defines it, and the folder its child modules
 /// live in.
@@ -413,6 +414,25 @@ fn beside(folder: &Path) -> Option<PathBuf> {
 /// (`[[bin]] path = "src.rs"` owns no file in `src/`).
 fn owning_beside(folder: &Path, idx: &SuffixIndex) -> Option<PathBuf> {
   beside(folder).filter(|b| !idx.rust_targets.contains(b))
+}
+
+/// The least visible names of the module file `of` that the file `from` sees:
+/// its private ones from that module and every one below it, its `pub(super)`
+/// ones from the module around it and below, its `pub(crate)` ones from its
+/// crate.
+pub fn rust_sees(from: &Path, of: &Path, idx: &SuffixIndex) -> Visible {
+  let with_those_around = |file: &Path| {
+    let first = module_of(file.to_path_buf(), idx);
+    let modules = std::iter::successors(Some(first), |m| parent_module(m, idx));
+    modules.map(|m| m.file).collect::<Vec<_>>()
+  };
+  let (from, of) = (with_those_around(from), with_those_around(of));
+  match of.iter().position(|m| from.contains(m)) {
+    Some(0) => Visible::Own,
+    Some(1) => Visible::Parent,
+    Some(_) => Visible::Crate,
+    None => Visible::All,
+  }
 }
 
 /// The crate root of `file`: its chain of parent modules ends there. A

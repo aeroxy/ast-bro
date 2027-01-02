@@ -294,7 +294,22 @@ fn _line_text(src: &str, start: usize, end: usize) -> String {
 pub struct PythonImports {
   /// Names from `__all__ = [...]` if the assignment is found.
   pub dunder_all: Option<Vec<String>>,
+  /// Whether `dunder_all` is the whole list.
+  pub dunder_all_is: Listed,
   pub from_imports: Vec<FromImport>,
+}
+
+/// How much of a module's `__all__` can be read without running the module.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Listed {
+  #[default]
+  Whole,
+  /// There may be more names: `a.__all__ + ["b"]`, or `__all__` is used
+  /// elsewhere.
+  Part,
+  /// Those read may be gone again: `__all__.remove("b")`, or one branch of an
+  /// `if` gives it another list.
+  Unsure,
 }
 
 #[derive(Debug, Clone)]
@@ -320,10 +335,65 @@ pub fn extract_python_imports(src: &str) -> PythonImports {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return PythonImports::default();
   };
-  let root = ast.root();
+  python_imports_of(&ast.root(), src)
+}
+
+/// [`extract_python_imports`] of the parsed module `root`.
+pub fn python_imports_of<'a, D: Doc>(root: &Node<'a, D>, src: &str) -> PythonImports {
   let mut out = PythonImports::default();
-  _walk_python(&root, src, &mut out);
+  _walk_python(root, src, &mut out);
+  crate::adapters::base::walk_preorder(root, |n| {
+    if n.kind() == "identifier" && n.text() == "__all__" {
+      out.dunder_all_is = out.dunder_all_is.max(_listed_by(n));
+    }
+    true
+  });
   out
+}
+
+/// What the mention `all` of `__all__` leaves of what [`_walk_python`] read.
+fn _listed_by<'a, D: Doc>(all: &Node<'a, D>) -> Listed {
+  let mut around = all.ancestors();
+  let Some(by) = around.next() else {
+    return Listed::Part;
+  };
+  let is = |field| by.field(field).is_some_and(|f| f.range() == all.range());
+  // `other.__all__` is another module's.
+  if is("attribute") {
+    return Listed::Whole;
+  }
+  let method = by.field("attribute").map(|a| a.text().to_string());
+  // What is added counts as read only where it is written out.
+  let adds = |more: Option<Node<'a, D>>| match more.is_some_and(|m| _is_strings(&m)) {
+    true => Listed::Whole,
+    false => Listed::Part,
+  };
+  let statement = around.find(|n| n.kind().ends_with("_statement"));
+  let at_top = statement.as_ref().is_some_and(|s| {
+    s.kind() == "expression_statement" && s.parent().is_some_and(|p| p.kind() == "module")
+  });
+  let in_another = by.parent().is_some_and(|p| p.kind() == "assignment");
+  let deletes = by.kind() == "delete_statement"
+    || statement.is_some_and(|s| s.kind() == "delete_statement")
+    || by.kind() == "subscript";
+  let plus = by.field("operator").is_some_and(|o| o.text() == "+=");
+  match (by.kind().as_ref(), method.as_deref()) {
+    // `x = __all__ = ["a"]` is not read.
+    ("assignment", _) if is("left") && at_top && !in_another => Listed::Whole,
+    // Under an `if`, `+=` may add what it says.
+    ("augmented_assignment", _) if is("left") && plus => match at_top {
+      true => adds(by.field("right")),
+      false => Listed::Part,
+    },
+    ("assignment" | "augmented_assignment", _) if is("left") => Listed::Unsure,
+    (_, Some("extend" | "append")) if at_top => {
+      let call = by.parent();
+      adds(call.and_then(|c| c.field("arguments")))
+    }
+    (_, Some("remove" | "pop" | "clear")) => Listed::Unsure,
+    _ if deletes => Listed::Unsure,
+    _ => Listed::Part,
+  }
 }
 
 fn _walk_python<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut PythonImports) {
@@ -338,9 +408,23 @@ fn _walk_python<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut PythonImpor
       }
     } else if kind == "expression_statement" {
       for inner in child.children() {
+        // `__all__ += ["b"]`, `__all__.extend(["b"])`.
+        let more = match inner.kind().as_ref() {
+          "augmented_assignment" => inner.field("left").zip(inner.field("right")),
+          "call" => inner.field("function").zip(inner.field("arguments")),
+          _ => None,
+        };
+        if let (Some((to, strings)), Some(all)) = (more, out.dunder_all.as_mut()) {
+          let to = to.text();
+          if matches!(to.as_ref(), "__all__" | "__all__.extend" | "__all__.append") {
+            all.extend(_strings_of(&strings));
+          }
+        }
         if inner.kind() == "assignment" {
           if let Some(items) = _parse_dunder_all(&inner) {
             out.dunder_all = Some(items);
+            let whole = inner.field("right").is_some_and(|r| _is_strings(&r));
+            out.dunder_all_is = if whole { Listed::Whole } else { Listed::Part };
           }
         }
       }
@@ -886,21 +970,40 @@ fn _parse_scala_export<'a, D: Doc>(node: &Node<'a, D>, src: &str) -> Option<Scal
   })
 }
 
+/// Whether `node` is a list of strings, or the arguments of a call that are such
+/// a list or a string. None of them is an `f"{name}"`.
+fn _is_strings<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  let mut children = node.children().filter(|c| c.is_named());
+  let is_plain = |c: &Node<'a, D>| match c.kind().as_ref() {
+    "string" => c.text().starts_with(['"', '\'']),
+    kind => kind == "comment" || _is_strings(c),
+  };
+  matches!(node.kind().as_ref(), "list" | "tuple" | "argument_list")
+    && children.all(|c| is_plain(&c))
+}
+
 fn _parse_dunder_all<'a, D: Doc>(assignment: &Node<'a, D>) -> Option<Vec<String>> {
   let left = assignment.field("left")?;
   if left.kind() != "identifier" || left.text() != "__all__" {
     return None;
   }
-  let right = assignment.field("right")?;
+  Some(_strings_of(&assignment.field("right")?))
+}
+
+/// The strings of a list, and those of `a.__all__ + ["b"]` as far as they are
+/// written out.
+fn _strings_of<'a, D: Doc>(list: &Node<'a, D>) -> Vec<String> {
   let mut out = Vec::new();
-  for c in right.children() {
-    if c.kind() == "string" {
-      let raw = c.text().into_owned();
-      let trimmed = raw
-        .trim_matches(|ch: char| ch == '"' || ch == '\'')
-        .to_string();
-      out.push(trimmed);
+  crate::adapters::base::walk_preorder(list, |n| match n.kind().as_ref() {
+    "string" => {
+      // A part of `"a" + "b"` is none of the list's.
+      let list = n.parent().map(|p| p.kind().to_string());
+      let whole = matches!(list.as_deref(), Some("list" | "tuple" | "argument_list"));
+      out.extend(whole.then(|| n.text().trim_matches(['"', '\'']).to_string()));
+      false
     }
-  }
-  Some(out)
+    "list" | "tuple" | "binary_operator" | "parenthesized_expression" | "argument_list" => true,
+    _ => false,
+  });
+  out
 }

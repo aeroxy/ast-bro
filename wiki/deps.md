@@ -102,7 +102,7 @@ Storage: `HashMap<String, SmallVec<[PathBuf; 2]>>`. Multi-value because suffix c
 | Lang | AST nodes walked | Source |
 |---|---|---|
 | Rust | `use_declaration`, `mod_item` (`#[path]` aware) | `surface::imports::extract_rust_imports` |
-| Python | `import_from_statement`, `import_statement`, `__all__` | `surface::imports::extract_python_imports` + bare-`import` pass |
+| Python | `import_from_statement`, `import_statement`, `__all__`; for the call graph also names that the module gives to something else (`ImportKind::Assigned`, no import) | `surface::imports::python_imports_of` + a bare-`import` pass, on one parse |
 | TS/JS | `import_statement` (with `import_clause`/`namespace_import`/`named_imports`), `export_statement`, top-level `require()` calls | new pass in `extract.rs` |
 | Scala | `import_declaration`: each path between commas, selector lists `{a => b, _}`, `as` and `*` of Scala 3, descends into bodies | new pass in `extract.rs` |
 | Java | `import_declaration` (regular + `static`, `.*` glob, inner-class trailing-segment) | new pass in `extract.rs` |

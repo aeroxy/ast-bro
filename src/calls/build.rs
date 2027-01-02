@@ -11,12 +11,13 @@
 //! already use, and is sub-millisecond per file).
 
 use crate::calls::graph::{
-  add_callable, type_key, type_key_of, CallGraph, CallKindCompat, CallTarget, CallableMeta, Qn,
-  TypeMeta,
+  add_callable, type_key, type_key_of, CallGraph, CallKindCompat, CallTarget, CallableMeta,
+  ObjectSide, Qn, TypeMeta,
 };
 use crate::calls::pass::{file_rel, qn_from, FilePass, RawEdge};
 use crate::calls::resolve::{self, qn_lang};
-use crate::core::{CallSite, Declaration, DeclarationKind, ImportBinding, ReceiverScope};
+use crate::core::{CallSite, Declaration, DeclarationKind, ImportBinding, ReceiverScope, Visible};
+use crate::deps::resolver::Lang;
 use crate::deps::DepGraph;
 use crate::main_helpers::parse_file_for_hook;
 use rayon::prelude::*;
@@ -44,6 +45,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   let mut tests: HashSet<Qn> = HashSet::new();
   let mut external_modules: HashSet<Qn> = HashSet::new();
   let mut type_aliases: HashSet<Qn> = HashSet::new();
+  let mut values: HashSet<(Qn, bool)> = HashSet::new();
   let mut local_classes: HashMap<Qn, Vec<crate::core::LocalClass>> = HashMap::new();
   let mut package_names: HashSet<Qn> = HashSet::new();
   for fp in &passes {
@@ -55,6 +57,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
     tests.extend(fp.tests.iter().cloned());
     external_modules.extend(fp.external_modules.iter().cloned());
     type_aliases.extend(fp.type_aliases.iter().cloned());
+    values.extend(fp.values.iter().cloned());
     for (qn, meta) in fp.defined.iter().zip(fp.callable_locations.iter()) {
       add_callable(&mut callable_meta, qn, meta);
     }
@@ -90,6 +93,8 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
     &types,
     &type_by_name,
     &type_aliases,
+    &values,
+    &namespaces,
     &local_classes,
     &implementors,
     deps,
@@ -113,6 +118,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   graph.tests = tests;
   graph.external_modules = external_modules;
   graph.type_aliases = type_aliases;
+  graph.values = values;
   graph.local_classes = local_classes;
   graph.package_names = package_names;
   graph.type_by_name = type_by_name;
@@ -154,6 +160,7 @@ pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePas
   let mut members = Vec::new();
   let mut marks = Marks {
     source: &parse.source,
+    self_types: &parse.self_types,
     rust: parse.language == "rust",
     ..Marks::default()
   };
@@ -245,6 +252,7 @@ pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePas
     external_modules,
     members,
     type_aliases,
+    values: marks.values,
     local_classes,
     package_names,
   })
@@ -284,6 +292,12 @@ pub(crate) fn add_type(types: &mut HashMap<Qn, TypeMeta>, qn: &Qn, meta: &TypeMe
   // The later record keeps its place, as before; the bases of both stay,
   // the first record's first.
   if let Some(mut had) = types.remove(qn) {
+    // Scala's `object Tax` and `class Tax`, of which only one is the object.
+    let class_bases = match (&meta.object, &had.object) {
+      (Some(_), None) => had.bases.clone(),
+      (None, Some(_)) => meta.bases.clone(),
+      _ => Vec::new(),
+    };
     for base in meta.bases.drain(..) {
       if !had.bases.contains(&base) {
         had.bases.push(base);
@@ -298,6 +312,21 @@ pub(crate) fn add_type(types: &mut HashMap<Qn, TypeMeta>, qn: &Qn, meta: &TypeMe
       if !had.base_imports.contains(&import) {
         had.base_imports.push(import);
       }
+    }
+    if let Some(object) = meta.object.as_mut().or(had.object.as_mut()) {
+      object.class_bases.extend(class_bases);
+    }
+    meta.object = meta.object.or(had.object);
+    // `line` is that of one that can be built, if any can.
+    if had.by_call && !meta.by_call {
+      std::mem::swap(&mut meta.line, &mut had.line);
+      meta.kind = had.kind;
+      meta.by_call = true;
+    }
+    meta.self_types.append(&mut had.self_types);
+    if qn_lang(qn) == Some(Lang::Scala) {
+      meta.twins.append(&mut had.twins);
+      meta.twins.push(had.line);
     }
     meta.bases = had.bases;
     meta.base_renames = had.base_renames;
@@ -483,12 +512,16 @@ struct Nesting {
   renamed: bool,
   /// Inside a test: a `#[cfg(test)]` or `tests` module, a `#[test]`.
   test: bool,
+  /// Inside a Kotlin enum whose entries may have an `invoke`.
+  called_entries: bool,
 }
 
 /// What `walk` records about tests in one file.
 #[derive(Default)]
 struct Marks<'s> {
   source: &'s [u8],
+  /// `ParseResult::self_types`.
+  self_types: &'s [(usize, Vec<String>)],
   rust: bool,
   /// Callables, types and namespaces that are test code.
   tests: Vec<Qn>,
@@ -498,6 +531,22 @@ struct Marks<'s> {
   external_modules: Vec<Qn>,
   /// Rust `type X = …;` declarations.
   type_aliases: Vec<Qn>,
+  /// See `CallGraph::values`.
+  values: Vec<(Qn, bool)>,
+}
+
+impl Marks<'_> {
+  /// Whether `d` is a Kotlin extension.
+  fn is_extension(&self, language: &str, d: &Declaration) -> bool {
+    let mut all = self.self_types.iter();
+    language == "kotlin" && all.any(|(start, _)| *start == d.start_byte)
+  }
+
+  fn self_types_of(&self, d: &Declaration) -> Vec<String> {
+    let mut all = self.self_types.iter();
+    let of = all.find(|(start, _)| *start == d.start_byte);
+    of.map_or_else(Vec::new, |(_, types)| types.clone())
+  }
 }
 
 /// Recursive walker collecting:
@@ -545,6 +594,37 @@ fn walk(
         .starts_with("type ");
     if ((marks.rust && d.kind == DeclarationKind::Delegate) || ts_alias) && !d.name.is_empty() {
       marks.type_aliases.push(qn_from(rel_file, &next_parents));
+    }
+    let has_values = match language {
+      "kotlin" | "scala" => true,
+      "rust" => parents.is_empty(),
+      _ => false,
+    };
+    let is_named = language == "rust" || d.name.starts_with(char::is_uppercase);
+    // In Scala a `given` is one too, and `def Item = Alt` starts a path as they do.
+    let is_def = language == "scala" && is_callable(d) && !takes_args(d);
+    let is_given = language == "scala" && before_name(d).any(|w| w == "given");
+    let is_value = is_value(d) || is_def || is_given;
+    if has_values && is_named && is_value && !marks.is_extension(language, d) {
+      let is_alias = d.kind == DeclarationKind::Delegate;
+      let takes_calls = match language {
+        "kotlin" if d.kind == DeclarationKind::EnumMember => nesting.called_entries,
+        "kotlin" => is_alias || !is_plain(d),
+        "rust" => !is_alias,
+        _ => !is_def,
+      };
+      let takes_the_rest = match language {
+        "rust" => is_alias,
+        // No Scala path starts at a type.
+        "scala" => !is_alias,
+        _ => true,
+      };
+      let qn = qn_from(rel_file, &next_parents);
+      let takes = [(takes_calls, true), (takes_the_rest, false)];
+      let takes = takes.iter().filter(|(takes, _)| *takes);
+      marks
+        .values
+        .extend(takes.map(|(_, call)| (qn.clone(), *call)));
     }
     let named =
       (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace || !d.calls.is_empty())
@@ -594,6 +674,8 @@ fn walk(
         // the adapter's mark for internal linkage. A private method is
         // still callable from the class's other files.
         file_local,
+        private: d.visibility == "private",
+        extension: marks.is_extension(language, d),
         cpp_member,
         c_unreachable_external: file_local || cpp_member || cpp_namespaced,
       });
@@ -611,6 +693,14 @@ fn walk(
           bases: d.bases.clone(),
           base_renames: Vec::new(),
           base_imports: Vec::new(),
+          by_call: built_by_call(language, d),
+          visible: Visible::of(&d.visibility),
+          private_in: private_in(language, d),
+          inner: language == "kotlin" && before_name(d).any(|w| w == "inner"),
+          companion: companion_of(language, d),
+          object: object_side(language, d).map(Box::new),
+          self_types: marks.self_types_of(d),
+          twins: Vec::new(),
         },
       ));
     } else if d.kind == DeclarationKind::Namespace && !d.name.is_empty() {
@@ -628,6 +718,8 @@ fn walk(
           kind: d.kind.to_string(),
           arities: Vec::new(),
           file_local: false,
+          private: false,
+          extension: false,
           cpp_member: false,
           c_unreachable_external: false,
         },
@@ -640,6 +732,8 @@ fn walk(
     if !d.children.is_empty() {
       let mut scopes = nesting.scopes.clone();
       scopes.push(next_parents.join("::"));
+      // `enum class Mode : (Int) -> Int` has no base that the outline knows.
+      let has_base = !d.bases.is_empty() || d.signature.contains("->");
       walk(
         &d.children,
         rel_file,
@@ -649,6 +743,7 @@ fn walk(
           scopes,
           renamed,
           test,
+          called_entries: has_base || d.children.iter().any(|c| c.name == "invoke"),
         },
         defined,
         callable_locations,
@@ -780,6 +875,151 @@ fn is_callable(d: &Declaration) -> bool {
 fn is_type(d: &Declaration) -> bool {
   use DeclarationKind::*;
   matches!(d.kind, Class | Struct | Interface | Enum | Record)
+}
+
+/// Whether `d` is one of `CallGraph::values`.
+fn is_value(d: &Declaration) -> bool {
+  !is_type(d) && !is_callable(d) && d.kind != DeclarationKind::Namespace
+}
+
+/// Whether a call of the Scala `def` `d` is written with arguments, as `(using …)` is
+/// not. No path starts at such a one: scalac refuses `Item.Leaf` where it is nearest.
+fn takes_args(d: &Declaration) -> bool {
+  let after = d.signature.split_once(d.name.as_str());
+  let head = after.and_then(|(_, after)| after.split([':', '=']).next());
+  let args = head.and_then(|head| head.split_once('('));
+  args.is_some_and(|(_, a)| !a.starts_with("using ") && !a.starts_with("implicit "))
+}
+
+/// Whether no call can mean the Kotlin property `d`, as all of its type or its
+/// value shows: a number, a text, an object of the class it is named for (`val
+/// Shapes = Shapes(…)`). Kotlin passes over such a one for a class of its name.
+fn is_plain(d: &Declaration) -> bool {
+  const PLAIN: [&str; 16] = [
+    "Any",
+    "Array",
+    "Boolean",
+    "Byte",
+    "Char",
+    "CharSequence",
+    "Double",
+    "Float",
+    "Int",
+    "List",
+    "Long",
+    "Map",
+    "Set",
+    "Short",
+    "String",
+    "Unit",
+  ];
+  let text = d.signature.as_str();
+  let after = ["val ", "var "]
+    .iter()
+    .find_map(|word| text.split_once(&format!("{word}{}", d.name)));
+  let after = after.map_or("", |(_, after)| after.trim_start());
+  if let Some(ty) = after.strip_prefix(':') {
+    let ty = ty.split('=').next().unwrap_or_default().trim_start();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let (word, rest) = ty.split_at(ty.find(|c| !is_word(c)).unwrap_or(ty.len()));
+    // `Int.() -> Int` is a function, and `Tax.Rate` another class.
+    let behind = past_brackets(rest.trim_start()).trim_start();
+    let is_whole = !ty.contains("->") && !behind.starts_with('.');
+    return is_whole && (PLAIN.contains(&word) || word == d.name);
+  }
+  let value = after.strip_prefix('=').unwrap_or_default().trim();
+  let is_text = |quote: char| {
+    let text = value.strip_prefix(quote)?.strip_suffix(quote)?;
+    Some(!text.contains(quote))
+  };
+  let number = value.trim_start_matches('-');
+  let in_number = |c: char| c.is_ascii_hexdigit() || "._xXLuU".contains(c);
+  let built = value.strip_prefix(d.name.as_str()).unwrap_or_default();
+  is_text('"') == Some(true)
+    || is_text('\'') == Some(true)
+    || number.starts_with(|c: char| c.is_ascii_digit()) && number.chars().all(in_number)
+    || matches!(value, "true" | "false" | "null")
+    || built.starts_with('(') && past_brackets(built).is_empty()
+}
+
+/// What follows the brackets that `text` starts with (`(…)`, `<…>`), or all of it.
+fn past_brackets(text: &str) -> &str {
+  let (open, close) = match text.chars().next() {
+    Some('(') => ('(', ')'),
+    Some('<') => ('<', '>'),
+    _ => return text,
+  };
+  let mut depth = 0;
+  let end = text.find(|c| {
+    depth += i32::from(c == open) - i32::from(c == close);
+    depth == 0
+  });
+  end.map_or(text, |end| &text[end + 1..])
+}
+
+/// Whether a plain call of its name builds the type `d`; see
+/// `TypeMeta::by_call`. A Kotlin or Scala call of the name of an interface,
+/// an object, a `given` or an abstract class is one of a function or of
+/// `invoke` or `apply`. Only in Kotlin is each `sealed` class abstract. A Java
+/// constructor is a callable of its own, which passes A and B find.
+fn built_by_call(language: &str, d: &Declaration) -> bool {
+  use DeclarationKind::*;
+  let concrete = matches!(d.kind, Class | Record)
+    && !before_name(d).any(|w| match w {
+      "sealed" => language == "kotlin",
+      _ => matches!(w, "object" | "abstract" | "given"),
+    });
+  match language {
+    "python" => d.kind == Class,
+    // A tuple struct's fields are named by their places, and `struct Tax();`
+    // has none.
+    "rust" => {
+      let mut children = d.children.iter();
+      children.any(|c| c.kind == Field && c.name == "0") || d.signature.ends_with("()")
+    }
+    "kotlin" | "scala" => concrete,
+    "java" => concrete && !d.children.iter().any(|c| c.kind == Constructor),
+    _ => false,
+  }
+}
+
+/// The package or type `p` that a Scala `private[p]` or `protected[p]` names.
+fn private_in(language: &str, d: &Declaration) -> Option<String> {
+  let mut words = before_name(d).filter(|_| language == "scala");
+  let scope = words.find_map(|w| {
+    let of = w.strip_prefix("private[").or(w.strip_prefix("protected["));
+    of?.strip_suffix(']')
+  });
+  scope.filter(|s| *s != "this").map(str::to_string)
+}
+
+/// The name of the Kotlin class `d`'s companion.
+fn companion_of(language: &str, d: &Declaration) -> Option<String> {
+  let mut children = d.children.iter().filter(|_| language == "kotlin");
+  let companion = children.find(|c| is_type(c) && c.signature.contains("companion object"))?;
+  Some(companion.name.clone())
+}
+
+fn object_side(language: &str, d: &Declaration) -> Option<ObjectSide> {
+  let words: Vec<&str> = match language {
+    "scala" => before_name(d).collect(),
+    _ => return None,
+  };
+  words.contains(&"object").then(|| ObjectSide {
+    lines: (d.start_line as u32, d.end_line as u32),
+    package: words.contains(&"package"),
+    bases: d.bases.clone(),
+    class_bases: Vec::new(),
+  })
+}
+
+/// The words of a signature before the name: `public actual object` of
+/// `public actual object Charsets`.
+fn before_name(d: &Declaration) -> impl Iterator<Item = &str> {
+  d.signature.split_whitespace().take_while(|w| {
+    w.strip_prefix(d.name.as_str())
+      .is_none_or(|rest| rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+  })
 }
 
 fn call_to_raw(source: Qn, cs: &CallSite, nesting: &Nesting) -> RawEdge {

@@ -22,24 +22,30 @@
 //! decides every edge with a receiver type again (`graph_cache::delta`).
 
 use crate::calls::candidates::Cand;
-use crate::calls::graph::{type_key, Qn, TypeMeta};
+use crate::calls::graph::{type_key, CallableMeta, Qn, TypeMeta};
 use crate::calls::resolve::{
   can_reach, lang_family, names_an_external_import, path_outside, path_root_through, path_unsure,
   qn_lang, receiver_head, Scopes,
 };
-use crate::core::ImportBinding;
+use crate::core::{ImportBinding, Visible};
+use crate::deps::extract::UseScope;
 use crate::deps::graph::ImportKind;
 use crate::deps::resolver::Lang;
 use crate::deps::{DepEdge, DepGraph};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The project's types, for the receiver rule.
 pub struct TypeTables<'a> {
   types: &'a HashMap<Qn, TypeMeta>,
   type_by_name: &'a HashMap<String, Vec<Qn>>,
+  /// `CallGraph::values`, by name.
+  values: HashMap<&'a str, Vec<(&'a Qn, bool)>>,
+  namespaces: &'a HashSet<Qn>,
+  /// See [`Self::scala_package`].
+  scala_packages: OnceLock<HashMap<String, Vec<Qn>>>,
   /// The project types that name a type among their bases, by its key
   /// (`CallGraph::implementors`).
   implementors: &'a HashMap<String, Vec<Qn>>,
@@ -129,10 +135,13 @@ type Inherited = (Keys, bool);
 type AliasedBases = HashSet<(Qn, String)>;
 
 impl<'a> TypeTables<'a> {
+  #[allow(clippy::too_many_arguments)]
   pub fn new(
     types: &'a HashMap<Qn, TypeMeta>,
     type_by_name: &'a HashMap<String, Vec<Qn>>,
     aliases: &HashSet<Qn>,
+    values: &'a HashSet<(Qn, bool)>,
+    namespaces: &'a HashSet<Qn>,
     local_classes: &HashMap<Qn, Vec<crate::core::LocalClass>>,
     implementors: &'a HashMap<String, Vec<Qn>>,
     deps: &DepGraph,
@@ -145,9 +154,16 @@ impl<'a> TypeTables<'a> {
       })
       .collect();
     let (renamed_bases, aliased_bases) = renamed_bases(types, deps);
+    let mut by_name: HashMap<&str, Vec<(&Qn, bool)>> = HashMap::new();
+    for (qn, takes) in values {
+      by_name.entry(qn.name()).or_default().push((qn, *takes));
+    }
     let mut tables = Self {
       types,
       type_by_name,
+      values: by_name,
+      namespaces,
+      scala_packages: OnceLock::new(),
       implementors,
       alias_keys,
       renamed_bases,
@@ -169,6 +185,47 @@ impl<'a> TypeTables<'a> {
     (tables.mro_bases, tables.mro_cut) = mro_bases(&tables);
     (tables.local_below, tables.local_any) = self::local_classes(&tables, local_classes, deps);
     tables
+  }
+
+  /// The project's types whose key is `name`, a plain name.
+  pub(crate) fn named(&self, name: &str) -> &[Qn] {
+    self.type_by_name.get(name).map_or(&[], Vec::as_slice)
+  }
+
+  /// The type `qn`, if the project declares one.
+  pub(crate) fn meta(&self, qn: &Qn) -> Option<&'a TypeMeta> {
+    self.types.get(qn)
+  }
+
+  /// [`Self::meta`] with the graph's own `qn`.
+  pub(crate) fn entry(&self, qn: &Qn) -> Option<(&'a Qn, &'a TypeMeta)> {
+    self.types.get_key_value(qn)
+  }
+
+  /// Where the project declares the Scala package `path`, or one below it.
+  pub(crate) fn scala_package(&self, path: &str) -> &[Qn] {
+    let found = self.scala_packages.get_or_init(|| {
+      let mut found: HashMap<String, Vec<Qn>> = HashMap::new();
+      let scala = |qn: &&Qn| qn_lang(qn) == Some(Lang::Scala);
+      for package in self.namespaces.iter().filter(scala) {
+        let path = package
+          .as_str()
+          .split_once("::")
+          .map_or("", |(_, path)| path);
+        let path = path.replace("::", ".");
+        for path in std::iter::successors(Some(&*path), |p| Some(p.rsplit_once('.')?.0)) {
+          let files = found.entry(path.to_string()).or_default();
+          files.push(package.clone());
+        }
+      }
+      found
+    });
+    found.get(path).map_or(&[], Vec::as_slice)
+  }
+
+  /// The project's values called `name`, each with what it takes.
+  pub(crate) fn values(&self, name: &str) -> &[(&'a Qn, bool)] {
+    self.values.get(name).map_or(&[], Vec::as_slice)
   }
 }
 
@@ -324,8 +381,9 @@ pub(crate) struct TypeOrigin {
 /// Where a Rust type's path leads ([`TypeOrigin::rust`]).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Followed {
-  /// To the project file that declares the type, relative to the root.
-  File(PathBuf),
+  /// To the project file that declares the type, relative to the root, and
+  /// the name it has there: `pub use a::Low as High;` renames it.
+  File(PathBuf, String),
   /// To more than one binding of the name, to one from outside the
   /// project, or past a glob from outside: no project type of the name is
   /// known to be the type.
@@ -343,7 +401,8 @@ pub(crate) enum Followed {
 pub(crate) struct RustFollowCtx<'a> {
   pub idx: &'a crate::deps::resolver::SuffixIndex,
   pub aliases: &'a crate::deps::manifest::ProjectAliases,
-  pub type_by_name: &'a HashMap<String, Vec<Qn>>,
+  pub types: &'a TypeTables<'a>,
+  pub callable_meta: &'a HashMap<Qn, CallableMeta>,
   /// The modules `#[path]` places ([`crate::deps::rust_path_mods`]).
   pub path_mods: &'a HashMap<(PathBuf, String), PathBuf>,
 }
@@ -427,6 +486,9 @@ fn names_the_file(spec: &str, m: &Path, crate_name: Option<&str>) -> bool {
   let Some(prev) = segs.len().checked_sub(2).map(|i| segs[i]) else {
     return true;
   };
+  if matches!(prev, "self" | "super" | "crate") {
+    return true;
+  }
   let stem = m.file_stem().and_then(|s| s.to_str()).unwrap_or("");
   match stem {
     "mod" => {
@@ -435,10 +497,44 @@ fn names_the_file(spec: &str, m: &Path, crate_name: Option<&str>) -> bool {
         .and_then(|d| d.to_str())
         == Some(prev)
     }
-    "lib" | "main" => matches!(prev, "crate" | "self" | "super") || Some(prev) == crate_name,
-    _ => prev == stem || matches!(prev, "self" | "super" | "crate"),
+    "lib" | "main" => Some(prev) == crate_name,
+    _ => prev == stem,
   }
 }
+
+/// How [`follow_in`] came to a module file, which says what it sees there.
+#[derive(Clone, Copy)]
+struct Via<'a> {
+  /// The file that writes the path, or the first of the globs.
+  from: &'a Path,
+  /// Through a glob, which sees only some of the names.
+  glob: bool,
+  /// The least visible ones it sees: all by a path, as a path that names a
+  /// hidden one does not compile, and through globs what both the last and the
+  /// first of them see.
+  sees: Visible,
+  /// By a path that skips a segment. That may be an inline module, so what
+  /// those bind counts as well.
+  skipped: bool,
+  /// The name is called, so a function of it comes before a type.
+  called: bool,
+}
+
+impl<'a> Via<'a> {
+  fn path(from: &'a Path, called: bool) -> Self {
+    Via {
+      from,
+      glob: false,
+      sees: Visible::Own,
+      skipped: false,
+      called,
+    }
+  }
+}
+
+/// The names a walk has looked up, each with what it found in a file it came to
+/// by one way ([`Via::from`], `sees` and `skipped`): `None` while it looks there.
+type Seen = Vec<((PathBuf, String, PathBuf, Visible, bool), Option<Followed>)>;
 
 /// [`follow_in`] from the file `spec` leads to: a walk that skipped a
 /// segment of the path may name an inline module's item, so it gives no
@@ -447,19 +543,24 @@ fn names_the_file(spec: &str, m: &Path, crate_name: Option<&str>) -> bool {
 fn follow_spec(
   spec: &str,
   from: &Path,
-  name: &str,
+  mut via: Via<'_>,
   deps: &DepGraph,
   scopes: &Scopes,
   ctx: &RustFollowCtx<'_>,
-  seen: &mut Vec<(PathBuf, String)>,
+  seen: &mut Seen,
 ) -> Followed {
+  let name = spec.rsplit("::").next().unwrap_or(spec);
   match rust_module_file(spec, from, deps, scopes, ctx) {
     Some(Ok(m)) => {
-      let f = follow_in(&m, name, deps, scopes, ctx, seen);
-      match f {
-        Followed::File(_) if !names_the_file(spec, &m, ctx.aliases.rust_crate_name.as_deref()) => {
-          Followed::NoFollow
-        }
+      if via.glob {
+        let sees = |file| crate::deps::resolver::rust_sees(file, &m, ctx.idx);
+        via.sees = sees(from).min(sees(via.from));
+      }
+      let skips = !names_the_file(spec, &m, ctx.aliases.rust_crate_name.as_deref());
+      let skipped = via.skipped || skips;
+      let via = Via { skipped, ..via };
+      match follow_in(&m, name, via, deps, scopes, ctx, seen) {
+        Followed::File(..) if skips => Followed::NoFollow,
         f => f,
       }
     }
@@ -475,18 +576,21 @@ fn follow_spec(
 /// that binds the name there leads on, and else the file's globs do. Two
 /// bindings of the name (a `cfg` pair, tokio's `crate::loom`), one from
 /// outside the project, or a glob from outside leave the type unknown.
+///
+/// `called` says that the name is called, where a function of it is meant
+/// before a type: that leaves the type unknown.
 pub(crate) fn rust_follow(
   spec: &str,
+  called: bool,
   file: &Path,
   deps: &DepGraph,
   scopes: &Scopes,
   ctx: &RustFollowCtx<'_>,
 ) -> Followed {
-  let name = spec.rsplit("::").next().unwrap_or(spec);
   top(follow_spec(
     spec,
     file,
-    name,
+    Via::path(file, called),
     deps,
     scopes,
     ctx,
@@ -503,38 +607,84 @@ fn top(f: Followed) -> Followed {
   }
 }
 
-/// [`rust_follow`] from the module file `m`, for the name `name`.
+/// [`rust_follow`] from the module file `m`, for the name `name`. Two globs can
+/// lead there (a `prelude` and the module that it passes on).
 fn follow_in(
   m: &Path,
   name: &str,
+  via: Via<'_>,
   deps: &DepGraph,
   scopes: &Scopes,
   ctx: &RustFollowCtx<'_>,
-  seen: &mut Vec<(PathBuf, String)>,
+  seen: &mut Seen,
 ) -> Followed {
-  let key = (m.to_path_buf(), name.to_string());
-  if seen.contains(&key) || seen.len() > 32 {
+  let from = via.from.to_path_buf();
+  let asked = (
+    m.to_path_buf(),
+    name.to_string(),
+    from,
+    via.sees,
+    via.skipped,
+  );
+  if let Some((_, found)) = seen.iter().find(|(a, _)| *a == asked) {
+    // A glob back to a module adds nothing to what is found from there.
+    let back = if via.glob {
+      Followed::Absent
+    } else {
+      Followed::NoFollow
+    };
+    return found.clone().unwrap_or(back);
+  }
+  if seen.len() > 32 {
     return Followed::NoFollow;
   }
-  seen.push(key);
+  let at = seen.len();
+  seen.push((asked, None));
+  let found = look_in(m, name, via, deps, scopes, ctx, seen);
+  seen[at].1 = Some(found.clone());
+  found
+}
+
+fn look_in(
+  m: &Path,
+  name: &str,
+  via: Via<'_>,
+  deps: &DepGraph,
+  scopes: &Scopes,
+  ctx: &RustFollowCtx<'_>,
+  seen: &mut Seen,
+) -> Followed {
   let rel = crate::calls::pass::file_rel(&deps.root, m);
+  let own = format!("{rel}::{name}");
+  let function = ctx.callable_meta.get(&Qn::new(own.as_str()));
+  let mut values = ctx.types.values(name).iter();
+  let other = values.any(|(v, takes)| v.as_str() == own && *takes == via.called);
+  if other || via.called && function.is_some_and(|f| f.kind == "function") {
+    return Followed::Unknown;
+  }
+  let hidden = |qn: &Qn| {
+    let meta = ctx.types.meta(qn);
+    meta.is_some_and(|t| t.visible > via.sees || via.called && !t.by_call)
+  };
   let decls: Vec<&Qn> = ctx
-    .type_by_name
-    .get(&type_key(Some(Lang::Rust), name))
-    .into_iter()
-    .flatten()
-    .filter(|qn| qn.file() == rel && qn.name() == name)
+    .types
+    .named(&type_key(Some(Lang::Rust), name))
+    .iter()
+    .filter(|qn| qn.file() == rel && qn.name() == name && !hidden(qn))
     .collect();
   // Only a top-level declaration is the name the path reads; one in an
   // inline module (`mod inner { pub struct T; }`) is `inner::T`.
-  if decls
-    .iter()
-    .any(|qn| qn.as_str() == format!("{rel}::{name}"))
-  {
-    return Followed::File(PathBuf::from(rel));
+  if decls.iter().any(|qn| qn.as_str() == own) {
+    return Followed::File(PathBuf::from(rel), name.to_string());
   }
   let nested = !decls.is_empty();
-  let imports: Vec<_> = deps.imports.get(m).into_iter().flatten().collect();
+  let imports = deps.imports.get(m).into_iter().flatten();
+  let imports: Vec<_> = imports
+    .filter(|ri| match ri.scope {
+      UseScope::Inline => via.skipped,
+      UseScope::Module(visible) => visible <= via.sees,
+    })
+    .collect();
   let bindings: Vec<_> = imports
     .iter()
     .filter(|ri| ri.kind == ImportKind::Use)
@@ -546,27 +696,30 @@ fn follow_in(
   match bindings.as_slice() {
     [] => {}
     [b] => {
-      let imported = b.spec.rsplit("::").next().unwrap_or(&b.spec);
-      return follow_spec(&b.spec, m, imported, deps, scopes, ctx, seen);
+      let via = Via::path(m, via.called);
+      return follow_spec(&b.spec, m, via, deps, scopes, ctx, seen);
     }
     _ => return Followed::Unknown,
   }
-  let mut found: Option<PathBuf> = None;
+  let mut found: Option<(PathBuf, String)> = None;
   let mut open = false;
   for g in imports.iter().filter(|ri| ri.kind == ImportKind::Glob) {
     // The glob's spec names the module (`self::std`); give it a name to
     // read the module file of.
     let spec = format!("{}::{name}", g.spec.trim_end_matches("::*"));
-    let next = follow_spec(&spec, m, name, deps, scopes, ctx, seen);
+    let via = Via { glob: true, ..via };
+    let next = follow_spec(&spec, m, via, deps, scopes, ctx, seen);
     match next {
-      Followed::File(f) if found.as_ref().is_none_or(|g| *g == f) => found = Some(f),
-      Followed::File(_) | Followed::Unknown => return Followed::Unknown,
+      Followed::File(f, n) if found.as_ref().is_none_or(|(g, m)| *g == f && *m == n) => {
+        found = Some((f, n))
+      }
+      Followed::File(..) | Followed::Unknown => return Followed::Unknown,
       Followed::NoFollow => open = true,
       Followed::Absent => {}
     }
   }
   match found {
-    Some(f) if !open && !nested => Followed::File(f),
+    Some((f, n)) if !open && !nested => Followed::File(f, n),
     Some(_) => Followed::Unknown,
     None if open || nested => Followed::NoFollow,
     None => Followed::Absent,
@@ -883,7 +1036,15 @@ pub(crate) fn type_origin(
       });
       let rust = follow.map(|ctx| {
         let name = ty.split('<').next().unwrap_or(ty).trim();
-        top(follow_in(file, name, deps, scopes, ctx, &mut Vec::new()))
+        top(follow_in(
+          file,
+          name,
+          Via::path(file, false),
+          deps,
+          scopes,
+          ctx,
+          &mut Vec::new(),
+        ))
       });
       return TypeOrigin {
         outside_glob,
@@ -906,7 +1067,7 @@ pub(crate) fn type_origin(
     let rust = |origin: &Origin| {
       follow
         .filter(|_| *origin == Origin::Project)
-        .map(|ctx| rust_follow(&spec, file, deps, scopes, ctx))
+        .map(|ctx| rust_follow(&spec, false, file, deps, scopes, ctx))
     };
     if head == "Self" {
       return TypeOrigin::default();
@@ -1199,13 +1360,13 @@ fn classify(
       // An `impl` of the name apart from the file, beside a namesake, may
       // be for either type (`use crate::c::T; impl T { … }`): the answer
       // stays by name.
-      Some(Followed::File(f))
+      Some(Followed::File(f, _))
         if types.len() > 1
           && tables
             .type_by_name
             .get(&type_key(lang, &format!("impl_{key}")))
             .is_some_and(|qns| qns.iter().any(|qn| Path::new(qn.file()) != f)) => {}
-      Some(Followed::File(f)) => {
+      Some(Followed::File(f, _)) => {
         types.retain(|t| Path::new(t.file()) == f);
         if types.is_empty() {
           return Kind::Undecided;
@@ -1797,6 +1958,9 @@ fn python_binds(
   path: &Option<String>,
   head: &str,
 ) -> bool {
+  if !kind.is_import() {
+    return false;
+  }
   match (local, path) {
     (Some(local), _) => local == head,
     (None, Some(path)) => match kind {
@@ -2375,6 +2539,14 @@ mod tests {
         bases: bases.iter().map(|b| b.to_string()).collect(),
         base_renames: Vec::new(),
         base_imports: Vec::new(),
+        by_call: false,
+        visible: crate::core::Visible::All,
+        private_in: None,
+        inner: false,
+        companion: None,
+        object: None,
+        self_types: Vec::new(),
+        twins: Vec::new(),
       };
       by_name
         .entry(type_key(qn_lang(&qn), qn.name()))
@@ -2396,6 +2568,9 @@ mod tests {
     let tables = TypeTables {
       types: &t.0,
       type_by_name: &t.1,
+      values: HashMap::new(),
+      namespaces: &HashSet::new(),
+      scala_packages: OnceLock::new(),
       implementors: &implementors,
       alias_keys: HashSet::new(),
       renamed_bases: HashMap::new(),

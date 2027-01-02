@@ -271,6 +271,12 @@ pub struct CallEdge {
   /// as `receiver`.
   #[serde(default)]
   pub ruled_out_by_type: bool,
+  /// `CallSite::receiver_local`: the caller binds the receiver's name, or
+  /// the callee's when there is no receiver, itself. Such a callee is no type
+  /// in scope, which the update looks up again (`calls::construct`). Same
+  /// no-skip rule as `receiver`.
+  #[serde(default)]
+  pub receiver_local: bool,
 }
 
 /// How a call's receiver names a module (`CallEdge::module_ref`).
@@ -300,7 +306,7 @@ pub enum ModuleRef {
 /// Serializable mirror of `crate::core::CallKind`. We keep this separate to
 /// avoid putting `Deserialize` on the public IR type and to keep the cache
 /// schema stable when the IR enum grows new variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CallKindCompat {
   Call,
   Construct,
@@ -361,6 +367,13 @@ pub struct CallableMeta {
   /// or in an unnamed namespace, which has internal linkage (#172).
   #[serde(default)]
   pub file_local: bool,
+  /// Declared `private`, which in Kotlin no other file sees.
+  #[serde(default)]
+  pub private: bool,
+  /// A Kotlin extension (`fun Foo.bar()`), which a `Foo` calls without naming
+  /// itself.
+  #[serde(default)]
+  pub extension: bool,
   /// An out-of-line C++ member/qualified definition (`void Clock::tick() {}`)
   /// emitted as `kind == "function"` in the IR, unreachable from bare C calls.
   #[serde(default)]
@@ -416,6 +429,8 @@ pub(crate) fn add_callable(
   if let Some(old) = callable_meta.get(qn) {
     meta.arities.extend(&old.arities);
     meta.file_local &= old.file_local;
+    meta.private &= old.private;
+    meta.extension |= old.extension;
     meta.cpp_member &= old.cpp_member;
     meta.c_unreachable_external &= old.c_unreachable_external;
   }
@@ -456,6 +471,50 @@ pub struct TypeMeta {
   /// `receiver::base_kind` reads here which file the base comes from.
   #[serde(default)]
   pub base_imports: Vec<(String, String)>,
+  /// A plain call of the type's name builds it: a Python class, a Kotlin or
+  /// Scala class that can be built, a Rust tuple struct, and a Java class
+  /// with no constructor of its own, for a call from Kotlin or Scala. Read by
+  /// `calls::construct`.
+  #[serde(default)]
+  pub by_call: bool,
+  /// Who sees it, which `calls::construct` reads for Rust, Kotlin and Scala.
+  #[serde(default)]
+  pub visible: crate::core::Visible,
+  /// The package or the type that a Scala `private[data]` or `protected[data]`
+  /// names, which sees it with all in there.
+  #[serde(default)]
+  pub private_in: Option<String>,
+  /// The name of a Kotlin class's `companion object`, whose members the class
+  /// sees.
+  #[serde(default)]
+  pub companion: Option<String>,
+  /// The `object` of a Scala type.
+  #[serde(default)]
+  pub object: Option<Box<ObjectSide>>,
+  /// A Kotlin `inner class`, which takes an instance of the class around it.
+  #[serde(default)]
+  pub inner: bool,
+  /// What the self type of a Scala type names: `B` and `C` in
+  /// `trait A { self: B with C => … }`.
+  #[serde(default)]
+  pub self_types: Vec<String>,
+  /// Where else a Scala type's qn is declared, beside `line`: a `class Left`
+  /// in `class Ior` and an `object Left` in `object Ior` are one qn.
+  #[serde(default)]
+  pub twins: Vec<u32>,
+}
+
+/// What sets a Scala `object` apart from the `class` or `trait` beside it,
+/// which has the same qn: neither sees what the other holds or extends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectSide {
+  /// Its first and last line.
+  pub lines: (u32, u32),
+  /// `package object`, whose members are the package's.
+  pub package: bool,
+  pub bases: Vec<String>,
+  /// What the `class` extends.
+  pub class_bases: Vec<String>,
 }
 
 /// [`CallGraph::reverse`]. A copy starts without it: a graph is copied to be
@@ -495,7 +554,8 @@ pub struct CallGraph {
   pub callable_meta: HashMap<Qn, CallableMeta>,
   /// Per-type metadata, keyed by qn. Powers the type-aware path of
   /// `callers <Type>`: implementations come from the bases-reverse index,
-  /// constructions come from `forward` edges with `kind == Construct`.
+  /// constructions come from `forward` edges with `kind == Construct` and
+  /// from any other edge that resolves to the type (`Foo()` in Python).
   #[serde(default)]
   pub types: HashMap<Qn, TypeMeta>,
   /// Namespace declarations. With `types`, they are the scopes a scope
@@ -523,6 +583,13 @@ pub struct CallGraph {
   /// methods are known (`calls::receiver`).
   #[serde(default)]
   pub type_aliases: HashSet<Qn>,
+  /// What takes its name from a type of that name (`calls::construct`): in Kotlin
+  /// and Scala the properties, aliases and enum entries with a capitalised name,
+  /// in Rust the constants, statics and aliases at the top of a file. With `true`
+  /// it takes a call (`Tax(1)`), with `false` what else starts with the name, a
+  /// path (`Tax.Rate()`) or a Rust literal. Most take both.
+  #[serde(default)]
+  pub values: HashSet<(Qn, bool)>,
   /// Python and TypeScript: by file, the classes with a base declared
   /// inside a function, which `types` does not hold (`LocalClass`). A
   /// method of one may override the one a call on its base reaches
@@ -563,6 +630,7 @@ impl CallGraph {
       tests: HashSet::new(),
       external_modules: HashSet::new(),
       type_aliases: HashSet::new(),
+      values: HashSet::new(),
       local_classes: HashMap::new(),
       package_names: HashSet::new(),
       type_by_name: HashMap::new(),

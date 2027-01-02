@@ -349,12 +349,22 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
       };
       sites.sort_by(|a, b| (a.changed, &a.file, a.line).cmp(&(b.changed, &b.file, b.line)));
       sites.dedup_by(|a, b| a.file == b.file && a.line == b.line && a.caller == b.caller);
-      let (possible, possible_shared) = if callable {
-        let unresolved: Vec<Site> =
-          crate::calls::traverse::unattributed_callers(calls, std::slice::from_ref(&target))
-            .iter()
-            .map(&site)
-            .collect();
+      // A type a plain call builds has possible callers, as a function does.
+      let by_call = calls.types.get(&target).is_some_and(|m| m.by_call);
+      let (possible, possible_shared) = if callable || by_call {
+        let listed = |s: &Site| {
+          let same = |t: &Site| (&t.file, t.line, &t.caller) == (&s.file, s.line, &s.caller);
+          sites.iter().any(same)
+        };
+        let unresolved: Vec<Site> = crate::calls::traverse::unattributed_callers(
+          calls,
+          &head.graph.deps,
+          std::slice::from_ref(&target),
+        )
+        .iter()
+        .map(&site)
+        .filter(|s| !listed(s))
+        .collect();
         let declarers =
           crate::calls::traverse::name_declarers(calls, std::slice::from_ref(&target));
         if declarers > 1 && !unresolved.is_empty() {

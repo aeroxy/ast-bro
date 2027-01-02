@@ -236,11 +236,16 @@ fn truncate_body(src: &str) -> String {
 }
 
 fn meta_line(calls: &CallGraph, qn: &Qn) -> Option<u32> {
-  calls.callable_meta.get(qn).map(|m| m.line)
+  let callable = calls.callable_meta.get(qn).map(|m| m.line);
+  callable.or_else(|| calls.types.get(qn).map(|m| m.line))
 }
 
 fn meta_loc(calls: &CallGraph, qn: &Qn) -> (String, u32, String) {
-  match calls.callable_meta.get(qn) {
+  if let Some(m) = calls.callable_meta.get(qn) {
+    return (m.file.display().to_string(), m.line, m.kind.clone());
+  }
+  // A path can end at a type: a call builds it.
+  match calls.types.get(qn) {
     Some(m) => (m.file.display().to_string(), m.line, m.kind.clone()),
     None => (qn.file().to_string(), 0, String::new()),
   }
@@ -578,6 +583,7 @@ mod tests {
       through_path: false,
       receiver_type_import: None,
       ruled_out_by_type: false,
+      receiver_local: false,
     }
   }
 

@@ -30,6 +30,7 @@ impl LanguageAdapter for PhpAdapter {
       object_properties: Vec::new(),
       local_classes: Vec::new(),
       inner_imports: Vec::new(),
+      self_types: Vec::new(),
     }
   }
 }

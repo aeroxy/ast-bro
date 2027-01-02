@@ -163,14 +163,15 @@ impl ReceiverTypes {
   }
 
   /// Fill `receiver_type` of each call whose receiver is a name with a
-  /// known type, and `receiver_local` of each call whose receiver is a
-  /// name the function binds. A path (`json::parse()`, `T::parse()`) is no
-  /// value, whatever a local is called, so it takes no type.
+  /// known type, and `receiver_local` of each call whose receiver is a name
+  /// the function binds, or whose callee is when it has no receiver. A path
+  /// (`json::parse()`, `T::parse()`) is no value, whatever a local is
+  /// called, so it takes no type. The `self` of `self::parse()` is a module.
   pub fn fill(&self, calls: &mut [crate::core::CallSite]) {
     for cs in calls {
-      if let Some(r) = cs.receiver.as_deref() {
-        cs.receiver_local |= self.binds_at(r, cs.line);
-      }
+      let head = cs.receiver.as_deref().unwrap_or(&cs.name);
+      let is_module = cs.through_path && head == "self";
+      cs.receiver_local |= !is_module && self.binds_at(head, cs.line);
       if !cs.through_path {
         cs.receiver_type = cs
           .receiver
@@ -178,6 +179,21 @@ impl ReceiverTypes {
           .and_then(|r| self.get_at(r, cs.line))
           .map(str::to_string);
       }
+    }
+  }
+}
+
+/// Notes on each call whether the function itself binds the first name of it
+/// (`CallSite::receiver_local`): `Tax` of `Tax(1)`, `config` of
+/// `config.Item()`. `bound` are the names it binds, with `*` for a star import.
+pub fn mark_own_names(
+  calls: &mut [crate::core::CallSite],
+  bound: &std::collections::HashSet<String>,
+) {
+  for cs in calls {
+    cs.receiver_local |= bound.contains(cs.first_name());
+    if bound.contains("*") {
+      cs.receiver_scope = crate::core::ReceiverScope::Implicit;
     }
   }
 }

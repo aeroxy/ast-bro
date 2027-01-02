@@ -9,7 +9,8 @@
 //!    every callable's qualified name.
 //! 2. **Resolve** (`resolve.rs`):
 //!    - Pass A — same-file: `defined_names` + `ImportBinding` → qn via the
-//!      existing `src/deps/resolver` suffix-index.
+//!      existing `src/deps/resolver` suffix-index, then the type a plain
+//!      call builds (`construct.rs`).
 //!    - Pass B — global: bare names with exactly one global match promote to
 //!      `Resolved`; ambiguous defer to pass C.
 //!    - Pass C — disambiguation: filter ambiguous candidates by the source
@@ -25,6 +26,7 @@ pub mod build;
 pub(crate) mod candidates;
 pub mod cli;
 pub mod cli_helpers;
+pub(crate) mod construct;
 pub mod elixir;
 pub mod go;
 pub mod graph;
