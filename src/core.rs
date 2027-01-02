@@ -599,6 +599,14 @@ pub struct ImportBinding {
   pub require: bool,
 }
 
+/// A Java compilation-unit import and the form in which it binds its target.
+#[derive(Debug, Clone)]
+pub struct JavaImport {
+  pub(crate) segments: Vec<String>,
+  pub(crate) is_static: bool,
+  pub(crate) on_demand: bool,
+}
+
 impl Declaration {
   pub fn lines_suffix(&self) -> String {
     if self.start_line == 0 {
@@ -654,6 +662,12 @@ pub struct ParseResult {
   /// only.
   #[serde(skip)]
   pub calls: Vec<CallSite>,
+  /// Binding syntax collected when preparing a hierarchy query.
+  #[serde(skip)]
+  pub(crate) hierarchy_imports: crate::deps::extract::HierarchyImports,
+  /// Syntax-level targets of Java compilation-unit imports.
+  #[serde(skip)]
+  pub java_imports: Vec<JavaImport>,
 }
 
 /// A class with a base declared inside a function (Python and
@@ -2199,21 +2213,6 @@ fn symbol_trails_where(
   out
 }
 
-/// Whether any *type* declaration in `results` matches `target` — the gate
-/// that distinguishes "this type has no implementations" (a real answer)
-/// from "no such type anywhere" (a rejected query, issue #36). Shared by
-/// the CLI and MCP `implements` surfaces so the two cannot drift. Only
-/// type-shaped kinds count as proof: a function named `helper` must not
-/// validate `implements helper` — and a C# `delegate` is a declared type,
-/// so a 0-match answer on one is legitimate.
-pub fn implements_target_exists(results: &[ParseResult], target: &str) -> bool {
-  results.iter().any(|r| {
-    find_symbols(r, target)
-      .iter()
-      .any(|m| is_implementable(&m.kind))
-  })
-}
-
 /// The kinds `implements` takes as a type.
 fn is_implementable(kind: &str) -> bool {
   matches!(
@@ -2232,171 +2231,6 @@ pub fn implements_near_misses(
     .flat_map(|r| symbol_trails_where(r, |d| is_implementable(&d.kind.to_string())))
     .collect();
   crate::near_miss::suggest(target, &trails)
-}
-
-#[derive(Clone, Serialize)]
-pub struct ImplMatch {
-  pub path: String,
-  pub start_line: usize,
-  pub kind: String,
-  pub name: String,
-  #[serde(skip_serializing_if = "Vec::is_empty")]
-  pub via: Vec<String>,
-}
-
-pub fn find_implementations(
-  results: &[ParseResult],
-  type_name: &str,
-  transitive: bool,
-) -> Vec<ImplMatch> {
-  let target = normalize_type_name(type_name);
-  let mut all_types: Vec<(&std::path::Path, &Declaration)> = Vec::new();
-  for r in results {
-    _collect_candidate_types(&r.declarations, &r.path, &mut all_types);
-  }
-
-  let mut direct = Vec::new();
-  for (path, d) in &all_types {
-    for b in &d.bases {
-      if normalize_type_name(b) == target {
-        direct.push(_impl_match(path, d, Vec::new()));
-        break;
-      }
-    }
-  }
-
-  if !transitive {
-    return direct;
-  }
-
-  let mut out = direct.clone();
-  let mut seen: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
-  for m in &direct {
-    seen.insert((m.path.clone(), m.start_line));
-  }
-
-  // Nothing extends an enum, nor a struct in Rust: what extends a type of that
-  // name is another's.
-  let has_heirs = |m: &ImplMatch| match m.kind.as_str() {
-    "enum" => false,
-    "struct" => !m.path.ends_with(".rs"),
-    _ => true,
-  };
-  let mut frontier: Vec<_> = direct.into_iter().filter(has_heirs).collect();
-  while !frontier.is_empty() {
-    let mut next_frontier = Vec::new();
-    for parent in frontier {
-      let parent_name = normalize_type_name(&parent.name);
-      for (path, d) in &all_types {
-        let key = (path.to_string_lossy().to_string(), d.start_line);
-        if seen.contains(&key) {
-          continue;
-        }
-        for b in &d.bases {
-          if normalize_type_name(b) == parent_name {
-            let mut chain = parent.via.clone();
-            chain.push(parent.name.clone());
-            let m = _impl_match(path, d, chain);
-            seen.insert(key.clone());
-            out.push(_impl_match(path, d, m.via.clone()));
-            next_frontier.extend(Some(m).filter(has_heirs));
-            break;
-          }
-        }
-      }
-    }
-    frontier = next_frontier;
-  }
-  out
-}
-
-fn _collect_candidate_types<'a>(
-  decls: &'a [Declaration],
-  path: &'a std::path::Path,
-  out: &mut Vec<(&'a std::path::Path, &'a Declaration)>,
-) {
-  use DeclarationKind::*;
-  for d in decls {
-    if matches!(d.kind, Class | Struct | Interface | Record | Enum) {
-      out.push((path, d));
-    }
-    if !d.children.is_empty() {
-      _collect_candidate_types(&d.children, path, out);
-    }
-  }
-}
-
-fn _impl_match(path: &std::path::Path, d: &Declaration, via: Vec<String>) -> ImplMatch {
-  ImplMatch {
-    path: path.to_string_lossy().to_string(),
-    start_line: d.start_line,
-    kind: d.kind.to_string(),
-    name: d.name.clone(),
-    via,
-  }
-}
-
-/// The bare name a type reference names, which is what `implements` and the
-/// call graph match a base by: generic arguments dropped wherever they appear,
-/// then the last `.`, `::`, `\` or `#` segment. `Outer<String>.Inner` is `Inner`,
-/// `Box<int>::type` is `type`, `\Ns\Root` is `Root` and `Map<K, List<V>>` is
-/// `Map` (#212). Cutting at the first `<` instead kept the outer type and lost
-/// the segment that names the base, so the base matched the wrong type.
-pub(crate) fn normalize_type_name(name: &str) -> String {
-  let mut flat = String::with_capacity(name.len());
-  // Inside the arguments, a `>` that ends an arrow (`fn() -> u32`, `Int =>
-  // Int`) closes nothing, and neither does a comparison in parentheses, which
-  // is how C++ writes one there (`Base<(N > 3)>`), nor anything in a quoted
-  // literal (`Box<'('>`, TypeScript's ``Box<`a>b`>``). A `'` opens a character
-  // literal only where one follows (`'x'`, `'\''`); otherwise it is a Rust
-  // lifetime (`Ref<'a>`), which closes nothing.
-  let chars: Vec<char> = name.trim().chars().collect();
-  let mut depth = 0usize;
-  let mut parens = 0usize;
-  let mut prev = ' ';
-  let mut i = 0usize;
-  while i < chars.len() {
-    let c = chars[i];
-    let literal = depth > 0
-      && match c {
-        '"' | '`' => true,
-        '\'' => chars.get(i + 1) == Some(&'\\') || chars.get(i + 2) == Some(&'\''),
-        _ => false,
-      };
-    if literal {
-      // Skip to the closing quote, past any escaped character.
-      i += 1;
-      while i < chars.len() && chars[i] != c {
-        i += if chars[i] == '\\' { 2 } else { 1 };
-      }
-      i += 1;
-      prev = c;
-      continue;
-    }
-    match c {
-      '(' if depth > 0 => parens += 1,
-      ')' if depth > 0 => parens = parens.saturating_sub(1),
-      '<' | '[' if parens == 0 => depth += 1,
-      '>' if parens == 0 && prev != '-' && prev != '=' => depth = depth.saturating_sub(1),
-      ']' if parens == 0 => depth = depth.saturating_sub(1),
-      _ if depth == 0 => flat.push(c),
-      _ => {}
-    }
-    prev = c;
-    i += 1;
-  }
-  let flat = flat.trim();
-  let start = [
-    flat.rfind('.').map(|i| i + 1),
-    flat.rfind("::").map(|i| i + 2),
-    flat.rfind('\\').map(|i| i + 1),
-    flat.rfind('#').map(|i| i + 1),
-  ]
-  .into_iter()
-  .flatten()
-  .max()
-  .unwrap_or(0);
-  flat[start..].trim().to_string()
 }
 
 fn _digest_markdown(
@@ -2562,14 +2396,6 @@ fn _is_zero(n: &usize) -> bool {
   *n == 0
 }
 
-#[derive(Serialize)]
-struct JsonImplementsDoc<'a> {
-  schema: &'static str,
-  target: &'a str,
-  transitive: bool,
-  matches: &'a [ImplMatch],
-}
-
 /// Render `map` (or `map --json`) — one entry per file.
 pub fn render_json_map(results: &[ParseResult], opts: &MapOptions, pretty: bool) -> String {
   let mut paths: Vec<String> = results
@@ -2686,23 +2512,7 @@ fn _strip_projected_keys(decls: &mut serde_json::Value, docs: bool, lines: bool,
   }
 }
 
-/// Render `implements --json`.
-pub fn render_json_implements(
-  target: &str,
-  matches: &[ImplMatch],
-  transitive: bool,
-  pretty: bool,
-) -> String {
-  let doc = JsonImplementsDoc {
-    schema: JSON_SCHEMA_IMPLEMENTS,
-    target,
-    transitive,
-    matches,
-  };
-  _to_json(&doc, pretty)
-}
-
-fn _to_json<T: Serialize>(value: &T, pretty: bool) -> String {
+pub(crate) fn _to_json<T: Serialize>(value: &T, pretty: bool) -> String {
   if pretty {
     serde_json::to_string_pretty(value)
   } else {
@@ -2772,42 +2582,5 @@ mod bounded_receiver_tests {
     assert!(b.contains('…'), "{b}");
     assert!(b.starts_with(&first), "{b}");
     assert!(b.ends_with(&format!(".{last}")), "{b}");
-  }
-}
-
-#[cfg(test)]
-mod normalize_type_name_tests {
-  #[test]
-  fn a_type_name_is_its_last_segment_past_every_generic_argument() {
-    for (written, bare) in [
-      ("LanguageAdapter", "LanguageAdapter"),
-      ("crate::base::LanguageAdapter", "LanguageAdapter"),
-      ("LanguageAdapter<T>", "LanguageAdapter"),
-      ("Map<K, List<V>>", "Map"),
-      ("Outer<String>.Inner", "Inner"),
-      ("Box<int>::type", "type"),
-      ("typing.List[int]", "List"),
-      ("Box<`a>b`>", "Box"),
-      ("Outer[Int]#Inner", "Inner"),
-      ("\\Ns\\Root", "Root"),
-      ("namespace\\Other", "Other"),
-      ("  ns::Shape  ", "Shape"),
-      // An arrow's `>` closes no argument list, nor does a comparison in
-      // parentheses.
-      ("Base<fn() -> u32>", "Base"),
-      ("Handler[Int => String]", "Handler"),
-      ("Box<(N > 3)>::type", "type"),
-      ("Box<(a < b)>::type", "type"),
-      // Nor does a bracket or a parenthesis in a quoted literal.
-      ("Box<'('>::type", "type"),
-      ("Box<'>'>::type", "type"),
-      ("Tag<\"a>(b\">::type", "type"),
-      ("Tag<'\\''>::type", "type"),
-      // A Rust lifetime opens no literal.
-      ("Ref<'a>::Target", "Target"),
-      ("Pair<'a, 'b, T>", "Pair"),
-    ] {
-      assert_eq!(super::normalize_type_name(written), bare, "{written}");
-    }
   }
 }

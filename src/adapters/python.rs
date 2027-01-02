@@ -41,6 +41,8 @@ impl LanguageAdapter for PythonAdapter {
       inner_imports: Vec::new(),
       self_types: Vec::new(),
       calls,
+      hierarchy_imports: Default::default(),
+      java_imports: Vec::new(),
     }
   }
 }

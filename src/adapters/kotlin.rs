@@ -29,6 +29,8 @@ impl LanguageAdapter for KotlinAdapter {
       inner_imports: Vec::new(),
       self_types: _extensions(&root),
       calls,
+      hierarchy_imports: Default::default(),
+      java_imports: Vec::new(),
     }
   }
 }

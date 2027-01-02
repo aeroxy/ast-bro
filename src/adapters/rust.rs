@@ -39,6 +39,8 @@ impl LanguageAdapter for RustAdapter {
       inner_imports,
       self_types: Vec::new(),
       calls: Vec::new(),
+      hierarchy_imports: Default::default(),
+      java_imports: Vec::new(),
     }
   }
 }
