@@ -423,6 +423,18 @@ pub fn run_with_table(
         continue;
       }
 
+      // `JSON.parse()` is the runtime's, and no project method called `parse`
+      // (#148). The caller's file alone says so, and the update looks no
+      // external call up again but one through a path.
+      if raw.receiver_scope == ReceiverScope::Runtime {
+        let receiver = raw.receiver.as_deref().unwrap_or_default();
+        let target = CallTarget::External(format!("{}.{}", receiver, raw.bare_name));
+        let file = rel_path(root, &fp.file);
+        let edge = raw_to_edge(raw, target, Confidence::Exact, file, Candidates::default());
+        forward.entry(edge.source.clone()).or_default().push(edge);
+        continue;
+      }
+
       // A Go literal names a type, by package; see `calls::go`.
       if crate::calls::go::is_literal(lang, raw.kind) {
         let (target, confidence, candidates) = crate::calls::go::resolve_literal(

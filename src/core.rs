@@ -80,7 +80,7 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// `TypeMeta::object`, `TypeMeta::self_types`, `TypeMeta::twins`,
 /// `TypeMeta::inner`, `TypeMeta::private_in`, `CallableMeta::extension`,
 /// `CallGraph::values`, `CallEdge::receiver_local`,
-/// `ReceiverScope::Implicit` and `Own`, `RawImport::scope`, `ImportKind::Exports` and
+/// `ReceiverScope::Implicit`, `Own` and `Runtime`, `RawImport::scope`, `ImportKind::Exports` and
 /// `ImportKind::Assigned`, so an update finds the type a plain call builds as a
 /// cold build does (#324).
 ///
@@ -557,6 +557,10 @@ pub enum ReceiverScope {
   /// that name is meant (#166). Nor is one where the receiver is the `this` of an
   /// object's method, `{ run() { this.stop(); } }`.
   Own,
+  /// The receiver is a global of the runtime that nothing around the call binds:
+  /// `JSON.parse()` in TypeScript and JavaScript. No method of the project is
+  /// meant (#148).
+  Runtime,
 }
 
 impl ReceiverScope {

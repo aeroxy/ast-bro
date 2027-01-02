@@ -8339,6 +8339,58 @@ fn typescript_a_held_import_its_module_does_not_declare_resolves_as_a_call_with_
 }
 
 #[test]
+fn typescript_a_call_on_a_global_of_the_runtime_reaches_no_project_method() {
+  // `JSON` is the runtime's where nothing binds it, and the file's where something does (#148).
+  let (runtime, project) = ("[external] JSON.parse", "src/store.ts::Store::parse");
+  for (top, body, want) in [
+    ("", "JSON.parse();", runtime),
+    (
+      "",
+      "(JSON as any).parse();",
+      "[external] (JSON as any).parse",
+    ),
+    ("", "JSON.a.b.parse();", "[external] JSON.a.b.parse"),
+    ("", "each(() => JSON.parse());", runtime),
+    ("", "{ const JSON = make(); } JSON.parse();", runtime),
+    ("interface JSON {}", "JSON.parse();", runtime),
+    // What a global returns can be the project's.
+    ("", "Object.values(stores)[0].parse();", project),
+    ("", "const JSON = make(); JSON.parse();", project),
+    ("", "each((JSON) => JSON.parse());", project),
+    ("const JSON = make();", "JSON.parse();", project),
+    (
+      "import { JSON } from \"./store\";",
+      "JSON.parse();",
+      project,
+    ),
+    ("import JSON = lib.JSON;", "JSON.parse();", project),
+    ("export declare const JSON: any;", "JSON.parse();", project),
+    ("if (old) { var JSON = make(); }", "JSON.parse();", project),
+    ("globalThis.JSON = make();", "JSON.parse();", project),
+  ] {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(
+      &root.join("src/store.ts"),
+      "export class Store {\n  parse() {}\n}\nexport class JSON {}\n",
+    );
+    let main = format!("import {{ Store }} from \"./store\";\n{top}\nexport function go(stores: any) {{\n  {body}\n}}\n");
+    write(&root.join("src/main.ts"), &main);
+    let targets = call_targets_on_line(root, 4);
+    let found = targets.iter().any(|(target, _)| target == want);
+    assert!(found, "{top} {body}: {targets:?}");
+    // Nor is it a use of a class of the global's name in another file.
+    let (out, code) = run_in(root, &["callers", "JSON", "."]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+      out.contains("main.ts:4"),
+      want == project && body.contains("JSON"),
+      "{top} {body}: {out}"
+    );
+  }
+}
+
+#[test]
 fn csharp_literal_true_prunes_later_alternative_calls() {
   assert_csharp_preprocessor_callees("(true)", "FEATURE", &["First"]);
 }
