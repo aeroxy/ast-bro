@@ -6,7 +6,8 @@ use std::ops::Range;
 /// `source` with such macros blanked to spaces of their own length ([`Tokens::exports`],
 /// [`Tokens::prefixes`], [`Tokens::annotations`], [`Tokens::between`]), and what else
 /// can cost the parser more than itself ([`ANNOTATIONS`], [`is_sal`], [`Tokens::casts`],
-/// [`Tokens::guards`], [`Tokens::initializers`], [`cplusplus_lines`] in a C file,
+/// [`Tokens::guards`], [`Tokens::initializers`], [`Tokens::titles`], the comments in macros,
+/// [`cplusplus_lines`] in a C file,
 /// `is_c`), or `None` when it holds none.
 /// Every offset and line stays where it was, so the source that is shown of a declaration
 /// is the file's own. Its signature lacks the macros. Comments and string literals are
@@ -115,7 +116,7 @@ struct Tokens<'s> {
   code: Vec<bool>,
   all: Vec<Range<usize>>,
   /// The [`ANNOTATIONS`], and those of Microsoft with their arguments ([`is_sal`]), which
-  /// are none of these tokens.
+  /// are none of these tokens, and the comments in macros ([`solid_mask`]).
   unknown: Vec<Range<usize>>,
   /// The token that closes each `(`, and the one that opens each `)`.
   other: Vec<Option<usize>>,
@@ -137,10 +138,9 @@ impl<'s> Tokens<'s> {
   fn of(source: &'s str) -> Self {
     let src = source.as_bytes();
     let code = code_mask(src);
-    let solid = solid_mask(src, &code);
+    let (solid, mut unknown) = solid_mask(src, &code);
     let in_word = |i: usize| src[i].is_ascii_alphanumeric() || src[i] == b'_' || !src[i].is_ascii();
     let mut all = Vec::with_capacity(src.len() / 4);
-    let mut unknown = Vec::new();
     all.push(0..0);
     let mut end = 0;
     while end < src.len() {
@@ -1130,24 +1130,40 @@ fn is_name(text: &str) -> bool {
 }
 
 /// Per byte of C++ source, whether it is more than a blank, a comment or a part of
-/// a preprocessor line.
-fn solid_mask(src: &[u8], code: &[bool]) -> Vec<bool> {
+/// a preprocessor line. Also the comments in the preprocessor lines that go on behind
+/// them, without the `\\` at the end of each line: one ends a `#define` for the parser,
+/// and the other lines of the macro read as code (#373).
+fn solid_mask(src: &[u8], code: &[bool]) -> (Vec<bool>, Vec<Range<usize>>) {
   let mut solid: Vec<bool> = src.iter().map(|b| !b.is_ascii_whitespace()).collect();
-  for (range, is_comment) in comments_and_literals(src) {
-    if is_comment {
-      solid[range].fill(false);
-    }
+  let all = comments_and_literals(src).into_iter();
+  let comments: Vec<_> = all
+    .filter(|(_, is_comment)| *is_comment)
+    .map(|(range, _)| range)
+    .collect();
+  for range in &comments {
+    solid[range.clone()].fill(false);
   }
+  let mut in_macros = Vec::new();
   let mut start = 0;
   while start < src.len() {
-    let line = line_comment_end(src, start);
-    let first = (start..line).find(|&i| solid[i]);
+    let end = line_comment_end(src, start);
+    let first = (start..end).find(|&i| solid[i]);
     if first.is_some_and(|i| src[i] == b'#' && code[i]) {
-      solid[start..line].fill(false);
+      solid[start..end].fill(false);
+      let from = comments.partition_point(|c| c.start < start);
+      for comment in comments[from..].iter().take_while(|c| c.end < end) {
+        let mut at = comment.start;
+        for line in src[comment.clone()].split_inclusive(|&b| b == b'\n') {
+          let text = line.trim_ascii_end();
+          let text = text.strip_suffix(b"\\").unwrap_or(text);
+          in_macros.push(at..at + text.len());
+          at += line.len();
+        }
+      }
     }
-    start = line + 1;
+    start = end + 1;
   }
-  solid
+  (solid, in_macros)
 }
 
 /// Whether the braces opening at `open` declare something, as a class body
@@ -1379,6 +1395,12 @@ mod tests {
     );
     check("enum E {\n  ONLY\n};\nenum F {\n  RED,\n  BLUE\n};\nint a[] = {`\n  ONE\n`};\n");
     check("#define F(a) \\\n  FOO\nconst char *s = \"\\\nFOO\\\n\";\n/*\nFOO\n*/\nint b;\n");
+  }
+
+  /// The `\\` at the end of a line stays, so the macro goes on.
+  #[test]
+  fn a_comment_in_a_macro() {
+    check("#define NEG(a) do { \\\n  `/*` \\\n  `* unsigned` \\\n  `*/` \\\n  use(-(a)); `/* é */` \\\n} while (0) /* x */\n/* y */\n#define ONE 1 /* one */\n");
   }
 
   #[test]
