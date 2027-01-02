@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, field_text, LanguageAdapter};
+use super::base::{collapse_ws, document, field_text, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
@@ -55,28 +55,56 @@ fn _walk_module<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declar
 }
 
 fn _node_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
-  let kind = node.kind();
-
-  if kind == "module" {
-    return _module_to_decl(node, src);
-  } else if kind == "class" {
-    return _class_to_decl(node, src);
-  } else if kind == "method" {
-    return _method_to_decl(node, src);
-  } else if kind == "singleton_method" {
-    return _singleton_method_to_decl(node, src);
-  } else if kind == "call" {
-    return _call_to_decl(node, src);
-  } else if kind == "assignment" {
+  let mut decl = match node.kind().as_ref() {
+    "module" => _module_to_decl(node, src),
+    "class" => _class_to_decl(node, src),
+    "method" => _method_to_decl(node, src),
+    "singleton_method" => _singleton_method_to_decl(node, src),
+    "call" => _call_to_decl(node, src),
     // tree-sitter-ruby uses one `assignment` kind for both regular and
     // constant assignments — distinguish by the LHS shape.
-    if node.field("left").is_some_and(|l| l.kind() == "constant") {
-      return _constant_to_decl(node, src);
+    "assignment" if node.field("left").is_some_and(|l| l.kind() == "constant") => {
+      _constant_to_decl(node, src)
     }
-    return _assignment_to_decl(node, src);
-  }
+    "assignment" => _assignment_to_decl(node, src),
+    _ => None,
+  }?;
+  _document(&mut decl, node, src);
+  Some(decl)
+}
 
-  None
+/// Gives `decl` the comment above the `node` that it was read from. It stands above the
+/// `private` in front of a method, and outside of the body whose first statement it is about.
+fn _document<'a, D: Doc>(decl: &mut Declaration, node: &Node<'a, D>, src: &[u8]) {
+  let mut at = node.clone();
+  while let Some(parent) = at.parent() {
+    let goes_on = match parent.kind().as_ref() {
+      "argument_list" | "call" => true,
+      "body_statement" => at.prev().is_none(),
+      _ => false,
+    };
+    if !goes_on {
+      break;
+    }
+    at = parent;
+  }
+  // `# frozen_string_literal: true`, `# rubocop:disable …`
+  const DIRECTIVES: [&str; 9] = [
+    "!",
+    "-*-",
+    "coding:",
+    "encoding:",
+    "frozen_string_literal:",
+    "rubocop:",
+    "shareable_constant_value:",
+    "typed:",
+    "warn_indent:",
+  ];
+  let is_doc = |text: &str| {
+    let words = text.trim_start_matches('#').trim_start();
+    !DIRECTIVES.iter().any(|d| words.starts_with(d))
+  };
+  document(decl, &at, src, is_doc);
 }
 
 fn _module_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
@@ -527,6 +555,7 @@ fn _singleton_class_decls<'a, D: Doc>(
           d.signature = format!("def self.{rest}");
         }
         d.native_kind = Some("singleton_method".to_string());
+        _document(&mut d, &child, src);
         d
       })
     } else {

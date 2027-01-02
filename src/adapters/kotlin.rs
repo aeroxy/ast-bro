@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, field_text, walk_back, LanguageAdapter};
+use super::base::{collapse_ws, document, field_text, is_block_doc, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
@@ -200,32 +200,19 @@ fn _decl_from_node<'a, D: Doc>(
   src: &[u8],
   parent_kind: Option<&str>,
 ) -> Option<Declaration> {
-  let k = node.kind();
-  if k == "class_declaration" {
-    return Some(_type_to_decl(node, src, parent_kind));
-  }
-  if k == "object_declaration" {
-    return Some(_object_to_decl(node, src, parent_kind));
-  }
-  if k == "companion_object" {
-    return Some(_companion_to_decl(node, src, parent_kind));
-  }
-  if k == "function_declaration" {
-    return Some(_function_to_decl(node, src, parent_kind));
-  }
-  if k == "property_declaration" {
-    return _property_to_decl(node, src, parent_kind);
-  }
-  if k == "secondary_constructor" {
-    return Some(_secondary_ctor_to_decl(node, src, parent_kind));
-  }
-  if k == "type_alias" {
-    return _type_alias_to_decl(node, src);
-  }
-  if k == "enum_entry" {
-    return _enum_entry_to_decl(node, src);
-  }
-  None
+  let mut decl = match node.kind().as_ref() {
+    "class_declaration" => Some(_type_to_decl(node, src, parent_kind)),
+    "object_declaration" => Some(_object_to_decl(node, src, parent_kind)),
+    "companion_object" => Some(_companion_to_decl(node, src, parent_kind)),
+    "function_declaration" => Some(_function_to_decl(node, src, parent_kind)),
+    "property_declaration" => _property_to_decl(node, src, parent_kind),
+    "secondary_constructor" => Some(_secondary_ctor_to_decl(node, src, parent_kind)),
+    "type_alias" => _type_alias_to_decl(node, src),
+    "enum_entry" => _enum_entry_to_decl(node, src),
+    _ => None,
+  }?;
+  document(&mut decl, node, src, is_block_doc);
+  Some(decl)
 }
 
 fn _type_to_decl<'a, D: Doc>(
@@ -237,7 +224,6 @@ fn _type_to_decl<'a, D: Doc>(
   let name = _decl_name(node);
   let bases = _delegation_bases(node, src);
   let attrs = _annotations(node, src);
-  let docs = _kdocs(node);
   let visibility = _visibility(node);
   let signature = _type_signature(node, src);
 
@@ -251,7 +237,7 @@ fn _type_to_decl<'a, D: Doc>(
     signature,
     bases,
     attrs,
-    docs,
+    docs: Vec::new(),
     docs_inside: false,
     group: None,
     visibility,
@@ -259,7 +245,7 @@ fn _type_to_decl<'a, D: Doc>(
     end_line: node.end_pos().line() + 1,
     start_byte: range.start,
     end_byte: range.end,
-    doc_start_byte: _resolved_doc_start(node),
+    doc_start_byte: range.start,
     native_kind: None,
     modifiers: Vec::new(),
     deprecated: false,
@@ -276,7 +262,6 @@ fn _object_to_decl<'a, D: Doc>(
   let name = _decl_name(node);
   let bases = _delegation_bases(node, src);
   let attrs = _annotations(node, src);
-  let docs = _kdocs(node);
   let visibility = _visibility(node);
   let signature = _type_signature(node, src);
 
@@ -289,7 +274,7 @@ fn _object_to_decl<'a, D: Doc>(
     signature,
     bases,
     attrs,
-    docs,
+    docs: Vec::new(),
     docs_inside: false,
     group: None,
     visibility,
@@ -297,7 +282,7 @@ fn _object_to_decl<'a, D: Doc>(
     end_line: node.end_pos().line() + 1,
     start_byte: range.start,
     end_byte: range.end,
-    doc_start_byte: _resolved_doc_start(node),
+    doc_start_byte: range.start,
     native_kind: None,
     modifiers: Vec::new(),
     deprecated: false,
@@ -314,7 +299,6 @@ fn _companion_to_decl<'a, D: Doc>(
   let name = _decl_name_or(node, "Companion");
   let bases = _delegation_bases(node, src);
   let attrs = _annotations(node, src);
-  let docs = _kdocs(node);
   let visibility = _visibility(node);
   let signature = _type_signature(node, src);
 
@@ -327,7 +311,7 @@ fn _companion_to_decl<'a, D: Doc>(
     signature,
     bases,
     attrs,
-    docs,
+    docs: Vec::new(),
     docs_inside: false,
     group: None,
     visibility,
@@ -335,7 +319,7 @@ fn _companion_to_decl<'a, D: Doc>(
     end_line: node.end_pos().line() + 1,
     start_byte: range.start,
     end_byte: range.end,
-    doc_start_byte: _resolved_doc_start(node),
+    doc_start_byte: range.start,
     native_kind: None,
     modifiers: Vec::new(),
     deprecated: false,
@@ -435,7 +419,7 @@ fn _class_parameter_to_field<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Opti
   crate::adapters::base::mark_own_names(&mut calls, &_constructor_names(node.parent()));
 
   let range = node.range();
-  Some(Declaration {
+  let mut decl = Declaration {
     kind: DeclarationKind::Field,
     name,
     signature: sig,
@@ -455,7 +439,9 @@ fn _class_parameter_to_field<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Opti
     deprecated: false,
     children: Vec::new(),
     calls,
-  })
+  };
+  document(&mut decl, node, src, is_block_doc);
+  Some(decl)
 }
 
 fn _function_to_decl<'a, D: Doc>(
@@ -470,7 +456,6 @@ fn _function_to_decl<'a, D: Doc>(
   };
   let name = _decl_name(node);
   let attrs = _annotations(node, src);
-  let docs = _kdocs(node);
   let visibility = _visibility(node);
   let signature = _callable_signature(node, src);
   let calls = _extract_calls(node, src);
@@ -482,7 +467,7 @@ fn _function_to_decl<'a, D: Doc>(
     signature,
     bases: Vec::new(),
     attrs,
-    docs,
+    docs: Vec::new(),
     docs_inside: false,
     group: None,
     visibility,
@@ -490,7 +475,7 @@ fn _function_to_decl<'a, D: Doc>(
     end_line: node.end_pos().line() + 1,
     start_byte: range.start,
     end_byte: range.end,
-    doc_start_byte: _resolved_doc_start(node),
+    doc_start_byte: range.start,
     native_kind: None,
     modifiers: Vec::new(),
     deprecated: false,
@@ -505,7 +490,6 @@ fn _secondary_ctor_to_decl<'a, D: Doc>(
   _parent_kind: Option<&str>,
 ) -> Declaration {
   let attrs = _annotations(node, src);
-  let docs = _kdocs(node);
   let visibility = _visibility(node);
   let signature = _callable_signature(node, src);
   let calls = _extract_calls(node, src);
@@ -517,7 +501,7 @@ fn _secondary_ctor_to_decl<'a, D: Doc>(
     signature,
     bases: Vec::new(),
     attrs,
-    docs,
+    docs: Vec::new(),
     docs_inside: false,
     group: None,
     visibility,
@@ -525,7 +509,7 @@ fn _secondary_ctor_to_decl<'a, D: Doc>(
     end_line: node.end_pos().line() + 1,
     start_byte: range.start,
     end_byte: range.end,
-    doc_start_byte: _resolved_doc_start(node),
+    doc_start_byte: range.start,
     native_kind: None,
     modifiers: Vec::new(),
     deprecated: false,
@@ -546,7 +530,6 @@ fn _property_to_decl<'a, D: Doc>(
     DeclarationKind::Field
   };
   let attrs = _annotations(node, src);
-  let docs = _kdocs(node);
   let visibility = _visibility(node);
   let signature = _property_signature(node, src);
   let calls = _property_calls(node, src);
@@ -558,7 +541,7 @@ fn _property_to_decl<'a, D: Doc>(
     signature,
     bases: Vec::new(),
     attrs,
-    docs,
+    docs: Vec::new(),
     docs_inside: false,
     group: None,
     visibility,
@@ -566,7 +549,7 @@ fn _property_to_decl<'a, D: Doc>(
     end_line: node.end_pos().line() + 1,
     start_byte: range.start,
     end_byte: range.end,
-    doc_start_byte: _resolved_doc_start(node),
+    doc_start_byte: range.start,
     native_kind: None,
     modifiers: Vec::new(),
     deprecated: false,
@@ -594,7 +577,6 @@ fn _enum_entry_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
     .find(|c| matches!(c.kind().as_ref(), "identifier" | "simple_identifier"))?;
   let name = name_node.text().into_owned();
   let attrs = _annotations(node, src);
-  let docs = _kdocs(node);
   let sig = collapse_ws(&_strip_leading_annotations(&node.text()))
     .trim_end_matches(',')
     .to_string();
@@ -606,7 +588,7 @@ fn _enum_entry_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
     signature: sig,
     bases: Vec::new(),
     attrs,
-    docs,
+    docs: Vec::new(),
     docs_inside: false,
     group: None,
     visibility: "public".to_string(),
@@ -614,7 +596,7 @@ fn _enum_entry_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
     end_line: node.end_pos().line() + 1,
     start_byte: range.start,
     end_byte: range.end,
-    doc_start_byte: _resolved_doc_start(node),
+    doc_start_byte: range.start,
     native_kind: None,
     modifiers: Vec::new(),
     deprecated: false,
@@ -629,7 +611,6 @@ fn _type_alias_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
     .find(|c| matches!(c.kind().as_ref(), "identifier" | "type_identifier"))?;
   let name = name_node.text().into_owned();
   let attrs = _annotations(node, src);
-  let docs = _kdocs(node);
   let visibility = _visibility(node);
   let sig = collapse_ws(&_strip_leading_annotations(&node.text()))
     .trim_end_matches(';')
@@ -642,7 +623,7 @@ fn _type_alias_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
     signature: sig,
     bases: Vec::new(),
     attrs,
-    docs,
+    docs: Vec::new(),
     docs_inside: false,
     group: None,
     visibility,
@@ -650,7 +631,7 @@ fn _type_alias_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
     end_line: node.end_pos().line() + 1,
     start_byte: range.start,
     end_byte: range.end,
-    doc_start_byte: _resolved_doc_start(node),
+    doc_start_byte: range.start,
     native_kind: None,
     modifiers: Vec::new(),
     deprecated: false,
@@ -776,44 +757,6 @@ fn _visibility<'a, D: Doc>(node: &Node<'a, D>) -> String {
     }
   }
   "public".to_string()
-}
-
-fn _kdocs<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
-  let mut docs = Vec::new();
-  walk_back(
-    node,
-    |k| k == "block_comment",
-    |s| {
-      let text = s.text().into_owned();
-      let doc = text.starts_with("/**");
-      if doc {
-        docs.push(text);
-      }
-      doc
-    },
-  );
-  docs.reverse();
-  docs
-}
-
-fn _leading_doc_start_byte<'a, D: Doc>(node: &Node<'a, D>) -> Option<usize> {
-  let mut first = None;
-  walk_back(
-    node,
-    |k| k == "block_comment",
-    |s| {
-      let doc = s.text().starts_with("/**");
-      if doc {
-        first = Some(s.range().start);
-      }
-      doc
-    },
-  );
-  first
-}
-
-fn _resolved_doc_start<'a, D: Doc>(node: &Node<'a, D>) -> usize {
-  _leading_doc_start_byte(node).unwrap_or(node.range().start)
 }
 
 fn _strip_leading_annotations(text: &str) -> String {

@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, field_text, LanguageAdapter};
+use super::base::{collapse_ws, document, field_text, is_block_doc, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
@@ -73,8 +73,22 @@ fn _walk_program<'a, D: Doc>(
   }
 }
 
-/// The declarations of the statement `node`: several for `const A = 1, B = 2;`.
+/// The declarations of the statement `node`: several for `const A = 1, B = 2;`. The first
+/// has the comment above, but a namespace's is the file's.
 fn _node_to_decls<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  adapter: PhpAdapter,
+) -> Vec<Declaration> {
+  let mut decls = _undocumented_decls(node, src, adapter);
+  let first = decls.first_mut();
+  if let Some(first) = first.filter(|d| d.kind != DeclarationKind::Namespace) {
+    document(first, node, src, is_block_doc);
+  }
+  decls
+}
+
+fn _undocumented_decls<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
   adapter: PhpAdapter,
@@ -343,9 +357,10 @@ fn _const_to_decls<'a, D: Doc>(node: &Node<'a, D>) -> Vec<Declaration> {
   let is_only = elements.len() == 1;
   // `public const int`
   let head = node.children().take_while(|c| c.kind() != "const_element");
-  let head = head.filter(|c| !matches!(c.kind().as_ref(), "attribute_list" | "comment" | "ERROR"));
-  let head: Vec<_> = head.collect();
-  let start = head.first().map(|c| c.range().start);
+  let head = head.filter(|c| !matches!(c.kind().as_ref(), "comment" | "ERROR"));
+  let (attributes, head): (Vec<_>, Vec<_>) = head.partition(|c| c.kind() == "attribute_list");
+  let start = attributes.first().or(head.first());
+  let start = start.map(|c| c.range().start);
   let head: Vec<_> = head.iter().map(|c| collapse_ws(&c.text())).collect();
   let head = head.join(" ");
   let to_decl = |element: &Node<'a, D>| {
@@ -361,10 +376,14 @@ fn _const_to_decls<'a, D: Doc>(node: &Node<'a, D>) -> Vec<Declaration> {
     Some(decl)
   };
   let mut decls: Vec<_> = elements.iter().filter_map(to_decl).collect();
-  // What several share, `public const`, is no text of the class around them.
-  let first = decls.first_mut().filter(|_| !is_only);
-  if let (Some(first), Some(start)) = (first, start) {
-    first.doc_start_byte = start;
+  // What several share, `#[Attribute] public const`, is no text of the class around them.
+  if !is_only {
+    for d in &mut decls {
+      d.attrs = attributes.iter().map(|a| collapse_ws(&a.text())).collect();
+    }
+    if let (Some(first), Some(start)) = (decls.first_mut(), start) {
+      first.doc_start_byte = start;
+    }
   }
   decls
 }

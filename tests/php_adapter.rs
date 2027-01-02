@@ -345,11 +345,12 @@ fn a_changed_constant_is_the_only_one_in_a_diff() {
   let diff = ok(&r, &["diff"]);
   assert!(diff.contains("E.MIN") && diff.contains("E.MAX"), "{diff}");
   assert!(!diff.contains("class E"), "{diff}");
-  // An attribute is listed with the class.
+  // So is an attribute.
   r.write(
     "e.php",
     "<?php\nclass E {\n    #[Old]\n    const MIN = 1,\n        MAX = 9;\n}\n",
   );
   let diff = ok(&r, &["diff"]);
-  assert!(diff.contains("class E"), "{diff}");
+  assert!(diff.contains("E.MIN") && diff.contains("E.MAX"), "{diff}");
+  assert!(!diff.contains("class E"), "{diff}");
 }
