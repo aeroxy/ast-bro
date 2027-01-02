@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::cli_error::{CliError, ErrorKind};
+use crate::cli_error::{no_project, CliError, ErrorKind};
 use crate::deps::render;
 use crate::deps::scc;
 use crate::deps::traverse;
@@ -34,7 +34,7 @@ pub fn run_deps(
   }
   let root = match find_root_for_with_cache(file) {
     Ok(r) => r,
-    Err(e) => return CliError::new("deps", ErrorKind::PathNotFound, e).emit(json),
+    Err(e) => return no_project("deps", file, e).emit(json),
   };
   let unified = match load_unified(&root, rebuild) {
     Ok(g) => g,
@@ -106,7 +106,7 @@ pub fn run_reverse_deps(
   }
   let root = match find_root_for_with_cache(file) {
     Ok(r) => r,
-    Err(e) => return CliError::new("reverse-deps", ErrorKind::PathNotFound, e).emit(json),
+    Err(e) => return no_project("reverse-deps", file, e).emit(json),
   };
   // `--tests` and `--exclude-tests` read the call graph as well: a Rust
   // module its parent loads with `#[cfg(test)] mod tests;` is a test file,

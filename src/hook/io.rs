@@ -58,8 +58,8 @@ pub(super) const MAX_CONTEXT_BYTES: usize = 9_000;
 const DENY_NOTICE: &str = "\
 # ast-bro substituted this structure map for the full Read: nothing failed.
 # The map is an index, not the contents: the text inside each line range was
-# not delivered. Re-read a range with offset/limit, or run
-# `ast-bro show <file> <symbol>` for one entry's body.";
+# not delivered. Re-read a range with offset/limit (start_line/end_line in
+# Gemini CLI), or run `ast-bro show <file> <symbol>` for one entry's body.";
 
 /// Notice leading a [`Channel::Replace`] payload. The read succeeded here, so
 /// this one has no failure to disclaim and spends its words on what arrived.

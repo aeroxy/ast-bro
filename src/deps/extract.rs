@@ -46,6 +46,11 @@ pub struct RawImport {
   /// import and for `export *`.
   #[serde(default)]
   pub exports: Vec<String>,
+  /// TypeScript/JavaScript: `true` for CommonJS `require('...')` calls and
+  /// declarations so package `"exports"` evaluation selects `"require"` rather
+  /// than `"import"`.
+  #[serde(default)]
+  pub require: bool,
 }
 
 /// Top-level dispatch — extract every import from `path`. Returns
@@ -106,6 +111,7 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
       raw_path: Some(u.path),
       namespace: false,
       exports: Vec::new(),
+      require: false,
     });
   }
   for m in imports.mods {
@@ -129,6 +135,7 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
       raw_path: Some(m.name),
       namespace: false,
       exports: Vec::new(),
+      require: false,
     });
   }
   out
@@ -207,6 +214,7 @@ fn extract_python(src: &str) -> Vec<RawImport> {
         raw_path: Some(module.clone()),
         namespace: false,
         exports: Vec::new(),
+        require: false,
       });
       continue;
     }
@@ -224,6 +232,7 @@ fn extract_python(src: &str) -> Vec<RawImport> {
         raw_path: Some(module),
         namespace: false,
         exports: Vec::new(),
+        require: false,
       });
       continue;
     }
@@ -243,6 +252,7 @@ fn extract_python(src: &str) -> Vec<RawImport> {
         raw_path: Some(dotted),
         namespace: false,
         exports: Vec::new(),
+        require: false,
       });
     }
   }
@@ -307,6 +317,7 @@ fn _walk_python_bare<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
             raw_path: Some(mod_name),
             namespace: false,
             exports: Vec::new(),
+            require: false,
           });
         } else if k == "aliased_import" {
           let name = n.field("name").map(|f| f.text().into_owned());
@@ -321,6 +332,7 @@ fn _walk_python_bare<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
               raw_path: Some(name),
               namespace: false,
               exports: Vec::new(),
+              require: false,
             });
           }
         }
@@ -389,6 +401,7 @@ fn consume_ts_require_declaration<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<
       raw_path: Some(spec),
       namespace: false,
       exports: Vec::new(),
+      require: true,
     });
   }
 }
@@ -454,6 +467,7 @@ fn consume_ts_import<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
     raw_path: Some(from),
     namespace: star_seen,
     exports: Vec::new(),
+    require: false,
   });
 }
 
@@ -482,6 +496,7 @@ fn consume_ts_export<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
         raw_path: Some(from.clone()),
         namespace: false,
         exports: ts_exported_names(&c),
+        require: false,
       });
       return;
     } else if k == "*" || k.as_ref() == "namespace_export" {
@@ -502,6 +517,7 @@ fn consume_ts_export<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
     raw_path: Some(from),
     namespace,
     exports: Vec::new(),
+    require: false,
   });
 }
 
@@ -537,6 +553,7 @@ fn consume_ts_require<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) 
         raw_path: Some(from.to_string()),
         namespace: false,
         exports: Vec::new(),
+        require: true,
       });
     }
   }
@@ -615,6 +632,7 @@ fn _walk_scala<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
             raw_path: Some(spec),
             namespace: false,
             exports: Vec::new(),
+            require: false,
           });
         }
       } else {
@@ -633,6 +651,7 @@ fn _walk_scala<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
           raw_path: Some(dotted),
           namespace: false,
           exports: Vec::new(),
+          require: false,
         });
       }
     } else if matches!(
@@ -684,6 +703,7 @@ fn extract_java(src: &str) -> Vec<RawImport> {
         raw_path: Some(dotted),
         namespace: false,
         exports: Vec::new(),
+        require: false,
       });
     }
   }
@@ -742,6 +762,7 @@ fn _walk_kotlin<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
         raw_path: Some(dotted),
         namespace: false,
         exports: Vec::new(),
+        require: false,
       });
     }
   }
@@ -809,6 +830,7 @@ fn csharp_using<D: Doc>(node: &Node<'_, D>) -> Option<RawImport> {
     raw_path: Some(dotted),
     namespace: false,
     exports: Vec::new(),
+    require: false,
   })
 }
 
@@ -865,6 +887,7 @@ fn consume_go_spec<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
     raw_path: Some(stripped),
     namespace: false,
     exports: Vec::new(),
+    require: false,
   });
 }
 
@@ -937,6 +960,7 @@ fn consume_cpp_include<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>)
         raw_path: Some(path),
         namespace: false,
         exports: Vec::new(),
+        require: false,
       });
     } else if k == "system_lib_string" {
       // `#include <vector>` — system header. Emit so it shows up in
@@ -959,6 +983,7 @@ fn consume_cpp_include<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>)
         raw_path: Some(format!("<{}>", inner)),
         namespace: false,
         exports: Vec::new(),
+        require: false,
       });
     }
   }
@@ -1036,6 +1061,7 @@ fn consume_php_use<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
         raw_path: Some(path),
         namespace: false,
         exports: Vec::new(),
+        require: false,
       });
     } else if k == "namespace_use_group" {
       // `use App\Core\{Foo, Bar};` — find the prefix qualified_name and
@@ -1078,6 +1104,7 @@ fn consume_php_use<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
             raw_path: Some(full),
             namespace: false,
             exports: Vec::new(),
+            require: false,
           });
         }
       }
@@ -1119,6 +1146,7 @@ fn consume_php_require<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>)
         raw_path: Some(path),
         namespace: false,
         exports: Vec::new(),
+        require: false,
       });
       break;
     }
@@ -1177,6 +1205,7 @@ fn extract_elixir(src: &str) -> Vec<RawImport> {
       spec: d.module,
       namespace: false,
       exports: Vec::new(),
+      require: false,
     })
     .collect()
 }
@@ -1271,11 +1300,12 @@ fn consume_ruby_call<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
       raw_path: Some(path),
       namespace: false,
       exports: Vec::new(),
+      require: false,
     });
   } else {
-    // `require 'gem'`, `load`, `autoload` — these target $LOAD_PATH or
-    // gems, which live outside the repo. Emit a non-resolvable spec so
-    // they show up in the external list with the original path.
+    // `require 'gem'`, `load`, `autoload` — without a `./` these target
+    // $LOAD_PATH or gems, which live outside the repo. They show up in the
+    // external list with the original path.
     out.push(RawImport {
       spec: path.clone(),
       kind: ImportKind::Bare,
@@ -1285,6 +1315,7 @@ fn consume_ruby_call<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
       raw_path: Some(path),
       namespace: false,
       exports: Vec::new(),
+      require: false,
     });
   }
 }

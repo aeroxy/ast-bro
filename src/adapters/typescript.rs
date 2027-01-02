@@ -1829,6 +1829,7 @@ fn _handle_require_decl<'a, D: Doc>(
         line,
         // `require` gives the module object.
         whole_module: true,
+        require: true,
       }),
       "object_pattern" => {
         for prop in name.children() {
@@ -1852,6 +1853,7 @@ fn _handle_require_decl<'a, D: Doc>(
             imported: Some(imported),
             line,
             whole_module: false,
+            require: true,
           });
         }
       }
@@ -1896,6 +1898,7 @@ fn _handle_import_stmt<'a, D: Doc>(
               imported: None,
               line,
               whole_module: false,
+              require: false,
             });
           }
           "namespace_import" => {
@@ -1909,6 +1912,7 @@ fn _handle_import_stmt<'a, D: Doc>(
                   imported: None,
                   line,
                   whole_module: true,
+                  require: false,
                 });
               }
             }
@@ -1945,6 +1949,7 @@ fn _handle_import_stmt<'a, D: Doc>(
                     imported,
                     line,
                     whole_module: false,
+                    require: false,
                   });
                 }
               }

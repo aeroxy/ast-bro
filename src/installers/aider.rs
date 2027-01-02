@@ -35,9 +35,9 @@ impl Installer for Aider {
     "aider"
   }
 
-  fn detect(&self, scope: &Scope) -> Detection {
+  fn detect(&self) -> Detection {
     let cfg_exists = self
-      .config_path(scope)
+      .config_path(&Scope::Global)
       .ok()
       .map(|p| p.exists())
       .unwrap_or(false);

@@ -15,7 +15,9 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::deps::manifest::{parse_cargo_target_paths, parse_go_module};
+use crate::deps::manifest::{
+  parse_cargo_target_paths, parse_go_module, JSCONFIG_JSON, PACKAGE_JSON, TSCONFIG_JSON,
+};
 use crate::file_filter::{add_filters, should_skip_path, LinkedWorktrees, HARDCODED_IGNORE_DIRS};
 
 /// The walk every deps input comes from: hidden files included, ignore
@@ -163,6 +165,13 @@ pub struct SuffixIndex {
   pub rust_targets_in: HashMap<PathBuf, Vec<PathBuf>>,
   /// Elixir module name (`Foo.Bar`) → the files that define it.
   pub elixir_modules: HashMap<String, Vec<PathBuf>>,
+  /// Walked `tsconfig.json` and `jsconfig.json` files (excluding ignored
+  /// paths), collected during the walk so `detect_aliases` does
+  /// not walk the tree again.
+  pub ts_configs: Vec<PathBuf>,
+  /// Walked `package.json` files (excluding ignored paths), collected during
+  /// the walk for workspace package discovery.
+  pub package_jsons: Vec<PathBuf>,
   pub root: PathBuf,
 }
 
@@ -188,18 +197,35 @@ pub fn build_suffix_index(root: &Path) -> SuffixIndex {
     if !entry.file_type().is_some_and(|ft| ft.is_file()) {
       continue;
     }
-    if path.file_name().is_some_and(|n| n == "Cargo.toml") && !should_skip_path(path, root) {
-      let dir = path.parent().unwrap_or(root);
-      for (target, is_lib) in parse_cargo_target_paths(path) {
-        // `.` and `..` folded, as the index keys the file
-        // (`src/../src/api.rs` is `src/api.rs`).
-        let file = super::resolve::lexical_join(dir, &target);
-        if is_lib {
-          idx.rust_libs.insert(dir.to_path_buf(), file.clone());
+    match path.file_name().and_then(|n| n.to_str()) {
+      Some("Cargo.toml") => {
+        if !should_skip_path(path, root) {
+          let dir = path.parent().unwrap_or(root);
+          for (target, is_lib) in parse_cargo_target_paths(path) {
+            // `.` and `..` folded, as the index keys the file
+            // (`src/../src/api.rs` is `src/api.rs`).
+            let file = super::resolve::lexical_join(dir, &target);
+            if is_lib {
+              idx.rust_libs.insert(dir.to_path_buf(), file.clone());
+            }
+            idx.rust_targets.insert(file);
+          }
         }
-        idx.rust_targets.insert(file);
+        continue;
       }
-      continue;
+      Some(TSCONFIG_JSON | JSCONFIG_JSON) => {
+        if !should_skip_path(path, root) {
+          idx.ts_configs.push(path.to_path_buf());
+        }
+        continue;
+      }
+      Some(PACKAGE_JSON) => {
+        if !should_skip_path(path, root) {
+          idx.package_jsons.push(path.to_path_buf());
+        }
+        continue;
+      }
+      _ => {}
     }
     if !is_deps_input(path, root) {
       continue;

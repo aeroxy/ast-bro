@@ -22,7 +22,7 @@ pub fn list() -> Value {
                           "description": "Files or directories to map.",
                           "minItems": 1
                       },
-                      "detail":     { "type": "string", "enum": ["names", "signatures", "full"], "description": "Detail level: `full` (signatures + docs, default), `signatures` (no docs), `names` (bare member names — the digest renderer)." },
+                      "detail":     { "type": "string", "enum": ["names", "signatures", "full"], "description": "Detail level: `full` (signatures + docs, default; passed by name, line comments and docstrings come whole instead of cut after 6 lines), `signatures` (no docs), `names` (bare member names — the digest renderer)." },
                       "no_private": { "type": "boolean", "description": "Hide private declarations." },
                       "no_fields":  { "type": "boolean", "description": "Hide fields, properties, events, indexers, and Markdown code blocks." },
                       "no_docs":    { "type": "boolean", "description": "Drop doc comments — in JSON the `docs`, `docs_inside`, and `doc_start_byte` keys, together routinely a third of the payload." },
@@ -396,6 +396,15 @@ pub enum CallResult {
   Error(String),
 }
 
+/// The project root of a path argument; the error names the file the path may
+/// have meant, as the CLI's hint does (#300).
+pub(crate) fn root_for(path: &std::path::Path) -> Result<PathBuf, String> {
+  crate::project_root::find_root_for(path).map_err(|e| {
+    let repair = crate::path_repair::for_missing(path);
+    repair.map_or(e.clone(), |repair| format!("{e}\n{repair}"))
+  })
+}
+
 pub fn call(name: &str, args: Value) -> CallResult {
   match name {
     "map" => run_map(args),
@@ -491,7 +500,7 @@ fn run_callers(mut args: Value) -> CallResult {
     Ok(a) => a,
     Err(e) => return CallResult::Error(format!("bad args: {}", e)),
   };
-  let root = match crate::project_root::find_root_for(&a.path) {
+  let root = match root_for(&a.path) {
     Ok(r) => r,
     Err(e) => return CallResult::Error(e),
   };
@@ -514,7 +523,7 @@ fn run_callees(mut args: Value) -> CallResult {
     Ok(a) => a,
     Err(e) => return CallResult::Error(format!("bad args: {}", e)),
   };
-  let root = match crate::project_root::find_root_for(&a.path) {
+  let root = match root_for(&a.path) {
     Ok(r) => r,
     Err(e) => return CallResult::Error(e),
   };
@@ -548,7 +557,7 @@ fn run_trace(args: Value) -> CallResult {
     Ok(a) => a,
     Err(e) => return CallResult::Error(format!("bad args: {}", e)),
   };
-  let root = match crate::project_root::find_root_for(&a.path) {
+  let root = match root_for(&a.path) {
     Ok(r) => r,
     Err(e) => return CallResult::Error(e),
   };
@@ -848,7 +857,7 @@ fn run_map(args: Value) -> CallResult {
     include_docs,
     include_attributes: !a.no_attrs,
     include_line_numbers: !a.no_lines,
-    max_doc_lines: crate::defaults::MAX_DOC_LINES,
+    max_doc_lines: crate::defaults::doc_lines(a.detail.as_deref() == Some("full")),
     max_members: a.max_members,
   };
   // The digest answer is the resolved axes, not the tool that was called:
@@ -1320,7 +1329,7 @@ fn run_deps(mut args: Value) -> CallResult {
     Ok(v) => v,
     Err(e) => return CallResult::Error(format!("invalid arguments: {}", e)),
   };
-  let root = match crate::project_root::find_root_for(&a.file) {
+  let root = match root_for(&a.file) {
     Ok(r) => r,
     Err(e) => return CallResult::Error(e),
   };
@@ -1372,7 +1381,7 @@ fn run_reverse_deps(args: Value) -> CallResult {
     Ok(v) => v,
     Err(e) => return CallResult::Error(format!("invalid arguments: {}", e)),
   };
-  let root = match crate::project_root::find_root_for(&a.file) {
+  let root = match root_for(&a.file) {
     Ok(r) => r,
     Err(e) => return CallResult::Error(e),
   };

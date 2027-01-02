@@ -1318,6 +1318,7 @@ fn _handle_import_statement<'a, D: Doc>(
           imported: None,
           line,
           whole_module,
+          require: false,
         });
       }
       "aliased_import" => {
@@ -1332,6 +1333,7 @@ fn _handle_import_statement<'a, D: Doc>(
             imported: None,
             line,
             whole_module: true,
+            require: false,
           });
         }
       }
@@ -1389,6 +1391,7 @@ fn _handle_import_from<'a, D: Doc>(
           module,
           line,
           whole_module: false,
+          require: false,
         });
       }
       "aliased_import" => {
@@ -1404,6 +1407,7 @@ fn _handle_import_from<'a, D: Doc>(
             imported: Some(bare),
             line,
             whole_module: false,
+            require: false,
           });
         }
       }

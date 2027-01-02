@@ -1,10 +1,19 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct ToolCallEvent {
   pub tool_name: String,
   pub file_path: Option<PathBuf>,
   pub has_offset_or_limit: bool,
+  /// The folder the agent works in, whose files it reads without asking.
+  /// `None` on a host that names none.
+  pub workspace: Option<PathBuf>,
+}
+
+/// The `path` of a call as the agent means it: a relative one starts at `cwd`,
+/// where the agent works, and not where its hook runs.
+pub fn from_cwd(cwd: Option<&Path>, path: PathBuf) -> PathBuf {
+  cwd.map_or(path.clone(), |cwd| cwd.join(path))
 }
 
 #[derive(Debug, Clone)]

@@ -142,8 +142,8 @@ pub fn run_with_table(
   types: &TypeTables,
 ) -> HashMap<Qn, Vec<CallEdge>> {
   // ---------- Suffix index for import resolution (reused from deps). ----------
-  let aliases = detect_aliases(root);
   let suffix_idx = build_suffix_index(root);
+  let aliases = detect_aliases(root, &suffix_idx.ts_configs, &suffix_idx.package_jsons);
   let path_mods = crate::deps::rust_path_mods(deps, &suffix_idx);
 
   // ---------- Per file: pass A + B, then pass C with the dep graph. ----------
@@ -2062,7 +2062,8 @@ pub(crate) fn resolve_via_imports(
   let Some(lang) = lang else {
     return Imported::Outside;
   };
-  let ctx = resolve_ctx(from_file, lang, aliases);
+  let mut ctx = resolve_ctx(from_file, lang, aliases, root);
+  ctx.is_require = binding.require;
   let module = binding_module(binding, lang);
   // The name the module declares: `real` in `real as alias`. A binding of
   // a whole module or a default export has none, and goes by its local name.
@@ -2187,17 +2188,9 @@ fn resolve_ctx<'a>(
   from_file: &'a Path,
   lang: Lang,
   aliases: &'a crate::deps::manifest::ProjectAliases,
+  root: &Path,
 ) -> ResolveCtx<'a> {
-  ResolveCtx {
-    from_file,
-    lang,
-    path_aliases: &aliases.ts_path_aliases,
-    base_url: aliases.ts_base_url.as_deref(),
-    php_psr4: &aliases.php_psr4,
-    rust_crate_name: aliases.rust_crate_name.as_deref(),
-    rust_mods: None,
-    rust_path_mods: None,
-  }
+  ResolveCtx::from_aliases(from_file, lang, aliases, root)
 }
 
 /// The module spec of `binding` as the dep resolver reads it. A Python
@@ -2387,7 +2380,7 @@ pub(crate) fn module_call(
     .filter(|m| !m.contains("::"))
     .map(str::to_string)
     .collect();
-  let mut ctx = resolve_ctx(from_file, lang, aliases);
+  let mut ctx = resolve_ctx(from_file, lang, aliases, root);
   if lang == Lang::Rust {
     ctx.rust_mods = Some(&mods);
   }
@@ -2458,6 +2451,7 @@ pub(crate) fn module_call(
         let function = callable_meta.get(&qn).is_some_and(|m| m.kind == "function");
         (function || is_type(&qn)).then_some(qn)
       };
+      ctx.is_require = binding.require;
       let file = match binding.imported.as_deref() {
         _ if binding.whole_module => resolve_spec(&spec, &ctx, idx)?,
         Some(member) if lang == Lang::Python => {

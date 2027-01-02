@@ -69,9 +69,9 @@ impl Installer for Gemini {
     "gemini"
   }
 
-  fn detect(&self, scope: &Scope) -> Detection {
+  fn detect(&self) -> Detection {
     let dir_exists = self
-      .prompt_path(scope)
+      .prompt_path(&Scope::Global)
       .ok()
       .and_then(|p| p.parent().map(|r| r.to_path_buf()))
       .map(|r| r.exists())

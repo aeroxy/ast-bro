@@ -571,19 +571,21 @@ pub fn read_regular_to_string<P: AsRef<Path>>(path: P) -> std::io::Result<String
 pub fn detect_language(path: &Path) -> Option<ast_grep_language::SupportLang> {
   use std::io::Read;
 
-  // The first 256 bytes, or the whole file when shorter: one `read` may
-  // return less than is there, which would cut a shebang line short.
+  // The head, or the whole file when shorter: one `read` may return less
+  // than is there, which would cut a shebang line short.
   let file = open_regular(path).ok()?;
-  let mut buffer = Vec::with_capacity(SHEBANG_WINDOW);
-  file
-    .take(SHEBANG_WINDOW as u64)
-    .read_to_end(&mut buffer)
-    .ok()?;
-  detect_language_from_head(&buffer)
+  let mut head = Vec::with_capacity(HEAD_BYTES);
+  file.take(HEAD_BYTES as u64).read_to_end(&mut head).ok()?;
+  // Decoded as the parser reads it: a script can be UTF-16 (#301).
+  detect_language_from_head(decode_source(head).as_bytes())
 }
 
-/// How far into a file [`detect_language`] looks for a shebang line.
+/// How far into a file's text [`detect_language`] looks for a shebang line.
 const SHEBANG_WINDOW: usize = 256;
+
+/// The bytes of that much text in the widest encoding [`decode_source`] takes,
+/// after its mark.
+const HEAD_BYTES: usize = 4 + 4 * SHEBANG_WINDOW;
 
 /// [`detect_language`] for a file's first bytes, as many as fit the scan
 /// window. Shared with the parsing of a file as it was at a revision, so a

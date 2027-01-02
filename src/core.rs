@@ -73,13 +73,15 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// `ImportBinding::whole_module` and `CallGraph::package_names`, so an
 /// update looks a call up again in the module its receiver names (#203,
 /// #228). v19 writes each qn and each candidate list once and leaves out the
-/// reverse index (`graph_cache::repeats`, #198).
+/// reverse index (`graph_cache::repeats`, #198). v20 adds
+/// `RawImport::require` and `ImportBinding::require` so conditional package
+/// exports distinguish `require()` from ESM `import` (#302).
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
 /// extraction change reaches every file with the next release. Two builds
 /// of one version share a cache; `--rebuild` covers that during review.
-pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v19";
+pub const JSON_SCHEMA_GRAPH_INDEX: &str = "ast-bro.graph-index.v20";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy, Default)]
 pub enum DeclarationKind {
@@ -525,6 +527,10 @@ pub struct ImportBinding {
   /// where the syntax does not say (`from pkg import a`, Rust `use a::b`).
   #[serde(default)]
   pub whole_module: bool,
+  /// TypeScript/JavaScript: `true` for CommonJS `require('...')` bindings so
+  /// package `"exports"` evaluation selects `"require"` rather than `"import"`.
+  #[serde(default)]
+  pub require: bool,
 }
 
 impl Declaration {
@@ -1385,7 +1391,11 @@ fn _clip_docs(docs: &[String], limit: usize) -> Vec<String> {
     docs.to_vec()
   } else {
     let mut clipped = docs[..limit].to_vec();
-    clipped.push("...".to_string());
+    // A block comment is one entry.
+    let hidden = docs[limit..]
+      .iter()
+      .map(|d| d.trim_end().lines().count().max(1));
+    clipped.push(format!("... {} more line(s)", hidden.sum::<usize>()));
     clipped
   }
 }
@@ -2247,9 +2257,9 @@ pub(crate) fn normalize_type_name(name: &str) -> String {
   // Inside the arguments, a `>` that ends an arrow (`fn() -> u32`, `Int =>
   // Int`) closes nothing, and neither does a comparison in parentheses, which
   // is how C++ writes one there (`Base<(N > 3)>`), nor anything in a quoted
-  // literal (`Box<'('>`). A `'` opens a character literal only where one
-  // follows (`'x'`, `'\''`); otherwise it is a Rust lifetime (`Ref<'a>`),
-  // which closes nothing.
+  // literal (`Box<'('>`, TypeScript's ``Box<`a>b`>``). A `'` opens a character
+  // literal only where one follows (`'x'`, `'\''`); otherwise it is a Rust
+  // lifetime (`Ref<'a>`), which closes nothing.
   let chars: Vec<char> = name.trim().chars().collect();
   let mut depth = 0usize;
   let mut parens = 0usize;
@@ -2259,7 +2269,7 @@ pub(crate) fn normalize_type_name(name: &str) -> String {
     let c = chars[i];
     let literal = depth > 0
       && match c {
-        '"' => true,
+        '"' | '`' => true,
         '\'' => chars.get(i + 1) == Some(&'\\') || chars.get(i + 2) == Some(&'\''),
         _ => false,
       };
@@ -2688,6 +2698,7 @@ mod normalize_type_name_tests {
       ("Outer<String>.Inner", "Inner"),
       ("Box<int>::type", "type"),
       ("typing.List[int]", "List"),
+      ("Box<`a>b`>", "Box"),
       ("Outer[Int]#Inner", "Inner"),
       ("\\Ns\\Root", "Root"),
       ("namespace\\Other", "Other"),

@@ -51,7 +51,7 @@ pub fn run_callers(
       Some(_) => Default::default(),
       None => crate::calls::cli_helpers::near_misses(calls, target, false, |_| true),
     };
-    return crate::cli_error::no_call_target("callers", target, reason, &near, json);
+    return crate::cli_error::no_call_target("callers", target, path, reason, &near, json);
   }
   let answer = collect_callers(
     calls,
@@ -316,7 +316,7 @@ pub fn run_callees(
   let candidates = resolve_target_full(calls, target);
   if candidates.is_empty() {
     let near = crate::calls::cli_helpers::near_misses(calls, target, true, |_| true);
-    return crate::cli_error::symbol_not_found("callees", target, &near, json);
+    return crate::cli_error::symbol_not_found("callees", target, path, &near, json);
   }
 
   let CalleesAnswer {
@@ -840,7 +840,7 @@ pub fn run_trace(
       let near = crate::calls::cli_helpers::near_misses(calls, &missing, true, |t| {
         t.kind == crate::calls::cli_helpers::SymbolKind::Callable
       });
-      crate::cli_error::symbol_not_found("trace", &missing, &near, json)
+      crate::cli_error::symbol_not_found("trace", &missing, path, &near, json)
     }
   }
 }

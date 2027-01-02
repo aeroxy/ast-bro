@@ -103,10 +103,10 @@ pub fn load_for_symbol_query(
   rebuild: bool,
   json: bool,
 ) -> Result<(std::path::PathBuf, SymbolGraph), i32> {
-  use crate::cli_error::{CliError, ErrorKind};
+  use crate::cli_error::{no_project, CliError, ErrorKind};
   let root = match crate::project_root::find_root_for(path) {
     Ok(r) => r,
-    Err(e) => return Err(CliError::new(command, ErrorKind::PathNotFound, e).emit(json)),
+    Err(e) => return Err(no_project(command, path, e).emit(json)),
   };
   let graph = match ensure_with_calls(&root, rebuild) {
     Ok(g) => g,

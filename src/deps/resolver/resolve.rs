@@ -1,13 +1,12 @@
 //! Resolve a single import string against the suffix index.
 //!
-//! Two pre-processing steps before the suffix lookup:
+//! Two kinds of import need no suffix lookup:
 //!
-//! - **Relative imports** (`.x`, `./x`, `../x`) — resolved against the
-//!   importer's directory using path arithmetic, then handed off to the
-//!   suffix lookup.
+//! - **Relative imports** (`.`, `..`, `./x`, `../x`) name a path from the
+//!   importer's directory.
 //! - **Manifest aliases** (Go `mymod/` prefix, TS `tsconfig.json`
-//!   `compilerOptions.paths`, Rust `crate::` prefix) — stripped to a
-//!   slash-joined module path.
+//!   `compilerOptions.paths`, Rust `crate::` prefix) name one from a
+//!   directory that the manifest gives.
 
 use std::path::{Path, PathBuf};
 
@@ -29,6 +28,17 @@ pub struct ResolveCtx<'a> {
   /// TS `tsconfig.json` `compilerOptions.baseUrl`, relative to the root: a
   /// bare specifier no `paths` entry maps resolves under it.
   pub base_url: Option<&'a str>,
+  /// Root TS `compilerOptions.paths` used as fallback when the importer's
+  /// nearest enclosing nested `tsconfig.json` does not match `spec`.
+  pub root_path_aliases: &'a [crate::deps::manifest::PathAlias],
+  /// Root TS `compilerOptions.baseUrl` used as fallback when the importer's
+  /// nearest enclosing nested `tsconfig.json` does not match `spec`.
+  pub root_base_url: Option<&'a str>,
+  /// TS/JS workspace packages discovered from root `package.json` `"workspaces"`
+  /// or `pnpm-workspace.yaml`.
+  pub workspace_packages: &'a [crate::deps::manifest::WorkspacePackage],
+  /// TS/JS: `true` for CommonJS `require('...')`, `false` for ESM `import`.
+  pub is_require: bool,
   /// PHP PSR-4 prefix → directory pairs from `composer.json`. Prefixes are
   /// already in slash form (`App/`) — see `manifest::parse_composer_psr4`.
   /// Sorted longest-first so the resolver picks the most specific match.
@@ -57,8 +67,39 @@ impl<'a> ResolveCtx<'a> {
       lang,
       path_aliases: &[],
       base_url: None,
+      root_path_aliases: &[],
+      root_base_url: None,
+      workspace_packages: &[],
+      is_require: false,
       php_psr4: &[],
       rust_crate_name: None,
+      rust_mods: None,
+      rust_path_mods: None,
+    }
+  }
+
+  /// Build a `ResolveCtx` from `ProjectAliases`, selecting the nearest
+  /// enclosing `tsconfig.json` / `jsconfig.json` for `from_file`, with the
+  /// root config retained as fallback.
+  pub fn from_aliases(
+    from_file: &'a Path,
+    lang: Lang,
+    aliases: &'a crate::deps::manifest::ProjectAliases,
+    root: &Path,
+  ) -> Self {
+    let ((path_aliases, base_url), (root_path_aliases, root_base_url)) =
+      aliases.ts_for_with_fallback(from_file, root);
+    Self {
+      from_file,
+      lang,
+      path_aliases,
+      base_url,
+      root_path_aliases,
+      root_base_url,
+      workspace_packages: &aliases.workspace_packages,
+      is_require: false,
+      php_psr4: &aliases.php_psr4,
+      rust_crate_name: aliases.rust_crate_name.as_deref(),
       rust_mods: None,
       rust_path_mods: None,
     }
@@ -78,14 +119,9 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
 
   // Python relative imports come in as a key like `./x/y` or
   // `../pkg/util` — `extract` already accounts for the leading dots.
-  if spec.starts_with("./") || spec.starts_with("../") {
-    return resolve_relative_path(spec, ctx, idx);
-  }
-
-  // TS/JS relative: `./foo` / `../foo`.
-  if (matches!(ctx.lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript))
-    && (spec.starts_with('.'))
-  {
+  // `import ".."` and Python's `from .. import *` have no slash.
+  let dots = matches!(spec, "." | "..");
+  if dots || spec.starts_with("./") || spec.starts_with("../") {
     return resolve_relative_path(spec, ctx, idx);
   }
 
@@ -110,25 +146,42 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
       }
       probe_path(&idx.root.join(target), ctx, |p| idx.by_file.contains_key(p))
     };
-    // One key, picked as `tsc` picks it, and its targets in order (#141).
-    if let Some((alias, star)) = crate::deps::manifest::best_path_alias(ctx.path_aliases, spec) {
-      for (before, after) in &alias.targets {
-        // A target's `*` takes the matched part. A key without a `*` has
-        // none to give, and `tsc` reads such a target's `*` literally.
-        let target = match after {
-          Some(_) if alias.suffix.is_none() => continue,
-          Some(after) => format!("{before}{star}{after}"),
-          None => before.clone(),
-        };
-        // Joined once whole: `configs/../src/x` is `src/x`, and a target
-        // that leaves the root names no project file.
-        if let Some(p) = join_in_root(&alias.base, &target).and_then(under_root) {
+    let try_ts_settings = |path_aliases: &[crate::deps::manifest::PathAlias],
+                           base_url: Option<&str>|
+     -> Option<PathBuf> {
+      // One key, picked as `tsc` picks it, and its targets in order (#141).
+      if let Some((alias, star)) = crate::deps::manifest::best_path_alias(path_aliases, spec) {
+        for (before, after) in &alias.targets {
+          // A target's `*` takes the matched part. A key without a `*` has
+          // none to give, and `tsc` reads such a target's `*` literally.
+          let target = match after {
+            Some(_) if alias.suffix.is_none() => continue,
+            Some(after) => format!("{before}{star}{after}"),
+            None => before.clone(),
+          };
+          // Joined once whole: `configs/../src/x` is `src/x`, and a target
+          // that leaves the root names no project file.
+          if let Some(p) = join_in_root(&alias.base, &target).and_then(&under_root) {
+            return Some(p);
+          }
+        }
+      }
+      if let Some(base) = base_url {
+        if let Some(p) = join_in_root(base, spec).and_then(&under_root) {
           return Some(p);
         }
       }
+      None
+    };
+    if let Some(p) = try_ts_settings(ctx.path_aliases, ctx.base_url) {
+      return Some(p);
     }
-    let base = ctx.base_url?;
-    return under_root(join_in_root(base, spec)?);
+    if !ctx.root_path_aliases.is_empty() || ctx.root_base_url.is_some() {
+      if let Some(p) = try_ts_settings(ctx.root_path_aliases, ctx.root_base_url) {
+        return Some(p);
+      }
+    }
+    return resolve_workspace_package(spec, ctx, idx);
   }
 
   // Go `import "mymod/pkg/foo"` — strip the module prefix. The module may
@@ -270,8 +323,8 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
     return None;
   }
 
-  // Ruby: only `require_relative` resolves. Bare `require 'gem'` and
-  // `load`/`autoload` paths target $LOAD_PATH or installed gems.
+  // Ruby: a path with `./` or `../` is resolved above. Any other of a
+  // `require`, `load` or `autoload` targets $LOAD_PATH or an installed gem.
   if ctx.lang == Lang::Ruby {
     return None;
   }
@@ -371,8 +424,7 @@ pub(crate) fn lexical_join(dir: &Path, rel: &str) -> PathBuf {
 /// `a.b` and takes `resolve` alone: `tools/a.py` is not it.
 pub fn resolve_from_import(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<PathBuf> {
   resolve(spec, ctx, idx).or_else(|| {
-    let relative = spec.starts_with("./") || spec.starts_with("../");
-    if ctx.lang != Lang::Python || relative {
+    if ctx.lang != Lang::Python || spec.starts_with('.') {
       return None;
     }
     let (parent, _) = spec.rsplit_once(['/', '.'])?;
@@ -382,30 +434,52 @@ pub fn resolve_from_import(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) 
 
 /// Walk a relative `./x/y` style path against `from_file`'s directory.
 fn resolve_relative_path(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<PathBuf> {
-  let parent = ctx.from_file.parent()?;
-  let mut cur = parent.to_path_buf();
-  let mut remaining = spec;
-  while let Some(rest) = remaining.strip_prefix("../") {
-    cur = cur.parent()?.to_path_buf();
-    remaining = rest;
+  // `#include "/opt/x.h"` comes as `.//opt/x.h`, as in PHP and Ruby. In TS
+  // that is a file below the importer's folder.
+  let absolute = spec.strip_prefix("./").filter(|_| !is_ts(ctx.lang));
+  let absolute = absolute.filter(|path| Path::new(path).has_root());
+  let target = lexical_join(ctx.from_file.parent()?, absolute.unwrap_or(spec));
+  let is_ours = |p: &Path| p.starts_with(&idx.root) && p.is_file();
+  // `import ".."` asks for the `index.ts` of that folder, and not for a
+  // `src.ts` beside it.
+  if matches!(spec.rsplit('/').next(), Some("" | "." | "..")) {
+    return folder_index(&target, ctx.lang, is_ours);
   }
-  while let Some(rest) = remaining.strip_prefix("./") {
-    remaining = rest;
+  // Ruby reads `require './app'` from the folder it runs in, which is that of the
+  // file or one above it. `extract` puts the extension behind a
+  // `require_relative`, which starts at the file.
+  if ctx.lang == Lang::Ruby && !spec.ends_with(".rb") {
+    let named = format!("{spec}.rb");
+    let folders = ctx.from_file.ancestors().skip(1);
+    let mut folders = folders.take_while(|dir| dir.starts_with(&idx.root));
+    let other = |p: &PathBuf| is_ours(p) && p != ctx.from_file;
+    let found = folders.find_map(|dir| Some(lexical_join(dir, &named)).filter(other));
+    // `load './Rakefile'` names the file itself.
+    return found.or_else(|| probe_path(&target, ctx, is_ours));
   }
-  let target = cur.join(remaining);
-  if let Some(p) = probe_path(&target, ctx, Path::is_file) {
-    return Some(p);
+  probe_path(&target, ctx, is_ours)
+}
+
+fn is_ts(lang: Lang) -> bool {
+  matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
+}
+
+/// What an import of TS or JS can leave out at the end, in the order tried.
+const TS_EXTENSIONS: [&str; 10] = [
+  ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".json",
+];
+
+/// The file an import of the folder `dir` means.
+fn folder_index(dir: &Path, lang: Lang, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+  let index = |e: &&str| dir.join(format!("index{e}"));
+  match lang {
+    Lang::Python => {
+      let inits = ["__init__.py", "__init__.pyi"].iter();
+      inits.map(|name| dir.join(name)).find(|p| exists(p))
+    }
+    _ if is_ts(lang) => TS_EXTENSIONS.iter().map(index).find(|p| exists(p)),
+    _ => None,
   }
-  // Last-ditch: ask the suffix index using the relative key.
-  let rel = match target.strip_prefix(&idx.root) {
-    Ok(r) => r
-      .components()
-      .map(|c| c.as_os_str().to_string_lossy().into_owned())
-      .collect::<Vec<_>>()
-      .join("/"),
-    Err(_) => target.display().to_string(),
-  };
-  pick_closest(idx.lookup(&rel), ctx)
 }
 
 /// The file `target` names: the path itself, with the language's
@@ -425,23 +499,14 @@ fn probe_path(
     return Some(target.to_path_buf());
   }
   // Try common extensions for TS/JS.
-  if matches!(ctx.lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript) {
-    let ext_order: &[&str] = &[
-      ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".json",
-    ];
-    for e in ext_order {
+  if is_ts(ctx.lang) {
+    for e in TS_EXTENSIONS {
       let p = with_ext(target, e);
       if exists(&p) {
         return Some(p);
       }
     }
-    // Index file fallback.
-    for e in ext_order {
-      let p = target.join(format!("index{}", e));
-      if exists(&p) {
-        return Some(p);
-      }
-    }
+    return folder_index(target, ctx.lang, exists);
   }
   if ctx.lang == Lang::Python {
     for e in [".py", ".pyi"] {
@@ -450,8 +515,7 @@ fn probe_path(
         return Some(p);
       }
     }
-    let init = target.join("__init__.py");
-    if exists(&init) {
+    if let Some(init) = folder_index(target, ctx.lang, &exists) {
       return Some(init);
     }
     // The imported name may not be its own file — drop the trailing
@@ -464,9 +528,341 @@ fn probe_path(
           return Some(p);
         }
       }
-      let init_parent = parent.join("__init__.py");
-      if exists(&init_parent) {
-        return Some(init_parent);
+      return folder_index(parent, ctx.lang, exists);
+    }
+  }
+  None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExportResolution {
+  Found(PathBuf),
+  Blocked,
+  NotFound,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportPass {
+  /// Only active runtime conditions (`source`, `typescript`, `import`/`module`
+  /// or `require`, `node`, `default`).
+  Runtime,
+  /// Searching for custom/browser conditions (also descending through active
+  /// ancestor branches without accepting a target until a custom condition is
+  /// entered; never crossing `import`/`module` <-> `require` or `types`/`typings`).
+  Other,
+  /// Inside a custom condition branch during the custom-condition pass:
+  /// accepts targets and descends through active or nested custom conditions
+  /// (never crossing `import`/`module` <-> `require` or `types`/`typings`).
+  InOther,
+  /// Declaration-only `types`/`typings` fallback (descending through active or
+  /// custom ancestor branches without accepting targets until a `types`/`typings`
+  /// branch is entered; never crossing `import`/`module` <-> `require`).
+  Types,
+}
+
+/// Evaluate a preserved `ExportTarget` tree in manifest declaration order:
+/// - `ExportPass::Runtime`: active runtime conditions (`source`, `typescript`,
+///   `import`/`module` or `require`, `node`, `default`). A matching `null`
+///   branch returns `Blocked` immediately so later conditions cannot bypass it.
+/// - `ExportPass::Other`: searching for custom/browser conditions, descending
+///   through active ancestor branches without accepting targets until a custom
+///   condition is entered (never crossing `import`/`module` <-> `require` or
+///   `types`/`typings`).
+/// - `ExportPass::InOther`: inside a custom condition branch, accepting targets
+///   and descending through active or nested custom conditions.
+/// - `ExportPass::Types`: declaration-only `types`/`typings` fallback,
+///   including ones nested inside active or custom condition branches.
+fn eval_export_target(
+  node: &crate::deps::manifest::ExportTarget,
+  active_conditions: &[&str],
+  is_require: bool,
+  pass: ExportPass,
+  expand: &impl Fn(&str) -> String,
+  try_target: &impl Fn(&str) -> Option<PathBuf>,
+) -> ExportResolution {
+  use crate::deps::manifest::ExportTarget;
+
+  let is_opposite = |c: &str| {
+    if is_require {
+      matches!(c, "import" | "module")
+    } else {
+      c == "require"
+    }
+  };
+  let is_types = |c: &str| matches!(c, "types" | "typings");
+
+  match node {
+    ExportTarget::Null => match pass {
+      ExportPass::Runtime | ExportPass::InOther => ExportResolution::Blocked,
+      ExportPass::Other | ExportPass::Types => ExportResolution::NotFound,
+    },
+    ExportTarget::Path(raw) => match pass {
+      ExportPass::Runtime | ExportPass::InOther => match try_target(&expand(raw)) {
+        Some(p) => ExportResolution::Found(p),
+        None => ExportResolution::NotFound,
+      },
+      ExportPass::Other | ExportPass::Types => ExportResolution::NotFound,
+    },
+    ExportTarget::Array(items) => {
+      let mut saw_non_blocked = false;
+      for item in items {
+        match eval_export_target(
+          item,
+          active_conditions,
+          is_require,
+          pass,
+          expand,
+          try_target,
+        ) {
+          ExportResolution::Found(p) => return ExportResolution::Found(p),
+          ExportResolution::Blocked => {}
+          ExportResolution::NotFound => saw_non_blocked = true,
+        }
+      }
+      if !items.is_empty() && !saw_non_blocked {
+        ExportResolution::Blocked
+      } else {
+        ExportResolution::NotFound
+      }
+    }
+    ExportTarget::Conditions(entries) => {
+      for (cond, child) in entries {
+        let c = cond.as_str();
+        let active = active_conditions.contains(&c);
+        let custom = !active && !is_opposite(c) && !is_types(c);
+        let next_pass = match pass {
+          ExportPass::Runtime if active => ExportPass::Runtime,
+          ExportPass::Other if active => ExportPass::Other,
+          ExportPass::Other if custom => ExportPass::InOther,
+          ExportPass::InOther if active || custom => ExportPass::InOther,
+          ExportPass::Types if is_types(c) => ExportPass::Runtime,
+          ExportPass::Types if active || custom => ExportPass::Types,
+          _ => continue,
+        };
+        let res = eval_export_target(
+          child,
+          active_conditions,
+          is_require,
+          next_pass,
+          expand,
+          try_target,
+        );
+        match res {
+          ExportResolution::Found(p) => return ExportResolution::Found(p),
+          ExportResolution::Blocked => {
+            // Only an active (or matched `types`) branch blocks sibling
+            // conditions and subsequent passes; `null` under an inactive custom
+            // condition (e.g. `"browser": null`) only disables that branch.
+            if !custom {
+              return ExportResolution::Blocked;
+            }
+          }
+          ExportResolution::NotFound => {}
+        }
+      }
+      ExportResolution::NotFound
+    }
+  }
+}
+
+/// Resolve a TS/JS bare specifier against monorepo workspace packages
+/// discovered from `package.json` `"workspaces"` / `pnpm-workspace.yaml` (#302).
+fn resolve_workspace_package(
+  spec: &str,
+  ctx: &ResolveCtx<'_>,
+  idx: &SuffixIndex,
+) -> Option<PathBuf> {
+  use crate::deps::manifest::{best_package_export, join_in_dir, join_in_root};
+
+  if ctx.workspace_packages.is_empty() {
+    return None;
+  }
+
+  let mut matches: Vec<(&crate::deps::manifest::WorkspacePackage, Option<&str>)> = Vec::new();
+  for pkg in ctx.workspace_packages {
+    if spec == pkg.name {
+      matches.push((pkg, None));
+    } else if let Some(rest) = spec.strip_prefix(pkg.name.as_str()) {
+      if let Some(subpath) = rest.strip_prefix('/') {
+        if !subpath.is_empty() {
+          matches.push((pkg, Some(subpath)));
+        }
+      }
+    }
+  }
+  if matches.is_empty() {
+    return None;
+  }
+  // Longest package name first, then nearest to the importer on duplicate names.
+  matches.sort_by(|a, b| {
+    b.0
+      .name
+      .len()
+      .cmp(&a.0.name.len())
+      .then_with(|| {
+        let ca = shared_leading_segments(ctx.from_file, &idx.root.join(&a.0.dir));
+        let cb = shared_leading_segments(ctx.from_file, &idx.root.join(&b.0.dir));
+        cb.cmp(&ca)
+      })
+      .then_with(|| a.0.dir.cmp(&b.0.dir))
+  });
+
+  let exists = |p: &Path| idx.by_file.contains_key(p);
+  // Probe a workspace path preferring executable implementations over `.d.ts`:
+  // 1. TypeScript source counterpart (`.ts`/`.tsx`/`.mts`/`.cts`) for JS specifiers
+  //    regardless of importer language,
+  // 2. the exact indexed target (e.g. `index.js` instead of sibling `index.d.ts`),
+  // 3. `probe_path` fallback (extension probing, `index.*`, or `.d.ts`).
+  let probe_pkg_rel = |rel: String| -> Option<PathBuf> {
+    if !may_name_an_indexed_file(idx, &rel) {
+      return None;
+    }
+    let abs = idx.root.join(&rel);
+    if let Some(name) = abs.file_name().and_then(|n| n.to_str()) {
+      let runtime_subs: Option<(&str, &[&str])> = if let Some(stem) = name.strip_suffix(".js") {
+        Some((stem, &[".ts", ".tsx"]))
+      } else if let Some(stem) = name.strip_suffix(".jsx") {
+        Some((stem, &[".tsx"]))
+      } else if let Some(stem) = name.strip_suffix(".mjs") {
+        Some((stem, &[".mts"]))
+      } else {
+        name.strip_suffix(".cjs").map(|stem| (stem, &[".cts"][..]))
+      };
+      if let Some((stem, exts)) = runtime_subs {
+        if let Some(src) = exts
+          .iter()
+          .map(|e| abs.with_file_name(format!("{stem}{e}")))
+          .find(|c| exists(c))
+        {
+          return Some(src);
+        }
+      }
+    }
+    if exists(&abs) {
+      return Some(abs);
+    }
+    probe_path(&abs, ctx, exists)
+  };
+  let try_src_rel = |pkg_dir: &str, src_rel: &str| -> Option<PathBuf> {
+    // Map declaration output paths (`.d.ts`/`.d.mts`/`.d.cts`) to runtime TS sources first.
+    let dts_subs: Option<(&str, &[&str])> = if let Some(stem) = src_rel.strip_suffix(".d.ts") {
+      Some((stem, &[".ts", ".tsx"]))
+    } else if let Some(stem) = src_rel.strip_suffix(".d.mts") {
+      Some((stem, &[".mts"]))
+    } else {
+      src_rel
+        .strip_suffix(".d.cts")
+        .map(|stem| (stem, &[".cts"][..]))
+    };
+    if let Some((stem, exts)) = dts_subs {
+      for ext in exts {
+        if let Some(joined) = join_in_dir(pkg_dir, &format!("{stem}{ext}")) {
+          if let Some(p) = probe_pkg_rel(joined) {
+            return Some(p);
+          }
+        }
+      }
+    }
+    join_in_dir(pkg_dir, src_rel).and_then(&probe_pkg_rel)
+  };
+
+  // Try `target` strictly inside `pkg_dir`; when a compiled output path under
+  // `dist/`, `build/`, or `lib/` is gitignored and therefore not indexed, fall back to `src/`.
+  let try_pkg_target = |pkg_dir: &str, target: &str| -> Option<PathBuf> {
+    // Guard against `..` escaping `pkg_dir` (even while staying inside the repo).
+    let rel_in_pkg = join_in_root("", target)?;
+    if let Some(p) = join_in_dir(pkg_dir, &rel_in_pkg).and_then(&probe_pkg_rel) {
+      return Some(p);
+    }
+    if let Some(rest) = rel_in_pkg
+      .strip_prefix("dist/")
+      .or_else(|| rel_in_pkg.strip_prefix("build/"))
+      .or_else(|| rel_in_pkg.strip_prefix("lib/"))
+    {
+      let src_rel = format!("src/{rest}");
+      if let Some(p) = try_src_rel(pkg_dir, &src_rel) {
+        return Some(p);
+      }
+    }
+    None
+  };
+
+  let active_conditions: &[&str] = if ctx.is_require {
+    &["source", "typescript", "require", "node", "default"]
+  } else {
+    &[
+      "source",
+      "typescript",
+      "import",
+      "module",
+      "node",
+      "default",
+    ]
+  };
+  for (pkg, subpath) in matches {
+    if let Some(exports) = &pkg.exports {
+      let export_key = match subpath {
+        None => ".".to_string(),
+        Some(sub) => format!("./{sub}"),
+      };
+      if let Some((entry, star)) = best_package_export(exports, &export_key) {
+        let expand = |raw: &str| {
+          if entry.suffix.is_some() {
+            raw.replace('*', star)
+          } else {
+            raw.to_string()
+          }
+        };
+        let try_target = |t: &str| try_pkg_target(&pkg.dir, t);
+        for pass in [ExportPass::Runtime, ExportPass::Other, ExportPass::Types] {
+          match eval_export_target(
+            &entry.target,
+            active_conditions,
+            ctx.is_require,
+            pass,
+            &expand,
+            &try_target,
+          ) {
+            ExportResolution::Found(p) => return Some(p),
+            ExportResolution::Blocked => return None,
+            ExportResolution::NotFound => {}
+          }
+        }
+      }
+      // Explicit `"exports"` encapsulates the package — do not bypass it.
+      continue;
+    }
+
+    match subpath {
+      None => {
+        // Runtime implementation entries first (respecting `require` vs `import`),
+        // then `index` / `src/index`, and declaration-only `types` last.
+        let runtime: [Option<&str>; 2] = if ctx.is_require {
+          [pkg.main.as_deref(), pkg.module.as_deref()]
+        } else {
+          [pkg.module.as_deref(), pkg.main.as_deref()]
+        };
+        for entry in runtime.into_iter().flatten() {
+          if let Some(p) = try_pkg_target(&pkg.dir, entry) {
+            return Some(p);
+          }
+        }
+        if let Some(p) = try_pkg_target(&pkg.dir, "index") {
+          return Some(p);
+        }
+        if let Some(p) = try_pkg_target(&pkg.dir, "src/index") {
+          return Some(p);
+        }
+        if let Some(types) = pkg.types.as_deref() {
+          if let Some(p) = try_pkg_target(&pkg.dir, types) {
+            return Some(p);
+          }
+        }
+      }
+      Some(sub) => {
+        if let Some(p) = try_pkg_target(&pkg.dir, sub) {
+          return Some(p);
+        }
       }
     }
   }

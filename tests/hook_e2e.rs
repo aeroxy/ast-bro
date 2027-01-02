@@ -19,22 +19,35 @@ fn big_file(dir: &TempDir) -> std::path::PathBuf {
 }
 
 fn run_hook(protocol: &str, stdin: &str, args: &[&str]) -> (String, String, i32) {
+  run_hook_in(None, protocol, stdin, args)
+}
+
+/// [`run_hook`] in a session that Claude Code started in `project`.
+fn run_hook_in(
+  project: Option<&std::path::Path>,
+  protocol: &str,
+  stdin: &str,
+  args: &[&str],
+) -> (String, String, i32) {
   let mut cmd = Command::new(binary());
   cmd
     .arg("hook")
     .arg("--protocol")
     .arg(protocol)
     .args(args)
+    // Set where an agent runs the tests, whose folder holds no fixture.
+    .env_remove("CLAUDE_PROJECT_DIR")
+    .envs(project.map(|p| ("CLAUDE_PROJECT_DIR", p)))
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
   let mut child = cmd.spawn().expect("spawn ast-bro");
-  child
-    .stdin
-    .as_mut()
-    .unwrap()
-    .write_all(stdin.as_bytes())
-    .unwrap();
+  // A rejected call exits without reading its input, which can close the pipe
+  // before this write (#321).
+  let written = child.stdin.as_mut().unwrap().write_all(stdin.as_bytes());
+  if let Err(e) = written {
+    assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+  }
   let out = child.wait_with_output().unwrap();
   (
     String::from_utf8_lossy(&out.stdout).to_string(),
@@ -229,6 +242,100 @@ fn claude_code_post_tool_use_passes_through_small_file() {
   assert!(stdout.contains("\"continue\":true"), "stdout: {}", stdout);
 }
 
+/// The refusal before a read takes the place of the question whether the agent
+/// may see the file, so a file outside the workspace is the user's to allow
+/// (#54).
+#[test]
+fn a_read_outside_the_workspace_reaches_the_permission_prompt() {
+  let (work, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+  let p = big_file(&other);
+  let substituted = |protocol: &str, event: serde_json::Value, project| {
+    let (stdout, _, code) = run_hook_in(project, protocol, &event.to_string(), &[]);
+    assert_eq!(code, 0);
+    stdout.contains("ast-bro")
+  };
+  let claude = |cwd: &TempDir, event: &str| {
+    serde_json::json!({
+      "hook_event_name": event, "session_id": "s", "cwd": cwd.path(),
+      "tool_name": "Read", "tool_input": {"file_path": p}
+    })
+  };
+  assert!(!substituted(
+    "claude-code",
+    claude(&work, "PreToolUse"),
+    None
+  ));
+  assert!(substituted(
+    "claude-code",
+    claude(&other, "PreToolUse"),
+    None
+  ));
+  // Claude has moved on from the folder the session started in.
+  assert!(!substituted(
+    "claude-code",
+    claude(&work, "PreToolUse"),
+    Some(other.path())
+  ));
+  // Pi asks before no read, and sends the event without a session.
+  let mut pi = claude(&work, "PreToolUse");
+  pi.as_object_mut().unwrap().remove("session_id");
+  assert!(substituted("claude-code", pi, None));
+  // The host has refused the file's size here, after its own check.
+  assert!(substituted(
+    "claude-code",
+    claude(&work, "PostToolUseFailure"),
+    None
+  ));
+  let gemini = |cwd: &TempDir| {
+    serde_json::json!({
+      "cwd": cwd.path(), "tool_name": "read_file", "tool_input": {"file_path": p}
+    })
+  };
+  assert!(!substituted("gemini", gemini(&work), None));
+  assert!(substituted("gemini", gemini(&other), None));
+  // A relative path starts at `cwd`, and not where the hook runs.
+  let mut relative = gemini(&other);
+  relative["tool_input"]["file_path"] = "big.rs".into();
+  assert!(substituted("gemini", relative, None));
+}
+
+/// A UTF-16 script without an extension: both its shebang and its lines are
+/// found (#301). One byte of `上` is that of a newline.
+#[test]
+fn a_utf16_script_is_answered_with_its_map() {
+  let dir = TempDir::new().unwrap();
+  let p = dir.path().join("deploy");
+  for (code, is_long) in [("def f(): pass\n", true), ("# 上 ", false)] {
+    let text = format!("\u{feff}#!/usr/bin/env python3\n{}", code.repeat(300));
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&p, bytes).unwrap();
+    let event = serde_json::json!({"tool_name": "Read", "tool_input": {"file_path": p}});
+    let (stdout, _, _) = run_hook("claude-code", &event.to_string(), &[]);
+    assert_eq!(stdout.contains("def f()"), is_long, "{stdout}");
+    assert_eq!(!stdout.contains("\"continue\":true"), is_long, "{stdout}");
+  }
+}
+
+/// A video can have the extension of a source file. The host refuses to read a
+/// large one, and its map would be junk.
+#[test]
+fn a_binary_file_gets_no_map() {
+  let dir = TempDir::new().unwrap();
+  let p = dir.path().join("clip.ts");
+  std::fs::write(&p, b"G\0\xff\x10 if (a) { b(); }\n".repeat(300)).unwrap();
+  for (event, args) in [
+    ("PreToolUse", &[][..]),
+    ("PreToolUse", &["--always"]),
+    ("PostToolUseFailure", &[]),
+  ] {
+    let event = serde_json::json!({
+      "hook_event_name": event, "tool_name": "Read", "tool_input": {"file_path": p}
+    });
+    let (stdout, _, _) = run_hook("claude-code", &event.to_string(), args);
+    assert!(stdout.contains("\"continue\":true"), "{event}: {stdout}");
+  }
+}
+
 #[test]
 fn claude_code_pass_through_for_png() {
   let stdin = r#"{"tool_name":"Read","tool_input":{"file_path":"image.png"}}"#;
@@ -255,7 +362,7 @@ fn gemini_substitutes_for_big_file() {
   let dir = TempDir::new().unwrap();
   let p = big_file(&dir);
   let stdin = serde_json::json!({
-      "tool_name": "read_file", "tool_input": {"absolute_path": p}
+      "tool_name": "read_file", "tool_input": {"file_path": p}
   })
   .to_string();
   let (stdout, _, code) = run_hook("gemini", &stdin, &["--min-lines", "200"]);

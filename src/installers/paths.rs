@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 pub fn home() -> Result<PathBuf, String> {
   dirs::home_dir().ok_or_else(|| "cannot resolve user home directory".to_string())
@@ -28,17 +27,35 @@ pub fn expand_tilde(path: &Path, home: &Path) -> PathBuf {
   }
 }
 
-/// True if `name` resolves to an executable on the user's $PATH. Used
-/// by adapters' `detect()` so `--all` can skip CLIs the user doesn't
-/// actually have installed.
+/// True if `name` is an executable on the user's $PATH. Used by adapters'
+/// `detect()` so `--all` can skip CLIs the user doesn't actually have
+/// installed. Not every system has a `which` to ask.
 pub fn binary_on_path(name: &str) -> bool {
-  Command::new("which")
-    .arg(name)
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .status()
-    .map(|s| s.success())
-    .unwrap_or(false)
+  let path = std::env::var_os("PATH").unwrap_or_default();
+  // An empty entry is the current folder, but none on Windows.
+  std::env::split_paths(&path)
+    .filter(|dir| cfg!(unix) || !dir.as_os_str().is_empty())
+    .any(|dir| is_executable(&dir.join(name)))
+}
+
+#[cfg(unix)]
+fn is_executable(file: &Path) -> bool {
+  use std::os::unix::fs::PermissionsExt;
+  let meta = file.metadata();
+  meta.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Windows runs a file that has one of these extensions behind the name.
+#[cfg(not(unix))]
+fn is_executable(file: &Path) -> bool {
+  let known = std::env::var("PATHEXT").ok().filter(|p| !p.is_empty());
+  let known = known.unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+  let mut known = known.split(';').filter(|e| !e.is_empty());
+  known.any(|extension| {
+    let mut file = file.as_os_str().to_owned();
+    file.push(extension);
+    Path::new(&file).is_file()
+  })
 }
 
 #[cfg(test)]

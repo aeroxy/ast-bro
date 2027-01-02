@@ -28,7 +28,12 @@ pub fn decide(event: &ToolCallEvent, opts: &DecideOpts, channel: Channel) -> Dec
   if event.has_offset_or_limit && !channel.is_additive() {
     return Decision::PassThrough;
   }
-  if !crate::main_helpers::can_parse_for_hook(path) {
+  // A refusal before the read settles whether the agent may see the file. For
+  // one outside the workspace that is the user's to say (#54).
+  if channel == Channel::Deny && !in_workspace(path, event.workspace.as_deref()) {
+    return Decision::PassThrough;
+  }
+  if !crate::main_helpers::can_parse_for_hook(path) || !is_text(path) {
     return Decision::PassThrough;
   }
   if !opts.always && !channel.is_additive() {
@@ -43,23 +48,34 @@ pub fn decide(event: &ToolCallEvent, opts: &DecideOpts, channel: Channel) -> Dec
   }
 }
 
-fn line_count_at_least(path: &Path, threshold: usize) -> std::io::Result<bool> {
+/// Whether `path` is in the folder `workspace`, or there is none to tell by.
+fn in_workspace(path: &Path, workspace: Option<&Path>) -> bool {
+  let Some(folder) = workspace else {
+    return true;
+  };
+  match (path.canonicalize(), folder.canonicalize()) {
+    (Ok(path), Ok(folder)) => path.starts_with(folder),
+    _ => false,
+  }
+}
+
+/// Whether the head of a file is text, which holds no NUL. A video called `a.ts`
+/// does, and its map is junk.
+fn is_text(path: &Path) -> bool {
   use std::io::{BufRead, BufReader};
   // A FIFO given as the path would block an ordinary open (#163).
-  let f = crate::file_filter::open_regular(path)?;
-  if (f.metadata()?.len() as usize) < threshold {
-    return Ok(false);
-  }
-  let r = BufReader::new(f);
-  let mut count = 0usize;
-  for line in r.lines() {
-    line?;
-    count += 1;
-    if count >= threshold {
-      return Ok(true);
-    }
-  }
-  Ok(false)
+  let Ok(file) = crate::file_filter::open_regular(path) else {
+    return false;
+  };
+  let mut file = BufReader::new(file);
+  let head = file.fill_buf().map(<[u8]>::to_vec);
+  head.is_ok_and(|h| !crate::file_filter::decode_source(h).contains('\0'))
+}
+
+fn line_count_at_least(path: &Path, threshold: usize) -> std::io::Result<bool> {
+  let last = threshold.saturating_sub(1);
+  let text = crate::file_filter::read_source(path)?;
+  Ok(text.lines().nth(last).is_some())
 }
 
 /// Detail the hook sheds, in order, to bring a map under its channel's [`Budget`].
@@ -492,7 +508,34 @@ mod tests {
       tool_name: tool.to_string(),
       file_path: path,
       has_offset_or_limit: offset,
+      workspace: None,
     }
+  }
+
+  #[test]
+  fn a_file_outside_the_workspace_is_left_to_the_host() {
+    let (work, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let source: String = (0..300).map(|i| format!("fn f{i}() {{}}\n")).collect();
+    let (inside, outside) = (work.path().join("a.rs"), other.path().join("b.rs"));
+    std::fs::write(&inside, &source).unwrap();
+    std::fs::write(&outside, &source).unwrap();
+    let substitutes = |file: &Path, workspace: Option<&Path>, channel| {
+      let mut event = ev("Read", Some(file.to_path_buf()), false);
+      event.workspace = workspace.map(Path::to_path_buf);
+      matches!(
+        decide(&event, &opts(), channel),
+        Decision::Substitute { .. }
+      )
+    };
+    let here = Some(work.path());
+    assert!(substitutes(&inside, here, Channel::Deny));
+    assert!(!substitutes(&outside, here, Channel::Deny));
+    // A folder that is gone holds no file.
+    let gone = work.path().join("gone");
+    assert!(!substitutes(&outside, Some(&gone), Channel::Deny));
+    // Nothing to tell by, and a read that the user has settled already.
+    assert!(substitutes(&outside, None, Channel::Deny));
+    assert!(substitutes(&outside, here, Channel::Augment));
   }
 
   fn preamble(text: &str) -> MapUnit {
