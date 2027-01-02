@@ -190,7 +190,7 @@ fn _walk_module<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declar
 }
 
 /// The declaration `node`. Its calls start with those that run where it stands: in its
-/// decorators and in the base of a class (#333).
+/// decorators, and in the base and the `static { … }` blocks of a class (#333).
 fn _node_to_decl<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
@@ -199,7 +199,10 @@ fn _node_to_decl<'a, D: Doc>(
 ) -> Option<Declaration> {
   let mut decl = _node_to_decl_alone(node, src, _inside_class, _inside_interface)?;
   let base = node.children().find(|c| c.kind() == "class_heritage");
-  let parts = _decorators(node).into_iter().chain(base);
+  let body = node.field("body").filter(|b| b.kind() == "class_body");
+  let blocks = body.iter().flat_map(|b| b.children().collect::<Vec<_>>());
+  let blocks = blocks.filter(|c| c.kind() == "class_static_block");
+  let parts = _decorators(node).into_iter().chain(base).chain(blocks);
   let mut calls: Vec<_> = parts.flat_map(|p| _calls_of(&p, &p, src)).collect();
   calls.append(&mut decl.calls);
   decl.calls = calls;

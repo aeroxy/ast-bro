@@ -518,6 +518,7 @@ pub fn run_with_table(
             through_path: raw.through_path,
             is_typed: raw.receiver_type.is_some(),
             nesting: &raw.nesting,
+            in_header: raw.receiver_scope == ReceiverScope::Header,
           };
           let only = |callable| only_ones.get(&(callable, call.name)).copied();
           let found = call.target(types, callable_meta, |qn| defined_qns.contains(qn), only);
@@ -1068,6 +1069,28 @@ pub fn run_with_table(
   forward
 }
 
+/// The scope whose names a call by `source` sees first: the one around it, or its
+/// own for what a type or a Ruby module runs itself (`init { … }`). What a Python
+/// or TypeScript class calls stands outside of it, in its decorators and bases.
+pub(crate) fn scope_of<'q>(
+  source: &'q Qn,
+  types: &TypeTables,
+  callable_meta: &HashMap<Qn, CallableMeta>,
+) -> &'q str {
+  let outside = matches!(
+    qn_lang(source),
+    Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
+  );
+  let runs_itself = || match callable_meta.get(source) {
+    Some(meta) => meta.kind == "namespace",
+    None => types.meta(source).is_some(),
+  };
+  match !outside && runs_itself() {
+    true => source.as_str(),
+    false => source.as_str().rsplit_once("::").map_or("", |(s, _)| s),
+  }
+}
+
 /// What `calls::construct` reads of a raw edge.
 fn built(raw: &RawEdge, lang: Option<Lang>) -> Built<'_> {
   Built {
@@ -1078,6 +1101,7 @@ fn built(raw: &RawEdge, lang: Option<Lang>) -> Built<'_> {
     kind: raw.kind,
     line: raw.line,
     implicit: raw.receiver_scope == ReceiverScope::Implicit,
+    in_header: raw.receiver_scope == ReceiverScope::Header,
   }
 }
 
@@ -2235,7 +2259,12 @@ pub(crate) fn resolve_scoped<'a>(
       .chain(std::iter::once(Vec::new()))
       .collect(),
     ReceiverScope::Lexical => {
-      let enclosing = enclosing_parts(caller);
+      // What a class runs itself sees its own names first.
+      let all: Vec<&str> = caller.0.split("::").skip(1).collect();
+      let enclosing = match is_scope(&dotted_path(&all)) {
+        true => all,
+        false => enclosing_parts(caller),
+      };
       (0..=enclosing.len())
         .rev()
         .map(|depth| dotted_path(&enclosing[..depth]))

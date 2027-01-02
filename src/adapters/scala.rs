@@ -291,6 +291,7 @@ fn _type_to_decl<'a, D: Doc>(
     }
   }
 
+  let calls = _type_calls(node, src, &children);
   let range = node.range();
   Declaration {
     kind,
@@ -311,7 +312,7 @@ fn _type_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -364,6 +365,7 @@ fn _enum_to_decl<'a, D: Doc>(
     }
   }
 
+  let calls = _type_calls(node, src, &children);
   let range = node.range();
   Declaration {
     kind: DeclarationKind::Enum,
@@ -384,7 +386,7 @@ fn _enum_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -481,6 +483,7 @@ fn _given_to_decl<'a, D: Doc>(
     }
   }
 
+  let calls = _type_calls(node, src, &children);
   let range = node.range();
   Some(Declaration {
     kind: DeclarationKind::Class,
@@ -501,7 +504,7 @@ fn _given_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   })
 }
 
@@ -548,6 +551,7 @@ fn _package_object_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declar
     }
   }
 
+  let calls = _type_calls(node, src, &children);
   let range = node.range();
   Declaration {
     kind: DeclarationKind::Class,
@@ -568,7 +572,7 @@ fn _package_object_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declar
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -1007,6 +1011,36 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
     _walk_calls_in_body(&part, src, &mut out);
   }
   crate::adapters::base::mark_own_names(&mut out, &_parameter_names(node, true));
+  crate::adapters::base::mark_given(&mut out, &_parameter_names(node, false));
+  out
+}
+
+/// The calls that the type `node` makes itself when it is built: in the defaults of
+/// its plain parameters, in what it gives to its base, and in the statements of its
+/// body, as ScalaTest's `test("…") { … }`. Its declarations `children` have their
+/// own.
+fn _type_calls<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  children: &[Declaration],
+) -> Vec<CallSite> {
+  let parameters = node.children().filter(|c| c.kind() == "class_parameters");
+  let parameters = parameters.flat_map(|n| super::base::loose(&n, children));
+  let mut out = Vec::new();
+  for part in node.field("extend").into_iter().chain(parameters) {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
+  super::base::mark_header(&mut out);
+  let header = out.len();
+  let body = node.field("body");
+  for part in body.iter().flat_map(|n| super::base::loose(n, children)) {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
+  // What the body imports is none of the header's.
+  let mut names = _parameter_names(node, false);
+  names.extend(node.parent().iter().flat_map(|n| _parameter_names(n, true)));
+  crate::adapters::base::mark_own_names(&mut out[..header], &names);
+  crate::adapters::base::mark_own_names(&mut out[header..], &_parameter_names(node, true));
   crate::adapters::base::mark_given(&mut out, &_parameter_names(node, false));
   out
 }

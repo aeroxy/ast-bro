@@ -36,7 +36,7 @@ use crate::calls::graph::{
 };
 use crate::calls::pass::file_rel;
 use crate::calls::receiver::{rust_follow, Followed, RustFollowCtx, TypeTables};
-use crate::calls::resolve::{can_reach, python_import_parent, resolve_ctx, Scopes};
+use crate::calls::resolve::{can_reach, python_import_parent, resolve_ctx, scope_of, Scopes};
 use crate::core::{ImportBinding, Visible};
 use crate::deps::extract::{RawImport, UseScope};
 use crate::deps::graph::ImportKind;
@@ -59,6 +59,8 @@ pub(crate) struct Built<'a> {
   pub line: u32,
   /// `ReceiverScope::Implicit`.
   pub implicit: bool,
+  /// `ReceiverScope::Header`.
+  pub in_header: bool,
 }
 
 /// The receiver of a call as [`Built`] has it: `self::Tax(1)` is `Tax(1)`.
@@ -498,7 +500,11 @@ impl<'a> Lookup<'a> {
     if b.kind != CallKindCompat::Call {
       return None;
     }
-    let scope = b.source.as_str().rsplit_once("::").map_or("", |(s, _)| s);
+    let mut scope = scope_of(b.source, types, self.reexports.callable_meta);
+    if b.in_header && b.lang == Some(Lang::Scala) {
+      // It sees nothing of the body.
+      scope = scope.rsplit_once("::").map_or("", |(around, _)| around);
+    }
     let mut place = Place::new(self, b.source.file(), scope, b.line, Some(functions));
     place.implicit = b.implicit;
     let path = match b.receiver {

@@ -200,6 +200,15 @@ fn _type_to_decl<'a, D: Doc>(
     }
   }
 
+  // Its initializer blocks, `static { … }` and `{ … }`.
+  let mut calls = Vec::new();
+  for part in node
+    .field("body")
+    .iter()
+    .flat_map(|b| super::base::loose(b, &children))
+  {
+    _walk_calls_in_body(&part, src, &mut calls);
+  }
   let range = node.range();
   Declaration {
     kind,
@@ -220,7 +229,7 @@ fn _type_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 

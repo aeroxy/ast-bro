@@ -8,9 +8,9 @@
 use crate::calls::graph::{type_key, CallEdge, CallKindCompat, CallableMeta, Qn, TypeMeta};
 use crate::calls::receiver::{interfaces_have_bodies, TypeTables, WALK_CAP};
 use crate::calls::resolve::{
-  admits_by_method_rule, admits_on_object, bare_call_reaches_methods, is_on_base, qn_lang,
+  admits_by_method_rule, admits_on_object, bare_call_reaches_methods, is_on_base, qn_lang, scope_of,
 };
-use crate::core::strip_type_arguments;
+use crate::core::{strip_type_arguments, ReceiverScope};
 use crate::deps::resolver::Lang;
 use std::collections::{HashMap, HashSet};
 
@@ -27,6 +27,8 @@ pub(crate) struct OwnCall<'a> {
   pub is_typed: bool,
   /// The types whose members it sees before the scopes around it (`RawEdge::nesting`).
   pub nesting: &'a [String],
+  /// `ReceiverScope::Header`.
+  pub in_header: bool,
 }
 
 /// Which of the types that a class extends count for a call in it.
@@ -48,6 +50,7 @@ impl<'a> OwnCall<'a> {
       through_path: e.through_path,
       is_typed: e.receiver_type.is_some(),
       nesting: &e.nesting,
+      in_header: e.receiver_scope == ReceiverScope::Header,
     }
   }
 
@@ -122,18 +125,25 @@ impl<'a> OwnCall<'a> {
     };
     let is_extended = !self.nesting.is_empty() || is_extension(self.source);
     let is_extended = receiver.is_some() && is_extended;
-    let mut scope = self.source.as_str();
-    while let Some((around, _)) = scope.rsplit_once("::") {
-      scope = around;
+    let class = types.meta(self.source).filter(|_| receiver.is_some());
+    let mut scope = match class {
+      // `this` of what a class runs itself (`static { this.init(); }`).
+      Some(_) => Some(self.source.as_str()),
+      None => Some(scope_of(self.source, types, callable_meta)),
+    };
+    let header = scope.filter(|_| self.in_header);
+    while let Some(here) = scope {
       let found = match self.bases(receiver) {
-        Bases::None => has(scope),
-        Bases::Known => self.known_member(scope, types, &has),
-        Bases::All => self.member(scope, types, &has)?,
+        _ if header == Some(here) => of_companion(&self.lineage(here, types), &has),
+        Bases::None => has(here),
+        Bases::Known => self.known_member(here, types, &has),
+        Bases::All => self.member(here, types, &has)?,
       };
       let found = found.filter(|qn| !is_extended || is_extension(qn));
       if found.is_some() || receiver.is_some() && !is_extended {
         return found;
       }
+      scope = here.rsplit_once("::").map(|(around, _)| around);
     }
     let constructor = only(Callable::Constructor).filter(|_| builds);
     let only = constructor.or_else(|| only(Callable::Function));
@@ -187,11 +197,7 @@ impl<'a> OwnCall<'a> {
       let is_known = classes.iter().all(|(.., has_all)| *has_all);
       return is_known.then_some(found);
     }
-    let companion = |(class, meta, _): &(Qn, &TypeMeta, bool)| {
-      let name = meta.companion.as_ref()?;
-      has(&format!("{class}::{name}"))
-    };
-    Some(all.iter().find_map(companion))
+    Some(of_companion(&all, has))
   }
 
   /// [`Self::member`] for [`Bases::Known`]. An interface has a method to call in few
@@ -294,6 +300,17 @@ fn python_order(classes: &[&Qn], bases: &HashMap<Qn, Vec<Qn>>) -> Option<Vec<Qn>
   }
   let order = orders.remove(classes.last()?)?;
   Some(order.into_iter().cloned().collect())
+}
+
+/// What the Kotlin companion of one of the types `lineage` has.
+fn of_companion(
+  lineage: &[(Qn, &TypeMeta, bool)],
+  has: &impl Fn(&str) -> Option<Qn>,
+) -> Option<Qn> {
+  lineage.iter().find_map(|(class, meta, _)| {
+    let name = meta.companion.as_ref()?;
+    has(&format!("{class}::{name}"))
+  })
 }
 
 /// The type that `written` is for the type `from`, if its file has it: the nearest `Base`, or

@@ -540,6 +540,7 @@ fn _type_to_decl<'a, D: Doc>(
 
   let mut children = _primary_ctor_fields(node, src);
   children.extend(_collect_type_children(node, src, kind.as_str()));
+  let calls = _type_calls(node, src, &children);
 
   let range = node.range();
   Declaration {
@@ -561,7 +562,7 @@ fn _type_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -577,6 +578,7 @@ fn _object_to_decl<'a, D: Doc>(
   let signature = _type_signature(node, src);
 
   let children = _collect_type_children(node, src, DeclarationKind::Class.as_str());
+  let calls = _type_calls(node, src, &children);
 
   let range = node.range();
   Declaration {
@@ -598,7 +600,7 @@ fn _object_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -614,6 +616,7 @@ fn _companion_to_decl<'a, D: Doc>(
   let signature = _type_signature(node, src);
 
   let children = _collect_type_children(node, src, DeclarationKind::Class.as_str());
+  let calls = _type_calls(node, src, &children);
 
   let range = node.range();
   Declaration {
@@ -635,7 +638,7 @@ fn _companion_to_decl<'a, D: Doc>(
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 
@@ -731,7 +734,12 @@ fn _class_parameter_to_field<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Opti
   // property's (#181).
   let mut calls = Vec::new();
   _walk_calls_in_body(node, src, &mut calls);
-  crate::adapters::base::mark_own_names(&mut calls, &_constructor_names(node.parent()));
+  let mut around = node.ancestors();
+  let constructor = around.find(|a| a.kind() == "primary_constructor");
+  super::base::mark_header(&mut calls);
+  if let Some(class) = constructor.and_then(|c| c.parent()) {
+    _mark_constructor_names(&class, &mut calls);
+  }
 
   let range = node.range();
   let mut decl = Declaration {
@@ -900,6 +908,9 @@ fn _enum_entry_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
   )))
   .trim_end_matches(',')
   .to_string();
+  // What it gives to the enum's constructor, and what its own body calls.
+  let mut calls = Vec::new();
+  _walk_calls_in_body(node, src, &mut calls);
 
   let range = node.range();
   Some(Declaration {
@@ -921,7 +932,7 @@ fn _enum_entry_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
     modifiers: Vec::new(),
     deprecated: false,
     children: Vec::new(),
-    calls: Vec::new(),
+    calls,
   })
 }
 
@@ -977,7 +988,8 @@ fn _type_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
 fn _callable_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
   let mut cut = None;
   for c in node.children() {
-    if c.kind() == "function_body" || c.kind() == "block" {
+    // A secondary constructor has its body right in it.
+    if matches!(c.kind().as_ref(), "function_body" | "block" | "{") {
       cut = Some(c.range().start);
       break;
     }
@@ -1216,25 +1228,62 @@ fn _property_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> 
   }
   // The parameters of the class's constructor are in scope in its initializers.
   let class = node.parent().and_then(|body| body.parent());
-  let constructor = class.and_then(|c| c.children().find(|c| c.kind() == "primary_constructor"));
-  crate::adapters::base::mark_own_names(&mut out, &_constructor_names(constructor));
+  if let Some(class) = class {
+    _mark_constructor_names(&class, &mut out);
+  }
   _mark_implicit(node, &mut out);
   out
 }
 
-/// The names of the parameters in a class's `constructor`, also of those that
-/// are no properties.
-fn _constructor_names<'a, D: Doc>(constructor: Option<Node<'a, D>>) -> HashSet<String> {
-  let mut names = HashSet::new();
+/// The calls that the class or object `node` makes itself: in the defaults of its
+/// plain parameters and in what it gives to its bases (#289), and in its `init`
+/// blocks (#294). Its declarations `children` have their own.
+fn _type_calls<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  children: &[Declaration],
+) -> Vec<CallSite> {
+  let constructor = node.children().find(|c| c.kind() == "primary_constructor");
+  let bases = node
+    .children()
+    .filter(|c| c.kind() == "delegation_specifier");
+  let parameters = constructor
+    .iter()
+    .flat_map(|n| super::base::loose(n, children));
+  let mut out = Vec::new();
+  for part in bases.chain(parameters) {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
+  super::base::mark_header(&mut out);
+  let body = _type_body(node);
+  for part in body.iter().flat_map(|n| super::base::loose(n, children)) {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
+  _mark_constructor_names(node, &mut out);
+  out
+}
+
+/// Notes the `calls` of what the parameters of the constructor of `class` bind, also of those
+/// that are no properties.
+fn _mark_constructor_names<'a, D: Doc>(class: &Node<'a, D>, calls: &mut [CallSite]) {
+  let (mut names, mut given) = (HashSet::new(), HashSet::new());
+  let constructor = class.children().find(|c| c.kind() == "primary_constructor");
   if let Some(constructor) = constructor {
     crate::adapters::base::walk_preorder(&constructor, |n| {
-      if n.kind() == "class_parameter" {
-        names.insert(_decl_name_or(n, ""));
+      if n.kind() != "class_parameter" {
+        return true;
       }
-      n.kind() != "class_parameter"
+      let name = _decl_name_or(n, "");
+      let mut bare = calls.iter().filter(|c| c.receiver.is_none());
+      if bare.any(|c| c.name == name) && _may_be_called(n, class) {
+        given.insert(name.clone());
+      }
+      names.insert(name);
+      false
     });
   }
-  names
+  crate::adapters::base::mark_own_names(calls, &names);
+  crate::adapters::base::mark_given(calls, &given);
 }
 
 fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {

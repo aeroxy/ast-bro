@@ -21,7 +21,7 @@ impl LanguageAdapter for PythonAdapter {
     CLASS_ATTRS.with(|c| c.borrow_mut().clear());
     let names = _py_names(&root, &HashMap::new(), Bound::Open);
     FILE_NAMES.with(|c| c.replace(FileNames::new(names)));
-    let decls = _walk_scope(&root, source, false);
+    let (decls, _) = _walk_scope(&root, source, false);
     let calls = super::base::loose_calls(&root, &decls, |part, calls| {
       calls.extend(_calls_of(part, part, source, true));
     });
@@ -264,13 +264,15 @@ fn _function_names<'a, D: Doc>(f: &Node<'a, D>, src: &[u8]) -> FunctionNames {
 
 /// The declarations of `scope`, a module or the body of a class. Functions and
 /// classes count in the blocks of its `if`, `try` and the like too, with one
-/// declaration for each branch that has the name.
+/// declaration for each branch that has the name. With them, what the other
+/// statements of a class call, which run with it.
 fn _walk_scope<'a, D: Doc>(
   scope: &Node<'a, D>,
   src: &[u8],
   inside_class: bool,
-) -> Vec<Declaration> {
+) -> (Vec<Declaration>, Vec<CallSite>) {
   let mut out: Vec<Declaration> = Vec::new();
+  let mut loose = Vec::new();
   // Whether each name that the class has bound so far is a method.
   let mut names = HashMap::new();
   let add = |n: &Node<'a, D>, names: &HashMap<String, bool>| {
@@ -304,8 +306,15 @@ fn _walk_scope<'a, D: Doc>(
         names.insert(decl.name.clone(), decl.kind == DeclarationKind::Method);
       }
     }
+    if inside_class {
+      for part in super::base::loose(&child, &out[first..]) {
+        let mut calls = _calls_of(&part, &part, src, false);
+        _call_the_class(&part, src, &names, &mut calls);
+        loose.append(&mut calls);
+      }
+    }
   }
-  out
+  (out, loose)
 }
 
 /// Visits each function and class that the statements of `block` define in the
@@ -508,7 +517,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
     .as_ref()
     .map(|b| _docstring(b, src))
     .unwrap_or_default();
-  let children = body
+  let (children, calls) = body
     .as_ref()
     .map(|b| _walk_scope(b, src, true))
     .unwrap_or_default();
@@ -540,7 +549,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   }
 }
 

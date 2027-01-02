@@ -198,16 +198,13 @@ impl<'a> TypeTables<'a> {
     self.types.get(qn)
   }
 
-  /// The innermost type around the function `source`.
+  /// The innermost type around what `source` runs, itself where it is one.
   pub(crate) fn class_around(&self, source: &Qn) -> Option<Qn> {
-    let mut scope = source.as_str();
-    while let Some((around, _)) = scope.rsplit_once("::") {
-      scope = around;
-      if self.types.contains_key(scope) {
-        return Some(Qn::new(scope));
-      }
+    let mut scope = Some(source.as_str());
+    while let Some(here) = scope.filter(|s| !self.types.contains_key(*s)) {
+      scope = here.rsplit_once("::").map(|(around, _)| around);
     }
-    None
+    scope.map(Qn::new)
   }
 
   /// [`Self::meta`] with the graph's own `qn`.

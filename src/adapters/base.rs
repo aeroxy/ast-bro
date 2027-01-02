@@ -320,6 +320,14 @@ pub fn mark_given(calls: &mut [CallSite], given: &HashSet<String>) {
   }
 }
 
+/// Notes the calls in the header of a class ([`ReceiverScope::Header`]).
+pub fn mark_header(calls: &mut [CallSite]) {
+  let is_plain = |cs: &CallSite| cs.receiver.is_none() && cs.receiver_scope == ReceiverScope::None;
+  for cs in calls.iter_mut().filter(|cs| is_plain(cs)) {
+    cs.receiver_scope = ReceiverScope::Header;
+  }
+}
+
 /// Notes on each call whether the function itself binds the first name of it
 /// (`CallSite::receiver_local`): `Tax` of `Tax(1)`, `config` of
 /// `config.Item()`. `bound` are the names it binds, with `*` for a star import.
@@ -351,9 +359,9 @@ pub fn loose_calls<'a, D: Doc>(
   out
 }
 
-/// The outermost nodes in `root` that hold none of the declarations `declared` and
-/// stand in none.
-fn loose<'a, D: Doc>(root: &Node<'a, D>, declared: &[Declaration]) -> Vec<Node<'a, D>> {
+/// The outermost nodes in `root`, a file or the body of a type, that hold none of its
+/// declarations `declared` and stand in none.
+pub fn loose<'a, D: Doc>(root: &Node<'a, D>, declared: &[Declaration]) -> Vec<Node<'a, D>> {
   // What stands in a package beside its declarations is the file's. A Ruby module
   // runs its own.
   fn ranges_of(declared: &[Declaration], out: &mut Vec<(usize, usize)>) {

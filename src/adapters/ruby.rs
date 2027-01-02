@@ -118,9 +118,14 @@ fn _module_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
   let name = _module_name(node, src)?;
   let body = node.field("body");
   let mut children = Vec::new();
+  // What its body runs itself, as Rails' `test "…" do … end`.
+  let mut calls = Vec::new();
 
   if let Some(b) = body {
     children = _body_decls(&b, src);
+    for part in super::base::loose(&b, &children) {
+      _walk_calls_in_body(&part, src, &mut calls);
+    }
   }
 
   let sig = format!("module {}", name);
@@ -148,7 +153,7 @@ fn _module_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   })
 }
 
@@ -166,9 +171,14 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
 
   let body = node.field("body");
   let mut children = Vec::new();
+  // What its body runs itself, as Rails' `test "…" do … end`.
+  let mut calls = Vec::new();
 
   if let Some(b) = body {
     children = _body_decls(&b, src);
+    for part in super::base::loose(&b, &children) {
+      _walk_calls_in_body(&part, src, &mut calls);
+    }
   }
 
   let mut sig = format!("class {}", name);
@@ -201,7 +211,7 @@ fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
     modifiers: Vec::new(),
     deprecated: false,
     children,
-    calls: Vec::new(),
+    calls,
   })
 }
 

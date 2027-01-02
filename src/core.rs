@@ -552,6 +552,9 @@ pub enum ReceiverScope {
   /// `fun Foo.bar() = Tax()`), and a Scala star import in the body or the class
   /// another `Tax` (`{ import q._; Tax(1) }`), as can a Rust glob of an enum.
   Implicit,
+  /// There is none, and the call stands in the header of a class, which sees no method of
+  /// it, but those of a Kotlin companion: `own()` in `class Box(x: Int = own()) : Base(own())`.
+  Header,
   /// There is none, and the callee is a value that the code around the call binds
   /// itself, such as the parameter `cb` in `function f(cb) { cb(); }`. No function of
   /// that name is meant (#166). Nor is one where the receiver is the `this` of an
