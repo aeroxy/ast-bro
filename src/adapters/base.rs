@@ -702,6 +702,56 @@ pub fn field_text<'a, D: Doc>(node: &Node<'a, D>, field_name: &str) -> Option<St
   node.field(field_name).map(|n| n.text().into_owned())
 }
 
+/// The text of `range` in `src` without the comments in it, which are nodes below `node`: a
+/// signature as it reads to the compiler (#384).
+pub(crate) fn without_comments<D: Doc>(
+  node: &Node<'_, D>,
+  range: std::ops::Range<usize>,
+  src: &[u8],
+) -> String {
+  _cut_comments(node, range.start, &src[range])
+}
+
+/// `node` on one line, without the comments in it.
+pub(crate) fn code_text<D: Doc>(node: &Node<'_, D>) -> String {
+  let text = _cut_comments(node, node.range().start, node.text().as_bytes());
+  collapse_ws(&text)
+}
+
+/// `text`, which the file has at the byte `first`, without the comments in it.
+fn _cut_comments<D: Doc>(node: &Node<'_, D>, first: usize, text: &[u8]) -> String {
+  let (mut out, mut at, end) = (Vec::with_capacity(text.len()), first, first + text.len());
+  let part = |from: usize, to: usize| &text[from - first..to - first];
+  // Of a name, which can have letters of any script.
+  let is_word = |b: Option<&u8>| {
+    b.is_some_and(|b| b.is_ascii_alphanumeric() || !b.is_ascii() || matches!(b, b'_' | b'$'))
+  };
+  walk_preorder(node, |n| {
+    let here = n.range();
+    if here.start >= end || here.end <= at {
+      return false;
+    }
+    if !n.kind().ends_with("comment") || here.start < at {
+      return true;
+    }
+    out.extend_from_slice(part(at, here.start));
+    at = here.end.min(end);
+    // `f(/* first */ a: i32 /* second */, b: i32)`, with a blank on one side only.
+    let (kept, rest) = (out.trim_ascii_end().len(), part(at, end));
+    let next = rest.trim_ascii_start();
+    let is_in_blanks = kept < out.len() && next.len() < rest.len();
+    out.truncate(kept);
+    at += rest.len() - next.len();
+    let parts_words = is_word(out.last()) && is_word(next.first());
+    if is_in_blanks || parts_words || next.is_empty() {
+      out.push(b' ');
+    }
+    false
+  });
+  out.extend_from_slice(part(at, end));
+  String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn collapse_ws(text: &str) -> String {
   text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

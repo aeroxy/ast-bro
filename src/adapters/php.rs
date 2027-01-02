@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, document, field_text, is_block_doc, LanguageAdapter};
+use super::base::{code_text, collapse_ws, document, field_text, is_block_doc, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
@@ -191,9 +191,7 @@ fn _function_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Decla
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
   let params = _function_params(node, src);
 
-  let return_type = node
-    .field("return_type")
-    .map(|t| collapse_ws(&t.text()).trim().to_string());
+  let return_type = node.field("return_type").map(|t| code_text(&t));
 
   let mut sig = format!("function {}({})", name, params.join(", "));
   if let Some(rt) = return_type {
@@ -230,9 +228,7 @@ fn _method_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
   let params = _function_params(node, src);
 
-  let return_type = node
-    .field("return_type")
-    .map(|t| collapse_ws(&t.text()).trim().to_string());
+  let return_type = node.field("return_type").map(|t| code_text(&t));
 
   let (visibility, modifiers) = _php_modifiers(node);
 
@@ -517,8 +513,8 @@ fn _function_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> 
   let param_list = node.field("parameters");
   if let Some(pl) = param_list {
     for child in pl.children() {
-      if child.is_named() {
-        let text = collapse_ws(&child.text()).trim().to_string();
+      if child.is_named() && child.kind() != "comment" {
+        let text = code_text(&child);
         if !text.is_empty() {
           params.push(text);
         }

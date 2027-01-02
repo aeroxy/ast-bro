@@ -1,6 +1,6 @@
 use super::base::{
-  children_through_conditionals, collapse_ws, document, field_text, is_block_doc, walk_preorder,
-  walk_preorder_built, LanguageAdapter,
+  children_through_conditionals, code_text, collapse_ws, document, field_text, is_block_doc,
+  walk_preorder, walk_preorder_built, LanguageAdapter,
 };
 use super::cpp_macros::{code_mask, is_macro};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
@@ -1414,7 +1414,7 @@ fn _trailing_qualifiers<'a, D: Doc>(holder: &Node<'a, D>) -> String {
     .skip_while(|c| c.kind() != "parameter_list")
     .skip(1)
     .filter(|c| c.is_named())
-    .map(|c| collapse_ws(&c.text()).trim().to_string())
+    .map(|c| code_text(&c))
     .collect::<Vec<_>>()
     .join(" ")
 }
@@ -1440,7 +1440,7 @@ fn _return_type<'a, D: Doc>(
     .children()
     .filter(|c| c.range().end <= end)
     .filter(|c| c.range() == ty && !is_class || c.kind() == "type_qualifier" || is_name(c))
-    .map(|c| collapse_ws(&c.text()).trim().to_string())
+    .map(|c| code_text(&c))
     .collect();
   (!parts.is_empty()).then(|| format!("{}{markers}", parts.join(" ")))
 }
@@ -1763,7 +1763,7 @@ fn _enum_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declarat
 /// identifier inside it (`p` in `int* p`, `arr` in `int arr[4]`), with the
 /// declarator as written in its signature.
 fn _field_to_decl<'a, D: Doc>(node: &Node<'a, D>, decl: &Node<'a, D>) -> Option<Declaration> {
-  let written = collapse_ws(&decl.text()).trim().to_string();
+  let written = code_text(decl);
   let name = _declarator_name(decl).unwrap_or_else(|| written.clone());
   // A type defined in the same declaration is listed as a member of its
   // own, so the field names it rather than repeating its body.
@@ -1777,7 +1777,7 @@ fn _field_to_decl<'a, D: Doc>(node: &Node<'a, D>, decl: &Node<'a, D>) -> Option<
         format!("{head} {{…}}")
       }
     }
-    None => collapse_ws(&t.text()).trim().to_string(),
+    None => code_text(&t),
   });
 
   let sig = if let Some(t) = type_str {
@@ -1891,7 +1891,7 @@ fn _function_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> 
             | "identifier"
         )
       {
-        let text = collapse_ws(&child.text());
+        let text = code_text(&child);
         if !text.is_empty() {
           params.push(text);
         }

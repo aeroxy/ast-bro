@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, field_text, walk_back, LanguageAdapter};
+use super::base::{collapse_ws, field_text, walk_back, without_comments, LanguageAdapter};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationGroup, DeclarationKind, ParseResult, ReceiverScope,
 };
@@ -397,7 +397,7 @@ fn _type_spec_to_decl<'a, D: Doc>(
     bases.push(base_text);
   }
 
-  let mut sig = collapse_ws(&node.text());
+  let mut sig = collapse_ws(&without_comments(node, node.range(), src));
   if !sig.starts_with("type ") {
     sig = format!("type {}", sig);
   }
@@ -427,13 +427,13 @@ fn _type_spec_to_decl<'a, D: Doc>(
 
 fn _type_alias_to_decl<'a, D: Doc>(
   node: &Node<'a, D>,
-  _src: &[u8],
+  src: &[u8],
   attach_outer_doc: Option<&Node<'a, D>>,
 ) -> Option<Declaration> {
   let name = field_text(node, "name")?;
   let (docs, doc_start) = _spec_docs(node, attach_outer_doc);
 
-  let mut sig = collapse_ws(&node.text());
+  let mut sig = collapse_ws(&without_comments(node, node.range(), src));
   if !sig.starts_with("type ") {
     sig = format!("type {}", sig);
   }
@@ -464,7 +464,7 @@ fn _type_alias_to_decl<'a, D: Doc>(
 
 fn _struct_members_and_bases<'a, D: Doc>(
   struct_node: &Node<'a, D>,
-  _src: &[u8],
+  src: &[u8],
 ) -> (Vec<Declaration>, Vec<String>) {
   let mut members = Vec::new();
   let mut bases = Vec::new();
@@ -485,7 +485,7 @@ fn _struct_members_and_bases<'a, D: Doc>(
       }
       if !ids.is_empty() {
         let first_name = ids[0].clone();
-        let sig = collapse_ws(&fd.text());
+        let sig = collapse_ws(&without_comments(&fd, fd.range(), src));
         members.push(Declaration {
           kind: DeclarationKind::Field,
           name: first_name.clone(),
@@ -517,7 +517,7 @@ fn _struct_members_and_bases<'a, D: Doc>(
 
 fn _interface_members_and_bases<'a, D: Doc>(
   iface_node: &Node<'a, D>,
-  _src: &[u8],
+  src: &[u8],
 ) -> (Vec<Declaration>, Vec<String>) {
   let mut members = Vec::new();
   let mut bases = Vec::new();
@@ -525,7 +525,7 @@ fn _interface_members_and_bases<'a, D: Doc>(
   for c in iface_node.children() {
     if c.kind() == "method_elem" {
       if let Some(name) = field_text(&c, "name") {
-        let sig = collapse_ws(&c.text());
+        let sig = collapse_ws(&without_comments(&c, c.range(), src));
         members.push(Declaration {
           kind: DeclarationKind::Method,
           name: name.clone(),
@@ -580,7 +580,7 @@ fn _function_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration 
   let docs = _go_docs(node);
   let body = node.field("body");
   let end = body.map(|b| b.range().start).unwrap_or(node.range().end);
-  let sig = collapse_ws(&String::from_utf8_lossy(&src[node.range().start..end]))
+  let sig = collapse_ws(&without_comments(node, node.range().start..end, src))
     .trim_end_matches('{')
     .trim()
     .to_string();
@@ -615,30 +615,8 @@ fn _method_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
   let docs = _go_docs(node);
   let body = node.field("body");
   let end = body.map(|b| b.range().start).unwrap_or(node.range().end);
-  // The receiver's comments are blanked out, so the signature names the
-  // receiver plainly for `qualified_path`: a comment can sit anywhere in it,
-  // hold a `)`, or run to the end of a line the signature joins.
-  let start = node.range().start;
-  let mut text = src[start..end].to_vec();
-  if let Some(receiver) = node.field("receiver") {
-    // A comment can sit between `func` and the receiver too.
-    for c in node.children() {
-      if c.kind() == "comment" && c.range().end <= receiver.range().start {
-        for b in &mut text[c.range().start - start..c.range().end - start] {
-          *b = b' ';
-        }
-      }
-    }
-    crate::adapters::base::walk_preorder(&receiver, |n| {
-      if n.kind() == "comment" {
-        for b in &mut text[n.range().start - start..n.range().end - start] {
-          *b = b' ';
-        }
-      }
-      true
-    });
-  }
-  let sig = collapse_ws(&String::from_utf8_lossy(&text))
+  // Without comments it names the receiver plainly for `qualified_path`.
+  let sig = collapse_ws(&without_comments(node, node.range().start..end, src))
     .trim_end_matches('{')
     .trim()
     .to_string();
@@ -773,7 +751,7 @@ fn _spec_to_field<'a, D: Doc>(
 
   let (docs, doc_start) = _spec_docs(node, outer_doc_anchor);
 
-  let mut sig_text = collapse_ws(&node.text());
+  let mut sig_text = collapse_ws(&without_comments(node, node.range(), src));
   if !sig_text.starts_with(&format!("{} ", kind_name)) && !sig_text.starts_with(kind_name) {
     sig_text = format!("{} {}", kind_name, sig_text);
   }
@@ -928,7 +906,7 @@ fn _slice_until<'a, D: Doc>(
     }
   }
   let end = cut.unwrap_or(default_to_node.range().end);
-  collapse_ws(&String::from_utf8_lossy(&src[start_byte..end]))
+  collapse_ws(&without_comments(default_to_node, start_byte..end, src))
     .trim_end_matches('{')
     .trim()
     .to_string()
@@ -948,7 +926,7 @@ fn _slice_until_brace<'a, D: Doc>(
     }
   }
   let end = cut.unwrap_or(default_to_node.range().end);
-  collapse_ws(&String::from_utf8_lossy(&src[start_byte..end]))
+  collapse_ws(&without_comments(default_to_node, start_byte..end, src))
     .trim_end_matches('{')
     .trim()
     .to_string()

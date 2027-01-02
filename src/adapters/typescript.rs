@@ -1,5 +1,5 @@
 use super::base::{
-  collapse_ws, field_text, walk_back, Bound, FileNames, LanguageAdapter, OwnNames,
+  collapse_ws, field_text, walk_back, without_comments, Bound, FileNames, LanguageAdapter, OwnNames,
 };
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, LocalClass, ObjectProperty,
@@ -234,8 +234,8 @@ fn _node_to_decl<'a, D: Doc>(
 
           decl.signature = match effective.kind().as_ref() {
             "lexical_declaration" | "variable_declaration" => {
-              let export = &src[node.range().start..effective.range().start];
-              collapse_ws(&(String::from_utf8_lossy(export) + &*decl.signature))
+              let export = node.range().start..effective.range().start;
+              collapse_ws(&(without_comments(node, export, src) + &decl.signature))
             }
             _ => _signature_from_range(node, src, &effective),
           };
@@ -435,7 +435,7 @@ fn _enum_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
   }
 }
 
-fn _enum_member_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declaration> {
+fn _enum_member_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
   let name = if node.kind() == "enum_assignment" {
     node
       .field("name")
@@ -445,7 +445,7 @@ fn _enum_member_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<D
     Some(node.text().into_owned())
   }?;
 
-  let sig = collapse_ws(&node.text());
+  let sig = collapse_ws(&without_comments(node, node.range(), src));
   let range = node.range();
   Some(Declaration {
     kind: DeclarationKind::EnumMember,
@@ -470,9 +470,11 @@ fn _enum_member_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<D
   })
 }
 
-fn _type_alias_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Declaration {
+fn _type_alias_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
-  let sig = collapse_ws(&node.text()).trim_end_matches(';').to_string();
+  let sig = collapse_ws(&without_comments(node, node.range(), src))
+    .trim_end_matches(';')
+    .to_string();
   let range = node.range();
   Declaration {
     kind: DeclarationKind::Field,
@@ -588,9 +590,11 @@ fn _method_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
   })
 }
 
-fn _method_signature_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declaration> {
+fn _method_signature_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
   let name = field_text(node, "name")?;
-  let sig = collapse_ws(&node.text()).trim_end_matches(';').to_string();
+  let sig = collapse_ws(&without_comments(node, node.range(), src))
+    .trim_end_matches(';')
+    .to_string();
   let range = node.range();
   Some(Declaration {
     kind: DeclarationKind::Method,
@@ -627,8 +631,10 @@ fn _ts_function<'a, D: Doc>(value: &Node<'a, D>) -> Option<(Node<'a, D>, Node<'a
   Some((bare, body))
 }
 
-/// What stands from `start` to the body of the `function` that `value` is: `run = (at) =>`.
+/// What stands in `node` from `start` to the body of the `function` that `value` is:
+/// `run = (at) =>`.
 fn _ts_function_head<'a, D: Doc>(
+  node: &Node<'a, D>,
   start: usize,
   value: &Node<'a, D>,
   (function, body): &(Node<'a, D>, Node<'a, D>),
@@ -638,7 +644,7 @@ fn _ts_function_head<'a, D: Doc>(
     start..value.range().start,
     function.range().start..body.range().start,
   ];
-  let text = parts.map(|part| String::from_utf8_lossy(&src[part]).into_owned());
+  let text = parts.map(|part| without_comments(node, part, src));
   collapse_ws(&text.concat())
     .trim_end_matches('{')
     .trim()
@@ -656,9 +662,9 @@ fn _class_field_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<De
     .last()
     .map_or(node.range().start, |d| d.range().end);
   let signature = match (&value, &function) {
-    (Some(value), Some(function)) => _ts_function_head(start, value, function, src),
+    (Some(value), Some(function)) => _ts_function_head(node, start, value, function, src),
     _ => {
-      let text = collapse_ws(&String::from_utf8_lossy(&src[start..node.range().end]));
+      let text = collapse_ws(&without_comments(node, start..node.range().end, src));
       let end = text.find(" = ").unwrap_or(text.len());
       text[..end].trim_end_matches(';').to_string()
     }
@@ -704,9 +710,9 @@ fn _class_field_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<De
   })
 }
 
-fn _property_signature_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declaration> {
+fn _property_signature_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
   let name = field_text(node, "name")?;
-  let sig = collapse_ws(&node.text())
+  let sig = collapse_ws(&without_comments(node, node.range(), src))
     .trim_end_matches(&[';', ','][..])
     .to_string();
   let range = node.range();
@@ -748,7 +754,7 @@ fn _lexical_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declar
 
   if let Some(v) = &value {
     if let Some(function) = _ts_function(v) {
-      let sig = _ts_function_head(node.range().start, v, &function, src);
+      let sig = _ts_function_head(node, node.range().start, v, &function, src);
       let calls = _calls_of(&function.0, &function.1, src);
 
       let range = node.range();
@@ -776,7 +782,9 @@ fn _lexical_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declar
     }
   }
 
-  let sig = collapse_ws(&node.text()).trim_end_matches(';').to_string();
+  let sig = collapse_ws(&without_comments(node, node.range(), src))
+    .trim_end_matches(';')
+    .to_string();
   let range = node.range();
   Some(Declaration {
     kind: DeclarationKind::Field,
@@ -804,7 +812,7 @@ fn _lexical_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declar
 fn _function_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
   let body = node.field("body");
   let end = body.map(|b| b.range().start).unwrap_or(node.range().end);
-  let text = String::from_utf8_lossy(&src[node.range().start..end]).to_string();
+  let text = without_comments(node, node.range().start..end, src);
   let text = _strip_leading_decorators(&text);
   collapse_ws(&text)
     .trim_end_matches(&[' ', '{', ';'][..])
@@ -814,7 +822,7 @@ fn _function_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
 fn _class_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
   let body = node.field("body");
   let end = body.map(|b| b.range().start).unwrap_or(node.range().end);
-  let text = String::from_utf8_lossy(&src[node.range().start..end]).to_string();
+  let text = without_comments(node, node.range().start..end, src);
   let text = _strip_leading_decorators(&text);
   collapse_ws(&text)
     .trim_end_matches(&[' ', '{'][..])
@@ -823,7 +831,7 @@ fn _class_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
 
 fn _head_text<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], body: Option<&Node<'a, D>>) -> String {
   let end = body.map(|b| b.range().start).unwrap_or(node.range().end);
-  let text = String::from_utf8_lossy(&src[node.range().start..end]).to_string();
+  let text = without_comments(node, node.range().start..end, src);
   collapse_ws(&text)
     .trim_end_matches(&[' ', '{'][..])
     .to_string()
@@ -967,7 +975,7 @@ fn _signature_from_range<'a, D: Doc>(
 ) -> String {
   let body = inner.field("body");
   let end = body.map(|b| b.range().start).unwrap_or(inner.range().end);
-  let text = String::from_utf8_lossy(&src[outer.range().start..end]).to_string();
+  let text = without_comments(outer, outer.range().start..end, src);
   let text = _strip_leading_decorators(&text);
   collapse_ws(&text)
     .trim_end_matches(&[' ', '{', ';'][..])
