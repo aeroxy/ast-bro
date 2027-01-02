@@ -454,6 +454,19 @@ fn a_macro_statement_hides_no_empty_function() {
   }
 }
 
+/// The parser ends a macro at a comment, and read its other lines as code (#373).
+#[test]
+fn a_comment_in_a_macro_hides_nothing() {
+  let r = Repo::new();
+  r.write(
+    "shop.cpp",
+    "#define CHECK_IN_CHILD(call) \\\n  do { \\\n    if (call < 0) { \\\n      \\\n     /* Nothing left \\\n         to do. */ \\\n      _exit(1); \\\n    } \\\n  } while (0)\n\n\\\n     namespace shop {\n\nint run(int n) { return n; }\n\n}\n",
+  );
+  let map = ok(r.run(&["map", "shop.cpp"]));
+  assert!(map.contains("namespace shop\n    int run(int n)"), "{map}");
+  assert!(!map.contains("parse error"), "{map}");
+}
+
 /// A name in capitals is a function's own where the parentheses behind it hold
 /// parameters, and no macro's.
 #[test]
