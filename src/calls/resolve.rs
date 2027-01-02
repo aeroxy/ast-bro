@@ -1341,23 +1341,21 @@ pub(crate) fn module_receiver(recv: Option<&str>, held_import: bool) -> Option<&
 pub(crate) fn names_a_resolved_alias(deps: &DepGraph, file: &Path, head: &str) -> bool {
   let python = Lang::from_path(file) == Some(Lang::Python);
   let external = deps.external.get(file);
-  deps.imports.get(file).is_some_and(|imports| {
-    imports.iter().any(|i| {
-      let names = match i.local_name.as_deref() {
-        Some(alias) => alias == head,
-        None => {
-          python
-            && i.kind == ImportKind::Bare
-            && i
-              .raw_path
-              .as_deref()
-              .and_then(|p| p.split_once('.'))
-              .is_some_and(|(first, _)| first == head)
-        }
-      };
-      let spec = i.raw_path.as_deref().unwrap_or(&i.spec);
-      names && i.kind.is_import() && !external.is_some_and(|ext| ext.iter().any(|x| x == spec))
-    })
+  deps.module_imports(file).any(|i| {
+    let names = match i.local_name.as_deref() {
+      Some(alias) => alias == head,
+      None => {
+        python
+          && i.kind == ImportKind::Bare
+          && i
+            .raw_path
+            .as_deref()
+            .and_then(|p| p.split_once('.'))
+            .is_some_and(|(first, _)| first == head)
+      }
+    };
+    let spec = i.raw_path.as_deref().unwrap_or(&i.spec);
+    names && i.kind.is_import() && !external.is_some_and(|ext| ext.iter().any(|x| x == spec))
   })
 }
 
@@ -1564,9 +1562,9 @@ const PYTHON_BUILTINS: &[&str] = &[
 /// builtin, not another module's function of that name. A star import
 /// (`from m import *`) can bring the name in without a binding, so a file
 /// that has one keeps every candidate; `star_import` is asked only when the
-/// rule applies. Only builtins: an import inside a function or a `try`
-/// block records no binding, so for other names a missing binding proves
-/// nothing. `caller_file` is the caller's file as a qn names it.
+/// rule applies. Only builtins: an import inside a function, or one that two
+/// branches of an `if` have, records no binding, so for other names a missing
+/// binding proves nothing. `caller_file` is the caller's file as a qn names it.
 pub(crate) fn drop_builtin_namesakes<'a>(
   lang: Option<Lang>,
   recv: Option<&str>,
@@ -1591,10 +1589,11 @@ pub(crate) fn drop_builtin_namesakes<'a>(
 /// Whether `file` star-imports a module (`from m import *`), which brings
 /// names in without a binding.
 pub(crate) fn has_star_import(deps: &DepGraph, file: &Path) -> bool {
-  deps
-    .imports
-    .get(file)
-    .is_some_and(|imports| imports.iter().any(|i| i.kind == ImportKind::StarFrom))
+  let brings_in = |i: &crate::deps::extract::RawImport| {
+    i.kind == ImportKind::StarFrom && i.scope.is_of_module() && !i.scope.is_late()
+  };
+  let imports = deps.imports.get(file);
+  imports.is_some_and(|imports| imports.iter().any(brings_in))
 }
 
 /// `cands` without the free functions a call on the object `recv` cannot

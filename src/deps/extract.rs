@@ -58,13 +58,46 @@ pub struct RawImport {
   pub scope: UseScope,
 }
 
-/// Where a Rust `use` binds its name.
+/// Where a Rust `use` or a Python import stands: who has the name it binds, and
+/// whether it runs when its file loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UseScope {
-  /// In the file's module, and who else sees it there.
+  /// In the file's module, and in Rust who else sees it there.
   Module(Visible),
-  /// In an inline module of the file (`mod tests { use …; }`).
+  /// In an inline module of a Rust file (`mod tests { use …; }`), or in the
+  /// body of a Python class.
   Inline,
+  /// In a branch of an `if` of a Python module, whose name another branch may
+  /// bind too.
+  Branch,
+  /// In the `except ImportError:` of a Python module, for a name that the `try`
+  /// does not get.
+  Fallback,
+  /// Below `if TYPE_CHECKING:`, which Python does not come to.
+  Skipped,
+  /// Below `if __name__ == "__main__":`, which Python does not come to when
+  /// another file imports this one.
+  Script,
+  /// In a Python function, or for type checkers in a class.
+  Function,
+}
+
+impl UseScope {
+  /// Whether the file's module has the name.
+  pub fn is_of_module(self) -> bool {
+    !matches!(self, Self::Inline | Self::Function)
+  }
+
+  /// Whether the import runs after its file has loaded, if at all. People write
+  /// it so to break an import cycle.
+  pub fn is_late(self) -> bool {
+    matches!(self, Self::Skipped | Self::Script | Self::Function)
+  }
+
+  /// Whether the name counts only where nothing else in the module binds it.
+  pub fn gives_way(self) -> bool {
+    matches!(self, Self::Fallback | Self::Skipped | Self::Script)
+  }
 }
 
 impl Default for UseScope {
@@ -225,72 +258,18 @@ fn extract_python(src: &str) -> Vec<RawImport> {
   };
   let root = ast.root();
   let imports = surface_imports::python_imports_of(&root, src);
-  for fi in imports.from_imports {
-    let prefix: String = ".".repeat(fi.relative_dots);
-    let module = if fi.module.is_empty() {
-      prefix.clone()
-    } else {
-      format!("{}{}", prefix, fi.module)
-    };
-    if fi.is_glob {
-      // Treat `from x import *` as one edge to the source module.
-      let spec = normalise_python(&module, fi.relative_dots);
-      out.push(RawImport {
-        spec,
-        kind: ImportKind::StarFrom,
-        line: fi.line as u32,
-        statement: fi.statement.clone(),
-        local_name: None,
-        raw_path: Some(module.clone()),
-        namespace: false,
-        exports: Vec::new(),
-        require: false,
-        scope: UseScope::default(),
-      });
-      continue;
-    }
-    // For each name imported, emit one edge — first try resolving
-    // the full `module.name` path (e.g. `pkg.sub.fn`), the resolver
-    // will fall back to dropping the trailing segment.
-    if fi.names.is_empty() {
-      let spec = normalise_python(&module, fi.relative_dots);
-      out.push(RawImport {
-        spec,
-        kind: ImportKind::From,
-        line: fi.line as u32,
-        statement: fi.statement.clone(),
-        local_name: None,
-        raw_path: Some(module),
-        namespace: false,
-        exports: Vec::new(),
-        require: false,
-        scope: UseScope::default(),
-      });
-      continue;
-    }
-    for n in fi.names {
-      let dotted = if fi.module.is_empty() {
-        format!("{}{}", prefix, n.name)
-      } else {
-        format!("{}.{}", module, n.name)
-      };
-      let spec = normalise_python(&dotted, fi.relative_dots);
-      out.push(RawImport {
-        spec,
-        kind: ImportKind::From,
-        line: fi.line as u32,
-        statement: fi.statement.clone(),
-        local_name: n.alias,
-        raw_path: Some(dotted),
-        namespace: false,
-        exports: Vec::new(),
-        require: false,
-        scope: UseScope::default(),
-      });
-    }
+  let mut statements = Vec::new();
+  crate::adapters::python::visit_imports(&root, &mut |n, scope| {
+    statements.push((n.clone(), scope));
+  });
+  // Of several imports of a file the graph keeps the first, and a `from` says
+  // more about it than an `import`.
+  for (n, scope) in &statements {
+    _python_from(n, src, *scope, &mut out);
   }
-  // Bare `import x.y` — surface::imports doesn't extract these.
-  _walk_python_bare(&root, &mut out);
+  for (n, scope) in &statements {
+    _python_bare(n, *scope, &mut out);
+  }
   let about = |kind, line, name: Option<String>, exports| RawImport {
     spec: String::new(),
     kind,
@@ -345,51 +324,74 @@ pub(crate) fn normalise_python(module: &str, dots: usize) -> String {
   s
 }
 
-fn _walk_python_bare<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
-  for c in node.children() {
-    if !c.is_named() {
+/// An edge for each name of `from a.b import c, d`. The resolver looks for
+/// `a/b/c.py` first and drops the last name where there is none.
+fn _python_from<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &str,
+  scope: UseScope,
+  out: &mut Vec<RawImport>,
+) {
+  let Some(fi) = surface_imports::parse_from_import(node, src) else {
+    return;
+  };
+  let module = format!("{}{}", ".".repeat(fi.relative_dots), fi.module);
+  let mut add = |path: String, kind, local_name| {
+    out.push(RawImport {
+      spec: normalise_python(&path, fi.relative_dots),
+      kind,
+      line: fi.line as u32,
+      statement: fi.statement.clone(),
+      local_name,
+      raw_path: Some(path),
+      namespace: false,
+      exports: Vec::new(),
+      require: false,
+      scope,
+    });
+  };
+  if fi.is_glob {
+    return add(module, ImportKind::StarFrom, None);
+  }
+  if fi.names.is_empty() {
+    return add(module, ImportKind::From, None);
+  }
+  for n in fi.names {
+    let dot = if fi.module.is_empty() { "" } else { "." };
+    add(
+      format!("{module}{dot}{}", n.name),
+      ImportKind::From,
+      n.alias,
+    );
+  }
+}
+
+/// An edge for each module of `import a.b, c as d`.
+fn _python_bare<'a, D: Doc>(node: &Node<'a, D>, scope: UseScope, out: &mut Vec<RawImport>) {
+  if node.kind() != "import_statement" {
+    return;
+  }
+  for n in node.children() {
+    let (name, alias) = match n.kind().as_ref() {
+      "dotted_name" => (Some(n), None),
+      "aliased_import" => (n.field("name"), n.field("alias")),
+      _ => continue,
+    };
+    let Some(name) = name.map(|n| n.text().into_owned()) else {
       continue;
-    }
-    if c.kind() == "import_statement" {
-      // Children include `dotted_name` or `aliased_import` for each name.
-      let line = (c.start_pos().line() + 1) as u32;
-      let stmt = c.text().into_owned();
-      for n in c.children() {
-        let k = n.kind();
-        if k == "dotted_name" {
-          let mod_name = n.text().into_owned();
-          out.push(RawImport {
-            spec: mod_name.replace('.', "/"),
-            kind: ImportKind::Bare,
-            line,
-            statement: stmt.clone(),
-            local_name: None,
-            raw_path: Some(mod_name),
-            namespace: false,
-            exports: Vec::new(),
-            require: false,
-            scope: UseScope::default(),
-          });
-        } else if k == "aliased_import" {
-          let name = n.field("name").map(|f| f.text().into_owned());
-          let alias = n.field("alias").map(|f| f.text().into_owned());
-          if let Some(name) = name {
-            out.push(RawImport {
-              spec: name.replace('.', "/"),
-              kind: ImportKind::Bare,
-              line,
-              statement: stmt.clone(),
-              local_name: alias,
-              raw_path: Some(name),
-              namespace: false,
-              exports: Vec::new(),
-              require: false,
-              scope: UseScope::default(),
-            });
-          }
-        }
-      }
-    }
+    };
+    out.push(RawImport {
+      spec: name.replace('.', "/"),
+      kind: ImportKind::Bare,
+      line: node.start_pos().line() as u32 + 1,
+      statement: node.text().into_owned(),
+      local_name: alias.map(|a| a.text().into_owned()),
+      raw_path: Some(name),
+      namespace: false,
+      exports: Vec::new(),
+      require: false,
+      scope,
+    });
   }
 }
 

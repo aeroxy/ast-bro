@@ -5,6 +5,7 @@ use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, LocalClass, ParseResult,
   ReceiverScope,
 };
+use crate::deps::extract::UseScope;
 use ast_grep_core::{Doc, Node};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1281,8 +1282,8 @@ pub fn module_names(source: &[u8]) -> Vec<String> {
 /// `def` or a `class` at its top, or drops (`del Tax`), each with its line. One
 /// of an `except` is left
 /// out, as it stands in for what the `try` binds, and so are `Tax = wrap(Tax)`,
-/// which still means the `Tax` above, an import below the top, which is not
-/// read (#331), and what is under `if __name__ == "__main__":`.
+/// which still means the `Tax` above, and what is under
+/// `if __name__ == "__main__":`.
 pub fn rebound_names<'a, D: Doc>(root: &Node<'a, D>) -> Vec<(String, u32)> {
   let is_read = |s: &Node<'a, D>| match s.kind().as_ref() {
     "import_statement"
@@ -1290,12 +1291,7 @@ pub fn rebound_names<'a, D: Doc>(root: &Node<'a, D>) -> Vec<(String, u32)> {
     | "function_definition"
     | "class_definition"
     | "decorated_definition" => false,
-    "if_statement" => {
-      let condition = s.field("condition");
-      let is_main = |c: &str| c.contains("__name__") && !c.contains("!=");
-      !condition.is_some_and(|c| is_main(&c.text()))
-    }
-    _ => true,
+    _ => !_is_script(s),
   };
   let mut out = Vec::new();
   for statement in root.children().filter(is_read) {
@@ -1768,17 +1764,126 @@ fn _extract_callee_name<'a, D: Doc>(
 //   from . import x
 // ---------------------------------------------------------------------------
 
-fn _walk_imports<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<ImportBinding>) {
-  for child in node.children() {
-    let kind = child.kind();
-    let kind: &str = kind.as_ref();
-    let line = child.start_pos().line() as u32 + 1;
-    match kind {
-      "import_statement" => _handle_import_statement(&child, src, line, out),
-      "import_from_statement" => _handle_import_from(&child, src, line, out),
-      _ => {}
+/// The names that the module `root` imports. One of a block that may not run
+/// counts only where nothing above it binds the name (`UseScope::gives_way`), and
+/// one that two branches of an `if` bind is left to the rules by name.
+fn _walk_imports<'a, D: Doc>(root: &Node<'a, D>, src: &[u8], out: &mut Vec<ImportBinding>) {
+  // Where `out` has the import of each name, if one of them is meant, and whether that
+  // one gives way.
+  let mut given: HashMap<String, Option<(usize, bool)>> = HashMap::new();
+  visit_imports(root, &mut |statement, scope| {
+    if !scope.is_of_module() {
+      return;
     }
+    let line = statement.start_pos().line() as u32 + 1;
+    let mut found = Vec::new();
+    match statement.kind().as_ref() {
+      "import_statement" => _handle_import_statement(statement, src, line, &mut found),
+      _ => _handle_import_from(statement, src, line, &mut found),
+    }
+    for binding in found {
+      let of = |b: &ImportBinding| (b.module.clone(), b.imported.clone());
+      match given.get(&binding.local).copied() {
+        Some(_) if scope.gives_way() => continue,
+        Some(Some((at, false))) if scope == UseScope::Branch => {
+          if of(&out[at]) != of(&binding) {
+            given.insert(binding.local, None);
+          }
+          continue;
+        }
+        Some(None) if scope == UseScope::Branch => continue,
+        _ => {}
+      }
+      let at = (out.len(), scope.gives_way());
+      given.insert(binding.local.clone(), Some(at));
+      out.push(binding);
+    }
+  });
+  out.retain(|binding| given.get(&binding.local) != Some(&None));
+}
+
+/// Whether the statement `node` is `if __name__ == "__main__":`.
+fn _is_script<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  let condition = node
+    .field("condition")
+    .filter(|_| node.kind() == "if_statement");
+  let is_main = |c: &str| {
+    let has_both = c.contains("__name__") && c.contains("__main__");
+    has_both && !c.contains("!=")
+  };
+  condition.is_some_and(|c| is_main(&c.text()))
+}
+
+/// Visits the import statements of the module `root` in their order, each with
+/// where it stands.
+pub fn visit_imports<'a, D: Doc>(
+  root: &Node<'a, D>,
+  visit: &mut impl FnMut(&Node<'a, D>, UseScope),
+) {
+  let mut rest = vec![(root.clone(), UseScope::default())];
+  while let Some((node, scope)) = rest.pop() {
+    if matches!(
+      node.kind().as_ref(),
+      "import_statement" | "import_from_statement"
+    ) {
+      visit(&node, scope);
+      continue;
+    }
+    let first = rest.len();
+    let children = node.children().filter(|c| c.is_named());
+    rest.extend(children.filter_map(|c| _scope_of_imports(&c, &node, scope).map(|s| (c, s))));
+    rest[first..].reverse();
   }
+}
+
+/// The scope of the imports in `node`, if it can have any. `parent`, the node
+/// around it, is in `scope`.
+fn _scope_of_imports<'a, D: Doc>(
+  node: &Node<'a, D>,
+  parent: &Node<'a, D>,
+  scope: UseScope,
+) -> Option<UseScope> {
+  // What is no import of the module's stays so.
+  let below = |kind| match scope {
+    UseScope::Fallback if kind == UseScope::Branch => scope,
+    UseScope::Module(_) | UseScope::Branch | UseScope::Fallback => kind,
+    UseScope::Inline if kind == UseScope::Skipped => UseScope::Function,
+    _ => scope,
+  };
+  Some(match node.kind().as_ref() {
+    "import_statement" | "import_from_statement" => scope,
+    "function_definition" => UseScope::Function,
+    "class_definition" => below(UseScope::Inline),
+    "block" | "elif_clause" | "else_clause" if parent.kind() == "if_statement" => {
+      let condition = parent.field("condition").map(|n| n.text().to_string());
+      let condition = condition.unwrap_or_default();
+      let is_typing = |c: &str| c == "TYPE_CHECKING" || c.ends_with(".TYPE_CHECKING");
+      // The branch that other files do not come to.
+      let (is_then, why) = match condition.strip_prefix("not ") {
+        Some(c) if is_typing(c) => (false, UseScope::Skipped),
+        _ if is_typing(&condition) => (true, UseScope::Skipped),
+        _ if _is_script(parent) => (true, UseScope::Script),
+        _ => return Some(below(UseScope::Branch)),
+      };
+      match is_then == (node.kind() == "block") {
+        true => below(why),
+        false => scope,
+      }
+    }
+    "except_clause" | "except_group_clause" => below(UseScope::Fallback),
+    "case_clause" => below(UseScope::Branch),
+    "block"
+    | "decorated_definition"
+    | "if_statement"
+    | "try_statement"
+    | "else_clause"
+    | "finally_clause"
+    | "with_statement"
+    | "for_statement"
+    | "while_statement"
+    | "match_statement" => scope,
+    _ => return None,
+  })
 }
 
 fn _handle_import_statement<'a, D: Doc>(

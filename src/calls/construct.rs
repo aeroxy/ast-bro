@@ -126,12 +126,16 @@ pub(crate) fn self_name(source: &Qn) -> Option<&str> {
 }
 
 /// What a module holds under a name.
+#[derive(Clone)]
 enum Held {
   Type(Qn),
   /// A function, a name from outside the project, or one that can't be told.
   Other,
   Nothing,
 }
+
+/// What the modules on the way to a name hold, by module and name.
+type Seen = HashMap<(PathBuf, String), Held>;
 
 /// Follows a name that a Python or Rust import brings in from a module that
 /// does not declare it: a re-export, or a star import.
@@ -155,7 +159,7 @@ impl Reexports<'_> {
     kind: CallKindCompat,
   ) -> Option<Qn> {
     match lang {
-      Lang::Python => match self.python(file, &binding.local, &mut HashSet::new()) {
+      Lang::Python => match self.python(file, &binding.local, &mut Seen::new()) {
         Held::Type(qn) => Some(qn),
         _ => None,
       },
@@ -178,61 +182,77 @@ impl Reexports<'_> {
     }
   }
 
-  /// What the Python module `module` holds as `name`, by the last of its
-  /// statements that binds it. `seen` ends a circle of imports.
-  fn python(&self, module: &Path, name: &str, seen: &mut HashSet<(PathBuf, String)>) -> Held {
-    if !seen.insert((module.to_path_buf(), name.to_string())) {
-      return Held::Nothing;
+  /// What the Python module `module` holds as `name`. What is asked again on the way is
+  /// `seen`, and nothing where the imports go in a circle.
+  fn python(&self, module: &Path, name: &str, seen: &mut Seen) -> Held {
+    let asked = (module.to_path_buf(), name.to_string());
+    if let Some(known) = seen.get(&asked) {
+      return known.clone();
     }
+    seen.insert(asked.clone(), Held::Nothing);
+    let held = self.last_python_binding(module, name, seen);
+    seen.insert(asked, held.clone());
+    held
+  }
+
+  /// What the last statement of the Python module `module` that binds `name` gives it.
+  fn last_python_binding(&self, module: &Path, name: &str, seen: &mut Seen) -> Held {
     let qn = Qn::new(format!("{}::{name}", file_rel(self.root, module)));
     // Not a variable, which is there as the caller of what its value calls.
     let function = self.callable_meta.get(&qn).filter(|f| f.kind != "field");
     let function = function.map(|f| f.line);
     let class = self.types.meta(&qn).map(|t| t.line);
-    let (line, own) = match class > function {
+    let (line, mut own) = match class > function {
       true => (class, Held::Type(qn)),
       false if function.is_some() => (function, Held::Other),
       false => (None, Held::Nothing),
     };
-    let mut imports: Vec<_> = self
-      .deps
-      .imports
-      .get(module)
-      .into_iter()
-      .flatten()
+    let imports = self.deps.imports.get(module).into_iter().flatten();
+    // What only a run of the module as a script imports is none of another file's.
+    let imports = imports.filter(|i| i.scope.is_of_module() && i.scope != UseScope::Script);
+    let imports = imports.map(|i| (i.scope.gives_way(), i.line, Some(i)));
+    let mut bindings: Vec<_> = imports
+      .chain(line.map(|line| (false, line, None)))
       .collect();
     // The last one of a line, too.
-    imports.reverse();
-    imports.sort_by_key(|i| std::cmp::Reverse(i.line));
-    for i in imports {
-      if line > Some(i.line) {
-        break;
+    bindings.reverse();
+    bindings.sort_by_key(|(gives_way, line, _)| (*gives_way, std::cmp::Reverse(*line)));
+    // What a branch of an `if` binds is sure only where nothing else does.
+    let mut maybe = None;
+    for (.., import) in bindings {
+      // Python comes to the branch, and never to this one.
+      if maybe.is_some() && import.is_some_and(|i| i.scope == UseScope::Skipped) {
+        continue;
       }
-      let held = match i.kind {
-        ImportKind::Exports => Held::Nothing,
-        ImportKind::StarFrom => match self.python_module(&i.spec, module) {
-          Some(m) => self.passed_on(&m, name, seen),
-          // One from outside the project may bring the name in.
-          None => Held::Other,
+      let held = match import {
+        None => std::mem::replace(&mut own, Held::Nothing),
+        Some(i) => match i.kind {
+          ImportKind::Exports => Held::Nothing,
+          ImportKind::StarFrom => match self.python_module(&i.spec, module) {
+            Some(m) => self.passed_on(&m, name, seen),
+            // One from outside the project may bring the name in.
+            None => Held::Other,
+          },
+          _ => self.by_python_import(i, module, name, seen),
         },
-        _ => self.by_python_import(i, module, name, seen),
       };
-      if !matches!(held, Held::Nothing) {
+      match (&maybe, &held) {
+        (_, Held::Nothing) => continue,
+        (Some(Held::Type(known)), Held::Type(qn)) if known == qn => {}
+        (Some(_), _) => return Held::Other,
+        _ => {}
+      }
+      if import.is_none_or(|i| i.scope != UseScope::Branch) {
         return held;
       }
+      maybe = Some(held);
     }
-    own
+    maybe.unwrap_or(Held::Nothing)
   }
 
   /// What the statement `i` of `module`, an import or an assignment, binds as
   /// `name`.
-  fn by_python_import(
-    &self,
-    i: &RawImport,
-    module: &Path,
-    name: &str,
-    seen: &mut HashSet<(PathBuf, String)>,
-  ) -> Held {
+  fn by_python_import(&self, i: &RawImport, module: &Path, name: &str, seen: &mut Seen) -> Held {
     let path = i.raw_path.as_deref().unwrap_or(&i.spec);
     let imported = path.rsplit('.').next().unwrap_or(path);
     let bound = match i.kind {
@@ -253,7 +273,7 @@ impl Reexports<'_> {
   }
 
   /// What a star import of `module` brings in as `name`.
-  fn passed_on(&self, module: &Path, name: &str, seen: &mut HashSet<(PathBuf, String)>) -> Held {
+  fn passed_on(&self, module: &Path, name: &str, seen: &mut Seen) -> Held {
     match self.exports(module, name, &mut HashSet::new()) {
       Some(true) => self.python(module, name, seen),
       Some(false) => Held::Nothing,
@@ -409,7 +429,7 @@ impl<'a> Lookup<'a> {
       CallKindCompat::Call,
     );
     self.once(asked, || {
-      match self.reexports.python(module, name, &mut HashSet::new()) {
+      match self.reexports.python(module, name, &mut Seen::new()) {
         Held::Type(qn) if qn.name() == name => Some(qn),
         _ => None,
       }
@@ -485,7 +505,7 @@ impl<'a> Lookup<'a> {
     functions: &[Cand],
     in_inline_module: impl FnOnce() -> bool,
   ) -> Option<Qn> {
-    let star = |i: &RawImport| is_star(i) && i.scope != UseScope::Inline;
+    let star = |i: &RawImport| is_star(i) && i.scope.is_of_module();
     if b.receiver.is_some() || !self.imports_of(b.source.file()).iter().any(star) {
       return None;
     }

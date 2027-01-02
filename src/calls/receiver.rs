@@ -257,12 +257,10 @@ fn renamed_bases(
   let mut aliased = HashMap::new();
   for (qn, meta) in types {
     let lang = qn_lang(qn);
-    let Some(imports) = deps.imports.get(&deps.root.join(&meta.file)) else {
-      continue;
-    };
+    let file = deps.root.join(&meta.file);
     for base in &meta.bases {
       let key = type_key(lang, base);
-      for import in imports {
+      for import in deps.module_imports(&file) {
         if import.local_name.as_deref() != Some(key.as_str()) {
           continue;
         }
@@ -703,8 +701,8 @@ fn look_in(
   let imports = deps.imports.get(m).into_iter().flatten();
   let imports: Vec<_> = imports
     .filter(|ri| match ri.scope {
-      UseScope::Inline => via.skipped,
       UseScope::Module(visible) => visible <= via.sees,
+      _ => via.skipped,
     })
     .collect();
   let bindings: Vec<_> = imports
@@ -1284,12 +1282,8 @@ pub(crate) fn type_origin(
     Some(b) if lang == Some(Lang::Python) && !external => {
       let head = type_head(ty);
       let edges = || {
-        deps
-          .forward
-          .get(file)
-          .into_iter()
-          .flatten()
-          .filter(|e| e.kind != ImportKind::StarFrom)
+        let edges = deps.module_edges(file);
+        edges.filter(|e| e.kind != ImportKind::StarFrom)
       };
       let rel = |e: &DepEdge| {
         e.target
@@ -2110,20 +2104,14 @@ fn python_renaming(
   }
   let file = deps.root.join(file);
   let declared: Vec<&str> = deps
-    .imports
-    .get(&file)
-    .into_iter()
-    .flatten()
+    .module_imports(&file)
     .filter(|i| i.local_name.as_deref() == Some(key))
     .filter_map(|i| i.raw_path.as_deref())
     .map(|path| path.rsplit(['.', ':']).next().unwrap_or(path))
     .filter(|d| !d.is_empty() && *d != key)
     .collect();
   deps
-    .forward
-    .get(&file)
-    .into_iter()
-    .flatten()
+    .module_edges(&file)
     .filter(|e| e.local_name.as_deref() == Some(key))
     .flat_map(|e| declared.iter().map(|d| (e.target.clone(), d.to_string())))
     .collect()
@@ -2220,8 +2208,8 @@ fn base_kind(
   let key = type_key(lang, written);
   let rel = file;
   let file = deps.root.join(rel);
-  let edges = deps.forward.get(&file).map_or(&[][..], Vec::as_slice);
-  let imports = deps.imports.get(&file).map_or(&[][..], Vec::as_slice);
+  let edges: Vec<_> = deps.module_edges(&file).collect();
+  let imports: Vec<_> = deps.module_imports(&file).collect();
   let head = written.split('.').next().unwrap_or(written);
   let binds = |kind: ImportKind, local: &Option<String>, path: &Option<String>| {
     python_binds(kind, local, path, head)

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::core::JSON_SCHEMA_DEPS_INDEX;
-use crate::deps::extract::RawImport;
+use crate::deps::extract::{RawImport, UseScope};
 
 /// What kind of import statement produced an edge. Used for filtering and
 /// human-readable output. Keep this enum stable across schema versions —
@@ -106,6 +106,10 @@ pub struct DepEdge {
   /// See `local_name` above for why no `skip_serializing_if`.
   #[serde(default)]
   pub raw_path: Option<String>,
+  /// Where the import stands: a late one (`UseScope::is_late`) is no part of an
+  /// import cycle.
+  #[serde(default)]
+  pub scope: UseScope,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -177,15 +181,26 @@ impl DepGraph {
     rev
   }
 
+  /// The edges of the imports that the module `file` has the names of: an
+  /// import in a Python function is that function's.
+  pub fn module_edges(&self, file: &Path) -> impl Iterator<Item = &DepEdge> {
+    let edges = self.forward.get(file).into_iter().flatten();
+    edges.filter(|e| e.scope != UseScope::Function)
+  }
+
+  /// [`Self::module_edges`], before resolution.
+  pub fn module_imports(&self, file: &Path) -> impl Iterator<Item = &RawImport> {
+    let imports = self.imports.get(file).into_iter().flatten();
+    imports.filter(|i| i.scope != UseScope::Function)
+  }
+
   /// Edges sorted by (source, target) for stable diffs.
-  pub fn sorted_edges(&self) -> Vec<(PathBuf, PathBuf, ImportKind)> {
-    let mut all = Vec::new();
-    for (src, edges) in &self.forward {
-      for e in edges {
-        all.push((src.clone(), e.target.clone(), e.kind));
-      }
-    }
-    all.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+  pub fn sorted_edges(&self) -> Vec<(&PathBuf, &DepEdge)> {
+    let edges = self.forward.iter();
+    let mut all: Vec<_> = edges
+      .flat_map(|(f, es)| es.iter().map(move |e| (f, e)))
+      .collect();
+    all.sort_by_key(|(from, e)| (*from, &e.target));
     all
   }
 
@@ -280,12 +295,19 @@ impl DepGraph {
   }
 }
 
-/// Drop duplicate `(source, target)` edges, keeping the first occurrence.
+/// Drop duplicate `(source, target)` edges, keeping the first occurrence: of
+/// an import that runs when the file loads if there is one, else of one whose
+/// name the module has.
 /// Run once at the end of `build_graph` to collapse repeated imports
 /// (e.g. one file importing several names from the same module).
 pub fn dedup_edges(graph: &mut DepGraph) {
+  let rank = |e: &DepEdge| (e.scope.is_late(), !e.scope.is_of_module());
   for edges in graph.forward.values_mut() {
-    let mut seen = std::collections::HashSet::new();
-    edges.retain(|e| seen.insert(e.target.clone()));
+    let mut best = HashMap::new();
+    for e in edges.iter() {
+      let known = best.entry(e.target.clone()).or_insert_with(|| rank(e));
+      *known = rank(e).min(*known);
+    }
+    edges.retain(|e| best.get(&e.target) == Some(&rank(e)) && best.remove(&e.target).is_some());
   }
 }

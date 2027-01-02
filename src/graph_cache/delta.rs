@@ -105,22 +105,16 @@ pub fn apply_delta_to_deps(
   })
 }
 
-/// Whether a file's imports resolve to the same files in both edge lists.
+/// Whether a file's imports resolve to the same files in both edge lists, and run as
+/// late.
 fn same_targets(before: Option<&Vec<DepEdge>>, after: Option<&Vec<DepEdge>>) -> bool {
-  let targets = |edges: Option<&Vec<DepEdge>>| -> HashSet<PathBuf> {
-    edges
-      .into_iter()
-      .flatten()
-      .map(|e| e.target.clone())
-      .collect()
-  };
+  fn targets(edges: Option<&Vec<DepEdge>>) -> impl Iterator<Item = (&Path, bool)> {
+    let edges = edges.into_iter().flatten();
+    edges.map(|e| (e.target.as_path(), e.scope.is_late()))
+  }
   // The same imports resolve in the same order, so most files stop here.
-  let in_order = before
-    .into_iter()
-    .flatten()
-    .map(|e| &e.target)
-    .eq(after.into_iter().flatten().map(|e| &e.target));
-  in_order || targets(before) == targets(after)
+  targets(before).eq(targets(after))
+    || targets(before).collect::<HashSet<_>>() == targets(after).collect::<HashSet<_>>()
 }
 
 /// What an import resolves against after an update: the project's

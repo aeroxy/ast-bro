@@ -738,7 +738,7 @@ All four commands share one cache at `.ast-bro/graph/index.bin` (a unified `Unif
 Resolution is per-language but shares one suffix-index resolver:
 
 - **Rust**: `use crate::*` / `use super::*` / `mod foo;` (with `#[path]` attribute support).
-- **Python**: relative imports (`from .x import y`), `__init__.py` packages, bare `import a.b`.
+- **Python**: relative imports (`from .x import y`), `__init__.py` packages, bare `import a.b`, wherever they stand. One in a function or under `if TYPE_CHECKING` or `if __name__ == "__main__"` is marked `late`: it does not run when another file imports this one, so `cycles` leaves it out unless `--include-refs` is passed.
 - **TypeScript / JavaScript**: relative paths with extension probing (`.ts → .tsx → .mts → .cts → .d.ts → .js → ... → .json`), `index.*` fallback, nearest nested `tsconfig.json` / `jsconfig.json` `paths` and `baseUrl` (falling back to the root config), and monorepo workspace packages (`package.json` `"workspaces"` / `pnpm-workspace.yaml`, conditional `"exports"`, `module`/`main`/`types`, and `dist/`/`build/`/`lib/` → `src/` fallback).
 - **Java / Kotlin / Scala / C#**: FQN suffix index built from each file's `package` / `namespace` declaration. Inner classes resolve via strip-and-retry.
 - **Go**: `go.mod` `module` prefix is stripped; `import "mymod/pkg/foo"` resolves to `pkg/foo/*.go` (directory-as-package). Every `go.mod` in the repository counts, so a module in a subdirectory — or several modules side by side — resolves the same way.

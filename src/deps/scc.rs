@@ -15,15 +15,15 @@ pub struct Cycle {
   pub members: Vec<PathBuf>,
 }
 
-/// The cycles `cycles` reports, and how many there are with `ref` edges
-/// when leaving them out changed the answer.
+/// The cycles `cycles` reports, and how many there are with `ref` edges and late
+/// imports when leaving them out changed the answer.
 pub struct Report {
   pub cycles: Vec<Cycle>,
   pub with_refs: Option<usize>,
 }
 
 /// `detect` restricted to the cycles `keep` accepts, counted a second time
-/// with `ref` edges when they were left out.
+/// with `ref` edges and late imports when they were left out.
 pub fn report(
   graph: &DepGraph,
   min_size: usize,
@@ -42,8 +42,10 @@ pub fn report(
   Report { cycles, with_refs }
 }
 
-/// `include_refs` counts `ref` edges too: modules named without a directive,
-/// mostly runtime calls, whose cycles are normal in Elixir.
+/// `include_refs` counts the edges too that do not run when their file loads:
+/// `ref` edges, of modules named without a directive, mostly runtime calls,
+/// whose cycles are normal in Elixir, and late imports, which people write so to
+/// break a cycle (`UseScope::is_late`).
 pub fn detect(graph: &DepGraph, min_size: usize, include_refs: bool) -> Vec<Cycle> {
   // Compact the file set into u32 indices for tight memory + fast loops.
   let nodes: Vec<PathBuf> = {
@@ -64,7 +66,7 @@ pub fn detect(graph: &DepGraph, min_size: usize, include_refs: bool) -> Vec<Cycl
     };
     let mut row = Vec::with_capacity(edges.len());
     for e in edges {
-      if !include_refs && e.kind == ImportKind::Reference {
+      if !include_refs && (e.kind == ImportKind::Reference || e.scope.is_late()) {
         continue;
       }
       if let Some(&ti) = index_of.get(&e.target) {
