@@ -576,6 +576,9 @@ pub struct ImportBinding {
   /// Module specifier as written: `crate::net::Bar`, `numpy.linalg`,
   /// `./helpers`, `com.foo.Bar`.
   pub module: String,
+  /// True for a JavaScript or TypeScript default import, including `{ default as Local }`.
+  #[serde(skip)]
+  pub is_default: bool,
   /// The name the module declares, when the binding is one of its
   /// declarations: `real` in `use a::real as alias`,
   /// `import { real as alias }` and `from a import real as alias`. `None`

@@ -11,10 +11,12 @@
 
 use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEMENTS};
 mod java_resolution;
+mod ts_modules;
 
 use crate::deps::extract::HierarchyImports;
 use crate::deps::graph::ImportKind;
 use crate::deps::resolver::Lang;
+use ts_modules::TsModules;
 
 use crate::type_reference::{normalize_type_name, TypeReference};
 use colored::Colorize;
@@ -335,7 +337,7 @@ pub fn find_implementations(
   }
   let prefer_exact = qualified && (external_exact || roots.iter().copied().any(exact_declaration));
   if prefer_exact {
-    roots.retain(|&root| exact_declaration(root));
+    roots.retain(|&root| exact_declaration(root) || _module_is_a_file(types[root].lang));
   }
   let applies = |path: &Spelling| {
     if native_global_target || scala_rooted_target {
@@ -1119,9 +1121,25 @@ enum ImportScope {
 }
 
 #[derive(Clone)]
-struct RelativeModule {
-  root: PathBuf,
-  prefix_len: usize,
+enum ImportModule {
+  Relative {
+    root: PathBuf,
+    prefix_len: usize,
+  },
+  Script {
+    file: Option<PathBuf>,
+    prefix_len: usize,
+    is_require: bool,
+  },
+}
+
+impl ImportModule {
+  fn path(&self) -> Option<&Path> {
+    match self {
+      Self::Relative { root, .. } => Some(root),
+      Self::Script { file, .. } => file.as_deref(),
+    }
+  }
 }
 
 /// One import statement, reduced to what a supertype reference needs from
@@ -1137,7 +1155,7 @@ struct FileImport {
   java_static: bool,
   scala_rooted: bool,
   /// The file-relative module path and how many leading import segments it replaces.
-  resolved: Option<RelativeModule>,
+  resolved: Option<ImportModule>,
   /// Narrower scopes shadow wider ones. All bindings in a scope have the same span.
   scope_span: usize,
 }
@@ -1160,17 +1178,35 @@ struct ImportIndex<'a> {
   results: &'a [ParseResult],
   source_identities: Vec<OnceCell<PathBuf>>,
   python_modules: OnceCell<PythonModuleIndex>,
+  ts_modules: TsModules,
   cache: RefCell<HashMap<usize, std::rc::Rc<Vec<FileImport>>>>,
 }
 
 impl<'a> ImportIndex<'a> {
   fn new(results: &'a [ParseResult]) -> Self {
+    let ts_modules = TsModules::new(results);
     Self {
       results,
       source_identities: (0..results.len()).map(|_| OnceCell::new()).collect(),
       python_modules: OnceCell::new(),
+      ts_modules,
       cache: RefCell::new(HashMap::new()),
     }
+  }
+
+  fn base_spelling<'b>(&'b self, file: usize, base: &'b str) -> &'b str {
+    let properties = &self.results[file].object_properties;
+    if !properties.is_empty() {
+      let reference = TypeReference::parse(base);
+      if let [object, property] = reference.segments.as_slice() {
+        for binding in properties {
+          if &binding.object == object && &binding.property == property {
+            return &binding.value;
+          }
+        }
+      }
+    }
+    base
   }
 
   fn source_identity(&self, file: usize) -> &Path {
@@ -1293,7 +1329,45 @@ impl<'a> ImportIndex<'a> {
     }
     let result = &self.results[file];
     let path = &result.path;
-    let entries: Vec<FileImport> = if self.results[file].language == "java" {
+    let entries: Vec<FileImport> = if result.language == "typescript" {
+      let lang = Lang::from_path(path)
+        .filter(|lang| matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript))
+        .unwrap_or(Lang::JavaScript);
+      self.results[file]
+        .imports
+        .iter()
+        .map(|binding| {
+          let mut segments = _module_segments(&binding.module);
+          let prefix_len = segments.len();
+          let selected = self
+            .ts_modules
+            .resolve(&binding.module, path, lang, binding.require);
+          let binds = if binding.is_default {
+            segments.push("default".to_owned());
+            Bind::Name(binding.local.clone())
+          } else if let Some(item) = &binding.imported {
+            segments.push(item.clone());
+            Bind::Name(binding.local.clone())
+          } else {
+            Bind::ModuleName(binding.local.clone())
+          };
+          FileImport {
+            scope: ImportScope::Line(binding.line),
+            line: binding.line,
+            binds,
+            segments,
+            java_static: false,
+            scala_rooted: false,
+            resolved: Some(ImportModule::Script {
+              file: selected,
+              prefix_len,
+              is_require: binding.require,
+            }),
+            scope_span: usize::MAX,
+          }
+        })
+        .collect()
+    } else if self.results[file].language == "java" {
       self.results[file]
         .java_imports
         .iter()
@@ -1329,7 +1403,9 @@ impl<'a> ImportIndex<'a> {
           .iter()
           .filter_map(|raw| FileImport::from_raw(raw, path, Some(*lang)))
           .collect(),
-        HierarchyImports::Adapter | HierarchyImports::Java { .. } => Vec::new(),
+        HierarchyImports::Adapter | HierarchyImports::Script(_) | HierarchyImports::Java { .. } => {
+          Vec::new()
+        }
       }
     };
     let parsed: std::rc::Rc<Vec<FileImport>> = std::rc::Rc::new(entries);
@@ -1460,7 +1536,7 @@ impl FileImport {
 /// keep legacy bare-name matching in Core so no existing edge is dropped
 /// before its resolver lands.
 fn _uses_legacy_bare_matching(lang: &str) -> bool {
-  matches!(lang, "rust" | "typescript" | "cpp" | "ruby" | "csharp")
+  matches!(lang, "rust" | "cpp" | "ruby" | "csharp")
 }
 
 /// Does this extension name a source file rather than part of a module's
@@ -1485,7 +1561,7 @@ fn _specifier_ends_at_the_item(lang: crate::deps::resolver::build::Lang) -> bool
 }
 
 /// Where `spec` points when it is relative to the file that wrote it.
-fn _relative_module(spec: &str, from: &Path) -> Option<RelativeModule> {
+fn _relative_module(spec: &str, from: &Path) -> Option<ImportModule> {
   if !spec.starts_with('.') {
     return None;
   }
@@ -1511,7 +1587,7 @@ fn _relative_module(spec: &str, from: &Path) -> Option<RelativeModule> {
   {
     dir.set_extension("");
   }
-  Some(RelativeModule {
+  Some(ImportModule::Relative {
     root: dir,
     prefix_len: _module_segments(spec).len(),
   })
@@ -1765,7 +1841,8 @@ impl Lookup<'_, '_> {
     } else {
       Cow::Borrowed(base)
     };
-    let reference = TypeReference::parse(&base);
+    let base = self.imports.base_spelling(file, &base);
+    let reference = TypeReference::parse(base);
     if reference.segments.is_empty() {
       return BaseRef::None;
     }
@@ -1783,6 +1860,7 @@ impl Lookup<'_, '_> {
       "kotlin" => self.resolve_kotlin(&visible, spelling),
       "scala" => self.resolve_scala(&visible, spelling),
       "python" => self.resolve_python(&visible, spelling),
+      "typescript" => self.resolve_typescript(&visible, spelling),
       "go" => self.resolve_go(&visible, spelling),
       "php" => {
         let php_global = base.trim_start().starts_with('\\');
@@ -1796,6 +1874,93 @@ impl Lookup<'_, '_> {
       "elixir" => self.resolve_elixir(spelling),
       _ => BaseRef::External(spelling),
     }
+  }
+
+  fn resolve_typescript(&self, visible: &[FileImport], spelling: Spelling) -> BaseRef {
+    let reference = &spelling.reference;
+    let segments = &reference.segments;
+    let file = self.types[self.from].file;
+    let package = &self.types[self.from].package;
+
+    // Inside a TypeScript `namespace` block, same-file declarations in the
+    // current or enclosing namespace shadow top-level imports.
+    if !package.is_empty() && segments.len() == 1 {
+      let mut same_ns: Vec<usize> = self
+        .candidates(reference)
+        .into_iter()
+        .filter(|&c| {
+          let t = &self.types[c];
+          t.file == file
+            && t.owner.is_none()
+            && (t.package == *package
+              || t.package.is_empty()
+              || package
+                .strip_prefix(t.package.as_str())
+                .is_some_and(|rest| rest.starts_with('.')))
+        })
+        .collect();
+      if !same_ns.is_empty() {
+        let depth = |p: &str| {
+          if p.is_empty() {
+            0
+          } else {
+            p.split('.').count()
+          }
+        };
+        let max_depth = same_ns
+          .iter()
+          .map(|&c| depth(&self.types[c].package))
+          .max()
+          .unwrap_or(0);
+        same_ns.retain(|&c| depth(&self.types[c].package) == max_depth);
+        return self.finish(same_ns, spelling);
+      }
+    }
+
+    if let Some(bound) = self.bound(visible.iter(), reference) {
+      return bound;
+    }
+
+    // Same-file declarations (top-level or namespace-qualified `Foo.Base`).
+    let same_file: Vec<usize> = self
+      .candidates(reference)
+      .into_iter()
+      .filter(|&c| {
+        let t = &self.types[c];
+        if t.file != file {
+          return false;
+        }
+        if segments.len() == 1 {
+          t.owner.is_none() && t.package.is_empty()
+        } else {
+          t.qname.split('.').eq(segments.iter().map(String::as_str))
+        }
+      })
+      .collect();
+    if !same_file.is_empty() {
+      return self.finish(same_file, spelling);
+    }
+
+    // Ambient global `.d.ts` files (no top-level `import` or `export`).
+    let ambient: Vec<usize> = self
+      .candidates(reference)
+      .into_iter()
+      .filter(|&c| {
+        let t = &self.types[c];
+        self.imports.ts_modules.is_ambient_global_dts(t.path)
+          && if segments.len() == 1 {
+            t.owner.is_none() && t.package.is_empty()
+          } else {
+            t.qname.split('.').eq(segments.iter().map(String::as_str))
+          }
+      })
+      .collect();
+    if !ambient.is_empty() {
+      return self.finish(ambient, spelling);
+    }
+
+    // Never bind an unimported TS/JS name (such as `Error`) to an unrelated module.
+    BaseRef::External(spelling)
   }
 
   fn resolve_elixir(&self, spelling: Spelling) -> BaseRef {
@@ -2350,7 +2515,11 @@ impl Lookup<'_, '_> {
               segments: full,
             },
             lang: "python",
-            module: imp.resolved.as_ref().map(|m| m.root.clone()),
+            module: imp
+              .resolved
+              .as_ref()
+              .and_then(ImportModule::path)
+              .map(Path::to_owned),
           });
           continue;
         }
@@ -2837,51 +3006,84 @@ impl Lookup<'_, '_> {
     let mut unpinned = false;
     for binding in bindings.take_while(|i| i.scope_span == scope) {
       let rest = &reference.segments[1..];
-      if rest.is_empty() && matches!(binding.binds, Bind::ModuleName(_)) {
+      let bare_require = rest.is_empty()
+        && matches!(binding.binds, Bind::ModuleName(_))
+        && matches!(
+          binding.resolved,
+          Some(ImportModule::Script {
+            is_require: true,
+            ..
+          })
+        );
+      if rest.is_empty() && matches!(binding.binds, Bind::ModuleName(_)) && !bare_require {
         unpinned = true;
         continue;
       }
-      let path = reference.through(binding);
+      let mut path = reference.through(binding);
+      if bare_require {
+        path.segments.push(head.clone());
+        path.arities.push(0);
+      }
       let spelling = Spelling {
         reference: path,
         lang,
-        module: binding.resolved.as_ref().map(|m| m.root.clone()),
+        module: binding
+          .resolved
+          .as_ref()
+          .and_then(ImportModule::path)
+          .map(Path::to_owned),
       };
-      let mut live = self.candidates(&spelling.reference);
-      live.retain(|&c| {
-        _matches_import_path(
-          &self.types[c],
-          self.imports,
-          binding,
-          &spelling.reference.segments,
-        )
-      });
-      let mut python_unexplained = false;
-      if live.is_empty() && lang == "python" {
-        let mut visited = HashSet::new();
-        self.follow_python_reexports(
-          binding,
-          &spelling.reference.segments,
-          &mut visited,
-          &mut live,
-          &mut python_unexplained,
-        );
-        live.sort_unstable();
-        live.dedup();
-      }
-      let resolved = if live.is_empty() && python_unexplained {
-        let mut walked = self.candidates(&spelling.reference);
-        _prefer_python_impl(self.types, &mut walked);
-        if walked.is_empty() {
-          self.finish(live, spelling)
-        } else {
-          BaseRef::Several {
-            candidates: walked,
-            outside: vec![spelling],
+      let resolved = match &binding.resolved {
+        Some(ImportModule::Script {
+          file,
+          prefix_len,
+          is_require,
+        }) => self.script_base(
+          file.as_deref(),
+          *prefix_len,
+          *is_require,
+          bare_require,
+          reference.segments.last().map(String::as_str),
+          spelling,
+        ),
+        _ => {
+          let mut live = self.candidates(&spelling.reference);
+          live.retain(|&c| {
+            _matches_import_path(
+              &self.types[c],
+              self.imports,
+              binding,
+              &spelling.reference.segments,
+            )
+          });
+          let mut python_unexplained = false;
+          if live.is_empty() && lang == "python" {
+            let mut visited = HashSet::new();
+            self.follow_python_reexports(
+              binding,
+              &spelling.reference.segments,
+              &mut visited,
+              &mut live,
+              &mut python_unexplained,
+            );
+            live.sort_unstable();
+            live.dedup();
+          }
+          if live.is_empty() && python_unexplained {
+            let mut walked = self.candidates(&spelling.reference);
+            _prefer_python_impl(self.types, &mut walked);
+            if walked.is_empty() {
+              self.finish(live, spelling)
+            } else {
+              BaseRef::Several {
+                candidates: walked,
+                outside: vec![spelling],
+              }
+            }
+          } else {
+            self.finish(live, spelling)
           }
         }
-      } else {
-        self.finish(live, spelling)
       };
       match resolved {
         BaseRef::One(one) => candidates.push(one),
@@ -3025,7 +3227,7 @@ impl Lookup<'_, '_> {
 
   fn python_module_files(&self, binding: &FileImport, mod_tail: &[String]) -> Vec<usize> {
     let py = self.imports.python_modules();
-    if let Some(RelativeModule { root, prefix_len }) = &binding.resolved {
+    if let Some(ImportModule::Relative { root, prefix_len }) = &binding.resolved {
       let expected = mod_tail
         .get(*prefix_len..)
         .unwrap_or(&[])
@@ -3050,6 +3252,106 @@ impl Lookup<'_, '_> {
           .then_some(*file_idx)
       })
       .collect()
+  }
+
+  fn script_base(
+    &self,
+    file: Option<&Path>,
+    prefix_len: usize,
+    is_require: bool,
+    bare_require: bool,
+    written_name: Option<&str>,
+    spelling: Spelling,
+  ) -> BaseRef {
+    let Some(file) = file else {
+      return BaseRef::External(spelling);
+    };
+    let lookup_segments: Cow<'_, [String]> = if bare_require {
+      Cow::Owned(vec!["default".to_owned()])
+    } else {
+      Cow::Borrowed(&spelling.reference.segments[prefix_len..])
+    };
+    let modules = &self.imports.ts_modules;
+    let exports = modules.exported_types(file, &lookup_segments, is_require);
+    if exports.types.is_empty() && !exports.conflicting && !exports.unfollowable {
+      return BaseRef::External(spelling);
+    }
+
+    let mut candidates = Vec::new();
+    for exported in exports.types {
+      let suffix = &lookup_segments[exported.consumed..];
+      let name = suffix.last().unwrap_or(&exported.name);
+      candidates.extend(
+        _candidates_for(self.types, self.index, self.from, name)
+          .into_iter()
+          .filter(|&c| {
+            let entry = &self.types[c];
+            let qualified = std::iter::once(&exported.name)
+              .chain(suffix)
+              .map(String::as_str);
+            modules.identity(entry.path) == exported.file && entry.qname.split('.').eq(qualified)
+          }),
+      );
+    }
+
+    if exports.unfollowable && candidates.is_empty() {
+      let is_default_lookup = lookup_segments.as_ref() == ["default"];
+      let search_name = if is_default_lookup {
+        written_name
+      } else {
+        lookup_segments.last().map(String::as_str)
+      };
+      if let Some(name) = search_name {
+        candidates.extend(
+          _candidates_for(self.types, self.index, self.from, name)
+            .into_iter()
+            .filter(|&c| {
+              let id = modules.identity(self.types[c].path);
+              exports.unfollowable_files.iter().any(|f| f == id.as_ref())
+            }),
+        );
+      }
+      if candidates.is_empty() && is_default_lookup {
+        for (i, t) in self.types.iter().enumerate() {
+          if i != self.from
+            && _lang_family(t.lang) == "typescript"
+            && t.owner.is_none()
+            && _can_be_supertype(t)
+            && exports
+              .unfollowable_files
+              .iter()
+              .any(|f| f == modules.identity(t.path).as_ref())
+          {
+            candidates.push(i);
+          }
+        }
+      }
+      if candidates.is_empty() {
+        if let Some(name) = search_name {
+          candidates.extend(_candidates_for(self.types, self.index, self.from, name));
+        }
+      }
+      candidates.sort_unstable();
+      candidates.dedup();
+      if candidates.is_empty() {
+        return BaseRef::External(spelling);
+      }
+      return BaseRef::Several {
+        candidates,
+        outside: vec![spelling],
+      };
+    }
+
+    if !exports.conflicting && !exports.outside_walk && !exports.unfollowable {
+      return self.finish(candidates, spelling);
+    }
+    BaseRef::Several {
+      candidates,
+      outside: (exports.outside_walk || exports.unfollowable)
+        .then_some(spelling)
+        .into_iter()
+        .collect(),
+    }
   }
 }
 
@@ -3303,7 +3605,7 @@ fn _matches_import_path(
   imp: &FileImport,
   full: &[String],
 ) -> bool {
-  if let Some(RelativeModule { root, prefix_len }) = &imp.resolved {
+  if let Some(ImportModule::Relative { root, prefix_len }) = &imp.resolved {
     // The relative module pins a file. The rest names the exported type
     // or, for Python's `from . import submodule`, the submodule and type.
     let expected = full[*prefix_len..]

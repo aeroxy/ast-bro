@@ -71,6 +71,7 @@ impl LanguageAdapter for ElixirAdapter {
       .directives
       .into_iter()
       .map(|d| ImportBinding {
+        is_default: false,
         local: d.local,
         module: d.module,
         imported: None,

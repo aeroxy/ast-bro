@@ -113,6 +113,10 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
     return None;
   }
 
+  if matches!(ctx.lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript) {
+    return resolve_typescript_module(spec, ctx, &idx.root, Some(idx), None);
+  }
+
   if ctx.lang == Lang::Rust {
     return resolve_rust(spec, ctx, idx).map(|(file, _)| file);
   }
@@ -123,65 +127,6 @@ pub fn resolve(spec: &str, ctx: &ResolveCtx<'_>, idx: &SuffixIndex) -> Option<Pa
   let dots = matches!(spec, "." | "..");
   if dots || spec.starts_with("./") || spec.starts_with("../") {
     return resolve_relative_path(spec, ctx, idx);
-  }
-
-  // tsconfig path aliases, then `baseUrl`. Any other bare specifier
-  // names a package: it is not whichever project file's path happens to
-  // end in it (#127).
-  //
-  // Both name a path under the root, so both probe that path exactly: a
-  // file nearer the importer that ends in the same path is not it. The
-  // index answers from memory: a bare specifier is most often a
-  // package, and each miss would stat every extension and index file;
-  // `may_name_an_indexed_file` rules most misses out first.
-  // It holds what a cold build walks, which is all these imports can
-  // reach without the fallback they replaced.
-  // The index keys are normalised: `lib/../util` is `util`.
-  if matches!(ctx.lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript) {
-    use crate::deps::manifest::join_in_root;
-    // `target` is normalised and root-relative.
-    let under_root = |target: String| {
-      if !may_name_an_indexed_file(idx, &target) {
-        return None;
-      }
-      probe_path(&idx.root.join(target), ctx, |p| idx.by_file.contains_key(p))
-    };
-    let try_ts_settings = |path_aliases: &[crate::deps::manifest::PathAlias],
-                           base_url: Option<&str>|
-     -> Option<PathBuf> {
-      // One key, picked as `tsc` picks it, and its targets in order (#141).
-      if let Some((alias, star)) = crate::deps::manifest::best_path_alias(path_aliases, spec) {
-        for (before, after) in &alias.targets {
-          // A target's `*` takes the matched part. A key without a `*` has
-          // none to give, and `tsc` reads such a target's `*` literally.
-          let target = match after {
-            Some(_) if alias.suffix.is_none() => continue,
-            Some(after) => format!("{before}{star}{after}"),
-            None => before.clone(),
-          };
-          // Joined once whole: `configs/../src/x` is `src/x`, and a target
-          // that leaves the root names no project file.
-          if let Some(p) = join_in_root(&alias.base, &target).and_then(&under_root) {
-            return Some(p);
-          }
-        }
-      }
-      if let Some(base) = base_url {
-        if let Some(p) = join_in_root(base, spec).and_then(&under_root) {
-          return Some(p);
-        }
-      }
-      None
-    };
-    if let Some(p) = try_ts_settings(ctx.path_aliases, ctx.base_url) {
-      return Some(p);
-    }
-    if !ctx.root_path_aliases.is_empty() || ctx.root_base_url.is_some() {
-      if let Some(p) = try_ts_settings(ctx.root_path_aliases, ctx.root_base_url) {
-        return Some(p);
-      }
-    }
-    return resolve_workspace_package(spec, ctx, idx);
   }
 
   // Go `import "mymod/pkg/foo"` — strip the module prefix. The module may
@@ -482,6 +427,111 @@ fn folder_index(dir: &Path, lang: Lang, exists: impl Fn(&Path) -> bool) -> Optio
   }
 }
 
+/// Resolve a TypeScript or JavaScript module specifier (`spec`) relative to
+/// `ctx.from_file`, through nearest and root `tsconfig.json`/`jsconfig.json`
+/// `paths` / `baseUrl`, and through monorepo workspace packages under `root`.
+///
+/// Shared by `deps` (passing `index: Some(idx)`) and `implements` (passing
+/// `index: None` and the set of walked file identities so built gitignored
+/// `dist/` outputs still prefer walked `src/` files).
+pub(crate) fn resolve_typescript_module(
+  spec: &str,
+  ctx: &ResolveCtx<'_>,
+  root: &Path,
+  index: Option<&SuffixIndex>,
+  walked: Option<&std::collections::HashSet<PathBuf>>,
+) -> Option<PathBuf> {
+  use crate::deps::manifest::join_in_root;
+
+  let spec = spec.trim();
+  if spec.is_empty() {
+    return None;
+  }
+
+  let dots = matches!(spec, "." | "..");
+  if dots || spec.starts_with("./") || spec.starts_with("../") {
+    let target = lexical_join(ctx.from_file.parent()?, spec);
+    let exists = |p: &Path| (index.is_none() || p.starts_with(root)) && p.is_file();
+    // `import ".."` asks for the `index.ts` of that folder, and not for a
+    // `src.ts` beside it.
+    if matches!(spec.rsplit('/').next(), Some("" | "." | "..")) {
+      return folder_index(&target, ctx.lang, exists);
+    }
+    return probe_typescript_path(&target, ctx.lang, exists);
+  }
+
+  // tsconfig path aliases, then `baseUrl`. Any other bare specifier
+  // names a package: it is not whichever project file's path happens to
+  // end in it (#127).
+  // `target` is normalised and root-relative.
+  let under_root = |target: String| {
+    if index.is_some_and(|idx| !may_name_an_indexed_file(idx, &target)) {
+      return None;
+    }
+    probe_typescript_path(&root.join(target), ctx.lang, |p| {
+      index.map_or_else(|| p.is_file(), |idx| idx.by_file.contains_key(p))
+    })
+  };
+  let try_ts_settings = |path_aliases: &[crate::deps::manifest::PathAlias],
+                         base_url: Option<&str>|
+   -> Option<PathBuf> {
+    // One key, picked as `tsc` picks it, and its targets in order (#141).
+    if let Some((alias, star)) = crate::deps::manifest::best_path_alias(path_aliases, spec) {
+      for (before, after) in &alias.targets {
+        // A target's `*` takes the matched part. A key without a `*` has
+        // none to give, and `tsc` reads such a target's `*` literally.
+        let target = match after {
+          Some(_) if alias.suffix.is_none() => continue,
+          Some(after) => format!("{before}{star}{after}"),
+          None => before.clone(),
+        };
+        // Joined once whole: `configs/../src/x` is `src/x`, and a target
+        // that leaves the root names no project file.
+        if let Some(p) = join_in_root(&alias.base, &target).and_then(&under_root) {
+          return Some(p);
+        }
+      }
+    }
+    if let Some(base) = base_url {
+      if let Some(p) = join_in_root(base, spec).and_then(&under_root) {
+        return Some(p);
+      }
+    }
+    None
+  };
+  if let Some(p) = try_ts_settings(ctx.path_aliases, ctx.base_url) {
+    return Some(p);
+  }
+  if !ctx.root_path_aliases.is_empty() || ctx.root_base_url.is_some() {
+    if let Some(p) = try_ts_settings(ctx.root_path_aliases, ctx.root_base_url) {
+      return Some(p);
+    }
+  }
+  resolve_workspace_package(spec, ctx, root, index, walked)
+}
+
+fn probe_typescript_path(
+  target: &Path,
+  lang: Lang,
+  exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+  if matches!(lang, Lang::TypeScript | Lang::Tsx) {
+    if let Some(p) = ts_source_for_js_specifier(target, &exists) {
+      return Some(p);
+    }
+  }
+  if exists(target) {
+    return Some(target.to_path_buf());
+  }
+  for e in TS_EXTENSIONS {
+    let p = with_ext(target, e);
+    if exists(&p) {
+      return Some(p);
+    }
+  }
+  folder_index(target, lang, exists)
+}
+
 /// The file `target` names: the path itself, with the language's
 /// extensions, or as a directory's index (`index.ts`, `__init__.py`).
 /// `exists` says whether a candidate is there.
@@ -490,23 +540,11 @@ fn probe_path(
   ctx: &ResolveCtx<'_>,
   exists: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-  if matches!(ctx.lang, Lang::TypeScript | Lang::Tsx) {
-    if let Some(p) = ts_source_for_js_specifier(target, &exists) {
-      return Some(p);
-    }
+  if is_ts(ctx.lang) {
+    return probe_typescript_path(target, ctx.lang, exists);
   }
   if exists(target) {
     return Some(target.to_path_buf());
-  }
-  // Try common extensions for TS/JS.
-  if is_ts(ctx.lang) {
-    for e in TS_EXTENSIONS {
-      let p = with_ext(target, e);
-      if exists(&p) {
-        return Some(p);
-      }
-    }
-    return folder_index(target, ctx.lang, exists);
   }
   if ctx.lang == Lang::Python {
     for e in [".py", ".pyi"] {
@@ -670,7 +708,9 @@ fn eval_export_target(
 fn resolve_workspace_package(
   spec: &str,
   ctx: &ResolveCtx<'_>,
-  idx: &SuffixIndex,
+  root: &Path,
+  index: Option<&SuffixIndex>,
+  walked: Option<&std::collections::HashSet<PathBuf>>,
 ) -> Option<PathBuf> {
   use crate::deps::manifest::{best_package_export, join_in_dir, join_in_root};
 
@@ -700,24 +740,23 @@ fn resolve_workspace_package(
       .len()
       .cmp(&a.0.name.len())
       .then_with(|| {
-        let ca = shared_leading_segments(ctx.from_file, &idx.root.join(&a.0.dir));
-        let cb = shared_leading_segments(ctx.from_file, &idx.root.join(&b.0.dir));
+        let ca = shared_leading_segments(ctx.from_file, &root.join(&a.0.dir));
+        let cb = shared_leading_segments(ctx.from_file, &root.join(&b.0.dir));
         cb.cmp(&ca)
       })
       .then_with(|| a.0.dir.cmp(&b.0.dir))
   });
 
-  let exists = |p: &Path| idx.by_file.contains_key(p);
   // Probe a workspace path preferring executable implementations over `.d.ts`:
   // 1. TypeScript source counterpart (`.ts`/`.tsx`/`.mts`/`.cts`) for JS specifiers
   //    regardless of importer language,
-  // 2. the exact indexed target (e.g. `index.js` instead of sibling `index.d.ts`),
-  // 3. `probe_path` fallback (extension probing, `index.*`, or `.d.ts`).
-  let probe_pkg_rel = |rel: String| -> Option<PathBuf> {
-    if !may_name_an_indexed_file(idx, &rel) {
+  // 2. the exact target (e.g. `index.js` instead of sibling `index.d.ts`),
+  // 3. `probe_typescript_path` fallback (extension probing, `index.*`, or `.d.ts`).
+  let probe_pkg_rel = |rel: String, exists: &dyn Fn(&Path) -> bool| -> Option<PathBuf> {
+    if index.is_some_and(|idx| !may_name_an_indexed_file(idx, &rel)) {
       return None;
     }
-    let abs = idx.root.join(&rel);
+    let abs = root.join(&rel);
     if let Some(name) = abs.file_name().and_then(|n| n.to_str()) {
       let runtime_subs: Option<(&str, &[&str])> = if let Some(stem) = name.strip_suffix(".js") {
         Some((stem, &[".ts", ".tsx"]))
@@ -741,50 +780,90 @@ fn resolve_workspace_package(
     if exists(&abs) {
       return Some(abs);
     }
-    probe_path(&abs, ctx, exists)
+    probe_typescript_path(&abs, ctx.lang, exists)
   };
-  let try_src_rel = |pkg_dir: &str, src_rel: &str| -> Option<PathBuf> {
-    // Map declaration output paths (`.d.ts`/`.d.mts`/`.d.cts`) to runtime TS sources first.
-    let dts_subs: Option<(&str, &[&str])> = if let Some(stem) = src_rel.strip_suffix(".d.ts") {
-      Some((stem, &[".ts", ".tsx"]))
-    } else if let Some(stem) = src_rel.strip_suffix(".d.mts") {
-      Some((stem, &[".mts"]))
-    } else {
-      src_rel
-        .strip_suffix(".d.cts")
-        .map(|stem| (stem, &[".cts"][..]))
-    };
-    if let Some((stem, exts)) = dts_subs {
-      for ext in exts {
-        if let Some(joined) = join_in_dir(pkg_dir, &format!("{stem}{ext}")) {
-          if let Some(p) = probe_pkg_rel(joined) {
-            return Some(p);
+  let try_src_rel =
+    |pkg_dir: &str, src_rel: &str, exists: &dyn Fn(&Path) -> bool| -> Option<PathBuf> {
+      // Map declaration output paths (`.d.ts`/`.d.mts`/`.d.cts`) to runtime TS sources first.
+      let dts_subs: Option<(&str, &[&str])> = if let Some(stem) = src_rel.strip_suffix(".d.ts") {
+        Some((stem, &[".ts", ".tsx"]))
+      } else if let Some(stem) = src_rel.strip_suffix(".d.mts") {
+        Some((stem, &[".mts"]))
+      } else {
+        src_rel
+          .strip_suffix(".d.cts")
+          .map(|stem| (stem, &[".cts"][..]))
+      };
+      if let Some((stem, exts)) = dts_subs {
+        for ext in exts {
+          if let Some(joined) = join_in_dir(pkg_dir, &format!("{stem}{ext}")) {
+            if let Some(p) = probe_pkg_rel(joined, exists) {
+              return Some(p);
+            }
           }
         }
       }
-    }
-    join_in_dir(pkg_dir, src_rel).and_then(&probe_pkg_rel)
-  };
-
-  // Try `target` strictly inside `pkg_dir`; when a compiled output path under
-  // `dist/`, `build/`, or `lib/` is gitignored and therefore not indexed, fall back to `src/`.
-  let try_pkg_target = |pkg_dir: &str, target: &str| -> Option<PathBuf> {
-    // Guard against `..` escaping `pkg_dir` (even while staying inside the repo).
-    let rel_in_pkg = join_in_root("", target)?;
-    if let Some(p) = join_in_dir(pkg_dir, &rel_in_pkg).and_then(&probe_pkg_rel) {
-      return Some(p);
-    }
-    if let Some(rest) = rel_in_pkg
+      join_in_dir(pkg_dir, src_rel).and_then(|joined| probe_pkg_rel(joined, exists))
+    };
+  // Candidate `src/` paths when a compiled output under `dist/`, `build/`, or
+  // `lib/` (optionally with a build-target subdir like `modern/` or `esm/`) is
+  // not present or not walked.
+  let try_src_fallbacks = |pkg_dir: &str,
+                           rel_in_pkg: &str,
+                           exists: &dyn Fn(&Path) -> bool|
+   -> Option<PathBuf> {
+    let rest = rel_in_pkg
       .strip_prefix("dist/")
       .or_else(|| rel_in_pkg.strip_prefix("build/"))
-      .or_else(|| rel_in_pkg.strip_prefix("lib/"))
-    {
-      let src_rel = format!("src/{rest}");
-      if let Some(p) = try_src_rel(pkg_dir, &src_rel) {
-        return Some(p);
+      .or_else(|| rel_in_pkg.strip_prefix("lib/"))?;
+    if let Some(p) = try_src_rel(pkg_dir, &format!("src/{rest}"), exists) {
+      return Some(p);
+    }
+    if let Some((first, inner)) = rest.split_once('/') {
+      if matches!(
+        first,
+        "esm" | "cjs" | "mjs" | "modern" | "legacy" | "umd" | "types" | "lib" | "browser" | "node"
+      ) {
+        if let Some(p) = try_src_rel(pkg_dir, &format!("src/{inner}"), exists) {
+          return Some(p);
+        }
       }
     }
     None
+  };
+
+  // Try `target` strictly inside `pkg_dir`; when a compiled output path under
+  // `dist/`, `build/`, or `lib/` is gitignored and therefore not indexed/walked,
+  // fall back to `src/`.
+  let try_pkg_target = |pkg_dir: &str, target: &str| -> Option<PathBuf> {
+    // Guard against `..` escaping `pkg_dir` (even while staying inside the repo).
+    let rel_in_pkg = join_in_root("", target)?;
+    if let Some(idx) = index {
+      let exists = |p: &Path| idx.by_file.contains_key(p);
+      if let Some(p) = join_in_dir(pkg_dir, &rel_in_pkg).and_then(|j| probe_pkg_rel(j, &exists)) {
+        return Some(p);
+      }
+      return try_src_fallbacks(pkg_dir, &rel_in_pkg, &exists);
+    }
+    let on_disk = |p: &Path| p.is_file();
+    if let Some(walked) = walked {
+      let in_walk =
+        |p: &Path| p.is_file() && walked.contains(&crate::file_filter::file_identity(p));
+      if let Some(p) = join_in_dir(pkg_dir, &rel_in_pkg).and_then(|j| probe_pkg_rel(j, &in_walk)) {
+        return Some(p);
+      }
+      if let Some(p) = try_src_fallbacks(pkg_dir, &rel_in_pkg, &in_walk) {
+        return Some(p);
+      }
+      if let Some(p) = try_src_fallbacks(pkg_dir, &rel_in_pkg, &on_disk) {
+        return Some(p);
+      }
+      return join_in_dir(pkg_dir, &rel_in_pkg).and_then(|j| probe_pkg_rel(j, &on_disk));
+    }
+    if let Some(p) = join_in_dir(pkg_dir, &rel_in_pkg).and_then(|j| probe_pkg_rel(j, &on_disk)) {
+      return Some(p);
+    }
+    try_src_fallbacks(pkg_dir, &rel_in_pkg, &on_disk)
   };
 
   let active_conditions: &[&str] = if ctx.is_require {

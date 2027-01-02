@@ -637,7 +637,7 @@ fn an_edge_never_crosses_a_language() {
   // walked next to the others, and nothing may be reported as ambiguous.
   let (code, stdout, stderr) = run(&["implements", "Base", &fixture("")]);
   assert_eq!(code, Some(0));
-  for lang in ["python", "kotlin"] {
+  for lang in ["python", "typescript", "kotlin"] {
     assert!(
       stdout.contains(
         &Path::new("alias_qualifier")
@@ -1373,4 +1373,39 @@ fn python_conditional_reexports_and_dot_root_resolve_and_dynamic_reexports_note_
     Some(0),
     "TYPE_CHECKING import reported as a cycle:\n{stdout}\n{stderr}"
   );
+}
+
+#[test]
+fn typescript_unrelated_subtree_stays_out_of_the_closure() {
+  assert_unrelated_subtree_stays_out_of_the_closure("typescript");
+}
+
+#[test]
+fn typescript_module_alias_selects_its_own_export() {
+  let repo = tempfile::tempdir().unwrap();
+  let dir = repo.path();
+  std::fs::write(dir.join("base.ts"), "export interface Base {}").unwrap();
+  std::fs::write(dir.join("api.ts"), "export interface Base {}").unwrap();
+  std::fs::write(
+    dir.join("child.ts"),
+    "import * as api from './base'; export class Child implements api.Base {}",
+  )
+  .unwrap();
+  assert_qualified_child(dir, "base.Base", "api.Base");
+}
+
+#[test]
+fn typescript_global_directory_stays_a_module_segment() {
+  let ts = format!("{}/ts", fixture("anchors"));
+  for (target, want) in [
+    ("global.base.Anchor", "FromGlobal"),
+    ("other.base.Anchor", "FromOther"),
+  ] {
+    let (code, stdout, stderr) = run(&["implements", target, &ts]);
+    assert_eq!(code, Some(0), "{target}: {stderr}");
+    assert!(
+      stdout.contains(want) && stdout.contains("1 match(es)"),
+      "{target}: a directory named like an anchor lost its import:\n{stdout}"
+    );
+  }
 }

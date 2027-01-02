@@ -103,10 +103,28 @@ pub fn extract(path: &Path, lang: Lang) -> Vec<RawImport> {
   imports
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum CjsExportTarget {
+  Local(String),
+  RequireDefault(String),
+  RequireMember { specifier: String, name: String },
+}
+
+#[derive(Debug)]
+pub(crate) struct ScriptExports {
+  pub es: surface_imports::TsExports,
+  pub cjs_default: Option<CjsExportTarget>,
+  pub cjs_named: Vec<(String, CjsExportTarget)>,
+  pub cjs_stars: Vec<String>,
+  pub cjs_dynamic: bool,
+  pub has_module_syntax: bool,
+}
+
 #[derive(Debug, Default)]
 pub(crate) enum HierarchyImports {
   #[default]
   Adapter,
+  Script(ScriptExports),
   Java {
     static_member_types: std::collections::HashSet<usize>,
   },
@@ -123,6 +141,9 @@ pub(crate) fn hierarchy_imports<D: Doc>(
   source: &str,
 ) -> HierarchyImports {
   let (lang, bindings) = match lang {
+    SupportLang::TypeScript | SupportLang::Tsx | SupportLang::JavaScript => {
+      return HierarchyImports::Script(extract_script_exports(root, source));
+    }
     SupportLang::Java => {
       return HierarchyImports::Java {
         static_member_types: java_static::static_member_types(root),
@@ -136,6 +157,227 @@ pub(crate) fn hierarchy_imports<D: Doc>(
     _ => return HierarchyImports::Adapter,
   };
   HierarchyImports::Plain { lang, bindings }
+}
+
+fn extract_script_exports<D: Doc>(root: &Node<'_, D>, source: &str) -> ScriptExports {
+  let es = surface_imports::ts_exports_from_tree(root, source);
+  let mut out = ScriptExports {
+    es,
+    cjs_default: None,
+    cjs_named: Vec::new(),
+    cjs_stars: Vec::new(),
+    cjs_dynamic: false,
+    has_module_syntax: false,
+  };
+  for child in root.children() {
+    match child.kind().as_ref() {
+      "import_statement" => out.has_module_syntax = true,
+      "export_statement" => {
+        out.has_module_syntax = true;
+        // TypeScript `export = Foo;` (`seq('export', '=', $.expression, ...)`,
+        // where the expression is a named child rather than `field("value")`).
+        if child.children().any(|c| c.kind() == "=") {
+          let rhs = child.field("value").or_else(|| {
+            child
+              .children()
+              .find(|c| c.is_named() && c.kind() != "comment")
+          });
+          match rhs.and_then(|v| cjs_rhs_target(&v)) {
+            Some(target) => {
+              if let CjsExportTarget::RequireDefault(spec) = &target {
+                out.cjs_stars.push(spec.clone());
+              }
+              out.cjs_default = Some(target);
+            }
+            None => out.cjs_dynamic = true,
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  if source.contains("exports") {
+    collect_cjs_exports(root, &mut out);
+  }
+  out
+}
+
+fn cjs_rhs_target<'a, D: Doc>(node: &Node<'a, D>) -> Option<CjsExportTarget> {
+  let node = unwrap_parens(node);
+  match node.kind().as_ref() {
+    "identifier" => Some(CjsExportTarget::Local(node.text().into_owned())),
+    "call_expression" => ts_require_spec(&node).map(CjsExportTarget::RequireDefault),
+    "member_expression" => {
+      let obj = node.field("object")?;
+      let prop = node.field("property")?;
+      if prop.kind() != "property_identifier" {
+        return None;
+      }
+      let specifier = ts_require_spec(&obj)?;
+      Some(CjsExportTarget::RequireMember {
+        specifier,
+        name: prop.text().into_owned(),
+      })
+    }
+    _ => None,
+  }
+}
+
+fn unwrap_parens<'a, D: Doc>(node: &Node<'a, D>) -> Node<'a, D> {
+  let mut cur = node.clone();
+  while cur.kind() == "parenthesized_expression" {
+    let Some(inner) = cur.children().find(|c| c.is_named()) else {
+      break;
+    };
+    cur = inner;
+  }
+  cur
+}
+
+fn is_module_exports<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  node.kind() == "member_expression"
+    && node
+      .field("object")
+      .is_some_and(|o| o.kind() == "identifier" && o.text() == "module")
+    && node
+      .field("property")
+      .is_some_and(|p| p.kind() == "property_identifier" && p.text() == "exports")
+}
+
+fn is_exports_ident<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  node.kind() == "identifier" && node.text() == "exports"
+}
+
+fn cjs_named_target_prop<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
+  if node.kind() != "member_expression" {
+    return None;
+  }
+  let obj = node.field("object")?;
+  let prop = node.field("property")?;
+  if prop.kind() != "property_identifier" {
+    return None;
+  }
+  (is_exports_ident(&obj) || is_module_exports(&obj)).then(|| prop.text().into_owned())
+}
+
+fn collect_cjs_exports<'a, D: Doc>(node: &Node<'a, D>, out: &mut ScriptExports) {
+  for child in node.children() {
+    match child.kind().as_ref() {
+      "expression_statement" => {
+        if let Some(expr) = child.children().find(|c| c.is_named()) {
+          inspect_cjs_expr(&expr, out);
+        }
+      }
+      "statement_block" | "if_statement" | "else_clause" | "try_statement" | "catch_clause" => {
+        collect_cjs_exports(&child, out);
+      }
+      _ => {}
+    }
+  }
+}
+
+fn inspect_cjs_expr<'a, D: Doc>(expr: &Node<'a, D>, out: &mut ScriptExports) {
+  let expr = unwrap_parens(expr);
+  match expr.kind().as_ref() {
+    "assignment_expression" => {
+      let (Some(left), Some(right)) = (expr.field("left"), expr.field("right")) else {
+        return;
+      };
+      // Unwrap chained `module.exports = exports = Base`.
+      let effective_right = if right.kind() == "assignment_expression"
+        && right
+          .field("left")
+          .is_some_and(|l| is_exports_ident(&l) || is_module_exports(&l))
+      {
+        right.field("right").unwrap_or(right)
+      } else {
+        right
+      };
+      if is_module_exports(&left) {
+        let rhs = unwrap_parens(&effective_right);
+        if rhs.kind() == "object" {
+          for prop in rhs.children().filter(|c| c.is_named()) {
+            match prop.kind().as_ref() {
+              "shorthand_property_identifier" => {
+                let name = prop.text().into_owned();
+                out
+                  .cjs_named
+                  .push((name.clone(), CjsExportTarget::Local(name)));
+              }
+              "pair" => {
+                let key = prop.field("key").and_then(|k| match k.kind().as_ref() {
+                  "property_identifier" => Some(k.text().into_owned()),
+                  "string" => Some(strip_quotes(&k.text())),
+                  _ => None,
+                });
+                let val = prop.field("value").and_then(|v| cjs_rhs_target(&v));
+                match (key, val) {
+                  (Some(k), Some(v)) if !k.is_empty() => out.cjs_named.push((k, v)),
+                  _ => out.cjs_dynamic = true,
+                }
+              }
+              "spread_element" => {
+                if let Some(spec) = prop
+                  .children()
+                  .find(|c| c.is_named())
+                  .and_then(|c| ts_require_spec(&c))
+                {
+                  out.cjs_stars.push(spec);
+                } else {
+                  out.cjs_dynamic = true;
+                }
+              }
+              _ => out.cjs_dynamic = true,
+            }
+          }
+        } else if let Some(target) = cjs_rhs_target(&rhs) {
+          if let CjsExportTarget::RequireDefault(spec) = &target {
+            out.cjs_stars.push(spec.clone());
+          }
+          out.cjs_default = Some(target);
+        } else {
+          out.cjs_dynamic = true;
+        }
+      } else if let Some(prop) = cjs_named_target_prop(&left) {
+        match cjs_rhs_target(&effective_right) {
+          Some(target) => out.cjs_named.push((prop, target)),
+          None => out.cjs_dynamic = true,
+        }
+      } else if left.kind() == "subscript_expression"
+        && left
+          .field("object")
+          .is_some_and(|o| is_exports_ident(&o) || is_module_exports(&o))
+      {
+        out.cjs_dynamic = true;
+      }
+    }
+    "call_expression" => {
+      let Some(args) = expr.field("arguments") else {
+        return;
+      };
+      let named_args: Vec<_> = args
+        .children()
+        .filter(|c| c.is_named() && c.kind() != "comment")
+        .collect();
+      let touches_exports = named_args
+        .iter()
+        .any(|a| is_exports_ident(a) || is_module_exports(a));
+      if touches_exports {
+        // TypeScript compiled `__exportStar(require('./a'), exports)`.
+        if expr
+          .field("function")
+          .is_some_and(|f| f.text() == "__exportStar")
+        {
+          if let Some(spec) = named_args.first().and_then(ts_require_spec) {
+            out.cjs_stars.push(spec);
+            return;
+          }
+        }
+        out.cjs_dynamic = true;
+      }
+    }
+    _ => {}
+  }
 }
 
 // ---- Rust ----

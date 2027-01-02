@@ -2183,6 +2183,7 @@ fn _handle_require_decl<'a, D: Doc>(
       "identifier" => out.push(ImportBinding {
         local: text(&name),
         module,
+        is_default: false,
         imported: None,
         line,
         // `require` gives the module object.
@@ -2208,6 +2209,7 @@ fn _handle_require_decl<'a, D: Doc>(
           out.push(ImportBinding {
             local,
             module: module.clone(),
+            is_default: imported == "default",
             imported: Some(imported),
             line,
             whole_module: false,
@@ -2226,6 +2228,33 @@ fn _handle_import_stmt<'a, D: Doc>(
   line: u32,
   out: &mut Vec<ImportBinding>,
 ) {
+  // TypeScript `import Foo = require('./x')` carries its module specifier on
+  // `import_require_clause` rather than directly on `import_statement`.
+  if let Some(req_clause) = node
+    .children()
+    .find(|c| c.kind() == "import_require_clause")
+  {
+    if let (Some(src_node), Some(id_node)) = (
+      req_clause.field("source"),
+      req_clause.children().find(|c| c.kind() == "identifier"),
+    ) {
+      let module = _unquote(&String::from_utf8_lossy(&src[src_node.range()]));
+      let local = String::from_utf8_lossy(&src[id_node.range()]).to_string();
+      if !module.is_empty() && !local.is_empty() {
+        out.push(ImportBinding {
+          local,
+          module,
+          is_default: false,
+          imported: None,
+          line,
+          whole_module: true,
+          require: true,
+        });
+      }
+    }
+    return;
+  }
+
   // The `source` field carries the module specifier as a string literal —
   // strip the surrounding quotes.
   let source = match node.field("source") {
@@ -2253,6 +2282,7 @@ fn _handle_import_stmt<'a, D: Doc>(
             out.push(ImportBinding {
               local,
               module: source.clone(),
+              is_default: true,
               imported: None,
               line,
               whole_module: false,
@@ -2267,6 +2297,7 @@ fn _handle_import_stmt<'a, D: Doc>(
                 out.push(ImportBinding {
                   local,
                   module: source.clone(),
+                  is_default: false,
                   imported: None,
                   line,
                   whole_module: true,
@@ -2290,21 +2321,19 @@ fn _handle_import_stmt<'a, D: Doc>(
                 // declared name to look up, as for `import x from`. A
                 // quoted name (`{ "real" as x }`, ES2022) is the name it
                 // quotes.
-                let imported = name
-                  .as_ref()
-                  .map(|n| {
-                    let text = String::from_utf8_lossy(&src[n.range()]).to_string();
-                    match text.get(1..text.len().saturating_sub(1)) {
-                      Some(inner) if n.kind().as_ref() as &str == "string" => inner.to_string(),
-                      _ => text,
-                    }
-                  })
-                  .filter(|n| n != "default");
+                let imported = name.as_ref().map(|n| {
+                  let text = String::from_utf8_lossy(&src[n.range()]).to_string();
+                  match text.get(1..text.len().saturating_sub(1)) {
+                    Some(inner) if n.kind().as_ref() as &str == "string" => inner.to_string(),
+                    _ => text,
+                  }
+                });
                 if let Some(local) = local {
                   out.push(ImportBinding {
                     local,
                     module: source.clone(),
-                    imported,
+                    is_default: imported.as_deref() == Some("default"),
+                    imported: imported.filter(|n| n != "default"),
                     line,
                     whole_module: false,
                     require: false,

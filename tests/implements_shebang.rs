@@ -42,8 +42,11 @@ fn query(dir: &Path, target: &str, paths: [&str; 2]) -> Result<Vec<String>, Stri
 }
 
 const PYTHON_BASE: (&str, &str) = ("local.py", "class Base: pass\n");
+const JAVASCRIPT_BASE: (&str, &str) = ("local.js", "export class Base {}\n");
 const PYTHON_SCRIPT: &str =
   "#!/usr/bin/env python3\nfrom dep import Base\nclass Child(Base): pass\n";
+const NODE_SCRIPT: &str =
+  "#!/usr/bin/env node\nimport { Base } from 'dep';\nclass Child extends Base {}\n";
 
 #[test]
 fn an_explicit_python_shebang_selects_the_imported_base() {
@@ -63,4 +66,14 @@ fn a_nested_python_shebang_selects_the_imported_module() {
     PYTHON_BASE,
     "dep.api.Base",
   );
+}
+
+#[test]
+fn an_explicit_node_shebang_selects_the_imported_base() {
+  assert_hierarchy(NODE_SCRIPT, "script", JAVASCRIPT_BASE, "dep.Base");
+}
+
+#[test]
+fn a_javascript_extension_selects_the_imported_base() {
+  assert_hierarchy(NODE_SCRIPT, "script.js", JAVASCRIPT_BASE, "dep.Base");
 }

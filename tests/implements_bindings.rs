@@ -90,6 +90,30 @@ fn python_qualified_reference_ignores_the_bare_import() {
 }
 
 #[test]
+fn typescript_namespace_import_ignores_the_bare_import() {
+  let dir = project(&[
+    ("a/base.ts", "export class Base {}"),
+    ("b/base/unrelated.ts", "export class Base {}"),
+    ("b/base.ts", "export class Base {}"),
+    ("app.ts", "import {Base} from './a/base';\nimport * as other from './b/base';\nclass Plain extends Base {}\nclass Qualified extends other.Base {}"),
+  ]);
+  assert_children(dir.path(), "a.base.Base", &["Plain"]);
+  assert_children(dir.path(), "b.base.Base", &["Qualified"]);
+  assert_children(dir.path(), "b.base.unrelated.Base", &[]);
+}
+
+#[test]
+fn javascript_object_member_resolves_the_name_stored_in_the_property() {
+  let dir = project(&[
+    ("a.js", "export class Base {}"),
+    ("b.js", "export class Base {}"),
+    ("app.js", "import {Base} from './a.js';\nimport {Base as Other} from './b.js';\nconst ns = {Base: Other};\nclass ThroughObject extends ns.Base {}\nclass Plain extends Base {}"),
+  ]);
+  assert_children(dir.path(), "a.Base", &["Plain"]);
+  assert_children(dir.path(), "b.Base", &["ThroughObject"]);
+}
+
+#[test]
 fn absolute_module_import_prefers_its_own_source_root() {
   let dir = project(&[
     (
@@ -178,6 +202,62 @@ fn kotlin_type_import_on_demand_exposes_its_nested_class() {
     ),
   ]);
   assert_children(dir.path(), "p.Outer.Base", &["Child"]);
+}
+
+#[test]
+fn typescript_external_default_import_claims_its_local_name() {
+  let dir = project(&[
+    ("b.ts", "export class Root {}"),
+    (
+      "direct.ts",
+      "import Root from 'external';\nclass Direct extends Root {}",
+    ),
+    (
+      "brace.ts",
+      "import {default as Root} from 'external';\nclass Brace extends Root {}",
+    ),
+  ]);
+  assert_children(dir.path(), "b.Root", &[]);
+  assert_children(dir.path(), "external.default", &["Brace", "Direct"]);
+}
+
+#[test]
+fn typescript_default_and_named_import_select_different_exports() {
+  for export in [
+    "export default class Actual {}",
+    "class Actual {}\nexport default Actual;",
+    "class Actual {}\nexport {Actual as default};",
+  ] {
+    let source = format!("export class Root {{}}\n{export}");
+    let dir = project(&[
+      ("api.ts", &source),
+      ("other.ts", "export class Root {}"),
+      ("app.ts", "import Root, {Root as Named} from './api';\nimport { default as Renamed } from './api';\nimport * as ns from './other';\nimport * as api from './api';\nclass NamespaceDefault extends api.default {}\nclass ByDefault extends Root {}\nclass ByBrace extends Renamed {}\nclass ByName extends Named {}\nclass ByNamespace extends ns.Root {}"),
+    ]);
+
+    assert_children(
+      dir.path(),
+      "api.Actual",
+      &["ByBrace", "ByDefault", "NamespaceDefault"],
+    );
+    assert_children(dir.path(), "api.Root", &["ByName"]);
+    assert_children(dir.path(), "other.Root", &["ByNamespace"]);
+  }
+}
+
+#[test]
+fn unresolved_default_export_does_not_adopt_a_named_export() {
+  let dir = project(&[
+    (
+      "api.ts",
+      "export class Root {}\nexport {Unknown as default} from 'external';",
+    ),
+    (
+      "app.ts",
+      "import Root from './api';\nclass Child extends Root {}",
+    ),
+  ]);
+  assert_children(dir.path(), "api.Root", &[]);
 }
 
 fn report(dir: &Path, target: &str) -> serde_json::Value {

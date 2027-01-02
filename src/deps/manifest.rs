@@ -295,6 +295,117 @@ pub fn detect_aliases(
   }
 }
 
+/// Read the `tsconfig.json` (or `jsconfig.json`) in `config_dir`, resolving
+/// `extends`, `baseUrl`, and `paths` targets within `root` (e.g. a monorepo
+/// root above a package's own `tsconfig.json`).
+pub(crate) fn detect_ts_config_in(root: &Path, config_dir: &Path) -> TsConfigSettings {
+  let mut cfg = TsConfig::default();
+  if let Some(file) = [TSCONFIG_JSON, JSCONFIG_JSON]
+    .iter()
+    .map(|name| config_dir.join(name))
+    .find(|p| p.is_file())
+  {
+    load_ts_config(root, &file, &mut cfg, &mut Vec::new());
+  }
+  TsConfigSettings {
+    path_aliases: cfg.path_aliases(),
+    base_url: cfg.base_url.clone().flatten(),
+  }
+}
+
+/// Whether `dir` declares monorepo workspaces via `pnpm-workspace.yaml` or
+/// `package.json` `"workspaces"`.
+pub(crate) fn has_workspace_root_manifest(dir: &Path) -> bool {
+  !read_pnpm_workspaces(&dir.join(PNPM_WORKSPACE_YAML)).is_empty()
+    || !read_package_json_workspaces(&dir.join(PACKAGE_JSON)).is_empty()
+}
+
+/// Discover TS/JS workspace packages under `root` without a pre-built
+/// `SuffixIndex`, reusing the same pattern matching and manifest parsing as
+/// `detect_aliases`. Returns immediately with no directory traversal when
+/// `root` declares no workspaces.
+pub(crate) fn detect_ts_workspace_packages(root: &Path) -> Vec<WorkspacePackage> {
+  let pkg_patterns = read_package_json_workspaces(&root.join(PACKAGE_JSON));
+  let pnpm_patterns = read_pnpm_workspaces(&root.join(PNPM_WORKSPACE_YAML));
+  if pkg_patterns.is_empty() && pnpm_patterns.is_empty() {
+    return Vec::new();
+  }
+  let mut seen = HashSet::new();
+  let mut pkg_jsons = Vec::new();
+  for raw in pkg_patterns.iter().chain(&pnpm_patterns) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('!') {
+      continue;
+    }
+    let norm = trimmed.replace('\\', "/");
+    let norm = norm.trim_start_matches("./").trim_end_matches('/');
+    if norm.is_empty() || norm == "." {
+      continue;
+    }
+    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    collect_workspace_pattern_manifests(root, &segments, &mut seen, &mut pkg_jsons);
+  }
+  read_workspace_packages(root, &pkg_jsons)
+}
+
+fn collect_workspace_pattern_manifests(
+  dir: &Path,
+  segments: &[&str],
+  seen: &mut HashSet<PathBuf>,
+  out: &mut Vec<PathBuf>,
+) {
+  let Some((&seg, rest)) = segments.split_first() else {
+    let manifest = dir.join(PACKAGE_JSON);
+    if manifest.is_file() && seen.insert(manifest.clone()) {
+      out.push(manifest);
+    }
+    return;
+  };
+  if seg.contains("**") {
+    for entry in crate::deps::resolver::build::deps_walk(dir).flatten() {
+      let path = entry.path();
+      if entry.file_type().is_some_and(|ft| ft.is_file())
+        && path.file_name().and_then(|n| n.to_str()) == Some(PACKAGE_JSON)
+        && seen.insert(path.to_path_buf())
+      {
+        out.push(path.to_path_buf());
+      }
+    }
+    return;
+  }
+  if !seg.contains(['*', '?', '[']) {
+    let next = dir.join(seg);
+    if next.is_dir() {
+      collect_workspace_pattern_manifests(&next, rest, seen, out);
+    }
+    return;
+  }
+  let Ok(pattern) = glob::Pattern::new(seg) else {
+    return;
+  };
+  let Ok(entries) = std::fs::read_dir(dir) else {
+    return;
+  };
+  let opts = glob::MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+  };
+  for entry in entries.flatten() {
+    let name = entry.file_name();
+    let Some(name_str) = name.to_str() else {
+      continue;
+    };
+    if matches!(name_str, ".git" | "node_modules") || !pattern.matches_with(name_str, opts) {
+      continue;
+    }
+    let path = entry.path();
+    if path.is_dir() {
+      collect_workspace_pattern_manifests(&path, rest, seen, out);
+    }
+  }
+}
+
 /// Every file `detect_aliases` reads: the root manifests that exist, every
 /// nested `tsconfig.json`/`jsconfig.json`, every config any of them extends,
 /// and every matched workspace member `package.json`. Reuses the paths

@@ -1848,6 +1848,7 @@ fn _walk_imports<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Impor
       if let (Some(name), Some(alias)) = (name, child.field("alias")) {
         let name = String::from_utf8_lossy(&src[name.range()]).to_string();
         out.push(ImportBinding {
+          is_default: false,
           local: String::from_utf8_lossy(&src[alias.range()]).to_string(),
           module: name.clone(),
           imported: Some(name),
@@ -1890,6 +1891,7 @@ fn _expand_use_tree<'a, D: Doc>(
     "self" if !prefix.is_empty() => {
       let name = prefix.last().cloned().unwrap_or_default();
       out.push(ImportBinding {
+        is_default: false,
         imported: Some(name.clone()),
         local: name,
         module: prefix.join("::"),
@@ -1903,6 +1905,7 @@ fn _expand_use_tree<'a, D: Doc>(
       let mut full = prefix.clone();
       full.push(name.clone());
       out.push(ImportBinding {
+        is_default: false,
         imported: Some(name.clone()),
         local: name,
         module: full.join("::"),
@@ -1921,6 +1924,7 @@ fn _expand_use_tree<'a, D: Doc>(
         let local = String::from_utf8_lossy(&src[name_node.range()]).to_string();
         full.push(local.clone());
         out.push(ImportBinding {
+          is_default: false,
           imported: Some(local.clone()),
           local,
           module: full.join("::"),
@@ -1951,6 +1955,7 @@ fn _expand_use_tree<'a, D: Doc>(
         .map(|a| String::from_utf8_lossy(&src[a.range()]).to_string())
         .unwrap_or_else(|| full.last().cloned().unwrap_or_default());
       out.push(ImportBinding {
+        is_default: false,
         local,
         module,
         imported,
