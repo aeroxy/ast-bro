@@ -777,6 +777,19 @@ fn a_private_kotlin_name_hides_the_class_in_its_own_file_only() {
   }
 }
 
+/// A struct and a value can share a name in Rust, and a literal builds the struct.
+#[test]
+fn no_value_hides_the_struct_of_a_rust_literal() {
+  let r = Repo::new();
+  r.write("src/model.rs", "pub struct point { pub x: i32 }\n");
+  r.write(
+    "src/lib.rs",
+    "pub mod model;\nuse crate::model::point;\n\n\
+     pub fn make(point: i32) -> point {\n  point { x: point }\n}\n",
+  );
+  assert_eq!(callees(&r, "make"), ["src/model.rs::point Exact"]);
+}
+
 /// The self type of a trait can name a type that the trait itself has.
 #[test]
 fn a_scala_self_type_can_lead_back_to_its_trait() {

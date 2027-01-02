@@ -551,7 +551,10 @@ fn _function_to_decl<'a, D: Doc>(
     typed_local.extend(_body_use_names(&body, src));
     _mark_own_names(node, &body, &typed_local, src, &mut calls);
     typed_local.extend(_inline_module_use_names(node, src));
-    _receiver_types(node, &body, src, &typed_local, owner).fill(&mut calls);
+    // No value of the function hides the struct that a literal builds.
+    let is_literal = |cs: &CallSite| cs.kind == CallKind::Construct && cs.receiver.is_none();
+    let rest = calls.iter_mut().filter(|cs| !is_literal(cs));
+    _receiver_types(node, &body, src, &typed_local, owner).fill(rest);
   }
 
   Declaration {
