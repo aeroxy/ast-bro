@@ -1244,7 +1244,7 @@ fn an_unmatched_endif_outside_the_cplusplus_guard_still_counts() {
     assert_eq!(parse_errors_of(source), expected, "{source}");
   }
   // One error is left out for the guard, and only that one.
-  let no_comma = "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint a[] = {1 2};\n\
+  let no_comma = "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint a = 1 2;\n\
                   #ifdef __cplusplus\n}\n#endif\n";
   assert_eq!(parse_errors_of(no_comma), 1);
 }
