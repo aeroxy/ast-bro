@@ -1041,13 +1041,35 @@ fn _leading_doc_start_byte<'a, D: Doc>(node: &Node<'a, D>) -> Option<usize> {
 /// initializer, or a constructor parameter property. Any other binding (a
 /// callback parameter, a loop or `catch` variable, a local of another
 /// value) binds the name with no type. `func` is the function node (a
-/// declaration, a method, or the arrow a `const` holds).
+/// declaration, a method, or the arrow a `const` holds). What a method of an
+/// object binds is its own, on its lines.
 fn _receiver_types<'a, D: Doc>(
   func: &Node<'a, D>,
   body: &Node<'a, D>,
 ) -> super::base::ReceiverTypes {
+  let (mut methods, mut local_classes) = (Vec::new(), Vec::new());
+  let mut out = _own_types(func, body, &mut methods, &mut local_classes);
+  while let Some(method) = methods.pop() {
+    if let Some(body) = method.field("body") {
+      let mut inner_classes = Vec::new();
+      let mut inner = _own_types(&method, &body, &mut methods, &mut inner_classes);
+      inner.forget_heads(&inner_classes);
+      out.nest(&method, inner);
+    }
+  }
+  out.forget_heads(&local_classes);
+  out
+}
+
+/// [`_receiver_types`] but for the methods of the objects in `body`, which go to
+/// `methods`. `local_classes` gets the names that are no types of the project.
+fn _own_types<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  methods: &mut Vec<Node<'a, D>>,
+  local_classes: &mut Vec<String>,
+) -> super::base::ReceiverTypes {
   let mut out = super::base::ReceiverTypes::default();
-  let mut local_classes = Vec::new();
   let generics = _ts_generics(func);
   let ty = |t: &Node<'a, D>| _ts_type_name(t, &generics);
   if let Some(params) = func.field("parameters") {
@@ -1081,7 +1103,7 @@ fn _receiver_types<'a, D: Doc>(
         }
         return false;
       }
-      "method_definition" | "class" | "module_declaration" => return false,
+      "class" | "module_declaration" => return false,
       "variable_declarator" => {
         let t = match n.field("type") {
           Some(t) => ty(&t),
@@ -1106,6 +1128,12 @@ fn _receiver_types<'a, D: Doc>(
               .any(|x| outer.iter().any(|names| names.contains(x)));
           _ts_bind_pattern(&mut out, &name, if hides { None } else { t });
         }
+      }
+      // An object's method has a `this` of its own, and its own names.
+      "method_definition" => {
+        plain.push(n.clone());
+        methods.push(n.clone());
+        return false;
       }
       "arrow_function" | "function_expression" | "function" | "generator_function" => {
         // A plain function has a `this` of its own; an arrow keeps the
@@ -1189,7 +1217,6 @@ fn _receiver_types<'a, D: Doc>(
       .filter(|n| called.contains(*n))
       .map(str::to_string),
   );
-  out.forget_heads(&local_classes);
   out
 }
 
@@ -1393,8 +1420,10 @@ fn _ts_enclosing_class<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
   while let Some(cur) = n {
     match cur.kind().as_ref() {
       "class_declaration" | "abstract_class_declaration" | "class" => return Some(cur),
-      // `this` in a nested function is not the class's.
-      "function_declaration" | "function_expression" | "function" | "program" => return None,
+      // `this` in a nested function or an object's method is not the class's.
+      "function_declaration" | "function_expression" | "function" | "object" | "program" => {
+        return None
+      }
       _ => n = cur.parent(),
     }
   }
@@ -2067,6 +2096,8 @@ fn _walk_calls_in_body<'a, D: Doc>(
 ) {
   let mut own = OwnNames::of_file(FILE_NAMES.with(|c| c.borrow().clone()));
   _ts_open_scope(&mut own, func);
+  // Where the last method of an object ends, `{ run() { … } }`.
+  let mut object = 0;
   crate::adapters::base::walk_preorder(body, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
@@ -2076,6 +2107,7 @@ fn _walk_calls_in_body<'a, D: Doc>(
     // arrows (`a => b => f()`), returned closures, and inline callbacks
     // (`.map(x => f(x))`) show up in the call graph. Anonymous closures are
     // never extracted as separate declarations, so there is no double-count.
+    // Nor is a method of an object (`{ run() { … } }`).
     //
     // `arrow_function`, `function_expression`, `generator_function` and
     // `function` (the legacy grammar name for a function expression) are
@@ -2086,7 +2118,6 @@ fn _walk_calls_in_body<'a, D: Doc>(
     if matches!(
       kind,
       "function_declaration"
-        | "method_definition"
         | "class_declaration"
         | "class"
         | "interface_declaration"
@@ -2098,9 +2129,19 @@ fn _walk_calls_in_body<'a, D: Doc>(
     }
 
     _ts_open_scope(&mut own, node);
+    let at = node.range();
+    if kind == "method_definition" {
+      object = object.max(at.end);
+    }
     if matches!(kind, "call_expression" | "new_expression") {
-      let call = _call_site_from_call(node, src, kind == "new_expression");
-      out.extend(call.and_then(|cs| own.mark(cs, node.range().start)));
+      let mut call = _call_site_from_call(node, src, kind == "new_expression");
+      let on_this = |cs: &&mut CallSite| cs.receiver.as_deref() == Some("this");
+      // Its `this` is the object, and no class around it.
+      if let Some(cs) = call.as_mut().filter(|_| at.start < object).filter(on_this) {
+        cs.receiver = Some("(this)".to_string());
+        cs.receiver_scope = ReceiverScope::Own;
+      }
+      out.extend(call.and_then(|cs| own.mark(cs, at.start)));
     }
     true
   });

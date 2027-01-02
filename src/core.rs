@@ -452,7 +452,8 @@ pub enum ReceiverScope {
   Implicit,
   /// There is none, and the callee is a value that the code around the call binds
   /// itself, such as the parameter `cb` in `function f(cb) { cb(); }`. No function of
-  /// that name is meant (#166).
+  /// that name is meant (#166). Nor is one where the receiver is the `this` of an
+  /// object's method, `{ run() { this.stop(); } }`.
   Own,
 }
 
