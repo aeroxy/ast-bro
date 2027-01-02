@@ -226,3 +226,20 @@ pub fn target_fn(n: u32) -> u32 {
     occurrences, out
   );
 }
+
+/// The methods of a type are shown themselves, and take no place among its callers.
+#[test]
+fn a_caller_that_is_shown_takes_no_place_from_another() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  let own: String = (0..21)
+    .map(|n| format!("    pub fn m{n}(&self) -> u8 {{ self.step() }}\n"))
+    .collect();
+  let held = "pub struct Held;\nimpl Held {\n    pub fn step(&self) -> u8 { 1 }\n";
+  let outside = "pub fn outside(h: &Held) -> u8 { h.step() }\n";
+  scaffold(root, &format!("{held}{own}}}\n{outside}"));
+  let (out, code) = run_in(root, &["context", "Held", ".", "--json", "--rebuild"]);
+  assert_eq!(code, 0, "{out}");
+  assert!(out.contains("::outside"), "{out}");
+  assert!(out.contains(r#""truncated": false"#), "{out}");
+}
