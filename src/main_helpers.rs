@@ -164,7 +164,7 @@ fn parse_source_for(path: &Path, source: String, purpose: ParseFor) -> Option<Pa
   let blanked = (is_c || lang == SupportLang::Cpp)
     .then(|| crate::adapters::cpp_macros::blank_macros(&source, is_c))
     .flatten();
-  let Some(ast) = crate::parse::ast_grep(lang, blanked.as_deref().unwrap_or(&source)) else {
+  let Some(ast) = crate::parse::ast_of(lang, blanked.as_deref().unwrap_or(&source)) else {
     crate::parse::note_gave_up(path);
     return None;
   };

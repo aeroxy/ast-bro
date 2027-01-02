@@ -303,7 +303,7 @@ struct SplitPlan {
 /// the outline document is built from.
 /// `None` when the parse gave up.
 fn build_split_plan(source: &str, lang: SupportLang) -> Option<SplitPlan> {
-  let ast = crate::parse::ast_grep(lang, source)?;
+  let ast = crate::parse::ast_of(lang, source)?;
   let root = ast.root();
 
   let mut plan = SplitPlan {

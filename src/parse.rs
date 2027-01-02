@@ -10,7 +10,7 @@
 
 use ast_grep_core::tree_sitter::StrDoc;
 use ast_grep_core::AstGrep;
-use ast_grep_language::LanguageExt;
+use ast_grep_language::{LanguageExt, SupportLang};
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,15 @@ pub fn deadline_for(len: usize) -> Duration {
 /// `lang.ast_grep(src)`, or `None` when the parse ran past its deadline.
 pub fn ast_grep<L: LanguageExt>(lang: L, src: &str) -> Option<AstGrep<StrDoc<L>>> {
   ast_grep_within(lang, src, deadline_for(src.len()))
+}
+
+/// The tree that the outline of `src`, a change of it and the chunks of a search go by:
+/// Kotlin is parsed again where the grammar misreads it.
+pub fn ast_of(lang: SupportLang, src: &str) -> Option<AstGrep<StrDoc<SupportLang>>> {
+  match lang {
+    SupportLang::Kotlin => crate::adapters::kotlin::tree(src),
+    _ => ast_grep(lang, src),
+  }
 }
 
 /// [`ast_grep`] with an explicit time limit.

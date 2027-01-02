@@ -39,7 +39,7 @@ pub(crate) fn blank_macros(source: &str, is_c: bool) -> Option<String> {
 }
 
 /// `source` with spaces in the place of `ranges`.
-fn blank(source: &str, ranges: Vec<Range<usize>>) -> String {
+pub(crate) fn blank(source: &str, ranges: Vec<Range<usize>>) -> String {
   let mut out = source.as_bytes().to_vec();
   for range in ranges {
     // A character of several bytes in an argument leaves as many spaces.
