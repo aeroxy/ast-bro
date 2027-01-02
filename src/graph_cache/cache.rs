@@ -559,7 +559,7 @@ fn graph_inputs(root: &Path) -> Vec<(PathBuf, Option<fs::Metadata>)> {
       }
       _ => {}
     }
-    if !is_deps_input(path, root) && !path.file_name().is_some_and(|n| n == "Cargo.toml") {
+    if !is_deps_input(path, root) && path.file_name().is_none_or(|n| n != "Cargo.toml") {
       out.push((entry.into_path(), None));
       continue;
     }

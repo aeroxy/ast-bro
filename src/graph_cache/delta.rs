@@ -989,7 +989,7 @@ pub fn refresh_records(prev: Vec<FileRecord>, root: &Path, delta: &Delta) -> Vec
     .added
     .iter()
     .chain(delta.modified.iter())
-    .any(|p| !is_deps_input(p, root) && !p.file_name().is_some_and(|n| n == "Cargo.toml"));
+    .any(|p| !is_deps_input(p, root) && p.file_name().is_none_or(|n| n != "Cargo.toml"));
   let sources: Vec<PathBuf> = if needs_sources {
     let mut walked_tsconfigs = Vec::new();
     let mut walked_pkg_jsons = Vec::new();
