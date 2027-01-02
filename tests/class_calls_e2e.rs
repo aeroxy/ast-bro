@@ -759,19 +759,22 @@ fn a_scala_class_and_its_companion_see_no_type_of_each_other() {
 
 /// Another file does not see it, so it stands before no class.
 #[test]
-fn a_private_kotlin_function_hides_the_class_in_its_own_file_only() {
-  let r = Repo::new();
-  r.write("q/Tax.kt", "package q\n\nclass Tax(val rate: Int)\n");
-  r.write(
-    "p/Own.kt",
-    "package p\n\nimport q.*\n\nprivate fun Tax(rate: Int) = rate\n\nfun own() = Tax(1)\n",
-  );
-  r.write(
-    "p/Use.kt",
-    "package p\n\nimport q.*\n\nfun use() = Tax(1)\n",
-  );
-  assert_eq!(callees(&r, "own"), ["p/Own.kt::p::Tax Exact"]);
-  assert_eq!(callees(&r, "use"), ["q/Tax.kt::q::Tax Exact"]);
+fn a_private_kotlin_name_hides_the_class_in_its_own_file_only() {
+  for (tax, own) in [
+    ("fun Tax(rate: Int) = rate", "p/Own.kt::p::Tax Exact"),
+    ("val Tax: (Int) -> Int = { it }", OPEN),
+  ] {
+    let r = Repo::new();
+    r.write("q/Tax.kt", "package q\n\nclass Tax(val rate: Int)\n");
+    let head = "package p\n\nimport q.*\n\n";
+    r.write(
+      "p/Own.kt",
+      &format!("{head}private {tax}\n\nfun own() = Tax(1)\n"),
+    );
+    r.write("p/Use.kt", &format!("{head}fun use() = Tax(1)\n"));
+    assert_eq!(callees(&r, "own"), [own], "{tax}");
+    assert_eq!(callees(&r, "use"), ["q/Tax.kt::q::Tax Exact"], "{tax}");
+  }
 }
 
 /// The self type of a trait can name a type that the trait itself has.

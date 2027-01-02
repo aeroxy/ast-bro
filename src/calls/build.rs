@@ -45,7 +45,7 @@ pub fn build_call_graph(root: &Path, deps: &DepGraph) -> CallGraph {
   let mut tests: HashSet<Qn> = HashSet::new();
   let mut external_modules: HashSet<Qn> = HashSet::new();
   let mut type_aliases: HashSet<Qn> = HashSet::new();
-  let mut values: HashSet<(Qn, bool)> = HashSet::new();
+  let mut values: HashSet<(Qn, bool, bool)> = HashSet::new();
   let mut local_classes: HashMap<Qn, Vec<crate::core::LocalClass>> = HashMap::new();
   let mut package_names: HashSet<Qn> = HashSet::new();
   for fp in &passes {
@@ -532,7 +532,7 @@ struct Marks<'s> {
   /// Rust `type X = …;` declarations.
   type_aliases: Vec<Qn>,
   /// See `CallGraph::values`.
-  values: Vec<(Qn, bool)>,
+  values: Vec<(Qn, bool, bool)>,
 }
 
 impl Marks<'_> {
@@ -620,11 +620,12 @@ fn walk(
         _ => true,
       };
       let qn = qn_from(rel_file, &next_parents);
+      let private = language == "kotlin" && d.visibility == "private";
       let takes = [(takes_calls, true), (takes_the_rest, false)];
       let takes = takes.iter().filter(|(takes, _)| *takes);
       marks
         .values
-        .extend(takes.map(|(_, call)| (qn.clone(), *call)));
+        .extend(takes.map(|(_, call)| (qn.clone(), *call, private)));
     }
     let named =
       (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace || !d.calls.is_empty())
