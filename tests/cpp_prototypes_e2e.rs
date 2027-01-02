@@ -239,11 +239,13 @@ fn a_definition_takes_its_own_prototype_only() {
     "a.cpp",
     "extern \"C\" int once(int x);\nextern \"C\" int once(int x) { return x; }\n\
      void *operator new(size_t n);\nvoid *operator new(size_t n) { return get(n); }\n\
+     int value(int /* units */ x, int & /* out */ y);\nint value(int x, int &y) { return x; }\n\
      namespace n { int f(int), f(double); }\nint n::f(int x) { return x; }\n",
   );
   let map = ok(&r, &["map", "a.cpp"]);
   assert_eq!(map.matches("once(").count(), 1, "{map}");
   assert_eq!(map.matches("operator new(").count(), 1, "{map}");
+  assert_eq!(map.matches("value(").count(), 1, "{map}");
   // Behind a macro that reads as the type, or as a function of its own.
   r.write(
     "c.cpp",
