@@ -944,16 +944,77 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let body = _callable_body(node).unwrap_or_else(|| node.clone());
   _walk_calls_in_body(&body, src, &mut out);
   // The parameters stand outside the body.
-  let parameters = node
+  let parameters: Vec<_> = node
     .children()
     .filter(|c| c.kind() == "function_value_parameters")
     .flat_map(|c| c.children().collect::<Vec<_>>())
-    .filter(|c| c.kind() == "parameter");
-  let bound = parameters.map(|p| _decl_name_or(&p, "")).collect();
+    .filter(|c| c.kind() == "parameter")
+    .collect();
+  let bound = parameters.iter().map(|p| _decl_name_or(p, "")).collect();
   crate::adapters::base::mark_own_names(&mut out, &bound);
   _mark_implicit(node, &mut out);
+  let may_be_called = parameters.iter().filter(|p| _may_be_called(p, &body));
+  let given = may_be_called.map(|p| _decl_name_or(p, "")).collect();
+  crate::adapters::base::mark_given(&mut out, &given);
   out
 }
+
+/// Whether a call of its name in the `body` means the `parameter`. Kotlin passes over
+/// `timeout: Int`, which can't be called, for a function `timeout`. Of another class than
+/// these nothing says so here, but `delay(delay)` is a call of a function.
+fn _may_be_called<'a, D: Doc>(parameter: &Node<'a, D>, body: &Node<'a, D>) -> bool {
+  let (text, name) = (parameter.text(), _decl_name_or(parameter, ""));
+  let ty = text.split_once(':').map_or("", |(_, ty)| ty.trim());
+  if ty.contains("->") {
+    return true;
+  }
+  // `kotlin.Int?`
+  let word = ty.split(['<', '?', ' ']).next().unwrap_or_default();
+  let word = word.strip_prefix("kotlin.").unwrap_or(word);
+  if PLAIN_TYPES.contains(&word) {
+    return false;
+  }
+  // `render(render = 1)` and `render(other.render)` pass another one.
+  let is_other = |a: &Node<'a, D>| {
+    let parent = a.parent().map(|p| p.kind().to_string());
+    let is_label = || a.next().is_some_and(|n| n.kind() == "=");
+    parent.as_deref() == Some("navigation_suffix") || is_label()
+  };
+  let mut is_passed = false;
+  crate::adapters::base::walk_preorder(body, |n| {
+    let callee = n.children().find(|c| c.is_named());
+    if n.kind() == "call_expression" && callee.is_some_and(|c| c.text() == name) {
+      for arguments in n.children().filter(|c| c.kind() == "call_suffix") {
+        crate::adapters::base::walk_preorder(&arguments, |a| {
+          is_passed |= a.is_leaf() && a.text() == name && !is_other(a);
+          a.kind() != "lambda_literal"
+        });
+      }
+    }
+    !is_passed
+  });
+  !is_passed
+}
+
+/// The types of Kotlin whose values can't be called.
+pub(crate) const PLAIN_TYPES: [&str; 16] = [
+  "Any",
+  "Array",
+  "Boolean",
+  "Byte",
+  "Char",
+  "CharSequence",
+  "Double",
+  "Float",
+  "Int",
+  "List",
+  "Long",
+  "Map",
+  "Set",
+  "Short",
+  "String",
+  "Unit",
+];
 
 /// Notes on the calls of the extension `node` (`fun Foo.bar()`, `val Foo.x`)
 /// that they may have its receiver.

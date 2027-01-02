@@ -631,6 +631,9 @@ pub fn apply_delta_to_calls(
       || *star_import.get_or_init(|| resolve::has_star_import(deps, &root.join(&*file)));
     let lookup = Lookup::new(&reexports, &marks, root.join(&*file));
     for e in edges {
+      if e.receiver_scope == ReceiverScope::Own {
+        continue;
+      }
       // A scope receiver resolves by the cold build's scope rule, on
       // every edge: a delta can define its scope, or a nearer one.
       if e.receiver_scope.is_path() {

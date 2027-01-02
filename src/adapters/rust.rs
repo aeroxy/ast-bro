@@ -555,6 +555,11 @@ fn _function_to_decl<'a, D: Doc>(
     let is_literal = |cs: &CallSite| cs.kind == CallKind::Construct && cs.receiver.is_none();
     let rest = calls.iter_mut().filter(|cs| !is_literal(cs));
     _receiver_types(node, &body, src, &typed_local, owner).fill(rest);
+    let parameters = node.field("parameters");
+    let names = parameters.iter().flat_map(|ps| ps.children());
+    let given = names.filter_map(|p| p.field("pattern"));
+    let given = given.flat_map(|p| _pattern_names(&p)).collect();
+    super::base::mark_given(&mut calls, &given);
   }
 
   Declaration {
@@ -1268,16 +1273,27 @@ fn _bind_pattern<'a, D: Doc>(
     out.bind(&name.text(), t);
     return;
   }
+  for name in _pattern_names(pat) {
+    out.bind(&name, None);
+  }
+}
+
+/// The names that the pattern `pat` binds: `a` and `b` of `(a, Foo { b, .. })`.
+fn _pattern_names<'a, D: Doc>(pat: &Node<'a, D>) -> Vec<String> {
+  let mut out = Vec::new();
   crate::adapters::base::walk_preorder(pat, |n| {
-    if n.kind() == "identifier" && _may_bind(&n.text()) {
-      out.bind(&n.text(), None);
+    let kind = n.kind();
+    let is_name = matches!(kind.as_ref(), "identifier" | "shorthand_field_identifier");
+    if is_name && _may_bind(&n.text()) {
+      out.push(n.text().to_string());
     }
     // A path in a pattern (`Some(x)`, `Foo { a }`) names no binding.
     !matches!(
-      n.kind().as_ref(),
+      kind.as_ref(),
       "scoped_identifier" | "scoped_type_identifier" | "type_identifier"
     )
   });
+  out
 }
 
 /// The type `self` has in `func`: that of the `impl` around it, or the

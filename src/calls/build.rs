@@ -10,6 +10,7 @@
 //! `rayon::par_iter` is fast (the parse-for-hook path is what `map`/`show`
 //! already use, and is sub-millisecond per file).
 
+use crate::adapters::kotlin::PLAIN_TYPES;
 use crate::calls::graph::{
   add_callable, type_key, type_key_of, CallGraph, CallKindCompat, CallTarget, CallableMeta,
   ObjectSide, Qn, TypeMeta,
@@ -901,24 +902,6 @@ fn takes_args(d: &Declaration) -> bool {
 /// value shows: a number, a text, an object of the class it is named for (`val
 /// Shapes = Shapes(…)`). Kotlin passes over such a one for a class of its name.
 fn is_plain(d: &Declaration) -> bool {
-  const PLAIN: [&str; 16] = [
-    "Any",
-    "Array",
-    "Boolean",
-    "Byte",
-    "Char",
-    "CharSequence",
-    "Double",
-    "Float",
-    "Int",
-    "List",
-    "Long",
-    "Map",
-    "Set",
-    "Short",
-    "String",
-    "Unit",
-  ];
   let text = d.signature.as_str();
   let after = ["val ", "var "]
     .iter()
@@ -931,7 +914,7 @@ fn is_plain(d: &Declaration) -> bool {
     // `Int.() -> Int` is a function, and `Tax.Rate` another class.
     let behind = past_brackets(rest.trim_start()).trim_start();
     let is_whole = !ty.contains("->") && !behind.starts_with('.');
-    return is_whole && (PLAIN.contains(&word) || word == d.name);
+    return is_whole && (PLAIN_TYPES.contains(&word) || word == d.name);
   }
   let value = after.strip_prefix('=').unwrap_or_default().trim();
   let is_text = |quote: char| {

@@ -80,7 +80,7 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// `TypeMeta::object`, `TypeMeta::self_types`, `TypeMeta::twins`,
 /// `TypeMeta::inner`, `TypeMeta::private_in`, `CallableMeta::extension`,
 /// `CallGraph::values`, `CallEdge::receiver_local`,
-/// `ReceiverScope::Implicit`, `RawImport::scope`, `ImportKind::Exports` and
+/// `ReceiverScope::Implicit` and `Own`, `RawImport::scope`, `ImportKind::Exports` and
 /// `ImportKind::Assigned`, so an update finds the type a plain call builds as a
 /// cold build does (#324).
 ///
@@ -450,6 +450,10 @@ pub enum ReceiverScope {
   /// `fun Foo.bar() = Tax()`), and a Scala star import in the body or the class
   /// another `Tax` (`{ import q._; Tax(1) }`), as can a Rust glob of an enum.
   Implicit,
+  /// There is none, and the callee is a value that the code around the call binds
+  /// itself, such as the parameter `cb` in `function f(cb) { cb(); }`. No function of
+  /// that name is meant (#166).
+  Own,
 }
 
 impl ReceiverScope {

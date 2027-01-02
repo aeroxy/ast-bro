@@ -1,4 +1,6 @@
-use super::base::{collapse_ws, field_text, walk_back, LanguageAdapter};
+use super::base::{
+  collapse_ws, field_text, walk_back, Bound, FileNames, LanguageAdapter, OwnNames,
+};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, LocalClass, ObjectProperty,
   ParseResult, ReceiverScope,
@@ -18,9 +20,11 @@ impl LanguageAdapter for TypeScriptAdapter {
     let mut decls = Vec::new();
     CLASS_FIELDS.with(|c| c.borrow_mut().clear());
     OUTER_NAMES.with(|c| c.borrow_mut().clear());
+    FILE_NAMES.with(|c| c.replace(_ts_file_names(&root)));
     _walk_module(&root, source, &mut decls);
     CLASS_FIELDS.with(|c| c.borrow_mut().clear());
     OUTER_NAMES.with(|c| c.borrow_mut().clear());
+    FILE_NAMES.with(|c| c.take());
     let mut imports = Vec::new();
     _walk_imports(&root, source, &mut imports);
     let mut object_properties = Vec::new();
@@ -498,8 +502,7 @@ fn _function_to_decl<'a, D: Doc>(
   let range = node.range();
   let mut calls = Vec::new();
   if let Some(body) = node.field("body") {
-    _walk_calls_in_body(&body, src, &mut calls);
-    _receiver_types(node, &body).fill(&mut calls);
+    calls = _calls_of(node, &body, src);
   }
   Declaration {
     kind,
@@ -546,8 +549,7 @@ fn _method_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
   let range = node.range();
   let mut calls = Vec::new();
   if let Some(body) = node.field("body") {
-    _walk_calls_in_body(&body, src, &mut calls);
-    _receiver_types(node, &body).fill(&mut calls);
+    calls = _calls_of(node, &body, src);
   }
   Some(Declaration {
     kind,
@@ -597,6 +599,11 @@ fn _method_signature_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Opt
     children: Vec::new(),
     calls: Vec::new(),
   })
+}
+
+/// Whether the value of a variable or a field is a function.
+fn _is_function(kind: &str) -> bool {
+  matches!(kind, "arrow_function" | "function_expression" | "function")
 }
 
 fn _class_field_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
@@ -696,8 +703,7 @@ fn _lexical_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declar
 
       let mut calls = Vec::new();
       if let Some(body) = &body {
-        _walk_calls_in_body(body, src, &mut calls);
-        _receiver_types(v, body).fill(&mut calls);
+        calls = _calls_of(v, body, src);
       }
 
       let range = node.range();
@@ -1008,7 +1014,7 @@ fn _receiver_types<'a, D: Doc>(
   let outer = _ts_outer_names(func, body);
   // The first names of the classes the body constructs (`Make` of
   // `new Make()`).
-  let mut called = Vec::new();
+  let mut called = HashSet::new();
   let mut plain = Vec::new();
   crate::adapters::base::walk_preorder(body, |n| {
     match n.kind().as_ref() {
@@ -1050,7 +1056,9 @@ fn _receiver_types<'a, D: Doc>(
           // outer one, so it has no type. So does any declaration in a
           // nested function (`var x` in a callback), in that function.
           let hides = (_ts_block_local(n, body) || _ts_in_nested_function(n, body))
-            && _ts_pattern_names(&name).iter().any(|x| outer.contains(x));
+            && _ts_pattern_names(&name)
+              .iter()
+              .any(|x| outer.iter().any(|names| names.contains(x)));
           _ts_bind_pattern(&mut out, &name, if hides { None } else { t });
         }
       }
@@ -1088,7 +1096,9 @@ fn _receiver_types<'a, D: Doc>(
           out.bind(&left.text(), t);
         }
         Some(left) if matches!(left.kind().as_ref(), "array_pattern" | "object_pattern") => {
-          _ts_bind_assigned(&mut out, &left);
+          for name in _ts_pattern_names(&left) {
+            out.bind(&name, None);
+          }
         }
         _ => {}
       },
@@ -1131,7 +1141,7 @@ fn _receiver_types<'a, D: Doc>(
   local_classes.extend(
     out
       .all_names()
-      .filter(|n| called.iter().any(|c| c == n))
+      .filter(|n| called.contains(*n))
       .map(str::to_string),
   );
   out.forget_heads(&local_classes);
@@ -1193,17 +1203,32 @@ fn _ts_in_nested_function<'a, D: Doc>(n: &Node<'a, D>, body: &Node<'a, D>) -> bo
   false
 }
 
-/// The names a binding pattern binds.
+/// The names that the pattern or the parameters `pat` bind or assign: not the object of
+/// a member target (`a` of `[a.b] = xs`), a computed key, a type, a decorator, or a name
+/// that a default reads (`d` of `[x = d] = xs`).
 fn _ts_pattern_names<'a, D: Doc>(pat: &Node<'a, D>) -> Vec<String> {
-  let mut out = Vec::new();
+  let (mut out, mut defaults) = (Vec::new(), Vec::new());
   crate::adapters::base::walk_preorder(pat, |n| {
-    if matches!(
-      n.kind().as_ref(),
-      "identifier" | "shorthand_property_identifier_pattern"
-    ) {
-      out.push(n.text().to_string());
+    let is_in = |r: &std::ops::Range<usize>| r.contains(&n.range().start);
+    if defaults.iter().any(is_in) {
+      return false;
     }
-    !matches!(n.kind().as_ref(), "type_annotation" | "default_value")
+    let default = match n.kind().as_ref() {
+      "identifier" | "shorthand_property_identifier_pattern" => {
+        out.push(n.text().to_string());
+        return false;
+      }
+      "member_expression"
+      | "subscript_expression"
+      | "computed_property_name"
+      | "type_annotation"
+      | "decorator" => return false,
+      "assignment_pattern" | "object_assignment_pattern" => n.field("right"),
+      "required_parameter" | "optional_parameter" => n.field("value"),
+      _ => None,
+    };
+    defaults.extend(default.map(|d| d.range()));
+    true
   });
   out
 }
@@ -1211,9 +1236,8 @@ fn _ts_pattern_names<'a, D: Doc>(pat: &Node<'a, D>) -> Vec<String> {
 /// The names bound outside the inner blocks of `func`'s `body`: its
 /// parameters, the declarations of its own scope, and those of the
 /// functions, blocks and module around it.
-fn _ts_outer_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<String> {
-  let mut out = Vec::new();
-  let scope = |s: &Node<'a, D>, out: &mut Vec<String>| {
+fn _ts_outer_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<Names> {
+  let scope = |s: &Node<'a, D>, out: &mut HashSet<String>| {
     for p in ["parameters", "parameter"] {
       if let Some(p) = s.field(p) {
         out.extend(_ts_pattern_names(&p));
@@ -1249,14 +1273,16 @@ fn _ts_outer_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<St
                   "class_declaration" | "abstract_class_declaration"
                 ))
           }) {
-            out.push(name.text().to_string());
+            out.insert(name.text().to_string());
           }
         }
       }
     }
   };
-  scope(func, &mut out);
-  scope(body, &mut out);
+  let mut own = HashSet::new();
+  scope(func, &mut own);
+  scope(body, &mut own);
+  let mut out = vec![Names::new(own)];
   let mut n = func.parent();
   while let Some(cur) = n {
     // An enclosing scope gives each function in it the same names, so it
@@ -1268,12 +1294,13 @@ fn _ts_outer_names<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>) -> Vec<St
     let names = found.unwrap_or_else(|| {
       #[cfg(test)]
       SCOPE_READS.with(|r| r.set(r.get() + 1));
-      let mut names = Vec::new();
+      let mut names = HashSet::new();
       scope(&cur, &mut names);
+      let names = Names::new(names);
       OUTER_NAMES.with(|c| c.borrow_mut().insert(id, names.clone()));
       names
     });
-    out.extend(names);
+    out.push(names);
     n = cur.parent();
   }
   out
@@ -1298,33 +1325,6 @@ fn _ts_bind_pattern<'a, D: Doc>(
       out.bind(&n.text(), None);
     }
     true
-  });
-}
-
-/// Bind with no type each name a destructuring assignment assigns: not
-/// the object of a member target (`a` of `[a.b] = xs`), a computed key,
-/// or a name a default reads (`d` of `[x = d] = xs`).
-fn _ts_bind_assigned<'a, D: Doc>(out: &mut super::base::ReceiverTypes, pat: &Node<'a, D>) {
-  let mut defaults = Vec::new();
-  crate::adapters::base::walk_preorder(pat, |n| {
-    if defaults
-      .iter()
-      .any(|r: &std::ops::Range<usize>| r.contains(&n.range().start))
-    {
-      return false;
-    }
-    match n.kind().as_ref() {
-      "identifier" | "shorthand_property_identifier_pattern" => {
-        out.bind(&n.text(), None);
-        false
-      }
-      "member_expression" | "subscript_expression" | "computed_property_name" => false,
-      "assignment_pattern" | "object_assignment_pattern" => {
-        defaults.extend(n.field("right").map(|r| r.range()));
-        true
-      }
-      _ => true,
-    }
   });
 }
 
@@ -1388,14 +1388,19 @@ thread_local! {
   /// [`_ts_outer_names`], by the scope's byte range and kind. `parse`
   /// empties it before and after each file.
   static OUTER_NAMES: std::cell::RefCell<ScopeNames> = std::cell::RefCell::default();
+  /// What the top of the file being parsed binds ([`_ts_file_names`]).
+  static FILE_NAMES: std::cell::RefCell<FileNames> = std::cell::RefCell::default();
   /// How many enclosing scopes [`_ts_outer_names`] read, which a test
   /// reads.
   #[cfg(test)]
   static SCOPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The names that one scope binds, shared by all in it.
+type Names = std::rc::Rc<HashSet<String>>;
+
 /// The names a scope binds, by the scope's byte range and kind.
-type ScopeNames = std::collections::HashMap<(usize, usize, String), Vec<String>>;
+type ScopeNames = HashMap<(usize, usize, String), Names>;
 
 /// [`_ts_class_fields`], walked once per class of the file. The generics
 /// are the class's own, so the class decides them.
@@ -1673,8 +1678,351 @@ fn _ts_type_name<'a, D: Doc>(ty: &Node<'a, D>, generics: &[String]) -> Option<St
   (!TS_UNTYPED.contains(&name.as_str()) && !generics.contains(&name)).then_some(name)
 }
 
-fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  crate::adapters::base::walk_preorder(node, |node| {
+/// The calls in the `body` of the function `func`.
+fn _calls_of<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
+  let mut calls = Vec::new();
+  _walk_calls_in_body(func, body, src, &mut calls);
+  let on_value = calls.iter_mut().filter(|c| c.receiver.is_some());
+  _receiver_types(func, body).fill(on_value);
+  calls
+}
+
+/// What the top of the file `root` binds.
+fn _ts_file_names<'a, D: Doc>(root: &Node<'a, D>) -> FileNames {
+  let mut own = OwnNames::default();
+  // An import is there from the start, wherever it stands.
+  let is_import = |s: &Node<'a, D>| s.kind() == "import_statement";
+  let (imports, others): (Vec<_>, Vec<_>) = root.children().partition(is_import);
+  for statement in imports.iter().chain(&others) {
+    _ts_declared(&mut own, root.range(), statement, Bound::Open);
+  }
+  // `let total;` or `let total = null;`, and `total = require("./cart").total` in a test's
+  // `beforeEach`.
+  let is_empty = |v: Node<'a, D>| {
+    let value = v.field("value");
+    let is_empty = value.is_none_or(|v| matches!(v.kind().as_ref(), "null" | "undefined"));
+    v.kind() == "variable_declarator" && is_empty
+  };
+  let has_empty = |s: Node<'a, D>| {
+    let declared = s.field("declaration").unwrap_or(s);
+    let has_one = declared.children().any(is_empty);
+    has_one
+  };
+  let has_one = root.children().any(has_empty);
+  for statement in root.children().filter(|_| has_one) {
+    let statement = statement.field("declaration").unwrap_or(statement);
+    if statement.kind() == "ambient_declaration" {
+      continue;
+    }
+    crate::adapters::base::walk_preorder(&statement, |n| {
+      // Its own names are bound already, and a `var` is no function's here.
+      if n.kind() != "variable_declaration" || n.node_id() != statement.node_id() {
+        _ts_open_scope(&mut own, n);
+      }
+      true
+    });
+  }
+  own.into_file(root.range())
+}
+
+/// Notes in `own` the names that `node` binds for the code in it, if it is a scope: a
+/// function its parameters, a block what it declares.
+fn _ts_open_scope<'a, D: Doc>(own: &mut OwnNames, node: &Node<'a, D>) {
+  let (kind, mut holds) = (node.kind(), node.range());
+  let given = match kind.as_ref() {
+    "arrow_function"
+    | "function"
+    | "function_declaration"
+    | "function_expression"
+    | "generator_function"
+    | "generator_function_declaration"
+    | "method_definition" => {
+      own.enter_function(holds.clone());
+      // `const f = function total() { total(); }` has a name for itself, unless it is the
+      // variable's too.
+      let is_value = !kind.ends_with("_declaration") && kind != "method_definition";
+      let variable = node.parent().and_then(|p| p.field("name"));
+      let is_other = |name: &Node<'a, D>| variable.is_none_or(|v| v.text() != name.text());
+      if let Some(name) = node.field("name").filter(|n| is_value && is_other(n)) {
+        own.bind(&name.text(), holds.clone(), Bound::Inner);
+      }
+      node.field("parameters").or_else(|| node.field("parameter"))
+    }
+    "catch_clause" => node.field("parameter"),
+    "for_in_statement" => {
+      let kind = node.field("kind");
+      if kind.as_ref().is_some_and(|k| k.text() == "var") {
+        holds = own.function_at(holds.start);
+      }
+      kind.and_then(|_| node.field("left"))
+    }
+    "for_statement" | "statement_block" => {
+      for c in node.children() {
+        _ts_declared(own, holds.clone(), &c, Bound::Inner);
+      }
+      return;
+    }
+    "switch_body" => {
+      for case in node.children() {
+        for c in case.children() {
+          _ts_declared(own, holds.clone(), &c, Bound::Inner);
+        }
+      }
+      return;
+    }
+    // A `var` is the function's, in whatever block of it.
+    "variable_declaration" => {
+      let function = own.function_at(holds.start);
+      return _ts_declared(own, function, node, Bound::Inner);
+    }
+    _ => return _ts_assigned(own, node),
+  };
+  let is_pattern = given.as_ref().is_some_and(|g| g.text().contains('{'));
+  let bound = match _ts_is_given_a_module(own, node) {
+    true if is_pattern => Bound::Open,
+    true => Bound::Module,
+    false => Bound::Value,
+  };
+  for name in given.iter().flat_map(_ts_pattern_names) {
+    own.bind(&name, holds.clone(), bound);
+  }
+}
+
+/// Notes in `own` that `node` gives a name what an import does, if it is such an
+/// assignment: `total = require("./cart").total`.
+fn _ts_assigned<'a, D: Doc>(own: &mut OwnNames, node: &Node<'a, D>) {
+  if node.kind() != "assignment_expression" {
+    return;
+  }
+  let (Some(left), Some(right)) = (node.field("left"), node.field("right")) else {
+    return;
+  };
+  let name = (left.kind() == "identifier").then(|| left.text());
+  let is_target = name.is_some() || left.kind() == "object_pattern";
+  let bound = _ts_given(own, &right, name.as_deref(), false);
+  if is_target && bound != Bound::Value {
+    for name in _ts_pattern_names(&left) {
+      own.assign(&name, node.range().start, bound);
+    }
+  }
+}
+
+/// Notes in `own` the names that the `statement` declares for the code in the bytes
+/// `scope`, where a function or a class is `declared`.
+fn _ts_declared<'a, D: Doc>(
+  own: &mut OwnNames,
+  scope: std::ops::Range<usize>,
+  statement: &Node<'a, D>,
+  declared: Bound,
+) {
+  // `export const total = …` and `declare const total: …`, which is defined elsewhere.
+  let is_elsewhere = statement.kind() == "ambient_declaration";
+  let inner = match statement.kind().as_ref() {
+    "export_statement" => statement.field("declaration"),
+    "ambient_declaration" => statement
+      .children()
+      .find(|c| c.kind().ends_with("_declaration")),
+    _ => None,
+  };
+  let statement = inner.as_ref().unwrap_or(statement);
+  let kind = statement.kind();
+  if kind == "import_statement" {
+    // `import cart = require("./cart")`
+    let whole = |c: &Node<'a, D>| c.kind() == "import_require_clause";
+    if let Some(clause) = statement.children().find(whole) {
+      for name in clause.children().filter(|c| c.kind() == "identifier") {
+        own.bind(&name.text(), scope.clone(), Bound::Module);
+      }
+    }
+    let clause = statement.children().find(|c| c.kind() == "import_clause");
+    for part in clause.iter().flat_map(|c| c.children()) {
+      let bound = match part.kind() == "namespace_import" {
+        true => Bound::Module,
+        false => Bound::Open,
+      };
+      for name in _ts_pattern_names(&part) {
+        own.bind(&name, scope.clone(), bound);
+      }
+    }
+  }
+  let is_declared = kind.ends_with("function_declaration")
+    || kind.ends_with("class_declaration")
+    || kind == "enum_declaration";
+  if let Some(name) = statement.field("name").filter(|_| is_declared) {
+    own.bind(&name.text(), scope.clone(), declared);
+  }
+  let is_variable = matches!(
+    kind.as_ref(),
+    "lexical_declaration" | "variable_declaration"
+  );
+  let variables = statement
+    .children()
+    .filter(|c| is_variable && c.kind() == "variable_declarator");
+  for v in variables {
+    let (Some(name), value) = (v.field("name"), v.field("value")) else {
+      continue;
+    };
+    let alone = (name.kind() == "identifier").then(|| name.text());
+    let bound = match &value {
+      Some(v) if alone.is_some() && _is_function(&v.kind()) => declared,
+      Some(v) => _ts_given(own, v, alone.as_deref(), declared == Bound::Open),
+      None if is_elsewhere => Bound::Open,
+      None => Bound::Value,
+    };
+    for name in _ts_pattern_names(&name) {
+      own.bind(&name, scope.clone(), bound);
+    }
+  }
+}
+
+/// What `value` gives the variable `name`, or, without one, each name of a pattern: of `a ||
+/// b` and `c ? a : b` either.
+fn _ts_given<'a, D: Doc>(
+  own: &mut OwnNames,
+  value: &Node<'a, D>,
+  name: Option<&str>,
+  is_top: bool,
+) -> Bound {
+  let mut values = vec![value.clone()];
+  while let Some(value) = values.pop() {
+    let value = _ts_bare(&value, true);
+    let parts = match value.kind().as_ref() {
+      "ternary_expression" => ["consequence", "alternative"],
+      "binary_expression" => ["left", "right"],
+      _ => match _ts_given_by(own, &value, name, is_top) {
+        Bound::Value => continue,
+        bound => return bound,
+      },
+    };
+    let operator = value.field("operator").map(|o| o.text().to_string());
+    if matches!(operator.as_deref(), None | Some("||" | "??")) {
+      values.extend(parts.iter().filter_map(|part| value.field(part)));
+    }
+  }
+  Bound::Value
+}
+
+/// What the one `value` gives; see [`_ts_given`]. A part of what an import gave is the
+/// project's under its own name alone: `const total = cart.total`.
+fn _ts_given_by<'a, D: Doc>(
+  own: &mut OwnNames,
+  value: &Node<'a, D>,
+  name: Option<&str>,
+  is_top: bool,
+) -> Bound {
+  let (of, part) = match value.kind() == "member_expression" {
+    true => (value.field("object"), value.field("property")),
+    false => (None, None),
+  };
+  let is_part = match (name, &part) {
+    (Some(name), Some(part)) => part.text() == name,
+    (name, _) => name.is_none(),
+  };
+  let held = _ts_held(own, of.as_ref().unwrap_or(value), is_top);
+  match held {
+    Bound::Module | Bound::Open if is_part => Bound::Open,
+    Bound::Module if part.is_none() => Bound::Module,
+    _ => Bound::Value,
+  }
+}
+
+/// What `value` is: a whole module, or a part of one that can have parts, as `await
+/// import("./cart")`, `vi.importActual<Cart>("./cart")`, `cart.utils` after `import * as cart
+/// from "./cart"`, `import("./cart").catch(…)` and `await Promise.all([import("./cart"),
+/// load()])`; what an import gave, or a part of it; or any other value, as a package is
+/// (`import("vite")`). Of the `require` at the top (`is_top`) the resolver knows whose it is.
+fn _ts_held<'a, D: Doc>(own: &mut OwnNames, value: &Node<'a, D>, is_top: bool) -> Bound {
+  let mut n = _ts_bare(value, true);
+  loop {
+    let of = match n.kind().as_ref() {
+      "member_expression" | "subscript_expression" => n.field("object"),
+      "identifier" => {
+        let bound = own.at(&n.text(), n.range().start);
+        return bound.unwrap_or(Bound::Value);
+      }
+      "call_expression" => {
+        let callee = n.field("function");
+        let text = callee.as_ref().map(|f| f.text().to_string());
+        let text = text.unwrap_or_default();
+        let is_module = match text.rsplit('.').next() {
+          Some("import" | "require" | "importActual" | "requireActual") => {
+            let is_text = |c: &Node<'a, D>| c.kind().contains("string");
+            let path = n.field("arguments").and_then(|a| {
+              let path = a.children().find(is_text);
+              path
+            });
+            // `./cart`, `@/cart`, `@acme/cart`
+            let is_package = path.is_some_and(|p| {
+              let path = p.text();
+              path.chars().nth(1).is_some_and(char::is_alphanumeric)
+            });
+            Some(!is_package || is_top && text == "require")
+          }
+          Some("catch") => None,
+          _ => Some(text == "Promise.all" && n.text().contains("import(")),
+        };
+        match is_module {
+          None => callee.and_then(|c| c.field("object")),
+          Some(true) => return Bound::Module,
+          Some(false) => return Bound::Value,
+        }
+      }
+      _ => None,
+    };
+    match of {
+      Some(of) => n = _ts_bare(&of, true),
+      None => return Bound::Value,
+    }
+  }
+}
+
+/// The node `n` past parentheses and casts, and past `await` if `past_await`.
+fn _ts_bare<'a, D: Doc>(n: &Node<'a, D>, past_await: bool) -> Node<'a, D> {
+  let mut n = n.clone();
+  loop {
+    match n.kind().as_ref() {
+      "parenthesized_expression"
+      | "as_expression"
+      | "satisfies_expression"
+      | "non_null_expression" => {}
+      "await_expression" if past_await => {}
+      _ => return n,
+    }
+    let inner = n.children().find(|c| c.is_named() && c.kind() != "comment");
+    match inner {
+      Some(inner) => n = inner,
+      None => return n,
+    }
+  }
+}
+
+/// Whether the function `node` is given a module: `import("./cart").then(({ total }) =>
+/// total())`.
+fn _ts_is_given_a_module<'a, D: Doc>(own: &mut OwnNames, node: &Node<'a, D>) -> bool {
+  let arguments = node.parent().filter(|p| p.kind() == "arguments");
+  let is_first = |a: &Node<'a, D>| {
+    let first = a.children().find(|c| c.is_named() && c.kind() != "comment");
+    first.is_some_and(|f| f.node_id() == node.node_id())
+  };
+  let call = arguments.filter(is_first).and_then(|a| a.parent());
+  let callee = call.and_then(|c| c.field("function"));
+  let then = callee.filter(|f| {
+    let property = f.field("property");
+    property.is_some_and(|p| p.text() == "then")
+  });
+  let object = then.and_then(|f| f.field("object"));
+  object.is_some_and(|o| _ts_held(own, &o, false) == Bound::Module)
+}
+
+fn _walk_calls_in_body<'a, D: Doc>(
+  func: &Node<'a, D>,
+  body: &Node<'a, D>,
+  src: &[u8],
+  out: &mut Vec<CallSite>,
+) {
+  let mut own = OwnNames::of_file(FILE_NAMES.with(|c| c.borrow().clone()));
+  _ts_open_scope(&mut own, func);
+  crate::adapters::base::walk_preorder(body, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
     // Stop at *named* nested scopes (they are — or should be — their own graph
@@ -1704,14 +2052,10 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
       return false;
     }
 
-    if kind == "call_expression" {
-      if let Some(cs) = _call_site_from_call(node, src, false) {
-        out.push(cs);
-      }
-    } else if kind == "new_expression" {
-      if let Some(cs) = _call_site_from_call(node, src, true) {
-        out.push(cs);
-      }
+    _ts_open_scope(&mut own, node);
+    if matches!(kind, "call_expression" | "new_expression") {
+      let call = _call_site_from_call(node, src, kind == "new_expression");
+      out.extend(call.and_then(|cs| own.mark(cs, node.range().start)));
     }
     true
   });
@@ -1754,6 +2098,8 @@ fn _extract_callee_name_ts<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
 ) -> Option<(String, Option<String>)> {
+  // `(total)()`, `total!()`, and not `(await total)()`.
+  let (whole, node) = (node, &_ts_bare(node, false));
   let kind = node.kind();
   let kind: &str = kind.as_ref();
   match kind {
@@ -1768,10 +2114,12 @@ fn _extract_callee_name_ts<'a, D: Doc>(
       let recv = object.map(|o| String::from_utf8_lossy(&src[o.range()]).to_string());
       Some((name, recv))
     }
-    _ => Some((
-      String::from_utf8_lossy(&src[node.range()]).to_string(),
-      None,
-    )),
+    // `(() => { … })()` calls no name.
+    "arrow_function" | "function_expression" | "function" | "class" => None,
+    _ => {
+      let text = String::from_utf8_lossy(&src[whole.range()]).to_string();
+      (!text.contains('\n')).then_some((text, None))
+    }
   }
 }
 

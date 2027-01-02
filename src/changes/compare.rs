@@ -1137,10 +1137,10 @@ pub fn uncovered(
 /// The calls a declaration makes that can name another declaration of the
 /// project: free calls, constructions, and calls on a type, a path or
 /// `self` (`Store::new`, `self.flush`). A method on a local value
-/// (`line.find`) or a macro (`format!`) is left out: those are the
-/// language's own and would bury the rest.
+/// (`line.find`), a parameter (`cb()`) or a macro (`format!`) is left out:
+/// those are the language's own and would bury the rest.
 pub fn calls_of(d: &Declaration) -> Vec<String> {
-  use crate::core::CallKind;
+  use crate::core::{CallKind, ReceiverScope};
   // `crate::` (a line) `store` is the path `crate::store`.
   let trimmed = |r: &str, mark: &str| r.split(mark).map(str::trim).collect::<Vec<_>>().join(mark);
   let on_one_line = |r: &str| trimmed(&trimmed(r, "::"), ".");
@@ -1153,7 +1153,7 @@ pub fn calls_of(d: &Declaration) -> Vec<String> {
   let mut v: Vec<String> = d
     .calls
     .iter()
-    .filter(|c| c.kind != CallKind::Macro)
+    .filter(|c| c.kind != CallKind::Macro && c.receiver_scope != ReceiverScope::Own)
     .filter_map(
       |c| match c.receiver.as_deref().map(on_one_line).as_deref() {
         None | Some("") => Some(c.name.clone()),

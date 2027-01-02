@@ -685,7 +685,8 @@ fn _property_to_decl<'a, D: Doc>(
   let mut calls = Vec::new();
   if let Some(value) = node.field("value") {
     _walk_calls_in_body(&value, src, &mut calls);
-    crate::adapters::base::mark_own_names(&mut calls, &_parameter_names(node));
+    crate::adapters::base::mark_own_names(&mut calls, &_parameter_names(node, true));
+    crate::adapters::base::mark_given(&mut calls, &_parameter_names(node, false));
   }
 
   let range = node.range();
@@ -986,15 +987,20 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
   let body = node.field("body").unwrap_or_else(|| node.clone());
   _walk_calls_in_body(&body, src, &mut out);
-  crate::adapters::base::mark_own_names(&mut out, &_parameter_names(node));
+  crate::adapters::base::mark_own_names(&mut out, &_parameter_names(node, true));
+  crate::adapters::base::mark_given(&mut out, &_parameter_names(node, false));
   out
 }
 
 /// The names of the parameters of `node` and of the types and extensions around
-/// it, whose members see them, and those that an import or an export in these types
-/// binds.
-/// They stand outside the body.
-fn _parameter_names<'a, D: Doc>(node: &Node<'a, D>) -> std::collections::HashSet<String> {
+/// it, whose members see them, and `with_imports` those that an import or an export
+/// in these types binds.
+/// They stand outside the body. A method of a nearer type hides a parameter, and one of
+/// the same type is meant too: a class has both only where the parameter can't be called.
+fn _parameter_names<'a, D: Doc>(
+  node: &Node<'a, D>,
+  with_imports: bool,
+) -> std::collections::HashSet<String> {
   let is_type = |n: &Node<'a, D>| {
     matches!(
       n.kind().as_ref(),
@@ -1012,17 +1018,28 @@ fn _parameter_names<'a, D: Doc>(node: &Node<'a, D>) -> std::collections::HashSet
       "parameters" | "class_parameters" | "template_body" | "enum_body"
     )
   };
-  std::iter::once(node.clone())
-    .chain(node.ancestors().filter(is_type))
-    .flat_map(|n| n.children().collect::<Vec<_>>())
-    .filter(binds)
-    .flat_map(|c| c.children().collect::<Vec<_>>())
-    .flat_map(|p| match p.kind().as_ref() {
-      "import_declaration" | "export_declaration" => crate::deps::extract::scala_import_names(&p),
-      kind if kind.ends_with("parameter") => _bound_name(&p).into_iter().collect(),
-      _ => Vec::new(),
-    })
-    .collect()
+  let mut names = std::collections::HashSet::new();
+  let mut methods = std::collections::HashSet::new();
+  for scope in std::iter::once(node.clone()).chain(node.ancestors().filter(is_type)) {
+    let parts = scope.children().filter(binds);
+    let parts: Vec<_> = parts
+      .flat_map(|c| c.children().collect::<Vec<_>>())
+      .collect();
+    let defs = parts.iter().filter(|p| p.kind().starts_with("function_"));
+    methods.extend(defs.filter_map(|d| field_text(d, "name")));
+    for part in &parts {
+      match part.kind().as_ref() {
+        "import_declaration" | "export_declaration" if with_imports => {
+          names.extend(crate::deps::extract::scala_import_names(part))
+        }
+        kind if kind.ends_with("parameter") => {
+          names.extend(_bound_name(part).filter(|name| !methods.contains(name)))
+        }
+        _ => {}
+      }
+    }
+  }
+  names
 }
 
 /// The name a local declaration or a parameter binds. A capitalised name in a
