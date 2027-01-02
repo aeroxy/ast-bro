@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, document, field_text, LanguageAdapter};
+use super::base::{code_text, collapse_ws, document, field_text, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
@@ -697,7 +697,7 @@ fn _call_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declarat
   if rails_associations.contains(&method.as_str()) {
     let args = node
       .field("arguments")
-      .map(|a| collapse_ws(&a.text()).trim().to_string())
+      .map(|a| code_text(&a))
       .unwrap_or_default();
     let sig = format!("{} {}", method, args);
     let range = node.range();
@@ -797,8 +797,8 @@ fn _method_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
   let param_list = node.field("parameters");
   if let Some(pl) = param_list {
     for child in pl.children() {
-      if child.is_named() {
-        let text = collapse_ws(&child.text()).trim().to_string();
+      if child.is_named() && child.kind() != "comment" {
+        let text = code_text(&child);
         if !text.is_empty() {
           params.push(text);
         }

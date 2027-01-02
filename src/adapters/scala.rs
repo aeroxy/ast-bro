@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, field_text, walk_back, LanguageAdapter};
+use super::base::{collapse_ws, field_text, walk_back, without_comments, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
@@ -386,7 +386,7 @@ fn _enum_to_decl<'a, D: Doc>(
   }
 }
 
-fn _enum_case_entries<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<Declaration> {
+fn _enum_case_entries<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
   let mut out = Vec::new();
   for c in node.children() {
     if !c.is_named() {
@@ -403,9 +403,13 @@ fn _enum_case_entries<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<Declar
         }
       }
       if let Some(n) = name_node {
-        let sig = collapse_ws(&_strip_leading_annotations(&c.text()))
-          .trim_end_matches(',')
-          .to_string();
+        let sig = collapse_ws(&_strip_leading_annotations(&without_comments(
+          &c,
+          c.range(),
+          src,
+        )))
+        .trim_end_matches(',')
+        .to_string();
         let range = c.range();
         out.push(Declaration {
           kind: DeclarationKind::EnumMember,
@@ -607,7 +611,11 @@ fn _class_parameter_to_field<'a, D: Doc>(
   let name_node = node.children().find(|c| c.kind() == "identifier")?;
   let name = name_node.text().into_owned();
   let attrs = _annotations(node, src);
-  let sig = collapse_ws(&_strip_leading_annotations(&node.text()));
+  let sig = collapse_ws(&_strip_leading_annotations(&without_comments(
+    node,
+    node.range(),
+    src,
+  )));
 
   let range = node.range();
   Some(Declaration {
@@ -742,9 +750,13 @@ fn _type_alias_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
   let attrs = _annotations(node, src);
   let docs = _scaladocs(node);
   let visibility = _visibility(node);
-  let sig = collapse_ws(&_strip_leading_annotations(&node.text()))
-    .trim_end_matches(';')
-    .to_string();
+  let sig = collapse_ws(&_strip_leading_annotations(&without_comments(
+    node,
+    node.range(),
+    src,
+  )))
+  .trim_end_matches(';')
+  .to_string();
 
   let range = node.range();
   Some(Declaration {
@@ -805,7 +817,7 @@ fn _extension_to_decls<'a, D: Doc>(
 fn _type_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
   let body = node.field("body");
   let end = body.map(|b| b.range().start).unwrap_or(node.range().end);
-  let text = String::from_utf8_lossy(&src[node.range().start..end]).to_string();
+  let text = without_comments(node, node.range().start..end, src);
   let text = _strip_leading_annotations(&text);
   collapse_ws(&text)
     .trim_end_matches(&[' ', '{', ':', '='][..])
@@ -815,7 +827,7 @@ fn _type_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
 fn _callable_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
   let body = node.field("body");
   let end = body.map(|b| b.range().start).unwrap_or(node.range().end);
-  let text = String::from_utf8_lossy(&src[node.range().start..end]).to_string();
+  let text = without_comments(node, node.range().start..end, src);
   let text = _strip_leading_annotations(&text);
   let mut sig = collapse_ws(&text);
   if sig.ends_with('=') {
@@ -826,8 +838,8 @@ fn _callable_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
     .to_string()
 }
 
-fn _property_signature<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> String {
-  let text = _strip_leading_annotations(&node.text());
+fn _property_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
+  let text = _strip_leading_annotations(&without_comments(node, node.range(), src));
   collapse_ws(&text)
     .trim_end_matches(&[' ', '{', ';'][..])
     .to_string()

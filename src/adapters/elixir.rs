@@ -47,7 +47,7 @@
 //! Each function carries the calls in its body, receivers expanded to full
 //! module names.
 
-use super::base::{collapse_ws, LanguageAdapter};
+use super::base::{code_text, collapse_ws, LanguageAdapter};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, ImportOnly, Imported,
   ParseResult, ReceiverScope,
@@ -1363,7 +1363,7 @@ impl<'s> Walker<'s> {
     Some(Declaration {
       kind: DeclarationKind::Function,
       name,
-      signature: _text(node),
+      signature: code_text(node),
       bases: Vec::new(),
       attrs: p.attrs,
       docs: p.docs,
@@ -1393,11 +1393,11 @@ impl<'s> Walker<'s> {
   ) -> Option<Declaration> {
     let value = value?;
     let (name, _) = _head_name_arity(&_spec_head(value));
-    let full = _text(node);
+    let full = code_text(node);
     let signature = if full.len() <= MAX_INLINE_TYPE {
       full
     } else {
-      format!("@{} {} :: ...", attr, _text(&_spec_head(value)))
+      format!("@{} {} :: ...", attr, code_text(&_spec_head(value)))
     };
     let range = node.range();
     Some(Declaration {
@@ -1437,7 +1437,7 @@ impl<'s> Walker<'s> {
   ) -> Declaration {
     let signature = match value {
       Some(v) => {
-        let v = _text(v);
+        let v = code_text(v);
         if v.len() <= MAX_INLINE_VALUE {
           format!("@{} {}", attr, v)
         } else {
@@ -1473,7 +1473,7 @@ impl<'s> Walker<'s> {
   /// `defstruct [...]` / `defexception [...]` — one field naming the
   /// struct's keys.
   fn struct_decl<'a, D: Doc>(&self, node: &Node<'a, D>, keyword: &str) -> Declaration {
-    let full = _text(node);
+    let full = code_text(node);
     let signature = if full.len() <= MAX_INLINE_TYPE {
       full
     } else {
@@ -1985,7 +1985,7 @@ fn _exunit_signature<'a, D: Doc>(args: &[Node<'a, D>], keyword: &str) -> String 
   let shown: Vec<String> = args
     .iter()
     .filter(|a| a.kind() != "keywords")
-    .map(|a| _text(a))
+    .map(code_text)
     .collect();
   if shown.is_empty() {
     keyword.to_string()
@@ -2200,10 +2200,10 @@ fn _module_signature<'a, D: Doc>(node: &Node<'a, D>, keyword: &str, written: &st
               p.field("key")
                 .is_none_or(|k| k.text().trim().trim_end_matches(':') != "do")
             })
-            .map(|p| _text(&p)),
+            .map(|p| code_text(&p)),
         );
       } else {
-        parts.push(_text(arg));
+        parts.push(code_text(arg));
       }
     }
     let args_text = if parts.is_empty() {
@@ -2226,11 +2226,11 @@ fn _function_signature<'a, D: Doc>(
     let args_text = node
       .children()
       .find(|c| c.kind() == "arguments")
-      .map(|a| _code_text(&a))
+      .map(|a| code_text(&a))
       .unwrap_or_default();
     return format!("{} {}", keyword, args_text);
   }
-  format!("{} {}", keyword, _code_text(head))
+  format!("{} {}", keyword, code_text(head))
 }
 
 /// `__MODULE__.Foo` — a module named relative to the enclosing one.
@@ -2245,31 +2245,6 @@ fn _is_module_dot<'a, D: Doc>(node: &Node<'a, D>) -> bool {
 /// values read as one line.
 fn _text<'a, D: Doc>(node: &Node<'a, D>) -> String {
   collapse_ws(&node.text())
-}
-
-/// `_text` without the `#` comments in `node`: once the lines are joined, a
-/// comment would hide the rest of the head (`opts \\ []`).
-fn _code_text<'a, D: Doc>(node: &Node<'a, D>) -> String {
-  let start = node.range().start;
-  let text = node.text();
-  let mut comments = Vec::new();
-  let mut stack = vec![node.clone()];
-  while let Some(n) = stack.pop() {
-    if n.kind() == "comment" {
-      comments.push(n.range());
-    } else {
-      stack.extend(n.children());
-    }
-  }
-  comments.sort_by_key(|r| r.start);
-  let mut code = String::new();
-  let mut at = 0;
-  for r in comments {
-    code.push_str(&text[at..r.start - start]);
-    at = r.end - start;
-  }
-  code.push_str(&text[at..]);
-  collapse_ws(&code)
 }
 
 /// `__MODULE__` or `__MODULE__.Sub` as the module it names inside

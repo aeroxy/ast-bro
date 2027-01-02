@@ -1,5 +1,6 @@
 use super::base::{
-  children_through_conditionals, collapse_ws, field_text, walk_back, LanguageAdapter,
+  children_through_conditionals, code_text, collapse_ws, field_text, walk_back, without_comments,
+  LanguageAdapter,
 };
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
@@ -283,7 +284,7 @@ fn _member_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
 fn _type_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
   let body = node.field("body");
   let end = body.map(|b| b.range().start).unwrap_or(node.range().end);
-  let text = String::from_utf8_lossy(&src[node.range().start..end]).to_string();
+  let text = without_comments(node, node.range().start..end, src);
   let text = _strip_leading_attrs(&text);
   collapse_ws(&text).trim_end_matches('{').trim().to_string()
 }
@@ -297,7 +298,7 @@ fn _member_signature_text<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String 
       break;
     }
   }
-  let text = String::from_utf8_lossy(&src[node.range().start..end]).to_string();
+  let text = without_comments(node, node.range().start..end, src);
   let text = _strip_leading_attrs(&text);
   collapse_ws(&text)
     .trim_end_matches(&[' ', '{', '=', ';', '>'][..])
@@ -327,9 +328,11 @@ fn _property_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
     }
   }
 
-  let head =
-    String::from_utf8_lossy(&src[node.range().start..head_end.unwrap_or(node.range().end)])
-      .to_string();
+  let head = without_comments(
+    node,
+    node.range().start..head_end.unwrap_or(node.range().end),
+    src,
+  );
   let head = _strip_leading_attrs(&head);
   let head = collapse_ws(&head)
     .trim_end_matches(&[' ', '{', '=', '>'][..])
@@ -341,7 +344,7 @@ fn _property_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
       if a.kind() != "accessor_declaration" {
         continue;
       }
-      let mut t = collapse_ws(&a.text());
+      let mut t = code_text(&a);
       if let Some(idx) = t.find(" {") {
         t = t[..idx].to_string();
       } else if let Some(idx) = t.find(" =>") {
@@ -355,7 +358,7 @@ fn _property_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
   }
 
   if let Some(expr) = expr_body {
-    let mut t = collapse_ws(&expr.text()).trim_end_matches(';').to_string();
+    let mut t = code_text(&expr).trim_end_matches(';').to_string();
     if !t.starts_with("=>") {
       t = format!("=> {}", t.trim_start_matches("=>").trim_start());
     }

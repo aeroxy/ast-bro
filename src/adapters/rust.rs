@@ -1,4 +1,6 @@
-use super::base::{collapse_ws, field_text, walk_back, LanguageAdapter};
+use super::base::{
+  code_text, collapse_ws, field_text, walk_back, without_comments, LanguageAdapter,
+};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, ParseResult, ReceiverScope,
 };
@@ -286,7 +288,7 @@ fn _struct_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
     .field("body")
     .map(|b| b.range().start)
     .unwrap_or(node.range().end);
-  let mut sig = collapse_ws(&String::from_utf8_lossy(&src[node.range().start..sig_end]))
+  let mut sig = collapse_ws(&without_comments(node, node.range().start..sig_end, src))
     .trim_end_matches(&[' ', '{', ';'][..])
     .to_string();
   // `struct Foo();` has no field to show that `Foo()` builds it.
@@ -360,7 +362,7 @@ fn _enum_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
     .field("body")
     .map(|b| b.range().start)
     .unwrap_or(node.range().end);
-  let sig = collapse_ws(&String::from_utf8_lossy(&src[node.range().start..sig_end]))
+  let sig = collapse_ws(&without_comments(node, node.range().start..sig_end, src))
     .trim_end_matches(&[' ', '{'][..])
     .to_string();
 
@@ -430,7 +432,7 @@ fn _trait_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
     .field("body")
     .map(|b| b.range().start)
     .unwrap_or(node.range().end);
-  let sig = collapse_ws(&String::from_utf8_lossy(&src[node.range().start..sig_end]))
+  let sig = collapse_ws(&without_comments(node, node.range().start..sig_end, src))
     .trim_end_matches(&[' ', '{'][..])
     .to_string();
 
@@ -460,7 +462,7 @@ fn _trait_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
 fn _impl_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
   let name = field_text(node, "type").unwrap_or_else(|| "?".to_string());
   let trait_node = node.field("trait");
-  let trait_name = trait_node.as_ref().map(|t| collapse_ws(&t.text()));
+  let trait_name = trait_node.as_ref().map(code_text);
 
   let mut attrs = Vec::new();
   let mut docs = Vec::new();
@@ -536,7 +538,7 @@ fn _function_to_decl<'a, D: Doc>(
     .field("body")
     .map(|b| b.range().start)
     .unwrap_or(node.range().end);
-  let sig = collapse_ws(&String::from_utf8_lossy(&src[node.range().start..sig_end]))
+  let sig = collapse_ws(&without_comments(node, node.range().start..sig_end, src))
     .trim_end_matches(&[' ', '{', ';'][..])
     .to_string();
 
@@ -2028,7 +2030,7 @@ fn _mod_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
     .field("body")
     .map(|b| b.range().start)
     .unwrap_or(node.range().end);
-  let sig = collapse_ws(&String::from_utf8_lossy(&src[node.range().start..sig_end]))
+  let sig = collapse_ws(&without_comments(node, node.range().start..sig_end, src))
     .trim_end_matches(&[' ', '{', ';'][..])
     .to_string();
 
@@ -2157,11 +2159,9 @@ fn _associated_type_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Optio
   let mut docs = Vec::new();
   _extract_attrs_and_docs(node, src, &mut attrs, &mut docs);
 
-  let sig = collapse_ws(&String::from_utf8_lossy(
-    &src[node.range().start..node.range().end],
-  ))
-  .trim_end_matches(';')
-  .to_string();
+  let sig = collapse_ws(&without_comments(node, node.range(), src))
+    .trim_end_matches(';')
+    .to_string();
 
   Some(Declaration {
     kind: DeclarationKind::Field,
@@ -2201,11 +2201,9 @@ fn _const_or_static_to_field<'a, D: Doc>(
   let mut docs = Vec::new();
   _extract_attrs_and_docs(node, src, &mut attrs, &mut docs);
 
-  let sig = collapse_ws(&String::from_utf8_lossy(
-    &src[node.range().start..node.range().end],
-  ))
-  .trim_end_matches(';')
-  .to_string();
+  let sig = collapse_ws(&without_comments(node, node.range(), src))
+    .trim_end_matches(';')
+    .to_string();
   // The value of a `const` or `static` is a constant expression the
   // compiler evaluates, a `const fn` call included: its calls are the
   // item's (#181).
@@ -2261,11 +2259,9 @@ fn _field_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declarat
   let mut docs = Vec::new();
   _extract_attrs_and_docs(node, src, &mut attrs, &mut docs);
 
-  let sig = collapse_ws(&String::from_utf8_lossy(
-    &src[node.range().start..node.range().end],
-  ))
-  .trim_end_matches(',')
-  .to_string();
+  let sig = collapse_ws(&without_comments(node, node.range(), src))
+    .trim_end_matches(',')
+    .to_string();
 
   Some(Declaration {
     kind: DeclarationKind::Field,
@@ -2301,9 +2297,7 @@ fn _positional_field_to_decl<'a, D: Doc>(
   visibility: String,
   attrs: Vec<String>,
 ) -> Declaration {
-  let type_text = collapse_ws(&String::from_utf8_lossy(
-    &src[node.range().start..node.range().end],
-  ));
+  let type_text = collapse_ws(&without_comments(node, node.range(), src));
   // Prefix the index so the outline renderer (which renders fields by
   // signature, not name) shows `0: pub u8` instead of just `pub u8`.
   let sig = if !visibility.is_empty() {

@@ -1,4 +1,6 @@
-use super::base::{collapse_ws, field_text, Bound, FileNames, LanguageAdapter};
+use super::base::{
+  code_text, collapse_ws, field_text, without_comments, Bound, FileNames, LanguageAdapter,
+};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, LocalClass, ParseResult,
   ReceiverScope,
@@ -541,7 +543,7 @@ fn _assignment_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
 
   let type_str = node
     .field("type")
-    .map(|t| t.text().trim_start_matches(':').trim().to_string());
+    .map(|t| code_text(&t).trim_start_matches(':').trim().to_string());
 
   let sig = if let Some(t) = type_str {
     format!("{}: {}", name, t)
@@ -582,7 +584,7 @@ fn _function_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
   let end_byte = body.map(|b| b.range().start).unwrap_or(node.range().end);
   let start_byte = node.range().start;
 
-  let text = String::from_utf8_lossy(&src[start_byte..end_byte]).to_string();
+  let text = without_comments(node, start_byte..end_byte, src);
   let text = collapse_ws(&text);
   text.trim_end_matches(&[' ', ':'][..]).to_string()
 }
@@ -600,7 +602,7 @@ fn _class_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
       if matches!(c.kind().as_ref(), "keyword_argument" | "comment") {
         continue;
       }
-      let t = collapse_ws(&c.text());
+      let t = code_text(&c);
       if !t.is_empty() {
         out.push(t);
       }

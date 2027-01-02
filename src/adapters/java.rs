@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, field_text, walk_back, LanguageAdapter};
+use super::base::{collapse_ws, field_text, walk_back, without_comments, LanguageAdapter};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
@@ -292,9 +292,9 @@ fn _member_to_decl<'a, D: Doc>(
   })
 }
 
-fn _record_component_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declaration> {
+fn _record_component_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
   let name = field_text(node, "name")?;
-  let sig = collapse_ws(&node.text());
+  let sig = collapse_ws(&without_comments(node, node.range(), src));
   let range = node.range();
   Some(Declaration {
     kind: DeclarationKind::Field,
@@ -322,7 +322,7 @@ fn _record_component_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Opt
 fn _type_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
   let body = node.field("body");
   let end = body.map(|b| b.range().start).unwrap_or(node.range().end);
-  let text = String::from_utf8_lossy(&src[node.range().start..end]).to_string();
+  let text = without_comments(node, node.range().start..end, src);
   let text = _strip_leading_annotations(&text);
   collapse_ws(&text)
     .trim_end_matches(&[' ', '{', ';'][..])
@@ -340,7 +340,7 @@ fn _member_signature_text<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String 
     }
   }
   let end = cut.unwrap_or(node.range().end);
-  let text = String::from_utf8_lossy(&src[node.range().start..end]).to_string();
+  let text = without_comments(node, node.range().start..end, src);
   let text = _strip_leading_annotations(&text);
   collapse_ws(&text)
     .trim_end_matches(&[' ', '{', ';'][..])
