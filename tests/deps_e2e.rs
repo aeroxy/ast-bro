@@ -48,6 +48,36 @@ fn csharp_deps_omits_using_directives_after_a_literal_true_branch() {
   );
 }
 
+/// A namespace is no type of its name; `using static` and an alias name one (#352).
+#[test]
+fn csharp_deps_take_no_namespace_for_a_type() {
+  let d = tempfile::tempdir().unwrap();
+  write_in(
+    d.path(),
+    "Cart.cs",
+    "namespace Shop { public class Cart { } }",
+  );
+  write_in(
+    d.path(),
+    "Category.cs",
+    "namespace Logging { public class Category { public class Shop { } } }",
+  );
+  for (using, want) in [
+    ("using Shop;", None),
+    ("using Logging.Category;", None),
+    ("global using Shop;", None),
+    ("using static Shop.Cart;", Some("Cart.cs")),
+    ("using C = Shop.Cart;", Some("Cart.cs")),
+  ] {
+    write_in(d.path(), "Page.cs", &format!("{using}\nclass Page {{ }}\n"));
+    let (code, out, err) = run_in(d.path(), &["deps", "Page.cs"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let found = ["Cart.cs", "Category.cs"];
+    let found = found.into_iter().find(|f| out.contains(f));
+    assert_eq!(found, want, "{using}: {out}");
+  }
+}
+
 #[test]
 fn csharp_deps_prints_the_alias_of_a_tuple_as_written() {
   let d = tempfile::tempdir().unwrap();

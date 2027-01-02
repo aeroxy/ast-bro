@@ -31,7 +31,7 @@ use crate::deps::extract::extract;
 use crate::deps::graph::ImportKind;
 use crate::deps::manifest::{detect_aliases, ProjectAliases};
 use crate::deps::resolver::{
-  build_suffix_index, resolve, resolve_from_import, resolve_mod, ResolveCtx, SuffixIndex,
+  build_suffix_index, resolve, resolve_from_import, resolve_mod, Lang, ResolveCtx, SuffixIndex,
 };
 
 /// Build a `DepGraph` from scratch by walking `root`, parsing every
@@ -140,6 +140,8 @@ pub(crate) fn resolve_all(graph: &mut DepGraph, idx: &SuffixIndex, aliases: &Pro
       for ri in imports.iter().filter(|ri| ri.kind.is_import()) {
         ctx.is_require = ri.require;
         let target = match ri.kind {
+          // `using X.Y;` names a namespace, and no type `Y` (#352).
+          ImportKind::Bare if info.language == Lang::CSharp => None,
           ImportKind::From => resolve_from_import(&ri.spec, &ctx, idx),
           ImportKind::Mod => resolve_mod(&ri.spec, &ctx, idx),
           _ => resolve(&ri.spec, &ctx, idx),
