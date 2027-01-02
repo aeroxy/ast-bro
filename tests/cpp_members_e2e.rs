@@ -298,3 +298,162 @@ fn an_export_macro_before_inline_only_bodies_is_blanked() {
     "{holder:?}"
   );
 }
+
+/// A macro on a line of its own before a namespace made a function of it, with
+/// every class and function in its body (#361).
+#[test]
+fn a_macro_line_hides_no_declaration() {
+  let r = Repo::new();
+  r.write(
+    "lock.hpp",
+    "namespace absl {\nABSL_NAMESPACE_BEGIN\n// Locks.\nnamespace base {\n\n\
+     class Lock {\n  Q_OBJECT\n public:\n  API_COLD  // rare\n\
+     \n  void Get() { Acquire(); }\n};\n\
+     #ifdef X\nABSL_NOINLINE\n#endif\ninline void Acquire() {}\n\n}\nABSL_NAMESPACE_END\n}\n",
+  );
+  let map = ok(r.run(&["map", "lock.hpp"]));
+  assert!(
+    map.contains(
+      "\nnamespace absl\n    namespace base\n        class Lock  L6-12\n            void Get()  L11\n"
+    ),
+    "{map}"
+  );
+  assert!(map.contains("        void Acquire()  L16"), "{map}");
+  assert!(!map.contains("parse error"), "{map}");
+  let callers = ok(r.run(&["callers", "Acquire", "."]));
+  assert!(
+    callers.contains("lock.hpp::absl::base::Lock::Get"),
+    "{callers}"
+  );
+}
+
+const ANNOTATED: &str = "\
+class API Cache {
+ public:
+  Cache() LOCKS(mu_) : size_(0) { made(); }
+  ~Cache() LOCKS(mu_);
+  void Lock() LOCK_FUNCTION(mu_) { held(); }
+  int Get() const SHARED(mu_) NOTHROW { return got(); }
+  virtual int Put(const Key& key) SHARED(mu_) = 0;
+  char* name() LIFETIME_BOUND;
+ private:
+  int size_ GUARDED_BY(mu_) = 0;
+  T* const ptr_ PT_GUARDED_BY(mu_);
+  std::vector<int> items_ GUARDED_BY(mu_);
+  static const int MAX = 5;
+  int RED;
+};
+static Cache* Next(Cache* c)
+    REQUIRES(c->mu) {
+  return step(c);
+}
+";
+
+/// A macro behind a member or a function took its place, and its body (#358).
+#[test]
+fn an_annotation_hides_nothing() {
+  let r = Repo::new();
+  r.write("cache.hpp", ANNOTATED);
+  let members = members(&r, "cache.hpp", "Cache");
+  let names: Vec<&str> = members.iter().map(|(_, name)| name.as_str()).collect();
+  assert_eq!(
+    names.join(" "),
+    "Cache ~Cache Lock Get Put name size_ ptr_ items_ MAX RED"
+  );
+  let map = ok(r.run(&["map", "cache.hpp"]));
+  for entry in [
+    "    int Get() const  L6",
+    "    int size_  L10",
+    "Cache* Next(Cache* c)  L16-19",
+  ] {
+    assert!(map.contains(entry), "{entry}: {map}");
+  }
+  assert!(!map.contains("parse error"), "{map}");
+  for (caller, called) in [
+    ("Cache.Cache", "made"),
+    ("Cache.Lock", "held"),
+    ("Cache.Get", "got"),
+    ("Next", "step"),
+  ] {
+    let callees = ok(r.run(&["callees", caller, "."]));
+    assert!(callees.contains(called), "{caller}: {callees}");
+  }
+  // The file itself is shown, macros and all.
+  let show = ok(r.run(&["show", "cache.hpp", "size_"]));
+  assert!(show.contains("int size_ GUARDED_BY(mu_) = 0;"), "{show}");
+}
+
+/// A macro before a constructor with an initializer list made a function of the whole
+/// class (#363).
+#[test]
+fn a_macro_before_a_constructor_keeps_the_class() {
+  let r = Repo::new();
+  r.write(
+    "env.hpp",
+    "class Env {\n public:\n  API Env(int n) : n_(n), m_(0) { start(); }\n  int size() const;\n  int n_;\n  int m_;\n};\n\
+     void start() {}\n\
+     template <class T>\nstruct Spec<T,\n            char> : Env {\n  int width();\n};\n",
+  );
+  let names: Vec<_> = members(&r, "env.hpp", "Env")
+    .into_iter()
+    .map(|(_, name)| name)
+    .collect();
+  assert_eq!(names, ["Env", "size", "n_", "m_"]);
+  let callers = ok(r.run(&["callers", "start", "."]));
+  assert!(callers.contains("env.hpp::Env::Env"), "{callers}");
+  // A name over two lines is printed on one.
+  let map = ok(r.run(&["map", "env.hpp"]));
+  assert!(map.contains("struct Spec<T, char> : Env  L10-13"), "{map}");
+}
+
+/// Nor does one that is a statement, or what is left of it.
+#[test]
+fn a_macro_statement_hides_no_empty_function() {
+  let r = Repo::new();
+  r.write(
+    "reg.cpp",
+    "namespace shop {\nint f() {}\nREGISTER(Foo);\n}\nint g() {}\nREGISTER(Foo);\nint h() { return 1; }\n",
+  );
+  let map = ok(r.run(&["map", "reg.cpp"]));
+  for entry in ["    int f()  L2", "int g()  L5", "int h()  L7"] {
+    assert!(map.lines().any(|line| line == entry), "{entry}: {map}");
+  }
+}
+
+/// A name in capitals is a function's own where the parentheses behind it hold
+/// parameters, and no macro's.
+#[test]
+fn a_function_named_in_capitals_is_listed() {
+  let r = Repo::new();
+  r.write(
+    "max.hpp",
+    "template <typename T>\nT MAX(T a, T b) { return a; }\n\
+     static __inline__ uint32_t ROTL32(uint32_t x, int r) { return x; }\n\
+     int use() { return MAX(1, 2); }\n\
+     BOOL\n__stdcall\nhandler(int n) { return MAX(n, 1); }\n\
+     struct Foo MAKE(int a) { if (a) MAX(a, 1); return {a}; }\n\
+     extern \"C\" void RUN_IT(int a) { if (a) MAX(a, 1); }\n",
+  );
+  r.write(
+    "pair.c",
+    "struct pair { int a, b; } *make(void) { return 0; }\n",
+  );
+  let map = ok(r.run(&["map", "."]));
+  for entry in [
+    "T MAX(T a, T b)  L2",
+    "uint32_t ROTL32(uint32_t x, int r)  L3",
+    "BOOL handler(int n)  L5-7",
+    "struct pair { int a, b; }* make(void)  L1",
+  ] {
+    assert!(map.contains(entry), "{entry}: {map}");
+  }
+  let callers = ok(r.run(&["callers", "MAX", "."]));
+  for caller in [
+    "max.hpp::use",
+    "max.hpp::handler",
+    "max.hpp::MAKE",
+    "max.hpp::RUN_IT",
+  ] {
+    assert!(callers.contains(&format!("{caller}  (Exact)")), "{callers}");
+  }
+}

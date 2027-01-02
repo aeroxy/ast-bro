@@ -1,5 +1,6 @@
 pub mod base;
 pub mod cpp;
+pub(crate) mod cpp_macros;
 pub mod csharp;
 pub mod elixir;
 pub mod go;

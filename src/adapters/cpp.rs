@@ -1,204 +1,12 @@
 use super::base::{
   children_through_conditionals, collapse_ws, field_text, walk_preorder, LanguageAdapter,
 };
+use super::cpp_macros::code_mask;
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
-
-/// The source with each export or visibility macro between `class`,
-/// `struct` or `union` and the type's name (`class MYLIB_API Env {`)
-/// blanked to spaces of its own length, or `None` when it holds none.
-/// tree-sitter reads such a declaration as a function, so the type, its
-/// members and its bases were lost (#184). Blanked, it parses as written,
-/// and every offset and line stays where it was, so the adapter still reads
-/// the file's own bytes.
-///
-/// A macro is an upper-case word with the type's name after it and then
-/// `:`, `final`, `<`, or a `{` opening a body that declares something (a
-/// `;` at its top level), a place only a macro can hold. Neither `class FOO
-/// final {` (no macro, `FOO` is the name) nor the field `struct STAT st{};`
-/// counts, and neither does a `;` after the name, since in C `struct FOO
-/// bar;` declares a variable. Comments and string literals are left alone.
-pub(crate) fn blank_export_macros(source: &str) -> Option<String> {
-  static TYPE_WITH_MACROS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(
-      r"\b(?:class|struct|union)\s+((?:[A-Z][A-Z0-9_]*\s+)+)([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\s*(final\b|\{|<|:[^:])",
-    )
-    .unwrap()
-  });
-  if !TYPE_WITH_MACROS.is_match(source) {
-    return None;
-  }
-  let code = code_mask(source.as_bytes());
-  let mut out: Option<Vec<u8>> = None;
-  for caps in TYPE_WITH_MACROS.captures_iter(source) {
-    let (Some(whole), Some(macros), Some(name), Some(after)) =
-      (caps.get(0), caps.get(1), caps.get(2), caps.get(3))
-    else {
-      continue;
-    };
-    if !code[whole.start()]
-      || name.as_str() == "final"
-      || (after.as_str() == "{" && !declares_members(source.as_bytes(), &code, after.start()))
-    {
-      continue;
-    }
-    let bytes = out.get_or_insert_with(|| source.as_bytes().to_vec());
-    for b in &mut bytes[macros.range()] {
-      if !b.is_ascii_whitespace() {
-        *b = b' ';
-      }
-    }
-  }
-  // Only ASCII letters, digits and `_` were replaced, by spaces.
-  out.map(|b| String::from_utf8(b).expect("ASCII replaced by ASCII"))
-}
-
-/// Whether the braces opening at `open` declare something, as a class body
-/// does and a braced initializer (`st{}`, `v{1, f(2)}`) does not: a `;` at
-/// their own top level, an access label (`public:`), or a member function
-/// defined inline, a `{` that follows a parameter list. Empty braces cannot
-/// be told from `st{}`, and do not count.
-fn declares_members(src: &[u8], code: &[bool], open: usize) -> bool {
-  let mut depth = 0usize;
-  // A parameter list since the last top-level `;` or `,`, and how many of
-  // its parentheses are open: a `,` inside them separates parameters.
-  let mut params = false;
-  let mut parens = 0usize;
-  for (i, &b) in src.iter().enumerate().skip(open) {
-    if !code[i] {
-      continue;
-    }
-    match b {
-      b'{' => {
-        if depth == 1 && params {
-          return true;
-        }
-        depth += 1;
-      }
-      b'}' => {
-        if depth <= 1 {
-          return false;
-        }
-        depth -= 1;
-      }
-      _ if depth != 1 => {}
-      b';' => return true,
-      b',' if parens == 0 => params = false,
-      b'(' => {
-        params = true;
-        parens += 1;
-      }
-      b')' => parens = parens.saturating_sub(1),
-      b':' if ends_with_access_label(&src[open..i]) => return true,
-      _ => {}
-    }
-  }
-  false
-}
-
-/// Whether `text` ends in `public`, `private` or `protected`, as a word.
-fn ends_with_access_label(text: &[u8]) -> bool {
-  let text = text.trim_ascii_end();
-  ["public", "private", "protected"].iter().any(|label| {
-    text.ends_with(label.as_bytes())
-      && text[..text.len() - label.len()]
-        .last()
-        .is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
-  })
-}
-
-/// Whether the token `before` ends in starts with a digit: a number.
-fn starts_with_digit(before: &[u8]) -> bool {
-  let token = before
-    .iter()
-    .rev()
-    .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'\'' || c == b'.')
-    .count();
-  before[before.len() - token..]
-    .first()
-    .is_some_and(u8::is_ascii_digit)
-}
-
-/// Where the `//` comment starting at `start` ends: at its newline, unless a
-/// backslash before the newline splices the next line into the comment.
-fn line_comment_end(src: &[u8], start: usize) -> usize {
-  let mut from = start;
-  loop {
-    let Some(n) = src[from..].iter().position(|&b| b == b'\n') else {
-      return src.len();
-    };
-    let newline = from + n;
-    let before = if newline > 0 && src[newline - 1] == b'\r' {
-      newline - 1
-    } else {
-      newline
-    };
-    if before == 0 || src[before - 1] != b'\\' {
-      return newline;
-    }
-    from = newline + 1;
-  }
-}
-
-/// Per byte of C++ source, whether it is code: not inside a comment, a
-/// string or character literal, or a raw string.
-fn code_mask(src: &[u8]) -> Vec<bool> {
-  let mut code = vec![true; src.len()];
-  let mut i = 0;
-  while i < src.len() {
-    let start = i;
-    let end = match src[i] {
-      b'/' if src.get(i + 1) == Some(&b'/') => line_comment_end(src, i),
-      b'/' if src.get(i + 1) == Some(&b'*') => src[i + 2..]
-        .windows(2)
-        .position(|w| w == b"*/")
-        .map_or(src.len(), |n| i + 2 + n + 2),
-      b'"' if i > 0 && src[i - 1] == b'R' => {
-        // A raw string, `R"delim( … )delim"`.
-        let open = src[i + 1..].iter().position(|&b| b == b'(');
-        match open {
-          Some(n) => {
-            let delim = &src[i + 1..i + 1 + n];
-            let mut close = Vec::with_capacity(delim.len() + 2);
-            close.push(b')');
-            close.extend_from_slice(delim);
-            close.push(b'"');
-            let body = i + 2 + n;
-            src[body..]
-              .windows(close.len())
-              .position(|w| w == close.as_slice())
-              .map_or(src.len(), |m| body + m + close.len())
-          }
-          None => src.len(),
-        }
-      }
-      // A digit separator (`1'000`, `0xFF'FF`) is no quote: the token it
-      // sits in starts with a digit.
-      b'\'' if starts_with_digit(&src[..i]) => {
-        i += 1;
-        continue;
-      }
-      quote @ (b'"' | b'\'') => {
-        let mut j = i + 1;
-        while j < src.len() && src[j] != quote && src[j] != b'\n' {
-          j += if src[j] == b'\\' { 2 } else { 1 };
-        }
-        (j + 1).min(src.len())
-      }
-      _ => {
-        i += 1;
-        continue;
-      }
-    };
-    for c in &mut code[start..end] {
-      *c = false;
-    }
-    i = end.max(start + 1);
-  }
-  code
-}
 
 pub struct CppAdapter;
 
@@ -414,7 +222,7 @@ impl Prototypes {
 struct Guard {
   /// Where the condition is tested, which for an `#else` is its `#if`.
   tested: usize,
-  bytes: std::ops::Range<usize>,
+  bytes: Range<usize>,
   name: String,
   defined: bool,
 }
@@ -715,7 +523,7 @@ fn _param_type<'a, D: Doc>(param: &Node<'a, D>) -> String {
     .find(|c| c.kind() == "=")
     .map_or(param.range().end, |eq| eq.range().start);
   let top = param.field("declarator");
-  let mut left_out: Vec<std::ops::Range<usize>> = Vec::new();
+  let mut left_out: Vec<Range<usize>> = Vec::new();
   let mut suffix = "";
   let qualifiers = |n: &Node<'a, D>| {
     n.children()
@@ -953,6 +761,7 @@ fn _class_to_decl_named<'a, D: Doc>(
   alias: Option<String>,
 ) -> Option<Declaration> {
   let name = field_text(node, "name")
+    .map(|name| collapse_ws(&name))
     .or(alias)
     .unwrap_or_else(|| "?".to_string());
   let kind_str = match node.kind().as_ref() {
