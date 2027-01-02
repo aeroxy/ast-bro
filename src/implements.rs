@@ -10,7 +10,9 @@
 //! Shared by the CLI and the MCP tool so the two cannot drift.
 
 use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEMENTS};
+mod cpp_scope;
 mod java_resolution;
+mod native_scope;
 
 use crate::deps::extract::HierarchyImports;
 use crate::deps::graph::ImportKind;
@@ -210,8 +212,11 @@ pub fn find_implementations(
     roots.retain(|&c| types[c].lang == "php" && _eq_ident("php", &types[c].qname, &qname));
   }
   _prefer_python_impl(&types, &mut roots);
+  _prefer_cpp_definition(&types, &imports, &mut roots);
   roots.sort_unstable();
   roots.dedup();
+  let mut seen_root_ids = HashSet::new();
+  roots.retain(|&r| seen_root_ids.insert(types[r].identity));
   // A Scala/Kotlin companion `object` shares a qualified name with its class
   // or trait and cannot be extended; when the class/trait is already a root,
   // drop the companion object so `target_candidates` does not flag a single
@@ -936,7 +941,59 @@ fn _collect_types<'a>(results: &'a [ParseResult]) -> Vec<TypeEntry<'a>> {
   for (file, r) in results.iter().enumerate() {
     _collect_types_in(&r.declarations, r, file, "", None, &[], &mut out);
   }
+  _unify_ruby_reopened_classes(&mut out);
   out
+}
+
+/// Reopened Ruby classes sharing the same non-empty qualified name unify under
+/// one `identity` unless they declare conflicting superclasses (e.g. two apps
+/// in a monorepo defining `App::Base < Desktop` vs `App::Base < Mobile`).
+fn _unify_ruby_reopened_classes(types: &mut [TypeEntry<'_>]) {
+  let mut by_qname: HashMap<String, Vec<usize>> = HashMap::new();
+  for (i, t) in types.iter().enumerate() {
+    if t.lang == "ruby" && !t.qname.is_empty() {
+      by_qname.entry(t.qname.clone()).or_default().push(i);
+    }
+  }
+  let mut remap: HashMap<usize, usize> = HashMap::new();
+  for group in by_qname.values() {
+    if group.len() <= 1 {
+      continue;
+    }
+    let mut distinct_bases: Vec<&[String]> = Vec::new();
+    let mut canonical = group[0];
+    for &idx in group {
+      let bases = types[idx].decl.bases.as_slice();
+      if !bases.is_empty() {
+        if distinct_bases.is_empty() {
+          canonical = idx;
+        }
+        if !distinct_bases.contains(&bases) {
+          distinct_bases.push(bases);
+        }
+      }
+    }
+    if distinct_bases.len() <= 1 {
+      for &idx in group {
+        if idx != canonical {
+          remap.insert(idx, canonical);
+        }
+      }
+    }
+  }
+  if remap.is_empty() {
+    return;
+  }
+  for t in types.iter_mut() {
+    if let Some(&canon) = remap.get(&t.identity) {
+      t.identity = canon;
+    }
+    if let Some(owner) = t.owner {
+      if let Some(&canon) = remap.get(&owner) {
+        t.owner = Some(canon);
+      }
+    }
+  }
 }
 
 fn _collect_types_in<'a>(
@@ -952,7 +1009,22 @@ fn _collect_types_in<'a>(
   for d in decls {
     match d.kind {
       Namespace => {
-        let package = _join_dot(package, &d.name);
+        let name = if result.language == "cpp" {
+          d.name
+            .split("::")
+            .map(|s| {
+              let t = s.trim();
+              t.strip_prefix("inline")
+                .filter(|rest| rest.starts_with(char::is_whitespace))
+                .map(str::trim)
+                .unwrap_or(t)
+            })
+            .collect::<Vec<_>>()
+            .join("::")
+        } else {
+          d.name.clone()
+        };
+        let package = _join_dot(package, &name);
         _collect_types_in(
           &d.children,
           result,
@@ -992,7 +1064,12 @@ fn _collect_types_in<'a>(
           continue;
         }
         let is_pkg_obj = _is_scala_package_object(result.language, d);
-        let prefix = owner.map_or(package, |i| out[i].qname.as_str());
+        let ruby_absolute = result.language == "ruby" && d.name.starts_with("::");
+        let prefix = if ruby_absolute {
+          ""
+        } else {
+          owner.map_or(package, |i| out[i].qname.as_str())
+        };
         let qname = _join_dot(prefix, &d.name);
         let index = out.len();
         out.push(TypeEntry {
@@ -1157,6 +1234,7 @@ struct PythonModuleIndex {
 
 /// Bindings from the syntax trees that supplied the walked declarations.
 struct ImportIndex<'a> {
+  native_scopes: native_scope::Index,
   results: &'a [ParseResult],
   source_identities: Vec<OnceCell<PathBuf>>,
   python_modules: OnceCell<PythonModuleIndex>,
@@ -1166,6 +1244,7 @@ struct ImportIndex<'a> {
 impl<'a> ImportIndex<'a> {
   fn new(results: &'a [ParseResult]) -> Self {
     Self {
+      native_scopes: native_scope::Index::new(results),
       results,
       source_identities: (0..results.len()).map(|_| OnceCell::new()).collect(),
       python_modules: OnceCell::new(),
@@ -1325,6 +1404,10 @@ impl<'a> ImportIndex<'a> {
             Some(binding)
           })
           .collect(),
+        HierarchyImports::Cpp { bindings, .. } => bindings
+          .iter()
+          .filter_map(|raw| FileImport::from_raw(raw, path, Some(Lang::Cpp)))
+          .collect(),
         HierarchyImports::Plain { lang, bindings } => bindings
           .iter()
           .filter_map(|raw| FileImport::from_raw(raw, path, Some(*lang)))
@@ -1460,7 +1543,7 @@ impl FileImport {
 /// keep legacy bare-name matching in Core so no existing edge is dropped
 /// before its resolver lands.
 fn _uses_legacy_bare_matching(lang: &str) -> bool {
-  matches!(lang, "rust" | "typescript" | "cpp" | "ruby" | "csharp")
+  matches!(lang, "rust" | "typescript" | "csharp")
 }
 
 /// Does this extension name a source file rather than part of a module's
@@ -1760,7 +1843,7 @@ impl Lookup<'_, '_> {
     let types = self.types;
     let file = types[from].file;
     let lang = types[from].lang;
-    let base = if lang == "java" {
+    let base = if matches!(lang, "java" | "cpp") {
       crate::type_reference::without_block_comments(base)
     } else {
       Cow::Borrowed(base)
@@ -1779,6 +1862,14 @@ impl Lookup<'_, '_> {
       module: None,
     };
     match lang {
+      "cpp" => self
+        .imports
+        .native_scopes
+        .resolve_cpp(self, &base, spelling),
+      "ruby" => self
+        .imports
+        .native_scopes
+        .resolve_ruby(self, &base, spelling),
       "java" => self.resolve_java(&visible, spelling),
       "kotlin" => self.resolve_kotlin(&visible, spelling),
       "scala" => self.resolve_scala(&visible, spelling),
@@ -2669,6 +2760,10 @@ impl Lookup<'_, '_> {
 
   fn finish_raw(&self, mut live: Vec<usize>, spelling: Spelling) -> BaseRef {
     _prefer_python_impl(self.types, &mut live);
+    _prefer_cpp_definition(self.types, self.imports, &mut live);
+    for c in &mut live {
+      *c = self.types[*c].identity;
+    }
     live.sort_unstable();
     live.dedup();
     if live.len() > 1 {
@@ -3172,6 +3267,51 @@ fn _is_scala_platform_type(name: &str) -> bool {
         | "Tuple21"
         | "Tuple22"
     )
+}
+
+/// Whether `t` is a C++ forward declaration (`class Test;`, `struct Foo;`,
+/// `template<typename T> class Bar;`) with no body.
+fn _is_cpp_forward_decl(imports: &ImportIndex<'_>, t: &TypeEntry<'_>) -> bool {
+  if t.lang != "cpp" {
+    return false;
+  }
+  match &imports.results[t.file].hierarchy_imports {
+    HierarchyImports::Cpp { scope, .. } => scope.forward_declarations.contains(&t.decl.start_byte),
+    _ => false,
+  }
+}
+
+/// When C++ declarations of the same qualified name include at least one real
+/// definition alongside forward declaration(s), drop the forward declarations
+/// so `class Test;` never competes with `class Test { ... };`.
+fn _prefer_cpp_definition(
+  types: &[TypeEntry<'_>],
+  imports: &ImportIndex<'_>,
+  live: &mut Vec<usize>,
+) {
+  if live.len() <= 1 {
+    return;
+  }
+  let defined: HashSet<(&str, Option<usize>)> = live
+    .iter()
+    .filter_map(|&c| {
+      let t = &types[c];
+      (t.lang == "cpp" && !_is_cpp_forward_decl(imports, t)).then(|| {
+        let local_file = native_scope::in_unnamed_namespace(&t.qname).then_some(t.file);
+        (t.qname.as_str(), local_file)
+      })
+    })
+    .collect();
+  if !defined.is_empty() {
+    live.retain(|&c| {
+      let t = &types[c];
+      if !_is_cpp_forward_decl(imports, t) {
+        return true;
+      }
+      let local_file = native_scope::in_unnamed_namespace(&t.qname).then_some(t.file);
+      !defined.contains(&(t.qname.as_str(), local_file))
+    });
+  }
 }
 
 /// When a Python module has both a `.py` implementation and a `.pyi` stub in

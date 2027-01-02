@@ -447,6 +447,36 @@ fn java_qualified_base_ignores_the_declaring_files_stem() {
 }
 
 #[test]
+fn cpp_global_base_bypasses_the_enclosing_namespace() {
+  let dir = project(&[(
+    "main.cpp",
+    "struct Root {}; namespace B { struct Root {}; struct Child : ::Root {}; }",
+  )]);
+  assert_children(dir.path(), "B.Root", &[]);
+  assert_children(dir.path(), "Root", &["Child"]);
+}
+
+#[test]
+fn cpp_global_qualified_base_uses_the_root_namespace() {
+  let dir = project(&[(
+    "main.cpp",
+    "namespace N { struct Root {}; } namespace B { namespace N { struct Root {}; } struct Child : ::N::Root {}; }",
+  )]);
+  assert_children(dir.path(), "B.N.Root", &[]);
+  assert_children(dir.path(), "N.Root", &["Child"]);
+}
+
+#[test]
+fn ruby_global_base_bypasses_the_enclosing_namespace() {
+  let dir = project(&[(
+    "main.rb",
+    "class Root; end\nmodule B\n  class Root; end\n  class Child < ::Root; end\nend",
+  )]);
+  assert_children(dir.path(), "B.Root", &[]);
+  assert_children(dir.path(), "Root", &["Child"]);
+}
+
+#[test]
 fn java_qualified_member_type_is_inherited_through_multiple_owners() {
   let dir = project(&[(
     "p/Main.java",

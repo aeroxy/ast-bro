@@ -335,6 +335,15 @@ fn java_qualified_base_ignores_trivia_between_its_segments() {
 }
 
 #[test]
+fn cpp_qualified_base_ignores_trivia_between_its_segments() {
+  let dir = project(&[(
+    "types.cpp",
+    "namespace P { class Base {}; } class Child : public P:: /*keep*/ Base {};",
+  )]);
+  assert_matches(dir.path(), "P.Base", &["Child"]);
+}
+
+#[test]
 fn java_package_access_does_not_cross_an_intermediate_superclass_in_another_package() {
   let dir = project(&[
     ("p/Base.java", "package p; public class Base { static class Nested {} }"),

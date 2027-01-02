@@ -18,6 +18,7 @@ use crate::deps::resolver::build::Lang;
 use crate::surface::imports as surface_imports;
 use crate::surface::imports::Listed;
 
+pub(crate) mod cpp_aliases;
 mod java_static;
 
 /// One extracted import. Targets are normalised slash-joined module
@@ -110,6 +111,10 @@ pub(crate) enum HierarchyImports {
   Java {
     static_member_types: std::collections::HashSet<usize>,
   },
+  Cpp {
+    bindings: Vec<RawImport>,
+    scope: cpp_aliases::ScopeBindings,
+  },
   Php(Vec<(std::ops::Range<usize>, RawImport)>),
   Plain {
     lang: Lang,
@@ -133,6 +138,13 @@ pub(crate) fn hierarchy_imports<D: Doc>(
     SupportLang::Scala => (Lang::Scala, scala_imports_from_tree(root)),
     SupportLang::Kotlin => (Lang::Kotlin, kotlin_imports_from_tree(root)),
     SupportLang::Go => (Lang::Go, go_imports_from_tree(root)),
+    SupportLang::Cpp => {
+      return HierarchyImports::Cpp {
+        bindings: cpp_imports_from_tree(root),
+        scope: cpp_aliases::extract(root),
+      }
+    }
+    SupportLang::Ruby => (Lang::Ruby, ruby_imports_from_tree(root)),
     _ => return HierarchyImports::Adapter,
   };
   HierarchyImports::Plain { lang, bindings }

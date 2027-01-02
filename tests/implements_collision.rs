@@ -859,6 +859,19 @@ fn a_namespace_written_in_one_declaration_still_has_segments() {
     stdout.contains("0 match(es)"),
     "the sibling namespace claimed the reference:\n{stdout}"
   );
+
+  let cpp = format!("{}/cpp", fixture("namespace_separators"));
+  let (code, stdout, stderr) = run(&["implements", "A::B::Root", &cpp]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(
+    stdout.contains("class Child"),
+    "a C++17 nested namespace lost its edge:\n{stdout}"
+  );
+  let (_, stdout, _) = run(&["implements", "A::C::Root", &cpp]);
+  assert!(
+    stdout.contains("0 match(es)"),
+    "the sibling namespace claimed the reference:\n{stdout}"
+  );
 }
 
 /// A name the file rebinds is bound whether or not the walk holds what it
@@ -1372,5 +1385,42 @@ fn python_conditional_reexports_and_dot_root_resolve_and_dynamic_reexports_note_
     code,
     Some(0),
     "TYPE_CHECKING import reported as a cycle:\n{stdout}\n{stderr}"
+  );
+}
+
+#[test]
+fn cpp_resolves_a_name_in_its_namespace_rather_than_its_file() {
+  assert_the_namespace_outranks_the_file("cpp");
+}
+
+#[test]
+fn cpp_searches_the_enclosing_namespaces() {
+  let dir = format!("{}/enclosing/cpp", fixture("scope"));
+  let (code, stdout, stderr) = run(&["implements", "A.Enclosed", &dir]);
+  assert_eq!(code, Some(0), "cpp: {stderr}");
+  assert!(
+    stdout.contains("class Child") && !stderr.contains("could be"),
+    "implements A.Enclosed over {dir} did not reach the enclosing namespace:\n{stdout}\n{stderr}"
+  );
+  let (_, stdout, _) = run(&["implements", "C.Enclosed", &dir]);
+  assert!(
+    stdout.contains("0 match(es)"),
+    "implements C.Enclosed over {dir} took a namespace that does not enclose the reference:\n{stdout}"
+  );
+}
+
+#[test]
+fn cpp_reaches_the_global_namespace() {
+  let dir = format!("{}/global/cpp", fixture("scope"));
+  let (code, stdout, stderr) = run(&["implements", "Global", &dir]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(
+    stdout.contains("class Child") && !stderr.contains("could be"),
+    "implements Global over {dir} did not reach the global namespace:\n{stdout}\n{stderr}"
+  );
+  let (_, stdout, _) = run(&["implements", "M.Global", &dir]);
+  assert!(
+    stdout.contains("0 match(es)"),
+    "implements M.Global over {dir} took a namespace that does not enclose the reference:\n{stdout}"
   );
 }
