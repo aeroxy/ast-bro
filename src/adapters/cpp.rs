@@ -400,7 +400,7 @@ fn _walk_namespace<'a, D: Doc>(
   protos: &mut Prototypes,
   out: &mut Vec<Declaration>,
 ) {
-  let children = children_through_conditionals(node);
+  let children = _items(node);
   for child in &children {
     let item = _templated(child);
     if item.kind() == "declaration" {
@@ -442,6 +442,120 @@ fn _walk_namespace<'a, D: Doc>(
       }
     }
   }
+}
+
+/// The items of a translation unit or a namespace body, in conditionals and in
+/// errors too. One construct that the grammar can't read, such as a `{` in each
+/// branch of an `#if` and one `}` for both, can put all that follows in an error,
+/// or in the body of the function before it ([`_split_body`]).
+fn _items<'a, D: Doc>(node: &Node<'a, D>) -> Vec<Node<'a, D>> {
+  let mut out = Vec::new();
+  let mut stack = children_through_conditionals(node);
+  stack.reverse();
+  while let Some(n) = stack.pop() {
+    let first = stack.len();
+    if n.is_error() {
+      stack.extend(children_through_conditionals(&n));
+    } else {
+      // `extern "C" int f() { … }`
+      let inner = n
+        .field("body")
+        .filter(|_| n.kind() == "linkage_specification");
+      let item = _templated(inner.as_ref().unwrap_or(&n));
+      stack.extend(
+        _split_body(&item)
+          .into_iter()
+          .flat_map(|(_, behind)| behind),
+      );
+      out.push(n);
+    }
+    stack[first..].reverse();
+  }
+  out
+}
+
+type Nodes<'a, D> = Vec<Node<'a, D>>;
+
+/// The parts of the function `node`'s body before the first function in it, and those from
+/// there on. C and C++ have none in there, so the outer one ended before it, and a `{` too
+/// many kept its body open. `None` where there is none.
+fn _split_body<'a, D: Doc>(node: &Node<'a, D>) -> Option<(Nodes<'a, D>, Nodes<'a, D>)> {
+  let body = node
+    .field("body")
+    .filter(|_| node.kind() == "function_definition" && !_is_namespace(node))?;
+  let mut own = children_through_conditionals(&body);
+  let first = own
+    .iter()
+    .position(|part| _is_function(&_templated(part)))?;
+  let behind = own.split_off(first);
+  // GNU C has functions in functions. There the body is closed, and no error stands before.
+  let is_open = body.children().last().is_some_and(|c| c.is_missing());
+  let has_error = |part: &Node<'a, D>| {
+    let mut found = false;
+    walk_preorder(part, |n| {
+      found |= n.is_error() || n.is_missing();
+      !found
+    });
+    found
+  };
+  if !is_open && !own.iter().any(has_error) {
+    return None;
+  }
+  while own.last().is_some_and(|part| part.kind() == "comment") {
+    own.pop();
+  }
+  Some((own, behind))
+}
+
+/// The name and the head of the function `node` where the parser takes it for a field `Env`
+/// and the rest for an error, as in `void Env::open(int n) { … }` behind a class that is
+/// never closed.
+fn _head_in_error<'a, D: Doc>(node: &Node<'a, D>) -> Option<(String, String)> {
+  let from = node.field("declarator")?.range().end;
+  let mut behind = node.children().filter(|c| c.range().start >= from);
+  let rest = behind.find(|c| c.is_error() && c.text().starts_with("::"))?;
+  let rest = rest.text();
+  let name = rest.split('(').next()?.rsplit("::").next()?;
+  let end = node.field("body")?.range().start - node.range().start;
+  let head = collapse_ws(node.text().get(..end)?).trim().to_string();
+  Some((name.trim().to_string(), head))
+}
+
+/// Whether `node` is a namespace that reads as a function `details` of the type
+/// `namespace`, without parameters, as it does behind a class that is never closed.
+fn _is_namespace<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  let ty = node.field("type").filter(|ty| ty.text() == "namespace");
+  let declarator = ty.and_then(|_| node.field("declarator"));
+  declarator.is_some_and(|d| _function_declarator(&d).is_none())
+}
+
+/// Whether `node`, which stands in a function's body, is a function itself. A macro's call
+/// with a block reads as one too: without a type (`foreach (auto x, all) { … }`), or in C as
+/// one of the type `for_each` without parameters (`for_each(x) { … }`). So does what follows an
+/// `else` or a `for_each(x)`, as one of that type: a function `if`, or one whose parameters
+/// have no names (`for_each(y) { … }`, or `sum += get(x);` up to the next `{`).
+fn _is_function<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  let declarator = node
+    .field("declarator")
+    .filter(|_| node.kind() == "function_definition");
+  let Some((func, _)) = declarator.and_then(|d| _function_declarator(&d)) else {
+    return false;
+  };
+  let name = func.field("declarator");
+  let Some(ty) = node.field("type") else {
+    // `Env::Env() { … }`, `Env::~Env() { … }`, `Env::operator bool() { … }`
+    return func.kind() == "operator_cast"
+      || name.is_some_and(|n| n.kind() == "qualified_identifier");
+  };
+  let has_name = |p: &Node<'a, D>| {
+    p.field("declarator").is_some() || matches!(p.text().as_ref(), "void" | "...")
+  };
+  let params = func.field("parameters");
+  let mut params = params.iter().flat_map(|ps| ps.children());
+  let is_call = ty.text() == "else"
+    || ty.kind() == "macro_type_specifier"
+      && params.any(|p| p.is_named() && p.kind() != "comment" && !has_name(&p));
+  !is_call && !name.is_some_and(|n| matches!(n.text().as_ref(), "for" | "if" | "switch" | "while"))
 }
 
 /// The modifier on a function with C linkage, which C code can call even
@@ -587,6 +701,9 @@ fn _namespace_item<'a, D: Doc>(
 ) {
   match child.kind().as_ref() {
     "namespace_definition" => out.extend(_namespace_to_decl(child, src, protos)),
+    "function_definition" if _is_namespace(child) => {
+      out.extend(_namespace_to_decl(child, src, protos))
+    }
     "class_specifier" | "struct_specifier" | "union_specifier" => {
       out.extend(_class_to_decl(child, src))
     }
@@ -604,7 +721,8 @@ fn _namespace_item<'a, D: Doc>(
     // `struct Point { int x; } point;` wraps the type definition inside a
     // `declaration`. Only surface named definitions that carry a body so
     // variable declarations like `struct Point p;` are ignored.
-    "declaration" => {
+    // Behind a class that is never closed, all of it reads as members.
+    "declaration" | "field_declaration" => {
       if protos.extern_c && !_is_static(child) {
         for declarator in child.field_children("declarator") {
           if let Some(key) = _function_key(&declarator, &protos.path, true) {
@@ -663,8 +781,10 @@ fn _namespace_to_decl<'a, D: Doc>(
   src: &[u8],
   protos: &mut Prototypes,
 ) -> Option<Declaration> {
-  let unnamed = node.field("name").is_none();
-  let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
+  let name = field_text(node, "name").or_else(|| field_text(node, "declarator"));
+  let name = name.filter(|name| !name.is_empty());
+  let unnamed = name.is_none();
+  let name = name.unwrap_or_else(|| "?".to_string());
   let body = node.field("body")?;
   // The same walk as the file's top level, so a namespace nested in braces
   // inside another is read too (#76). `namespace a::b` is in `b` in `a`.
@@ -857,7 +977,12 @@ fn _ctor_decl_to_decl<'a, D: Doc>(node: &Node<'a, D>, func: &Node<'a, D>) -> Opt
 /// is the member under its `template <…>`.
 fn _class_member<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
   match child.kind().as_ref() {
-    "function_definition" => out.extend(_function_to_decl(child, src, true)),
+    "function_definition" if _is_namespace(child) => {
+      out.extend(_namespace_to_decl(child, src, &mut Prototypes::default()));
+    }
+    "function_definition" => {
+      out.extend(_function_to_decl(child, src, true));
+    }
     "type_definition" => out.extend(_typedef_to_decl(child, src)),
     kind @ ("field_declaration" | "declaration") => {
       let declarators: Vec<_> = child.field_children("declarator").collect();
@@ -1225,6 +1350,8 @@ fn _function_to_decl<'a, D: Doc>(
     sig.push_str(&trailing);
   }
 
+  let (name, sig) = _head_in_error(node).unwrap_or((name, sig));
+
   // A `static` free function is its translation unit's alone; in a class,
   // `static` means no `this`, not linkage.
   let visibility = if !inside_class && _is_static(node) {
@@ -1233,8 +1360,16 @@ fn _function_to_decl<'a, D: Doc>(
     ""
   };
 
-  let calls = _extract_calls(node, src);
-  let range = node.range();
+  let own = _split_body(node).map(|(own, _)| own);
+  let mut calls = Vec::new();
+  match &own {
+    Some(own) => own
+      .iter()
+      .for_each(|part| _walk_calls_in_body(part, src, &mut calls)),
+    None => calls = _extract_calls(node, src),
+  }
+  let last = own.and_then(|own| own.last().cloned().or_else(|| node.field("declarator")));
+  let last = last.as_ref().unwrap_or(node);
   Some(Declaration {
     kind,
     name: name.clone(),
@@ -1246,10 +1381,10 @@ fn _function_to_decl<'a, D: Doc>(
     group: None,
     visibility: visibility.to_string(),
     start_line: node.start_pos().line() + 1,
-    end_line: node.end_pos().line() + 1,
-    start_byte: range.start,
-    end_byte: range.end,
-    doc_start_byte: range.start,
+    end_line: last.end_pos().line() + 1,
+    start_byte: node.range().start,
+    end_byte: last.range().end,
+    doc_start_byte: node.range().start,
     native_kind: Some(if inside_class { "method" } else { "function" }.to_string()),
     modifiers: Vec::new(),
     deprecated: false,
