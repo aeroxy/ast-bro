@@ -1159,10 +1159,9 @@ fn is_crate_root(file: &str) -> bool {
 /// (`self`/`Self`/`crate`/`super` — Rust; `this` — Java/TS/C#/C++/Kotlin/
 /// Scala; `$this` — PHP; `cls` — Python, the conventional first parameter of
 /// a `@classmethod`, where `cls.helper()` means the enclosing class exactly
-/// as `self.helper()` does. PHP's `self::`/`static::`/`parent::` scoped calls
-/// never reach here — the adapter normalizes those receivers to `None` —
-/// so listing the bare words would only ever match user variables named
-/// `static`/`parent`, which are common and NOT self-like.)
+/// as `self.helper()` does. PHP's `static::` arrives as `self` and its
+/// `parent::` as `super`, so listing the bare words would only ever match
+/// user variables named `static`/`parent`, which are common and NOT self-like.)
 ///
 /// Nuance: `crate` and `super` are keywords but name a scope *other than*
 /// the caller's own, so both pass A and pass B refine this gate with
@@ -1368,19 +1367,19 @@ pub(crate) fn receiver_head(recv: &str) -> &str {
 }
 
 /// Whether a call without a receiver can reach a method in `lang`. In
-/// Python, TypeScript, JavaScript and Rust it cannot, since a method is
+/// Python, TypeScript, JavaScript, Rust and PHP it cannot, since a method is
 /// called through `self`, `this` or `Self::`: a bare `serialize()` inside
 /// the method `Record.serialize` is the module's function `serialize`,
 /// never the method itself (#167, #109). Go resolves its bare calls by
 /// package instead (`calls::go`). Java, C#, Kotlin, Scala, C++ and Ruby
-/// reach the enclosing type's methods with a bare call, and the PHP adapter
-/// writes `self::`, `static::` and `parent::` as no receiver (#168), so
-/// they keep every candidate.
+/// reach the enclosing type's methods with a bare call, so they keep every
+/// candidate.
 pub(crate) fn bare_call_reaches_methods(lang: Option<Lang>) -> bool {
-  !matches!(
+  let is_script = matches!(
     lang,
-    Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust | Lang::C)
-  )
+    Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Php)
+  );
+  !is_script && !matches!(lang, Some(Lang::Rust | Lang::C))
 }
 
 /// Whether a call with the receiver `recv`, written in `lang`, can reach the

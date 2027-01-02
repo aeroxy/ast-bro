@@ -612,6 +612,29 @@ fn a_call_on_self_is_no_import() {
   );
 }
 
+/// A bare call in PHP is one of a function, whatever its class has (#167).
+#[test]
+fn a_bare_call_in_php_reaches_no_method() {
+  let r = Repo::new();
+  let classes = "<?php\nclass Base { function load() {} }\nclass Cart extends Base {\n  \
+                 function go() { load(); }\n  function all() { self::load(); static::load(); }\n  \
+                 function keep() { return keep(); }\n}\n";
+  r.write("cart.php", &format!("{classes}function load() {{}}\n"));
+  r.write("helpers.php", "<?php\nfunction keep() {}\n");
+  for (caller, want) in [
+    ("Cart.go", &["cart.php::load (Exact)"][..]),
+    ("Cart.all", &["cart.php::Base::load (Exact)"; 2]),
+    ("Cart.keep", &["helpers.php::keep (Exact)"]),
+  ] {
+    assert_eq!(callees(&r, caller, false), want, "{caller}");
+  }
+  r.write("cart.php", classes);
+  assert_eq!(
+    callees(&r, "Cart.go", false),
+    ["[unresolved] load (Ambiguous)"]
+  );
+}
+
 /// What a class has from a base in another file is found by its name, which other files can
 /// take as well. The update sees that.
 #[test]

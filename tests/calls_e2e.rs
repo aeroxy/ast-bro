@@ -3700,11 +3700,10 @@ function run(): int {
 }
 
 #[test]
-fn php_self_static_parent_keywords_drop_receiver() {
+fn php_self_static_parent_keywords_are_the_class() {
   // `self::method()`, `static::method()`, and `parent::method()` use
-  // late-binding keywords as the scope. They aren't class names, so the
-  // adapter drops them — pass B in resolve.rs then promotes the bare
-  // method name against the global symbol table (gated on `!has_receiver`).
+  // late-binding keywords as the scope. They aren't class names, but the
+  // class around the call and its base.
   let tmp = tempfile::tempdir().unwrap();
   let root = tmp.path();
   write(&root.join("composer.json"), "{}\n");
@@ -3726,7 +3725,7 @@ class Greeter extends Base {
   assert_eq!(code, 0, "callers exited non-zero: {}", out);
   assert!(
     out.contains("caller"),
-    "expected `parent::shared()` to find caller via dropped receiver, got:\n{}",
+    "expected `parent::shared()` to find caller, got:\n{}",
     out
   );
 
