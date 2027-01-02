@@ -867,7 +867,9 @@ fn in_declarator(before: &str) -> bool {
 fn is_callable(d: &Declaration) -> bool {
   use DeclarationKind::*;
   match d.kind {
-    Function | Method | Constructor | Destructor | Operator => true,
+    Function | Method | Constructor | Destructor | Operator => {
+      !crate::adapters::cpp::is_prototype(d)
+    }
     Property => {
       let sig = d.signature.trim_start();
       sig.starts_with("def ") || sig.starts_with("async def ")

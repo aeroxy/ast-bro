@@ -1,10 +1,11 @@
 use super::base::{
-  children_through_conditionals, collapse_ws, field_text, walk_preorder, LanguageAdapter,
+  children_through_conditionals, collapse_ws, field_text, walk_preorder, walk_preorder_built,
+  LanguageAdapter,
 };
-use super::cpp_macros::code_mask;
+use super::cpp_macros::{code_mask, is_macro};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 
@@ -41,12 +42,14 @@ fn parse_c_family<'a, D: Doc>(
   let mut decls = Vec::new();
   let mut protos = Prototypes {
     is_c: language == "c",
+    has_objects: language == "cpp" && !_is_header(path),
     conditionals: _conditionals(&root),
     guards: _guards(&root),
     macro_changes: _macro_changes(source),
     ..Prototypes::default()
   };
   _walk_namespace(&root, source, &mut protos, &mut decls);
+  protos.drop_defined(&mut decls);
   // What has internal linkage in a header is copied into every file that
   // includes it and is callable from each, so the walk's `private` on it
   // stands only in a translation unit (#172).
@@ -145,6 +148,10 @@ fn _tests_cplusplus<D: Doc>(node: &Node<D>) -> bool {
   false
 }
 
+/// A function's full name, as segments, and its parameters' types; see
+/// [`_function_key`].
+type FunctionKey = (Vec<String>, Vec<String>);
+
 /// The `static` function prototypes a translation unit has declared so far,
 /// and the namespaces the walk is in. A function's linkage is its first
 /// declaration's: after `static int f(int);`, the definition
@@ -155,9 +162,9 @@ struct Prototypes {
   /// The namespaces the walk is in, outermost first; an unnamed one is `?`.
   path: Vec<String>,
   /// Where each `static` prototype stands, by its key; see [`_function_key`].
-  statics: HashMap<(Vec<String>, Vec<String>), Vec<usize>>,
+  statics: HashMap<FunctionKey, Vec<usize>>,
   /// Where each `extern "C"` prototype stands, by its key; see [`_function_key`].
-  extern_cs: HashMap<(Vec<String>, Vec<String>), Vec<usize>>,
+  extern_cs: HashMap<FunctionKey, Vec<usize>>,
   /// The file's conditionals that have an `#else` or `#elif`.
   conditionals: Vec<Conditional>,
   /// The branches built only with a macro defined, or only without it.
@@ -169,15 +176,37 @@ struct Prototypes {
   is_c: bool,
   /// Whether the walk is currently inside an `extern "C"` linkage specification.
   extern_c: bool,
+  /// Whether `Foo x(y);` may build an object: in C++, outside of a header.
+  has_objects: bool,
+  /// Where the file defines each function, by its key; see [`_function_key`].
+  defined: HashMap<FunctionKey, Vec<usize>>,
+  /// The key of each prototype, with its first byte and its signature.
+  declared: Vec<(FunctionKey, (usize, String))>,
 }
 
 impl Prototypes {
-  /// Whether a prototype in `map` for `key` applies to a definition at byte
-  /// `at`: one in a branch that is never built together with it does not.
+  /// Drops from `decls` the prototypes of functions that the file defines too.
+  fn drop_defined(&self, decls: &mut Vec<Declaration>) {
+    fn drop_from(decls: &mut Vec<Declaration>, both: &HashSet<&(usize, String)>) {
+      decls.retain(|d| !is_prototype(d) || !both.contains(&(d.start_byte, d.signature.clone())));
+      for d in decls {
+        if d.kind == DeclarationKind::Namespace {
+          drop_from(&mut d.children, both);
+        }
+      }
+    }
+    let both = self.declared.iter();
+    let both = both.filter(|(key, at)| self.has_applicable(&self.defined, key, at.0));
+    drop_from(decls, &both.map(|(_, at)| at).collect());
+  }
+
+  /// Whether a function in `map` for `key` applies to the one at byte `at`, a
+  /// prototype to a definition or the reverse: one in a branch that is never
+  /// built together with it does not.
   fn has_applicable(
     &self,
-    map: &HashMap<(Vec<String>, Vec<String>), Vec<usize>>,
-    key: &(Vec<String>, Vec<String>),
+    map: &HashMap<FunctionKey, Vec<usize>>,
+    key: &FunctionKey,
     at: usize,
   ) -> bool {
     map.get(key).is_some_and(|protos| {
@@ -189,14 +218,33 @@ impl Prototypes {
 
   /// Whether a `static` prototype of `key` applies to a definition at byte
   /// `at`: one in a branch that is never built together with it does not.
-  fn is_internal(&self, key: &(Vec<String>, Vec<String>), at: usize) -> bool {
+  fn is_internal(&self, key: &FunctionKey, at: usize) -> bool {
     self.has_applicable(&self.statics, key, at)
   }
 
   /// Whether an `extern "C"` prototype of `key` applies to a definition at
   /// byte `at`.
-  fn is_extern_c(&self, key: &(Vec<String>, Vec<String>), at: usize) -> bool {
+  fn is_extern_c(&self, key: &FunctionKey, at: usize) -> bool {
     self.has_applicable(&self.extern_cs, key, at)
+  }
+
+  /// Gives `decls`, which the `declarator` in `item` defines at the byte `at`, the linkage of
+  /// a prototype that applies to them.
+  fn link<'a, D: Doc>(
+    &self,
+    item: &Node<'a, D>,
+    declarator: &Node<'a, D>,
+    at: usize,
+    decls: &mut [Declaration],
+  ) {
+    let key = |name_only| _function_key(item, declarator, &self.path, name_only);
+    if key(self.is_c).is_some_and(|key| self.is_internal(&key, at)) {
+      for d in decls {
+        d.visibility = "private".to_string();
+      }
+    } else if key(true).is_some_and(|key| self.is_extern_c(&key, at)) {
+      _mark_extern_c(decls);
+    }
   }
 
   /// Whether byte `a` needs a macro defined that byte `b` needs undefined,
@@ -414,7 +462,7 @@ fn _walk_namespace<'a, D: Doc>(
           (&mut protos.extern_cs, true)
         };
         for declarator in item.field_children("declarator") {
-          if let Some(key) = _function_key(&declarator, &protos.path, name_only) {
+          if let Some(key) = _function_key(child, &declarator, &protos.path, name_only) {
             target.entry(key).or_default().push(item.range().start);
           }
         }
@@ -427,18 +475,7 @@ fn _walk_namespace<'a, D: Doc>(
     let item = _templated(&child);
     if item.kind() == "function_definition" {
       if let Some(decl) = item.field("declarator") {
-        let at = item.range().start;
-        if _function_key(&decl, &protos.path, protos.is_c)
-          .is_some_and(|key| protos.is_internal(&key, at))
-        {
-          for d in &mut out[start..] {
-            d.visibility = "private".to_string();
-          }
-        } else if _function_key(&decl, &protos.path, true)
-          .is_some_and(|key| protos.is_extern_c(&key, at))
-        {
-          _mark_extern_c(&mut out[start..]);
-        }
+        protos.link(&child, &decl, item.range().start, &mut out[start..]);
       }
     }
   }
@@ -590,19 +627,32 @@ fn _templated<'a, D: Doc>(item: &Node<'a, D>) -> Node<'a, D> {
   item
 }
 
-/// What tells the function `declarator` declares or defines, in the
-/// namespaces `path`, from every other: its full name, as segments
-/// (`int N::f(int)` adds `N`), and its parameters' types. `None` for a
-/// declarator of no function.
+/// What tells the function that the `declarator` in `item` declares or
+/// defines, in the namespaces `path`, from every other: its full name, as
+/// segments (`int N::f(int)` adds `N`), its parameters' types and the kinds of
+/// its template's parameters. `None` for a declarator of no function.
 fn _function_key<'a, D: Doc>(
+  item: &Node<'a, D>,
   declarator: &Node<'a, D>,
   path: &[String],
   is_c: bool,
-) -> Option<(Vec<String>, Vec<String>)> {
+) -> Option<FunctionKey> {
   let (func, _) = _function_declarator(declarator)?;
+  let mut name = func.field("declarator")?;
+  if name.kind() == "function_declarator" {
+    name = _name_behind_macro(&name)?;
+  }
+  // `Status` in `my_api Status Open();` reads as a scope, without its `::`.
+  let mut part = name.clone();
+  while part.kind() == "qualified_identifier" {
+    let inner = part.field("name")?;
+    if part.children().any(|c| c.is_missing()) {
+      name = inner.clone();
+    }
+    part = inner;
+  }
   // `int (f)(int)` keeps a macro `f` from expanding and names `f`.
-  let name: String = func
-    .field("declarator")?
+  let name: String = name
     .text()
     .chars()
     .filter(|c| !c.is_whitespace() && *c != '(' && *c != ')')
@@ -624,7 +674,23 @@ fn _function_key<'a, D: Doc>(
     })
     .collect::<Vec<_>>();
   // `f(void)` is `f()`.
-  let types = if types == ["void"] { Vec::new() } else { types };
+  let mut types = if types == ["void"] { Vec::new() } else { types };
+  let mut item = item.clone();
+  while let Some(inner) = _template_of(&item) {
+    let parameters = item.field("parameters");
+    let parameters = parameters.iter().flat_map(|ps| ps.children());
+    let parameters = parameters.filter(|p| p.is_named() && !p.is_error() && p.kind() != "comment");
+    // Of `template <> void send<int>(int n);` too.
+    types.push("<".to_string());
+    types.extend(parameters.map(|p| {
+      match p.kind().replace("optional_", "") {
+        // `int N`
+        kind if kind == "parameter_declaration" => format!("<{}", _param_type(&p)),
+        kind => format!("<{kind}"),
+      }
+    }));
+    item = inner;
+  }
   Some((segments, types))
 }
 
@@ -705,6 +771,15 @@ fn _namespace_item<'a, D: Doc>(
   protos: &mut Prototypes,
   out: &mut Vec<Declaration>,
 ) {
+  let item = _templated(child);
+  if item.kind() == "function_definition" {
+    let declarator = item.field("declarator");
+    let key = declarator.and_then(|d| _function_key(child, &d, &protos.path, protos.is_c));
+    if let Some(key) = key {
+      let at = item.range().start;
+      protos.defined.entry(key).or_default().push(at);
+    }
+  }
   match child.kind().as_ref() {
     "namespace_definition" => out.extend(_namespace_to_decl(child, src, protos)),
     "function_definition" if _is_namespace(child) => {
@@ -720,7 +795,10 @@ fn _namespace_item<'a, D: Doc>(
         _mark_extern_c(&mut out[start..]);
       }
     }
-    "template_declaration" => out.extend(_template_to_decl(child, src)),
+    "template_declaration" if item.kind() == "declaration" => _prototypes(child, protos, out),
+    "template_declaration" => {
+      out.extend(_template_to_decl(child, src));
+    }
     "enum_specifier" => out.extend(_enum_to_decl(child, src)),
     // `typedef struct { … } Point;` defines the type it names.
     "type_definition" => out.extend(_typedef_to_decl(child, src)),
@@ -731,7 +809,7 @@ fn _namespace_item<'a, D: Doc>(
     "declaration" | "field_declaration" => {
       if protos.extern_c && !_is_static(child) {
         for declarator in child.field_children("declarator") {
-          if let Some(key) = _function_key(&declarator, &protos.path, true) {
+          if let Some(key) = _function_key(child, &declarator, &protos.path, true) {
             protos
               .extern_cs
               .entry(key)
@@ -751,6 +829,7 @@ fn _namespace_item<'a, D: Doc>(
           }
         }
       }
+      _prototypes(child, protos, out);
     }
     // `extern "C"` changes linkage, not scope: what it holds is declared
     // where it stands, a braced list or a single declaration.
@@ -853,6 +932,11 @@ fn _is_translation_unit(path: &Path) -> bool {
       .iter()
       .any(|unit| e.eq_ignore_ascii_case(unit))
   })
+}
+
+fn _is_header(path: &Path) -> bool {
+  let extension = path.extension().and_then(|e| e.to_str());
+  extension.is_some_and(|e| e.starts_with(['h', 'H']))
 }
 
 /// Takes the walk's internal-linkage marks back off: they are on
@@ -984,7 +1068,12 @@ fn _ctor_decl_to_decl<'a, D: Doc>(node: &Node<'a, D>, func: &Node<'a, D>) -> Opt
 fn _class_member<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
   match child.kind().as_ref() {
     "function_definition" if _is_namespace(child) => {
-      out.extend(_namespace_to_decl(child, src, &mut Prototypes::default()));
+      let mut protos = Prototypes::default();
+      let mut namespace = _namespace_to_decl(child, src, &mut protos);
+      if let Some(namespace) = &mut namespace {
+        protos.drop_defined(&mut namespace.children);
+      }
+      out.extend(namespace);
     }
     "function_definition" => {
       out.extend(_function_to_decl(child, src, true));
@@ -1137,7 +1226,15 @@ fn _function_declarator<'a, D: Doc>(decl: &Node<'a, D>) -> Option<(Node<'a, D>, 
         return None
       }
       "function_declarator" | "operator_cast" => return Some((node, markers)),
-      "pointer_declarator" | "reference_declarator" => {
+      "qualified_identifier" => {
+        let (name, scope) = _innermost(&node);
+        // `my_api Type *f();`: the macro reads as the type, and the type as a scope.
+        if name.kind() == "pointer_type_declarator" {
+          markers = format!(" {}", collapse_ws(&scope).trim());
+        }
+        node = name;
+      }
+      "pointer_declarator" | "pointer_type_declarator" | "reference_declarator" => {
         for token in node.children().filter(|c| !c.is_named()) {
           markers.push_str(&token.text());
         }
@@ -1145,13 +1242,27 @@ fn _function_declarator<'a, D: Doc>(decl: &Node<'a, D>) -> Option<(Node<'a, D>, 
           .field("declarator")
           .or_else(|| node.children().find(|c| c.is_named()))?;
       }
-      "parenthesized_declarator" => {
+      "parenthesized_declarator" | "attributed_declarator" => {
         let inner = node.children().find(|c| c.is_named())?;
         node = inner;
       }
       _ => return None,
     }
   }
+}
+
+/// The name at the end of the qualified name `node`, past each of its scopes, and
+/// what is written before it.
+fn _innermost<'a, D: Doc>(node: &Node<'a, D>) -> (Node<'a, D>, String) {
+  let mut name = node.clone();
+  while name.kind() == "qualified_identifier" {
+    let Some(inner) = name.field("name") else {
+      break;
+    };
+    name = inner;
+  }
+  let before = name.range().start - node.range().start;
+  (name, node.text()[..before].to_string())
 }
 
 /// Whether a parenthesized declarator holds a bare name and nothing else.
@@ -1208,17 +1319,28 @@ fn _trailing_qualifiers<'a, D: Doc>(holder: &Node<'a, D>) -> String {
     .join(" ")
 }
 
-/// A declaration's return type as written, with the `const` or `volatile`
-/// beside its type and the `*` or `&` its declarator carries.
-fn _return_type<'a, D: Doc>(node: &Node<'a, D>, markers: &str) -> Option<String> {
-  let ty = node.field("type")?;
-  let mut parts: Vec<String> = node
+/// The return type of the function `func` that `node` declares or defines, as
+/// written: its type with the `const` or `volatile` beside it and the `*` or `&` of
+/// its declarator. With a macro before it, the macro reads as the type, and the type
+/// is left in an error (`my_api Status Open();`).
+fn _return_type<'a, D: Doc>(
+  node: &Node<'a, D>,
+  func: Option<&Node<'a, D>>,
+  markers: &str,
+) -> Option<String> {
+  let ty = node.field("type")?.range();
+  let end = func.map_or(ty.end, |f| f.range().start);
+  let is_name = |c: &Node<'a, D>| {
+    let is_type = |n: Node<'a, D>| n.is_named() && !n.kind().ends_with("_declarator");
+    c.is_error() && c.children().len() > 0 && c.children().all(is_type)
+  };
+  let parts: Vec<String> = node
     .children()
-    .filter(|c| c.kind() == "type_qualifier")
-    .map(|c| c.text().trim().to_string())
+    .filter(|c| c.range().end <= end)
+    .filter(|c| c.range() == ty || c.kind() == "type_qualifier" || is_name(c))
+    .map(|c| collapse_ws(&c.text()).trim().to_string())
     .collect();
-  parts.push(format!("{}{markers}", collapse_ws(&ty.text()).trim()));
-  Some(parts.join(" "))
+  (!parts.is_empty()).then(|| format!("{}{markers}", parts.join(" ")))
 }
 
 /// The name a function declarator gives (`getRef`, `~Foo`, `operator==`, and
@@ -1242,6 +1364,101 @@ fn _function_name_and_params<'a, D: Doc>(
   ))
 }
 
+/// The `native_kind` of a function that a file declares and does not define
+/// (`int add(int, int);`).
+pub(crate) const PROTOTYPE: &str = "prototype";
+
+/// Whether `d` is a prototype. The function is the one that a file, mostly
+/// another, defines, and its callers are found there.
+pub fn is_prototype(d: &Declaration) -> bool {
+  d.native_kind.as_deref() == Some(PROTOTYPE)
+}
+
+/// The prototypes that the statement `item` declares, behind `template <…>` or not:
+/// `int f(int), g();` are two. Without a type it is none, `REGISTER(Foo);`, nor behind
+/// one that is defined there: `struct Node { … } __aligned(8);`.
+fn _prototypes<'a, D: Doc>(
+  item: &Node<'a, D>,
+  protos: &mut Prototypes,
+  out: &mut Vec<Declaration>,
+) {
+  let node = _templated(item);
+  let Some(ty) = node.field("type").filter(|ty| ty.field("body").is_none()) else {
+    return;
+  };
+  // `std::mutex m(other);` reads like a function, and builds an object.
+  let may_be_object =
+    protos.has_objects && item.kind() != "template_declaration" && ty.text() != "void";
+  let start = out.len();
+  for declarator in node.field_children("declarator") {
+    let Some((func, markers)) = _function_declarator(&declarator) else {
+      continue;
+    };
+    let Some(mut decl) = _method_decl_to_decl(&node, &func, &markers) else {
+      continue;
+    };
+    // `API DECLARE_MUTEX(lock);` does too, but `int MAX(Config);` is a function.
+    let is_plain = matches!(
+      ty.kind().as_ref(),
+      "primitive_type" | "sized_type_specifier"
+    );
+    let is_macro = is_macro(&decl.name) && !is_plain;
+    if (may_be_object || is_macro) && _may_take_values(&func) {
+      continue;
+    }
+    decl.kind = DeclarationKind::Function;
+    decl.native_kind = Some(PROTOTYPE.to_string());
+    decl.start_line = item.start_pos().line() + 1;
+    decl.start_byte = item.range().start;
+    decl.doc_start_byte = decl.start_byte;
+    let key = _function_key(item, &declarator, &protos.path, protos.is_c);
+    let is_internal = |key| protos.is_internal(key, node.range().start);
+    if _is_static(&node) || key.as_ref().is_some_and(is_internal) {
+      decl.visibility = "private".to_string();
+    }
+    let at = (decl.start_byte, decl.signature.clone());
+    protos.declared.extend(key.map(|key| (key, at)));
+    out.push(decl);
+  }
+  if protos.extern_c {
+    _mark_extern_c(&mut out[start..]);
+  }
+}
+
+/// Whether the function `func` is nothing but a name and parameters that may be
+/// variables as well as types: `m(other)`, `DECLARE_MUTEX(lock)`, `v(std::begin(a))`.
+fn _may_take_values<'a, D: Doc>(func: &Node<'a, D>) -> bool {
+  let Some(params) = func.field("parameters") else {
+    return false;
+  };
+  let may_be_value = |p: &Node<'a, D>| {
+    let declarator = p.field("declarator").map(|d| d.kind().into_owned());
+    p.field("type").is_some_and(|ty| {
+      let is_name = matches!(
+        ty.kind().as_ref(),
+        "type_identifier" | "qualified_identifier" | "template_type"
+      );
+      is_name
+        && match declarator.as_deref() {
+          Some(kind) => kind == "abstract_function_declarator",
+          None => ty.range() == p.range() && !ty.text().ends_with('>'),
+        }
+    })
+  };
+  let named = |n: &Node<'a, D>| {
+    let all = n.children().filter(|c| c.is_named());
+    all.filter(|c| c.kind() != "comment").collect::<Vec<_>>()
+  };
+  let params = named(&params);
+  // `noexcept` and `-> T` come behind a function only, and no object is an operator.
+  let is_bare = named(func).len() == 2;
+  let name = func.field("declarator");
+  is_bare
+    && name.is_some_and(|n| n.kind() != "operator_name")
+    && !params.is_empty()
+    && params.iter().all(may_be_value)
+}
+
 /// A method `Declaration` from a member declared without a body, given the
 /// function declarator found under it and the markers (`*`, `&`) that belong
 /// to its return type.
@@ -1251,7 +1468,8 @@ fn _method_decl_to_decl<'a, D: Doc>(
   markers: &str,
 ) -> Option<Declaration> {
   let (raw_name, params, trailing) = _function_name_and_params(func)?;
-  let return_type = _return_type(node, markers);
+  let sig_name = _drill_function_declarator_qname(func).unwrap_or_else(|| raw_name.clone());
+  let return_type = _return_type(node, Some(func), markers);
 
   let kind = if raw_name.starts_with('~') {
     DeclarationKind::Destructor
@@ -1268,7 +1486,7 @@ fn _method_decl_to_decl<'a, D: Doc>(
       sig.push(' ');
     }
   }
-  sig.push_str(&raw_name);
+  sig.push_str(&sig_name);
   sig.push('(');
   sig.push_str(&params.join(", "));
   sig.push(')');
@@ -1321,7 +1539,7 @@ fn _function_to_decl<'a, D: Doc>(
     .field("declarator")
     .and_then(|d| _function_declarator(&d));
   let markers = func.as_ref().map(|(_, m)| m.as_str()).unwrap_or_default();
-  let return_type = _return_type(node, markers);
+  let return_type = _return_type(node, func.as_ref().map(|(f, _)| f), markers);
 
   let (params, trailing) = func
     .as_ref()
@@ -1640,9 +1858,16 @@ fn _drill_function_declarator_name<'a, D: Doc>(node: &Node<'a, D>) -> Option<Str
   match kind {
     "function_declarator" => {
       let inner = node.field("declarator")?;
+      if inner.kind() == "function_declarator" {
+        return _name_behind_macro(&inner).map(|name| name.text().trim().to_string());
+      }
       _drill_function_declarator_name(&inner)
     }
-    "pointer_declarator" | "reference_declarator" | "parenthesized_declarator" => {
+    "pointer_declarator"
+    | "pointer_type_declarator"
+    | "reference_declarator"
+    | "parenthesized_declarator"
+    | "attributed_declarator" => {
       let inner = node
         .field("declarator")
         .or_else(|| node.children().find(|c| c.is_named()))?;
@@ -1652,13 +1877,26 @@ fn _drill_function_declarator_name<'a, D: Doc>(node: &Node<'a, D>) -> Option<Str
       Some(collapse_ws(&node.text()).trim().to_string())
     }
     "operator_cast" => _function_name_and_params(node).map(|(name, _, _)| name),
+    // For out-of-line method definitions: `Foo::bar` → just `bar`, as for
+    // `Status Open` in `my_api Status Open();`, where the macro reads as the type.
+    "qualified_identifier" if node.field("name").is_some() => {
+      _drill_function_declarator_name(&_innermost(node).0)
+    }
     "qualified_identifier" | "scoped_identifier" => {
-      // For out-of-line method definitions: `Foo::bar` → just `bar`.
       let text = collapse_ws(&node.text());
       Some(text.rsplit("::").next().unwrap_or(&text).trim().to_string())
     }
     _ => Some(collapse_ws(&node.text()).trim().to_string()),
   }
+}
+
+/// The function's name in `inner`, which reads as a function that returns another.
+/// None does, but a macro can look like it: `my_api int (lua_next)(lua_State *L);`,
+/// `void C_SYMBOL(Yield)();`, `STDMETHOD_(ULONG, Release)();`.
+fn _name_behind_macro<'a, D: Doc>(inner: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let params = inner.field("parameters")?;
+  let named = params.children().filter(|c| c.is_named());
+  named.filter(|c| c.kind() != "comment").last()
 }
 
 /// Sibling of `_function_definition_name` that preserves scope qualifiers
@@ -1675,25 +1913,37 @@ fn _drill_function_declarator_qname<'a, D: Doc>(node: &Node<'a, D>) -> Option<St
   match kind {
     "function_declarator" => {
       let inner = node.field("declarator")?;
+      if inner.kind() == "function_declarator" {
+        return Some(collapse_ws(&inner.text()).trim().to_string());
+      }
       _drill_function_declarator_qname(&inner)
     }
-    "pointer_declarator" | "reference_declarator" | "parenthesized_declarator" => {
+    "pointer_declarator"
+    | "pointer_type_declarator"
+    | "reference_declarator"
+    | "parenthesized_declarator"
+    | "attributed_declarator" => {
       let inner = node
         .field("declarator")
         .or_else(|| node.children().find(|c| c.is_named()))?;
       _drill_function_declarator_qname(&inner)
     }
     "operator_cast" => _function_name_and_params(node).map(|(name, _, _)| name),
+    "qualified_identifier" => {
+      let (name, scope) = _innermost(node);
+      match name.kind().as_ref() {
+        // `Foo::operator bool() const` has its parameters in it.
+        "operator_cast" => Some(scope + &_drill_function_declarator_qname(&name)?),
+        "pointer_type_declarator" => _drill_function_declarator_qname(&name),
+        _ => Some(collapse_ws(&node.text()).trim().to_string()),
+      }
+    }
     // Explicit terminals — preserve the full scope (`Foo::bar`) for
     // signature rendering. The catch-all below would also return the
     // full text today, but pinning these makes the intent explicit and
     // protects against tree-sitter-cpp grammar drift introducing a new
     // wrapper node that the catch-all would silently truncate.
-    "qualified_identifier"
-    | "scoped_identifier"
-    | "identifier"
-    | "field_identifier"
-    | "operator_name"
+    "scoped_identifier" | "identifier" | "field_identifier" | "operator_name"
     | "destructor_name" => Some(collapse_ws(&node.text()).trim().to_string()),
     _ => Some(collapse_ws(&node.text()).trim().to_string()),
   }
@@ -1711,7 +1961,7 @@ fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
-  crate::adapters::base::walk_preorder_built(node, |node| {
+  walk_preorder_built(node, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
     if matches!(

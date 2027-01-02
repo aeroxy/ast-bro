@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::adapters::cpp::PROTOTYPE;
 use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Qn};
 use crate::changes::compare::Part;
 use crate::changes::range::Side;
@@ -283,7 +284,7 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
   let roots = project_roots(calls, &head.root);
   let marks = crate::test_marks::TestMarks::new(calls);
   let mut api = Vec::new();
-  let mut still_named = Vec::new();
+  let mut still_named: Vec<StillNamed> = Vec::new();
   let mut calls_delta = Vec::new();
   let mut reached = Vec::new();
   let mut unreached = Vec::new();
@@ -556,6 +557,32 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
       _ => e.1 += 1,
     }
   }
+  // A function that went with its prototype is named once. It has the full name of the
+  // prototype or, as `void Alpha::run() { … }`, not all of its scopes. One that was renamed
+  // has another name by now, so it goes by the one that the calls use.
+  let calls_of = |s: &StillNamed, scopes: &[String]| {
+    let name = [scopes, std::slice::from_ref(&s.name)].concat();
+    let site = move |at: &Site| (name.clone(), at.file.clone(), at.line);
+    s.sites.iter().map(site).collect::<Vec<_>>()
+  };
+  // `namespace A::B {` is one of them in the row.
+  let scopes_of = |s: &StillNamed| -> Vec<String> {
+    let around = &s.row.scope[..s.row.scope.len().saturating_sub(1)];
+    let each = around.iter().flat_map(|scope| scope.split("::"));
+    each.map(str::to_string).collect()
+  };
+  let functions = still_named.iter().filter(|s| s.row.kind != PROTOTYPE);
+  let listed = functions.flat_map(|s| calls_of(s, &scopes_of(s)));
+  let listed: HashSet<_> = listed.collect();
+  let is_listed = |s: &StillNamed| {
+    let scopes = scopes_of(s);
+    let has_all = |n| {
+      let calls = calls_of(s, &scopes[..n]);
+      calls.iter().all(|site| listed.contains(site))
+    };
+    (0..=scopes.len()).any(has_all)
+  };
+  still_named.retain(|s| s.row.kind != PROTOTYPE || !is_listed(s));
   tally.other_files = cs
     .files
     .iter()
@@ -834,7 +861,10 @@ pub fn text(b: &Brief, limit: usize) -> String {
       } else {
         "callers"
       };
-      sites_text(&mut out, label, &a.sites, limit);
+      // The call graph has the callers at the definition.
+      if a.row.kind != PROTOTYPE {
+        sites_text(&mut out, label, &a.sites, limit);
+      }
       if let Some((n, declarers)) = a.possible_shared {
         out.push_str(&format!(
           "    possible: {n} unresolved call site(s) name `{}`, which {declarers} project declarations share; not listed\n",

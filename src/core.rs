@@ -1906,6 +1906,9 @@ pub struct SymbolMatch {
   pub source: String,
   #[serde(skip)]
   pub(crate) exact: bool,
+  /// See [`crate::adapters::cpp::is_prototype`].
+  #[serde(skip)]
+  pub(crate) is_prototype: bool,
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub ancestor_signatures: Vec<String>,
 }
@@ -2128,6 +2131,7 @@ fn _search_walk(
         end_line: d.end_line,
         source,
         exact: query.exact(&new_trail),
+        is_prototype: crate::adapters::cpp::is_prototype(d),
         ancestor_signatures: ancestors.iter().map(|a| a.signature.clone()).collect(),
       });
     }

@@ -327,6 +327,20 @@ fn a_macro_line_hides_no_declaration() {
   );
 }
 
+/// A word in capitals on a line of its own can be a type.
+#[test]
+fn a_type_on_a_line_of_its_own_stays() {
+  let r = Repo::new();
+  r.write(
+    "start.c",
+    "BOOL\nWINAPI\nStart(HANDLE h)\n{\n  return run(h);\n}\nstruct S {\n  UINT\n    size;\n};\n",
+  );
+  let map = ok(r.run(&["map", "start.c"]));
+  for entry in ["BOOL WINAPI Start(HANDLE h)  L1-6", "UINT size"] {
+    assert!(map.contains(entry), "{entry}: {map}");
+  }
+}
+
 const ANNOTATED: &str = "\
 class API Cache {
  public:
