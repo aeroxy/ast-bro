@@ -197,11 +197,18 @@ pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePas
       file_local: false,
       extension: false,
       cpp_member: false,
+      classes: Vec::new(),
       c_unreachable_external: false,
     };
     members.push((qn.clone(), meta));
     let edges = parse.calls.iter();
-    raw_edges.extend(edges.map(|cs| call_to_raw(qn.clone(), cs, &Nesting::default())));
+    raw_edges.extend(edges.map(|cs| call_to_raw(qn.clone(), cs, &Nesting::default(), &[])));
+  }
+  // The members of another file's type are none the file knows (`own_file`).
+  let here: HashSet<&str> = types.iter().map(|(qn, _)| qn.name()).collect();
+  let by_scope = |raw: &&mut RawEdge| raw.receiver_scope != ReceiverScope::Lexical;
+  for raw in raw_edges.iter_mut().filter(by_scope) {
+    raw.nesting.retain(|ty| here.contains(&*type_key(None, ty)));
   }
   // Two definitions can share a qn (`#[cfg(test)] fn now()` beside
   // `#[cfg(not(test))] fn now()`), and the graph holds them as one node; it
@@ -566,14 +573,18 @@ struct Marks<'s> {
 impl Marks<'_> {
   /// Whether `d` is a Kotlin extension.
   fn is_extension(&self, language: &str, d: &Declaration) -> bool {
-    let mut all = self.self_types.iter();
-    language == "kotlin" && all.any(|(start, _)| *start == d.start_byte)
+    language == "kotlin" && self.self_types_at(d).is_some()
+  }
+
+  fn self_types_at(&self, d: &Declaration) -> Option<&[String]> {
+    let all = self.self_types;
+    let at = all.partition_point(|(start, _)| *start < d.start_byte);
+    let (start, types) = all.get(at)?;
+    (*start == d.start_byte).then_some(types)
   }
 
   fn self_types_of(&self, d: &Declaration) -> Vec<String> {
-    let mut all = self.self_types.iter();
-    let of = all.find(|(start, _)| *start == d.start_byte);
-    of.map_or_else(Vec::new, |(_, types)| types.clone())
+    self.self_types_at(d).unwrap_or_default().to_vec()
   }
 }
 
@@ -656,9 +667,7 @@ fn walk(
         .extend(takes.map(|(_, call)| (qn.clone(), *call, private)));
     }
     let is_variable = language == "typescript" && d.kind == DeclarationKind::Field && !ts_alias;
-    // `export const render = dom.render` is that function.
-    let is_another = || d.signature.ends_with(&format!(".{}", d.name));
-    if is_variable && parents.is_empty() && !is_another() {
+    if is_variable && parents.is_empty() && !names_another(d) {
       let qn = qn_from(rel_file, &next_parents);
       marks.values.push((qn, true, false));
     }
@@ -715,6 +724,7 @@ fn walk(
           .modifiers
           .iter()
           .any(|m| m == crate::adapters::cpp::EXTERN_C);
+      let first = marks.self_types_at(d).unwrap_or_default();
       callable_locations.push(CallableMeta {
         file: PathBuf::from(rel_file),
         line: d.start_line as u32,
@@ -723,10 +733,15 @@ fn walk(
         file_local,
         extension: marks.is_extension(language, d),
         cpp_member,
+        classes: if cpp_member {
+          first.to_vec()
+        } else {
+          Vec::new()
+        },
         c_unreachable_external: file_local || cpp_member || cpp_namespaced,
       });
       for cs in &d.calls {
-        raw_edges.push(call_to_raw(qn.clone(), cs, nesting));
+        raw_edges.push(call_to_raw(qn.clone(), cs, nesting, first));
       }
     } else if is_type(d) && !d.name.is_empty() {
       let qn = qn_from(rel_file, &next_parents);
@@ -766,11 +781,13 @@ fn walk(
           file_local: false,
           extension: false,
           cpp_member: false,
+          classes: Vec::new(),
           c_unreachable_external: false,
         },
       ));
+      let first = marks.self_types_at(d).unwrap_or_default();
       for cs in &d.calls {
-        raw_edges.push(call_to_raw(qn.clone(), cs, nesting));
+        raw_edges.push(call_to_raw(qn.clone(), cs, nesting, first));
       }
     }
 
@@ -992,6 +1009,20 @@ fn past_brackets(text: &str) -> &str {
   end.map_or(text, |end| &text[end + 1..])
 }
 
+/// Whether the JavaScript variable `d` is a function of another module or object under its
+/// own name: `render = dom.render as Render`, `total = require('./total')`.
+fn names_another(d: &Declaration) -> bool {
+  let is_one = |value: &str| {
+    let value = value.trim_matches(['(', ')', '!', ';', ' ']);
+    let owner = value.strip_suffix(d.name.as_str());
+    let is_module = value.starts_with("require(") && !value.contains(')');
+    is_module || owner.is_some_and(|owner| owner.ends_with('.'))
+  };
+  let value = d.signature.split_once(" = ").map(|(_, value)| value);
+  let before_type = value.and_then(|value| value.rsplit_once(" as "));
+  value.is_some_and(is_one) || before_type.is_some_and(|(value, _)| is_one(value))
+}
+
 /// Whether a plain call of its name builds the type `d`; see
 /// `TypeMeta::by_call`. A Kotlin or Scala call of the name of an interface,
 /// an object, a `given` or an abstract class is one of a function or of
@@ -1057,9 +1088,12 @@ fn before_name(d: &Declaration) -> impl Iterator<Item = &str> {
   })
 }
 
-fn call_to_raw(source: Qn, cs: &CallSite, nesting: &Nesting) -> RawEdge {
+/// `first` are the types whose members a call without a receiver sees before the
+/// scopes around it (`ParseResult::self_types`).
+fn call_to_raw(source: Qn, cs: &CallSite, nesting: &Nesting, first: &[String]) -> RawEdge {
   // The lookup walks the qn's scopes unless a scope was named apart.
   let lexical = cs.receiver_scope == ReceiverScope::Lexical && nesting.renamed;
+  let on_own = matches!(cs.receiver.as_deref(), None | Some("this"));
   RawEdge {
     source,
     bare_name: cs.name.clone(),
@@ -1071,6 +1105,8 @@ fn call_to_raw(source: Qn, cs: &CallSite, nesting: &Nesting) -> RawEdge {
     arity: cs.arity,
     nesting: if lexical {
       nesting.scopes.iter().rev().cloned().collect()
+    } else if on_own {
+      first.to_vec()
     } else {
       Vec::new()
     },

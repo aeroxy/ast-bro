@@ -24,8 +24,8 @@
 use crate::calls::candidates::Cand;
 use crate::calls::graph::{type_key, CallableMeta, Qn, TypeMeta};
 use crate::calls::resolve::{
-  can_reach, lang_family, names_an_external_import, path_outside, path_root_through, path_unsure,
-  qn_lang, receiver_head, Scopes,
+  can_reach, drop_test_only, lang_family, names_an_external_import, path_outside,
+  path_root_through, path_unsure, qn_lang, reachable_from, receiver_head, Scopes,
 };
 use crate::core::{ImportBinding, Visible};
 use crate::deps::extract::UseScope;
@@ -59,9 +59,10 @@ pub struct TypeTables<'a> {
   /// `implementors` keys them by the name as written, so the subtypes of
   /// `Base` miss them; see [`renamed_subtypes`].
   renamed_bases: HashMap<String, Vec<Qn>>,
-  /// The same bases as pairs of the type that names one and the key of the
-  /// base as written: such a base is not the project type of that name,
-  /// so [`ancestry`] does not decide above it.
+  /// The same bases by the type that names one and the key of the base as
+  /// written, each with the key of the name the import renames, empty for a
+  /// default import: such a base is not the project type of the name as
+  /// written, so [`ancestry`] does not decide above it.
   aliased_bases: AliasedBases,
   /// Python: by a type's key, the keys of the project types in the
   /// ancestry of each of its bases, for the types with two or more bases
@@ -132,7 +133,7 @@ type Keys = Arc<HashSet<String>>;
 type Inherited = (Keys, bool);
 
 /// [`TypeTables::aliased_bases`].
-type AliasedBases = HashSet<(Qn, String)>;
+type AliasedBases = HashMap<(Qn, String), String>;
 
 impl<'a> TypeTables<'a> {
   #[allow(clippy::too_many_arguments)]
@@ -197,6 +198,18 @@ impl<'a> TypeTables<'a> {
     self.types.get(qn)
   }
 
+  /// The innermost type around the function `source`.
+  pub(crate) fn class_around(&self, source: &Qn) -> Option<Qn> {
+    let mut scope = source.as_str();
+    while let Some((around, _)) = scope.rsplit_once("::") {
+      scope = around;
+      if self.types.contains_key(scope) {
+        return Some(Qn::new(scope));
+      }
+    }
+    None
+  }
+
   /// [`Self::meta`] with the graph's own `qn`.
   pub(crate) fn entry(&self, qn: &Qn) -> Option<(&'a Qn, &'a TypeMeta)> {
     self.types.get_key_value(qn)
@@ -241,7 +254,7 @@ fn renamed_bases(
   deps: &DepGraph,
 ) -> (HashMap<String, Vec<Qn>>, AliasedBases) {
   let mut out: HashMap<String, Vec<Qn>> = HashMap::new();
-  let mut aliased = HashSet::new();
+  let mut aliased = HashMap::new();
   for (qn, meta) in types {
     let lang = qn_lang(qn);
     let Some(imports) = deps.imports.get(&deps.root.join(&meta.file)) else {
@@ -256,9 +269,9 @@ fn renamed_bases(
         let Some(path) = import.raw_path.as_deref() else {
           continue;
         };
-        let declared = path.rsplit(['.', ':']).next().unwrap_or(path);
+        let declared = path.rsplit(['.', ':', '\\']).next().unwrap_or(path);
         if !declared.is_empty() && declared != key {
-          aliased.insert((qn.clone(), key.clone()));
+          aliased.insert((qn.clone(), key.clone()), type_key(lang, declared));
           out
             .entry(type_key(lang, declared))
             .or_default()
@@ -272,11 +285,12 @@ fn renamed_bases(
   // no declared name for a default import.
   for (qn, meta) in types {
     let lang = qn_lang(qn);
-    if !matches!(lang, Some(Lang::TypeScript | Lang::Tsx)) {
+    if !matches!(lang, Some(Lang::TypeScript | Lang::Tsx | Lang::JavaScript)) {
       continue;
     }
     for (written, declared) in &meta.base_renames {
-      aliased.insert((qn.clone(), type_key(lang, written)));
+      let of_type = (qn.clone(), type_key(lang, written));
+      aliased.insert(of_type, type_key(lang, declared));
       if !declared.is_empty() {
         out
           .entry(type_key(lang, declared))
@@ -741,26 +755,6 @@ pub(crate) fn narrow<'a>(
   let lang = call.lang;
   if let Some(ty) = call.receiver_type {
     match classify(lang, ty, &call.type_origin, call.file, tables) {
-      // The call graph holds no base of a JavaScript class, so its type
-      // knows neither ancestors nor subtypes: `this` may be a subclass
-      // value, and a base's method is not among the class's own. Only a
-      // value's own method decides the call; the rest keep their
-      // candidates.
-      Kind::Project(type_qns) if lang == Some(Lang::JavaScript) => {
-        if call.on_value && type_qns.len() == 1 {
-          let own: Vec<&Cand> = cands
-            .iter()
-            .filter(|c| c.owner().is_some_and(|o| o == type_qns[0].name()))
-            .copied()
-            .collect();
-          if own.len() == 1 {
-            return Narrowed::Typed {
-              cands: own,
-              exact: true,
-            };
-          }
-        }
-      }
       // A project type knows only its declared bases and subtypes. It makes
       // the call `Exact` when exactly one of its methods, its own or its
       // nearest ancestor's, has the name and no subtype overrides it. It
@@ -776,9 +770,7 @@ pub(crate) fn narrow<'a>(
           // Past the walk's cap, an ancestor it does not see may have the
           // method, as past a base the tables cannot follow.
           let open = *open || *cut;
-          let own = type_key(lang, type_qns[0].name());
-          let below = subtypes_of(lang, &own, false, tables);
-          let (subtypes, renamed) = (&below.named, &below.renamed);
+          let instead = Instead::of(lang, &type_qns[0], found.clone(), tables);
           let is_own = |qn: &Qn| {
             qn.0.rsplit_once("::").is_some_and(|(owner, _)| {
               owner == type_qns[0].as_str()
@@ -803,44 +795,8 @@ pub(crate) fn narrow<'a>(
             .enumerate()
             .find(|(_, kept)| !kept.is_empty())
             .unwrap_or_default();
-          let beside = |c: &Cand| {
-            c.owner_key()
-              .is_some_and(|o| mro_beside(lang, o, &own, levels, subtypes, tables))
-          };
-          // A method of a type whose base the tables cannot follow may
-          // override this one: that type may be a subtype.
-          let undecided = |c: &Cand| {
-            c.qn
-              .0
-              .rsplit_once("::")
-              .is_some_and(|(owner, _)| tables.undecided.contains(owner))
-              && !levels.iter().any(|level| owned_by(c, level))
-          };
-          // So may a method of a class declared inside a function, when
-          // its base is this type or a subtype, or one the tables cannot
-          // follow.
-          let family = lang.map(lang_family);
-          let local = tables.local_any.contains(&(family, call.name.to_string()))
-            || std::iter::once(&own)
-              .chain(subtypes)
-              .chain(renamed)
-              .any(|k| {
-                tables
-                  .local_below
-                  .get(&(family, k.clone()))
-                  .is_some_and(|names| names.contains(call.name))
-              });
-          let overridden = local
-            || cands
-              .iter()
-              .any(|c| owned_by(c, subtypes) || owned_by(c, renamed) || beside(c) || undecided(c));
-          if kept.len() == 1
-            && !overridden
-            && at < *decided
-            && below.whole
-            && below.renamed_whole
-            && !signature(kept[0].qn, tables)
-          {
+          let overridden = instead.is_open(call.name) || cands.iter().any(|c| instead.has(c));
+          if kept.len() == 1 && !overridden && at < *decided && !signature(kept[0].qn, tables) {
             return Narrowed::Typed {
               cands: vec![kept[0]],
               exact: true,
@@ -858,6 +814,16 @@ pub(crate) fn narrow<'a>(
           // stay possible callees; but none is the type's, so pass C binds
           // none of them.
           if kept.is_empty() && !derefs(lang, &type_qns[0], tables) {
+            // An abstract class calls a method that only the classes below it
+            // have: `this.render()`.
+            let is_whole = !instead.is_open(call.name);
+            if call.on_self && is_whole && cands.iter().any(|c| instead.is_below(c)) {
+              cands.retain(|c| instead.has(c));
+              return Narrowed::Typed {
+                cands,
+                exact: false,
+              };
+            }
             return Narrowed::Hold(cands);
           }
         }
@@ -912,6 +878,92 @@ pub(crate) fn narrow<'a>(
     }
   }
   Narrowed::Unchanged(cands)
+}
+
+/// What may run in the place of a method that the class `own` has or inherits.
+struct Instead<'t, 'a> {
+  lang: Option<Lang>,
+  own: String,
+  ancestry: Arc<Ancestry>,
+  below: Arc<Subtypes>,
+  tables: &'t TypeTables<'a>,
+}
+
+impl<'t, 'a> Instead<'t, 'a> {
+  fn of(lang: Option<Lang>, own: &Qn, ancestry: Arc<Ancestry>, tables: &'t TypeTables<'a>) -> Self {
+    let own = type_key(lang, own.name());
+    Instead {
+      lang,
+      ancestry,
+      below: subtypes_of(lang, &own, false, tables),
+      own,
+      tables,
+    }
+  }
+
+  /// A method of a class below it.
+  fn is_below(&self, c: &Cand) -> bool {
+    let owner = c.owner_key();
+    owner.is_some_and(|o| self.below.named.contains(o) || self.below.renamed.contains(o))
+  }
+
+  fn has(&self, c: &Cand) -> bool {
+    let levels = &self.ancestry.0;
+    let named = &self.below.named;
+    let is_beside = |o: &str| mro_beside(self.lang, o, &self.own, levels, named, self.tables);
+    let is_above = |o: &str| levels.iter().any(|level| level.contains(o));
+    // A type whose base the tables cannot follow may be a subtype.
+    let owner = c.qn.as_str().rsplit_once("::").map(|(owner, _)| owner);
+    let is_undecided = owner.is_some_and(|o| self.tables.undecided.contains(o));
+    self.is_below(c)
+      || c.owner_key().is_some_and(is_beside)
+      || is_undecided && !c.owner_key().is_some_and(is_above)
+  }
+
+  /// Whether a class that the tables do not hold may have the method `name`: one below the
+  /// walk's cap, or one declared inside a function, when its base is this type or a subtype,
+  /// or one the tables cannot follow.
+  fn is_open(&self, name: &str) -> bool {
+    let family = self.lang.map(lang_family);
+    let has_local = |k: &String| {
+      let names = self.tables.local_below.get(&(family, k.clone()));
+      names.is_some_and(|names| names.contains(name))
+    };
+    let (named, renamed) = (&self.below.named, &self.below.renamed);
+    let mut all = std::iter::once(&self.own).chain(named).chain(renamed);
+    !self.below.whole
+      || !self.below.renamed_whole
+      || self.tables.local_any.contains(&(family, name.to_string()))
+      || all.any(has_local)
+  }
+}
+
+/// Whether `self.load()` in `source` may be another method than `found`, which its class
+/// inherits in the file, as a class below it can have its own (#380). `named` are all of the
+/// name, and a test's count for a caller that `is_test`. Asked of Python, TypeScript and
+/// JavaScript, as for their types ([`narrow`]).
+pub(crate) fn is_overridden(
+  source: &Qn,
+  found: &Qn,
+  named: &[Cand],
+  is_test: impl FnOnce() -> bool,
+  tables: &TypeTables,
+) -> bool {
+  let lang = qn_lang(source);
+  let is_typed = matches!(
+    lang,
+    Some(Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript)
+  );
+  let owner = |qn: &Qn| qn.as_str().len() - qn.name().len();
+  let is_beside = source.as_str()[..owner(source)] == found.as_str()[..owner(found)];
+  let class = tables.class_around(source);
+  let Some(class) = class.filter(|_| is_typed && !is_beside) else {
+    return false;
+  };
+  let above = ancestry(lang, std::slice::from_ref(&class), tables);
+  let instead = Instead::of(lang, &class, above, tables);
+  let named = drop_test_only(reachable_from(lang, named), is_test);
+  instead.is_open(found.name()) || named.iter().any(|c| instead.has(c))
 }
 
 /// The first name of a receiver type as written: `std` in
@@ -1648,7 +1700,7 @@ fn own_bases_by<'t>(
 
 /// How many levels [`ancestry`] and [`descendants`] walk: a deep or cyclic
 /// hierarchy stops somewhere.
-const WALK_CAP: usize = 16;
+pub(crate) const WALK_CAP: usize = 16;
 
 /// The type names of `types` and then of their ancestors, through
 /// [`own_bases`], one level at a time, nearest first, each name once.
@@ -1665,7 +1717,8 @@ const WALK_CAP: usize = 16;
 /// a base written under the name an import gives it
 /// ([`TypeTables::aliased_bases`]): `class Child(Parent)` after
 /// `from base import Base as Parent` extends `Base`, whatever project type
-/// is called `Parent`. Nor does a level past a base the tables cannot
+/// is called `Parent`, and `Base` is where the walk goes, but another file
+/// may have a `Base` too. Nor does a level past a base the tables cannot
 /// follow ([`TypeTables::undecided_bases`]): `C1 extends Parent3` after
 /// `import { Parent3 } from './reexp'`, which re-exports `Base` under that
 /// name, extends `Base`, not an unrelated project class `Parent3`. The
@@ -1718,15 +1771,17 @@ fn ancestry_walk(
       let mut shadowing_bases = 0;
       for (owner, base) in own_bases_by(lang, qn, tables) {
         shadowing_bases += usize::from(!python_plain_base(base));
-        let key = type_key(lang, base);
+        let of_type = (owner.clone(), type_key(lang, base));
+        let renamed = tables.aliased_bases.get(&of_type);
+        let key = renamed.filter(|k| !k.is_empty()).unwrap_or(&of_type.1);
         let found: Vec<&Qn> = tables
           .type_by_name
-          .get(&key)
+          .get(key)
           .into_iter()
           .flatten()
           .filter(|b| can_reach(lang, b))
           .collect();
-        if found.len() > 1 || tables.aliased_bases.contains(&(owner.clone(), key)) {
+        if found.len() > 1 || renamed.is_some() {
           decided = decided.min(i + 1);
         }
         if tables
@@ -1834,7 +1889,9 @@ fn undecided_types(tables: &TypeTables, deps: &DepGraph) -> (HashSet<Qn>, HashSe
         .iter()
         .any(|(w, declared)| w == written && declared.is_empty());
       let key = type_key(lang, written);
-      let renamed = tables.aliased_bases.contains(&(qn.clone(), key.clone()));
+      let renamed = tables
+        .aliased_bases
+        .contains_key(&(qn.clone(), key.clone()));
       let import = base_import(&meta.base_imports, written);
       let from = import_targets(lang, &meta.file, import, deps);
       let renaming = python_renaming(lang, &meta.file, &key, renamed, deps);
@@ -2574,7 +2631,7 @@ mod tests {
       implementors: &implementors,
       alias_keys: HashSet::new(),
       renamed_bases: HashMap::new(),
-      aliased_bases: HashSet::new(),
+      aliased_bases: HashMap::new(),
       mro_bases: HashMap::new(),
       mro_cut: HashSet::new(),
       inherited: Mutex::default(),

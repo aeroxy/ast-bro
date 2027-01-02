@@ -281,6 +281,13 @@ fn _walk_class_body<'a, D: Doc>(block: &Node<'a, D>, src: &[u8]) -> Vec<Declarat
     if !c.is_named() {
       continue;
     }
+    if c.kind() == "delete_statement" {
+      for target in c.children().filter(|t| t.is_named()) {
+        _py_target_names(&target, &mut |name| {
+          names.remove(name);
+        });
+      }
+    }
     let Some(mut decl) = _node_to_decl(&c, src, true) else {
       continue;
     };

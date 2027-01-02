@@ -67,9 +67,75 @@ fn parse_c_family<'a, D: Doc>(
     object_properties: Vec::new(),
     local_classes: Vec::new(),
     inner_imports: Vec::new(),
-    self_types: Vec::new(),
+    self_types: match language {
+      "cpp" => _classes_of_functions(&root),
+      _ => Vec::new(),
+    },
     calls: Vec::new(),
   }
+}
+
+/// Where each function starts that a class has and whose code stands outside of it, with
+/// the class: `Cart` of `int Cart::total() { … }`, and `CartTest` of the test `TEST_F(CartTest,
+/// Adds) { … }`, which is a method of a class that extends it. See `ParseResult::self_types`.
+fn _classes_of_functions<'a, D: Doc>(root: &Node<'a, D>) -> Vec<(usize, Vec<String>)> {
+  let mut out = Vec::new();
+  walk_preorder(root, |n| {
+    if n.kind() == "function_definition" {
+      let classes = _classes_of_function(n).filter(|classes| !classes.is_empty());
+      // Of a template the declaration starts at either.
+      let whole = n.parent().filter(|p| p.kind() == "template_declaration");
+      for part in whole.iter().chain([n]) {
+        out.extend(classes.clone().map(|classes| (part.range().start, classes)));
+      }
+    }
+    !matches!(
+      n.kind().as_ref(),
+      "function_definition"
+        | "class_specifier"
+        | "struct_specifier"
+        | "union_specifier"
+        | "enum_specifier"
+        | "declaration"
+        | "expression_statement"
+    )
+  });
+  out
+}
+
+fn _classes_of_function<'a, D: Doc>(function: &Node<'a, D>) -> Option<Vec<String>> {
+  let mut name = function.field("declarator")?;
+  let mut parameters = None;
+  while name.kind().ends_with("_declarator") {
+    parameters = name.field("parameters").or(parameters);
+    let inner = name.field("declarator");
+    name = inner.or_else(|| name.children().find(|c| c.is_named()))?;
+  }
+  if name.kind() == "qualified_identifier" {
+    let (_, scopes) = _innermost(&name);
+    return Some(vec![scopes.trim_end().trim_end_matches("::").to_string()]);
+  }
+  // `TEST(Suite, Name)` names no class.
+  let text = name.text();
+  let is_macro = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+  let has_type = function.field("type").is_some();
+  if has_type || text == "TEST" || !text.chars().all(is_macro) {
+    return None;
+  }
+  let given = parameters?;
+  let given = given
+    .children()
+    .filter(|p| p.kind() == "parameter_declaration");
+  let given = given.filter(|p| p.field("declarator").is_none());
+  let mut types = given.filter_map(|p| p.field("type"));
+  // The other one of `TEST_F(CartTest, Total)` is a title.
+  Some(
+    types
+      .next()
+      .iter()
+      .map(|ty| ty.text().to_string())
+      .collect(),
+  )
 }
 
 /// How many of the parse errors of a C/C++ tree are the one that the usual
