@@ -711,6 +711,11 @@ fn _param_type<'a, D: Doc>(param: &Node<'a, D>) -> String {
     .map_or(param.range().end, |eq| eq.range().start);
   let top = param.field("declarator");
   let mut left_out: Vec<Range<usize>> = Vec::new();
+  // `int /* units */ x`
+  crate::adapters::base::walk_preorder(param, |n| {
+    left_out.extend((n.kind() == "comment").then(|| n.range()));
+    true
+  });
   let mut suffix = "";
   let qualifiers = |n: &Node<'a, D>| {
     n.children()
@@ -753,7 +758,7 @@ fn _param_type<'a, D: Doc>(param: &Node<'a, D>) -> String {
   while let Some(d) = name.clone().filter(|d| d.kind() != "identifier") {
     name = d
       .field("declarator")
-      .or_else(|| d.children().find(|c| c.is_named()));
+      .or_else(|| d.children().find(|c| c.is_named() && c.kind() != "comment"));
   }
   left_out.extend(name.map(|n| n.range()));
   let mut ty: String = param.text()[..end - start]
