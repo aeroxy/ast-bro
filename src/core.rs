@@ -78,8 +78,8 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// exports distinguish `require()` from ESM `import` (#302).
 /// It adds `TypeMeta::by_call`, `TypeMeta::visible`, `TypeMeta::companion`,
 /// `TypeMeta::object`, `TypeMeta::self_types`, `TypeMeta::twins`,
-/// `TypeMeta::inner`, `TypeMeta::private_in`, `CallableMeta::private`,
-/// `CallableMeta::extension`, `CallGraph::values`, `CallEdge::receiver_local`,
+/// `TypeMeta::inner`, `TypeMeta::private_in`, `CallableMeta::extension`,
+/// `CallGraph::values`, `CallEdge::receiver_local`,
 /// `ReceiverScope::Implicit`, `RawImport::scope`, `ImportKind::Exports` and
 /// `ImportKind::Assigned`, so an update finds the type a plain call builds as a
 /// cold build does (#324).

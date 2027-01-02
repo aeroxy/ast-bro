@@ -1271,8 +1271,7 @@ impl<'l, 'a> Place<'l, 'a> {
   /// not see a private one of Kotlin.
   fn is_function(&self, is: impl Fn(&Qn) -> bool) -> bool {
     let meta = self.lookup.reexports.callable_meta;
-    let is_private = |f: &Qn| !self.scala && meta.get(f).is_some_and(|m| m.private);
-    let is_seen = |f: &Qn| f.file() == self.file || !is_private(f);
+    let is_seen = |f: &Qn| f.file() == self.file || !meta.get(f).is_some_and(|m| m.file_local);
     let mut functions = self.functions.into_iter().flatten().map(|f| f.qn);
     functions
       .any(|f| is(f) && is_seen(f) && can_reach(Some(Lang::Kotlin), f) && !self.lookup.is_hidden(f))

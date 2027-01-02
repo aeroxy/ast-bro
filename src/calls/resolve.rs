@@ -848,7 +848,8 @@ pub fn run_with_table(
         cands,
       );
       let cands = drop_methods(lang, raw.receiver.as_deref(), cands);
-      // A C++ function with internal linkage is its own file's alone.
+      // A C++ function with internal linkage is its own file's alone, and so is a
+      // private one of Kotlin or Java.
       let cands = drop_file_local(Path::new(&caller_file), cands);
       let cands = drop_builtin_namesakes(
         lang,
@@ -1291,10 +1292,11 @@ pub(crate) fn drop_methods<'a>(
 }
 
 /// Whether a call in `caller_file` can reach a callable by its linkage: a
-/// file-local callable (a C++ `static` function, or one in an unnamed
-/// namespace) takes calls from its own file alone (#172). A call elsewhere
-/// that names it is to a function of that name that file declares and
-/// another translation unit, or a library, defines.
+/// file-local callable (a C++ `static` function, one in an unnamed
+/// namespace, or a private one of Kotlin or Java) takes calls from its own
+/// file alone (#172, #166). A call elsewhere that names it is to another
+/// function of that name, in C++ one that file declares and another
+/// translation unit, or a library, defines.
 pub(crate) fn admits_by_linkage(caller_file: &Path, meta: Option<&CallableMeta>) -> bool {
   // The caller's language is read last: hardly any callable has a mark, and
   // a name like `run` has thousands of candidates.
