@@ -83,14 +83,17 @@ class Job:
 ",
   );
   let out = ok(&r, &["callers", "Job.run", "."]);
-  // `other.run(1)` in `run` is most likely no call of itself.
+  let rows = out.lines().skip(1).take_while(|l| !l.is_empty());
   assert_eq!(
-    out.lines().skip(1).collect::<Vec<_>>(),
+    rows.collect::<Vec<_>>(),
     [
       "a.py:6, 8  depth=1 a.py::Job::go  (Exact)",
       "a.py:7     depth=1 a.py::Job::go  (Inferred)",
     ]
   );
+  // `other.run(1)` in `run` is most likely no call of itself, but it can be.
+  let open = "a.py:3     in a.py::Job::run recv=other  (Ambiguous)";
+  assert!(out.ends_with(&format!("{open}\n")), "{out}");
   // What counts functions counts it once.
   let out = ok(&r, &["callees", "Job.go", ".", "--depth", "2"]);
   assert_eq!(out.matches("a.py::Job::run").count(), 1, "{out}");

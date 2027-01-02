@@ -317,14 +317,22 @@ pub(crate) enum Narrowed<'a> {
     cands: Vec<&'a Cand<'a>>,
     exact: bool,
   },
-  /// A builtin method name on a value of unknown type: pass C must not
-  /// make one survivor `Inferred`.
+  /// One of `cands`, or else of `all`, as a base that the tables cannot follow
+  /// may have the method too. The call keeps `all` if pass C takes none of `cands`.
+  Likely {
+    cands: Vec<&'a Cand<'a>>,
+    all: Vec<&'a Cand<'a>>,
+  },
+  /// A builtin method name on a value of unknown type, or a call on another
+  /// object in a method of its name (`sink.close()` in `close`): pass C must
+  /// not make one survivor `Inferred`.
   Hold(Vec<&'a Cand<'a>>),
 }
 
 /// The facts of a call that [`narrow`] reads.
 pub(crate) struct Call<'a> {
   pub lang: Option<Lang>,
+  pub source: &'a Qn,
   pub name: &'a str,
   pub receiver: Option<&'a str>,
   pub receiver_type: Option<&'a str>,
@@ -743,6 +751,32 @@ fn look_in(
 /// Narrow the candidates of `call` by its receiver; see the module docs.
 pub(crate) fn narrow<'a>(
   call: &Call,
+  cands: Vec<&'a Cand<'a>>,
+  tables: &TypeTables,
+) -> Narrowed<'a> {
+  let has_own_type = || {
+    let declared = call.type_origin.declared.as_deref();
+    let (ty, own) = (declared.or(call.receiver_type), owner_type(call.source));
+    ty.zip(own)
+      .is_some_and(|(ty, own)| type_key(call.lang, ty) == type_key(call.lang, own))
+  };
+  match narrow_by_type(call, cands, tables) {
+    // `sink.close()` in `close` is mostly the method of another class, unless the type of
+    // `sink` says otherwise. Of 11,600 such calls in Java, Python, TypeScript and Rust
+    // projects, 190 mean the caller, and the one other `close` in reach is meant less often
+    // than not.
+    Narrowed::Unchanged(cands)
+      if call.on_value && cands.iter().any(|c| c.qn == call.source) && !has_own_type() =>
+    {
+      Narrowed::Hold(cands)
+    }
+    narrowed => narrowed,
+  }
+}
+
+/// [`narrow`], but for the caller itself among the candidates.
+fn narrow_by_type<'a>(
+  call: &Call,
   mut cands: Vec<&'a Cand<'a>>,
   tables: &TypeTables,
 ) -> Narrowed<'a> {
@@ -964,6 +998,95 @@ pub(crate) fn is_overridden(
   let instead = Instead::of(lang, &class, above, tables);
   let named = drop_test_only(reachable_from(lang, named), is_test);
   instead.is_open(found.name()) || named.iter().any(|c| instead.has(c))
+}
+
+/// What a call on the base of the class `own` reaches (#168): the method of the nearest type
+/// above it that has one, `Exact` where the tables know all the way there. `own` itself is
+/// never meant. With no such type the method is one of a class outside of the project, a
+/// trait's in PHP, and of a mixin the next type's of whatever class it is mixed into.
+pub(crate) fn on_base<'a>(
+  lang: Option<Lang>,
+  own: &Qn,
+  mut cands: Vec<&'a Cand<'a>>,
+  tables: &TypeTables,
+) -> Narrowed<'a> {
+  let owner = |c: &Cand| {
+    c.qn
+      .as_str()
+      .rsplit_once("::")
+      .map(|(owner, _)| owner.to_string())
+  };
+  // A list without the methods of `own` would be this class's alone, and edges share
+  // theirs (#198), so `callers` leaves those out (`resolve::is_below_super`).
+  let all = cands.clone();
+  cands.retain(|c| c.owner().is_some() && owner(c).is_none_or(|o| o != own.as_str()));
+  let found = ancestry(lang, std::slice::from_ref(own), tables);
+  let (levels, decided, open, cut) = &*found;
+  let is_known = !open && !cut;
+  let level = |c: &Cand| {
+    let owner = c.owner_key()?;
+    levels.iter().skip(1).position(|l| l.contains(owner))
+  };
+  let above = cands.iter().filter_map(|c| Some((level(c)? + 1, *c)));
+  let mut above: Vec<(usize, &Cand)> = above.collect();
+  // The class comes first, also one that the tables do not know.
+  let of_class = |(_, c): &(usize, &Cand)| !signature(c.qn, tables);
+  if !interfaces_have_bodies(lang) || above.iter().any(of_class) {
+    above.retain(of_class);
+  } else if !above.is_empty() && (!is_known || has_outside_base(lang, own, tables)) {
+    return Narrowed::Hold(all);
+  }
+  if let Some(nearest) = above.iter().map(|(i, _)| *i).min() {
+    // Without the order of the levels, it can be any of them.
+    let is_decided = is_known && nearest < *decided;
+    above.retain(|(i, _)| !is_decided || *i == nearest);
+    let cands: Vec<&Cand> = above.into_iter().map(|(_, c)| c).collect();
+    let exact = is_decided && cands.len() == 1;
+    return match is_known {
+      true => Narrowed::Typed { cands, exact },
+      false => Narrowed::Likely { cands, all },
+    };
+  }
+  if !is_known || matches!(lang, Some(Lang::Python | Lang::Scala)) {
+    return Narrowed::Hold(all);
+  }
+  // The graph has no `use` of a trait.
+  let is_trait = |owner: String| {
+    let meta = tables.meta(&Qn::new(owner));
+    lang == Some(Lang::Php) && meta.is_some_and(|t| t.kind == "trait")
+  };
+  cands.retain(|c| owner(c).is_some_and(is_trait));
+  if !cands.is_empty() {
+    return Narrowed::Hold(cands);
+  }
+  Narrowed::Typed {
+    cands,
+    exact: false,
+  }
+}
+
+/// Whether `own` or a type above it extends one from outside of the project.
+fn has_outside_base(lang: Option<Lang>, own: &Qn, tables: &TypeTables) -> bool {
+  let (mut seen, mut todo) = (HashSet::new(), vec![own]);
+  while let Some(ty) = todo.pop() {
+    if !seen.insert(ty) {
+      continue;
+    }
+    for base in own_bases(lang, ty, tables) {
+      let named = tables.named(&type_key(lang, base)).iter();
+      let known = todo.len();
+      todo.extend(named.filter(|b| can_reach(lang, b)));
+      if todo.len() == known {
+        return true;
+      }
+    }
+  }
+  false
+}
+
+/// Whether `super.load()` can run a method that an interface declares.
+pub(crate) fn interfaces_have_bodies(lang: Option<Lang>) -> bool {
+  matches!(lang, Some(Lang::Kotlin | Lang::Java))
 }
 
 /// The first name of a receiver type as written: `std` in
@@ -1710,7 +1833,7 @@ pub(crate) const WALK_CAP: usize = 16;
 /// method of the name. A base name that two project types share does not
 /// say which one is meant, and Python follows its MRO, not the nearest
 /// level, past a class with two bases (`C(A, B)` with `A(X)` reaches
-/// `X.run` before `B.run`). That holds for any base, also one outside the
+/// `X.run` before `B.run`), as Scala does its linearization. That holds for any base, also one outside the
 /// project or imported under another name, which may define the method
 /// (`class MyView(LoginRequiredMixin, BaseView)`), except one that defines
 /// no method a project calls ([`python_plain_base`]). Nor does a level past
@@ -1793,7 +1916,7 @@ fn ancestry_walk(
         }
         next.extend(found.into_iter().cloned());
       }
-      if lang == Some(Lang::Python) && shadowing_bases > 1 {
+      if matches!(lang, Some(Lang::Python | Lang::Scala)) && shadowing_bases > 1 {
         decided = decided.min(i + 1);
       }
     }

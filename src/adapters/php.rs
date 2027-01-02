@@ -638,9 +638,9 @@ fn _call_site_from_scoped_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
   // Strip a leading `\` from the namespaced scope so `\Foo\Greeter` and
   // `Foo\Greeter` normalise to the same receiver — otherwise the resolver
   // sees them as two distinct receiver types. Also drop the late-binding
-  // keywords (`self`, `static`, `parent`) — they aren't class names, so
-  // the resolver should treat the call as having no receiver and let
-  // pass B match the bare method name in the global symbol table.
+  // keywords (`self`, `static`) — they aren't class names, so the
+  // resolver should treat the call as having no receiver. `parent` is what
+  // other languages call `super`.
   let receiver = scope.and_then(|s| {
     let text = collapse_ws(&String::from_utf8_lossy(&src[s.range()]))
       .trim_start_matches('\\')
@@ -648,9 +648,8 @@ fn _call_site_from_scoped_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     // PHP keywords are case-insensitive: `SELF::` / `Static::` are the
     // same late-binding scopes as their lowercase forms.
     match text.to_ascii_lowercase().as_str() {
-      // `parent::__construct()` in `__construct` is no call of itself.
-      "parent" if _in_method_php(node, &name) => Some("super".to_string()),
-      "self" | "static" | "parent" => None,
+      "parent" => Some("super".to_string()),
+      "self" | "static" => None,
       _ => Some(text),
     }
   });
@@ -669,13 +668,6 @@ fn _call_site_from_scoped_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     receiver_local: false,
     path_in_project: false,
   })
-}
-
-/// Whether `node` stands in a method called `name`, in whatever case.
-fn _in_method_php<'a, D: Doc>(node: &Node<'a, D>, name: &str) -> bool {
-  let method = node.ancestors().find(|n| n.kind() == "method_declaration");
-  let of = method.and_then(|m| m.field("name"));
-  of.is_some_and(|n| n.text().eq_ignore_ascii_case(name))
 }
 
 fn _call_site_from_object_creation_php<'a, D: Doc>(
