@@ -866,7 +866,12 @@ pub fn run_with_table(
       let cands = drop_methods(lang, raw.receiver.as_deref(), cands);
       // A C++ function with internal linkage is its own file's alone, and so is a
       // private one of Kotlin or Java.
-      let cands = drop_file_local(Path::new(&caller_file), cands);
+      let linked = Linked {
+        file: Path::new(&caller_file),
+        on_object: raw.receiver.is_some() && !self_like,
+        imported: raw.import.is_some(),
+      };
+      let cands = drop_file_local(&linked, cands);
       let cands = drop_builtin_namesakes(
         lang,
         raw.receiver.as_deref(),
@@ -1307,29 +1312,64 @@ pub(crate) fn drop_methods<'a>(
   cands
 }
 
-/// Whether a call in `caller_file` can reach a callable by its linkage: a
-/// file-local callable (a C++ `static` function, one in an unnamed
-/// namespace, or a private one of Kotlin or Java) takes calls from its own
-/// file alone (#172, #166). A call elsewhere that names it is to another
-/// function of that name, in C++ one that file declares and another
-/// translation unit, or a library, defines.
-pub(crate) fn admits_by_linkage(caller_file: &Path, meta: Option<&CallableMeta>) -> bool {
+/// What of a call says whether it reaches a file-local callable: its `file`, whether it
+/// has a receiver other than `this`, and whether an import of the file gives its name.
+pub(crate) struct Linked<'a> {
+  pub file: &'a Path,
+  pub on_object: bool,
+  pub imported: bool,
+}
+
+impl<'a> Linked<'a> {
+  pub fn of(e: &'a CallEdge) -> Self {
+    let is_self = receiver_is_self_like_for(Lang::from_path(&e.file), e.receiver.as_deref());
+    Linked {
+      file: &e.file,
+      on_object: e.receiver.is_some() && !is_self,
+      imported: e.import.is_some(),
+    }
+  }
+}
+
+/// Whether `call` can reach a callable by its linkage: a file-local callable
+/// (a C++ `static` function, one in an unnamed namespace, or a private one of
+/// Kotlin or Java) takes calls from its own file alone (#172, #166). A call
+/// elsewhere that names it is to another function of that name, in C++ one
+/// that file declares and another translation unit, or a library, defines.
+///
+/// An object can hold a function that its TypeScript or JavaScript module
+/// does not export, `{ run }` for `api.run()`, and an import leads to the one
+/// that a `.d.ts` does.
+pub(crate) fn admits_by_linkage(call: &Linked, meta: Option<&CallableMeta>) -> bool {
   // The caller's language is read last: hardly any callable has a mark, and
   // a name like `run` has thousands of candidates.
   meta.is_none_or(|m| {
-    !(m.file_local || m.c_unreachable_external)
-      || m.file == caller_file
-      || (!m.file_local && Lang::from_path(caller_file) != Some(Lang::C))
+    if !(m.file_local || m.c_unreachable_external) || m.file == call.file {
+      return true;
+    }
+    match m.file_local {
+      true => {
+        let is_type = || crate::calls::build::is_stub(&m.file.to_string_lossy());
+        is_held(m) && (call.on_object || call.imported && is_type())
+      }
+      false => Lang::from_path(call.file) != Some(Lang::C),
+    }
   })
 }
 
-/// `cands` without the file-local callables of other files than
-/// `caller_file`; see [`admits_by_linkage`].
+/// Whether the file-local callable `m` is one that an object can hand to another file.
+pub(crate) fn is_held(m: &CallableMeta) -> bool {
+  let lang = Lang::from_path(&m.file);
+  matches!(lang, Some(Lang::TypeScript | Lang::Tsx | Lang::JavaScript))
+}
+
+/// `cands` without the file-local callables of other files that `call` does not reach; see
+/// [`admits_by_linkage`].
 pub(crate) fn drop_file_local<'a>(
-  caller_file: &Path,
+  call: &Linked,
   mut cands: Vec<&'a Cand<'a>>,
 ) -> Vec<&'a Cand<'a>> {
-  cands.retain(|c| admits_by_linkage(caller_file, c.meta));
+  cands.retain(|c| admits_by_linkage(call, c.meta));
   cands
 }
 

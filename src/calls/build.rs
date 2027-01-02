@@ -163,10 +163,13 @@ pub fn extract_file(root: &Path, file: &Path, deps: &DepGraph) -> Option<FilePas
   let mut types = Vec::new();
   let mut namespaces = Vec::new();
   let mut members = Vec::new();
+  let held = parse.object_properties.iter();
+  let kept = held.filter(|p| p.object.is_empty());
   let mut marks = Marks {
     source: &parse.source,
     self_types: &parse.self_types,
     rust: parse.language == "rust",
+    kept: kept.map(|p| p.value.clone()).collect(),
     ..Marks::default()
   };
   walk(
@@ -545,6 +548,9 @@ struct Marks<'s> {
   /// `ParseResult::self_types`.
   self_types: &'s [(usize, Vec<String>)],
   rust: bool,
+  /// The functions that a TypeScript or JavaScript module keeps to itself; see
+  /// `ObjectProperty`.
+  kept: HashSet<String>,
   /// Callables, types and namespaces that are test code.
   tests: Vec<Qn>,
   /// The ones that are not.
@@ -673,13 +679,19 @@ fn walk(
       // adapter's mark for internal linkage. A private method is still callable
       // from the class's other files, but a class of Kotlin or Java has none.
       // A constructor can have a public one beside it that is not written, as
-      // that of a Java record.
-      let file_local = d.visibility == "private"
-        && match language {
-          "c" | "cpp" => d.kind == DeclarationKind::Function,
-          "java" | "kotlin" => d.kind != DeclarationKind::Constructor,
-          _ => false,
-        };
+      // that of a Java record. What a `.d.ts` exports is there for who imports it:
+      // `test("…")` of a test framework is none of a project's own types for it.
+      let is_private = d.visibility == "private";
+      let is_function = d.kind == DeclarationKind::Function;
+      let file_local = match language {
+        "c" | "cpp" => is_private && is_function,
+        "java" | "kotlin" => is_private && d.kind != DeclarationKind::Constructor,
+        "typescript" => {
+          let is_type = is_stub(rel_file) && d.signature.starts_with("export ");
+          is_function && parents.is_empty() && (is_type || marks.kept.contains(&d.name))
+        }
+        _ => false,
+      };
       let cpp_member = language == "cpp"
         && match d.kind {
           DeclarationKind::Constructor | DeclarationKind::Destructor => true,
@@ -878,6 +890,12 @@ fn in_declarator(before: &str) -> bool {
     i += 1;
   }
   parens == 0
+}
+
+/// Whether `file` holds the types of a TypeScript module, and no code.
+pub(crate) fn is_stub(file: &str) -> bool {
+  let ends = [".d.ts", ".d.mts", ".d.cts"];
+  ends.iter().any(|end| file.ends_with(end))
 }
 
 /// Whether `d` is a node of the call graph.

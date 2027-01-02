@@ -389,7 +389,10 @@ pub fn unattributed_callers(graph: &CallGraph, deps: &DepGraph, targets: &[Qn]) 
                 e.receiver.as_deref(),
                 graph.callable_meta.get(t),
               )
-              && crate::calls::resolve::admits_by_linkage(&e.file, graph.callable_meta.get(t))
+              && crate::calls::resolve::admits_by_linkage(
+                &crate::calls::resolve::Linked::of(e),
+                graph.callable_meta.get(t),
+              )
               && (is_function(graph, t)
                 || e.kind != crate::calls::graph::CallKindCompat::Macro
                   && !crate::calls::construct::is_ruled_out(e, t, deps))

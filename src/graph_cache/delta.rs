@@ -181,10 +181,10 @@ pub fn apply_delta_to_calls(
       .iter()
       .filter(|(qn, meta)| {
         changed.contains(qn.file())
-          && !meta.file_local
+          && (!meta.file_local || resolve::is_held(meta))
           && !crate::calls::cli_helpers::is_member(calls, qn)
       })
-      .map(|(qn, _)| qn),
+      .map(|(qn, meta)| (qn, meta.file_local)),
   );
 
   // The C++ members among them, which no C file can call: one that becomes a
@@ -259,8 +259,8 @@ pub fn apply_delta_to_calls(
     fp.defined
       .iter()
       .zip(&fp.callable_locations)
-      .filter(|(_, meta)| !meta.file_local)
-      .map(|(qn, _)| qn)
+      .filter(|(_, meta)| !meta.file_local || resolve::is_held(meta))
+      .map(|(qn, meta)| (qn, meta.file_local))
   }));
   // And the names they no longer define a function of: a call that pass C
   // settled between two can have only one left.
@@ -546,7 +546,7 @@ pub fn apply_delta_to_calls(
             // call (#172): a C++ function made `static`, or moved into an
             // unnamed namespace, with no edit to the caller. Step 9
             // resolves it by the cold rules.
-            || !resolve::admits_by_linkage(&e.file, calls.callable_meta.get(qn))
+            || !resolve::admits_by_linkage(&resolve::Linked::of(e), calls.callable_meta.get(qn))
             // A call to what the method rule now drops: a C++ free function
             // a C file calls, made a class member of the same qn with no
             // edit to the caller. Step 9 resolves it by the cold rules.
@@ -889,7 +889,7 @@ pub fn apply_delta_to_calls(
       // Pass B's method rule for a call without a receiver.
       let cands = crate::calls::resolve::drop_methods(lang, e.receiver.as_deref(), cands);
       // Pass B's linkage rule for a C++ function only its file can call.
-      let cands = crate::calls::resolve::drop_file_local(&e.file, cands);
+      let cands = crate::calls::resolve::drop_file_local(&resolve::Linked::of(e), cands);
       // Pass B's builtin rule for a Python call.
       let src_abs = root.join(&e.file);
       let cands = crate::calls::resolve::drop_builtin_namesakes(
@@ -1045,14 +1045,18 @@ fn functions_and_types(calls: &CallGraph, changed: &HashSet<String>) -> HashMap<
     .collect()
 }
 
+/// A definition that calls of other files can reach, and whether only those on an object can
+/// (`resolve::is_held`). One that turns from that into the other is another one for them.
+type Seen = (Qn, bool);
+
 /// The definitions in `qns` by name.
-fn names_of<'a>(qns: impl IntoIterator<Item = &'a Qn>) -> HashMap<String, HashSet<Qn>> {
-  let mut out: HashMap<String, HashSet<Qn>> = HashMap::new();
-  for qn in qns {
+fn names_of<'a>(qns: impl IntoIterator<Item = (&'a Qn, bool)>) -> HashMap<String, HashSet<Seen>> {
+  let mut out: HashMap<String, HashSet<Seen>> = HashMap::new();
+  for (qn, held) in qns {
     out
       .entry(qn.name().to_string())
       .or_default()
-      .insert(qn.clone());
+      .insert((qn.clone(), held));
   }
   out
 }
@@ -1063,14 +1067,16 @@ fn names_of<'a>(qns: impl IntoIterator<Item = &'a Qn>) -> HashMap<String, HashSe
 /// another in the same update leaves the count as it was, and the new one
 /// is still a new candidate.
 fn gained_names(
-  before: &HashMap<String, HashSet<Qn>>,
-  after: &HashMap<String, HashSet<Qn>>,
+  before: &HashMap<String, HashSet<Seen>>,
+  after: &HashMap<String, HashSet<Seen>>,
 ) -> HashSet<String> {
   after
     .iter()
     .filter(|(name, qns)| {
       let old = before.get(*name);
-      qns.iter().any(|qn| old.is_none_or(|old| !old.contains(qn)))
+      qns
+        .iter()
+        .any(|seen| old.is_none_or(|old| !old.contains(seen)))
     })
     .map(|(name, _)| name.clone())
     .collect()
@@ -1235,9 +1241,9 @@ mod tests {
   use super::*;
   use crate::calls::graph::Qn;
 
-  fn names(qns: &[&str]) -> HashMap<String, HashSet<Qn>> {
+  fn names(qns: &[&str]) -> HashMap<String, HashSet<Seen>> {
     let qns: Vec<Qn> = qns.iter().map(|q| Qn::new(q.to_string())).collect();
-    names_of(qns.iter())
+    names_of(qns.iter().map(|qn| (qn, false)))
   }
 
   #[test]

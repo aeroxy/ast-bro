@@ -363,9 +363,11 @@ pub struct CallableMeta {
   /// tells functions apart by it (Elixir). Empty elsewhere.
   #[serde(default)]
   pub arities: Vec<Arity>,
-  /// Only its own file can call it: a C++ free function declared `static`
-  /// or in an unnamed namespace, which has internal linkage (#172), and a
-  /// private function of Kotlin or Java (#166).
+  /// No call by its name alone reaches it from another file: a C++ free
+  /// function declared `static` or in an unnamed namespace, which has
+  /// internal linkage (#172), a private function of Kotlin or Java, one that a
+  /// TypeScript or JavaScript module does not export (#166), and one that a
+  /// `.d.ts` does.
   #[serde(default)]
   pub file_local: bool,
   /// A Kotlin extension (`fun Foo.bar()`), which a `Foo` calls without naming

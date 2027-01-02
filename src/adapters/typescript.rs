@@ -32,6 +32,9 @@ impl LanguageAdapter for TypeScriptAdapter {
     _walk_imports(&root, source, &mut imports);
     let mut object_properties = Vec::new();
     _walk_object_properties(&root, source, &mut object_properties);
+    let has_require = imports.iter().any(|i| i.require);
+    let is_stub = crate::calls::build::is_stub(&path.to_string_lossy());
+    object_properties.extend(_kept_functions(&root, &decls, has_require, is_stub));
     let local_classes = _local_classes(&root);
     ParseResult {
       path: path.to_path_buf(),
@@ -2366,6 +2369,97 @@ fn _walk_object_properties<'a, D: Doc>(
       }
     }
   }
+}
+
+/// The functions at the top of a module that it keeps to itself, each as an `ObjectProperty`
+/// without an object. It hands on one that is a value in a statement at the top, or that a
+/// function gives to a property: `export { run }`, `export const api = { run }`,
+/// `module.exports = run`, `window.run = run`. A file with no import and no export is a
+/// script, whose functions every other one sees.
+fn _kept_functions<'a, D: Doc>(
+  root: &Node<'a, D>,
+  decls: &[Declaration],
+  has_require: bool,
+  is_stub: bool,
+) -> Vec<ObjectProperty> {
+  let functions = decls.iter().filter(|d| d.kind == DeclarationKind::Function);
+  let own = functions.filter(|d| !d.signature.starts_with("export "));
+  let mut kept: HashSet<&str> = own.map(|d| d.name.as_str()).collect();
+  let is_module = |c: Node<'a, D>| match c.kind().as_ref() {
+    "import_statement" | "export_statement" => true,
+    "expression_statement" => ["module.exports", "exports."]
+      .iter()
+      .any(|e| c.text().starts_with(e)),
+    _ => false,
+  };
+  if kept.is_empty() || !has_require && !root.children().any(is_module) {
+    return Vec::new();
+  }
+  // Nothing in a `.d.ts` is global beside an import or an export.
+  if !is_stub {
+    _drop_handed_on(root, &mut kept);
+  }
+  let property = |name: &str| ObjectProperty {
+    object: String::new(),
+    property: String::new(),
+    value: name.to_string(),
+  };
+  kept.into_iter().map(property).collect()
+}
+
+/// Drops of `kept` the functions that the module `root` hands on.
+fn _drop_handed_on<'a, D: Doc>(root: &Node<'a, D>, kept: &mut HashSet<&str>) {
+  // What is called or declared is no value, and nor is `run` in `run.title = "Run"`.
+  let mut others = HashSet::new();
+  // The bodies of functions and the values that a property is given, from the next one that
+  // ends on, and whether each is such a value.
+  let mut around: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+  crate::adapters::base::walk_preorder(root, |n| {
+    let at = n.range().start;
+    while around.last().is_some_and(|(bytes, _)| bytes.end <= at) {
+      around.pop();
+    }
+    let kind = n.kind();
+    match kind.as_ref() {
+      // `typeof run` as a type
+      "import_statement" | "formal_parameters" | "type_query" => return false,
+      "export_statement" if n.field("source").is_some() => return false,
+      "assignment_expression" => {
+        let (left, right) = (n.field("left"), n.field("right"));
+        let mut object = left.as_ref().and_then(|l| l.field("object"));
+        if let Some(right) = right.filter(|_| object.is_some()) {
+          around.push((right.range(), true));
+        }
+        while let Some(of) = object {
+          object = of.field("object");
+          others.insert(of.node_id());
+        }
+      }
+      "call_expression" => {
+        let callee = n.field("function").map(|f| _ts_bare(&f, false));
+        others.extend(callee.map(|f| f.node_id()));
+      }
+      // `typeof run`
+      "unary_expression" => others.extend(n.field("argument").map(|a| a.node_id())),
+      "variable_declarator" => others.extend(n.field("name").map(|name| name.node_id())),
+      "identifier" | "shorthand_property_identifier" => {
+        let mut around = around.iter().rev();
+        let nearest = around.find(|(bytes, _)| bytes.contains(&at));
+        let is_value = nearest.is_none_or(|(_, is_given)| *is_given);
+        if is_value && !others.contains(&n.node_id()) {
+          kept.remove(&*n.text());
+        }
+      }
+      kind if kind.contains("function") || kind == "method_definition" => {
+        // `run => run + 1`
+        let names = [n.field("name"), n.field("parameter")];
+        others.extend(names.into_iter().flatten().map(|name| name.node_id()));
+        around.extend(n.field("body").map(|b| (b.range(), false)));
+      }
+      _ => {}
+    }
+    true
+  });
 }
 
 /// The properties of an object literal whose value is a name, as

@@ -678,6 +678,9 @@ pub struct LocalClass {
 /// property no later member of the literal can replace is one: a spread or
 /// a computed key may replace any property before it (TypeScript and
 /// JavaScript).
+///
+/// One without an `object` is a function that the module keeps to itself: it
+/// neither exports the `value` nor hands it on in a statement at its top.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectProperty {
   pub object: String,
