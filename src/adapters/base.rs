@@ -167,7 +167,7 @@ impl ReceiverTypes {
   /// the function binds, or whose callee is when it has no receiver. A path
   /// (`json::parse()`, `T::parse()`) is no value, whatever a local is
   /// called, so it takes no type. The `self` of `self::parse()` is a module.
-  pub fn fill(&self, calls: &mut [crate::core::CallSite]) {
+  pub fn fill<'c>(&self, calls: impl IntoIterator<Item = &'c mut crate::core::CallSite>) {
     for cs in calls {
       let head = cs.receiver.as_deref().unwrap_or(&cs.name);
       let is_module = cs.through_path && head == "self";
