@@ -879,13 +879,14 @@ fn _py_takes_its_class<'a, D: Doc>(func: &Node<'a, D>) -> bool {
     _ => p.text() == "cls",
   };
   let name = func.field("name").map(|n| n.text().into_owned());
-  let implicit = ["__new__", "__init_subclass__", "__class_getitem__"];
+  let hooks = ["__init_subclass__", "__class_getitem__"];
+  let implicit = |n: String| n == "__new__" || hooks.contains(&n.as_str()) && !_py_is_static(func);
   let is_classmethod = |d: &str| matches!(d, "classmethod" | "abstractclassmethod");
   func
     .field("parameters")
     .is_some_and(|ps| _py_parameters(&ps).next().is_some_and(is_cls))
     && _enclosing_class(func).is_some()
-    && (name.is_some_and(|n| implicit.contains(&n.as_str()))
+    && (name.is_some_and(implicit)
       || _py_has_decorator(func, |d| d.rsplit('.').next().is_some_and(is_classmethod)))
 }
 

@@ -790,6 +790,31 @@ fn no_value_hides_the_struct_of_a_rust_literal() {
   assert_eq!(callees(&r, "make"), ["src/model.rs::point Exact"]);
 }
 
+/// Python hands the class to each of these, unless one is a `@staticmethod`.
+#[test]
+fn a_static_python_hook_is_not_given_its_class() {
+  for (hook, want) in [
+    ("def __class_getitem__(cls, item):", "m.py::Tax Exact"),
+    (
+      "@staticmethod\n    def __class_getitem__(cls):",
+      "[unresolved] cls Ambiguous",
+    ),
+    ("@staticmethod\n    def __new__(cls):", "m.py::Tax Exact"),
+  ] {
+    let r = Repo::new();
+    r.write(
+      "m.py",
+      &format!("class Tax:\n    {hook}\n        return cls()\n"),
+    );
+    let name = if hook.contains("__new__") {
+      "Tax.__new__"
+    } else {
+      "Tax.__class_getitem__"
+    };
+    assert_eq!(callees(&r, name), [want], "{hook}");
+  }
+}
+
 /// The self type of a trait can name a type that the trait itself has.
 #[test]
 fn a_scala_self_type_can_lead_back_to_its_trait() {
