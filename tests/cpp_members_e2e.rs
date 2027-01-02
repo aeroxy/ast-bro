@@ -652,3 +652,33 @@ fn a_namespace_behind_an_open_class_is_one() {
   let map = ok(r.run(&["map", "own.cpp", "--no-private"]));
   assert!(!map.contains("last"), "{map}");
 }
+
+/// A member template of a class template is defined behind two lists (#359).
+#[test]
+fn a_definition_behind_two_template_lists_is_read() {
+  let r = Repo::new();
+  r.write(
+    "box.hpp",
+    "template <class T>\nstruct Box {\n  template <class U>\n  void put(U value);\n};\n\
+     template <class T>\ntemplate <class U>\nvoid Box<T>::put(U value) {\n  stored();\n}\n\
+     void stored() {}\n\
+     template <class T>\ntemplate <class U>\nstruct Box<T>::Inner {\n  U value;\n};\n",
+  );
+  let map = ok(r.run(&["map", "box.hpp"]));
+  for entry in [
+    "void Box<T>::put(U value)  L8-10",
+    "struct Box<T>::Inner  L14-16",
+  ] {
+    assert!(map.contains(entry), "{entry}: {map}");
+  }
+  let callers = ok(r.run(&["callers", "stored", "."]));
+  assert!(callers.contains("box.hpp::put"), "{callers}");
+  // `CATCH` leaves the parser with a brace too many, in an error behind the class.
+  r.write(
+    "catch.hpp",
+    "template <class T>\nstruct Held {\n  void run() {\n    TRY { step(); }\n    \
+     CATCH(const Error &) { stop(); }\n  }\n};\n",
+  );
+  let map = ok(r.run(&["map", "catch.hpp"]));
+  assert!(map.contains("struct Held  L2-6"), "{map}");
+}
