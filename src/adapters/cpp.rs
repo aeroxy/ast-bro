@@ -790,6 +790,7 @@ fn _namespace_item<'a, D: Doc>(
     }
     "function_definition" => {
       let start = out.len();
+      out.extend(_class_as_type(child).and_then(|ty| _class_to_decl(&ty, src)));
       out.extend(_function_to_decl(child, src, false));
       if protos.extern_c {
         _mark_extern_c(&mut out[start..]);
@@ -797,6 +798,9 @@ fn _namespace_item<'a, D: Doc>(
     }
     "template_declaration" if item.kind() == "declaration" => _prototypes(child, protos, out),
     "template_declaration" => {
+      if item.kind() == "function_definition" {
+        out.extend(_class_as_type(&item).and_then(|ty| _class_to_decl(&ty, src)));
+      }
       out.extend(_template_to_decl(child, src));
     }
     "enum_specifier" => out.extend(_enum_to_decl(child, src)),
@@ -1076,6 +1080,7 @@ fn _class_member<'a, D: Doc>(child: &Node<'a, D>, src: &[u8], out: &mut Vec<Decl
       out.extend(namespace);
     }
     "function_definition" => {
+      out.extend(_class_as_type(child).and_then(|ty| _class_to_decl(&ty, src)));
       out.extend(_function_to_decl(child, src, true));
     }
     "type_definition" => out.extend(_typedef_to_decl(child, src)),
@@ -1163,6 +1168,21 @@ fn _nested_type_to_decl<'a, D: Doc>(ty: &Node<'a, D>, src: &[u8]) -> Option<Decl
     "enum_specifier" => _enum_to_decl(ty, src),
     _ => None,
   }
+}
+
+/// The class that the function definition `node` has, body and all, as its return type.
+/// C++ has no such function: the parser lost its way in the class, behind a macro that
+/// it can't read, and took the next member for the function. In C a `struct` of fields
+/// alone can be one (`struct pair { int a, b; } make(void) { … }`).
+fn _class_as_type<'a, D: Doc>(node: &Node<'a, D>) -> Option<Node<'a, D>> {
+  let ty = node.field("type")?;
+  let is_member = |c: Node<D>| {
+    matches!(
+      c.kind().as_ref(),
+      "function_definition" | "access_specifier"
+    )
+  };
+  ty.field("body")?.children().any(is_member).then_some(ty)
 }
 
 /// `typedef struct { … } Point;`: the type it defines, named by the typedef
@@ -1322,7 +1342,8 @@ fn _trailing_qualifiers<'a, D: Doc>(holder: &Node<'a, D>) -> String {
 /// The return type of the function `func` that `node` declares or defines, as
 /// written: its type with the `const` or `volatile` beside it and the `*` or `&` of
 /// its declarator. With a macro before it, the macro reads as the type, and the type
-/// is left in an error (`my_api Status Open();`).
+/// is left in an error (`my_api Status Open();`). A whole class is left out
+/// ([`_class_as_type`]).
 fn _return_type<'a, D: Doc>(
   node: &Node<'a, D>,
   func: Option<&Node<'a, D>>,
@@ -1334,10 +1355,11 @@ fn _return_type<'a, D: Doc>(
     let is_type = |n: Node<'a, D>| n.is_named() && !n.kind().ends_with("_declarator");
     c.is_error() && c.children().len() > 0 && c.children().all(is_type)
   };
+  let is_class = _class_as_type(node).is_some();
   let parts: Vec<String> = node
     .children()
     .filter(|c| c.range().end <= end)
-    .filter(|c| c.range() == ty || c.kind() == "type_qualifier" || is_name(c))
+    .filter(|c| c.range() == ty && !is_class || c.kind() == "type_qualifier" || is_name(c))
     .map(|c| collapse_ws(&c.text()).trim().to_string())
     .collect();
   (!parts.is_empty()).then(|| format!("{}{markers}", parts.join(" ")))
@@ -1594,6 +1616,10 @@ fn _function_to_decl<'a, D: Doc>(
   }
   let last = own.and_then(|own| own.last().cloned().or_else(|| node.field("declarator")));
   let last = last.as_ref().unwrap_or(node);
+  // It starts behind a class that reads as its type.
+  let class = _class_as_type(node);
+  let behind = class.and_then(|t| node.children().find(|c| c.range().start >= t.range().end));
+  let first = behind.as_ref().unwrap_or(node);
   Some(Declaration {
     kind,
     name: name.clone(),
@@ -1604,11 +1630,11 @@ fn _function_to_decl<'a, D: Doc>(
     docs_inside: false,
     group: None,
     visibility: visibility.to_string(),
-    start_line: node.start_pos().line() + 1,
+    start_line: first.start_pos().line() + 1,
     end_line: last.end_pos().line() + 1,
-    start_byte: node.range().start,
+    start_byte: first.range().start,
     end_byte: last.range().end,
-    doc_start_byte: node.range().start,
+    doc_start_byte: first.range().start,
     native_kind: Some(if inside_class { "method" } else { "function" }.to_string()),
     modifiers: Vec::new(),
     deprecated: false,
