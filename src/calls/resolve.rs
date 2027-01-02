@@ -537,7 +537,10 @@ pub fn run_with_table(
             // picks its own anchor (see the match arms below);
             // matching is always *anchored equality*, never a
             // bare suffix, and a miss falls through to pass
-            // B/C — no terminal-segment fallback.
+            // B/C — no terminal-segment fallback. Elsewhere
+            // `super.open()` is a method of the base, and no
+            // `open` of a scope around the class.
+            let rust = lang == Some(Lang::Rust);
             #[derive(Clone, Copy)]
             enum SelfRel {
               Crate,
@@ -553,13 +556,13 @@ pub fn run_with_table(
               } else if let Some(r) = rest.strip_prefix("self::") {
                 rest = r;
                 rel.get_or_insert(SelfRel::SelfMod);
-              } else if let Some(r) = rest.strip_prefix("super::") {
+              } else if let Some(r) = rest.strip_prefix("super::").filter(|_| rust) {
                 rest = r;
                 rel = Some(match rel {
                   Some(SelfRel::Super(n)) => SelfRel::Super(n + 1),
                   _ => SelfRel::Super(1),
                 });
-              } else if rest == "super" {
+              } else if rest == "super" && rust {
                 // A chain ending in the bare keyword has no
                 // trailing `::` for the arm above to strip:
                 // `super::super::helper()` arrives with

@@ -632,13 +632,11 @@ fn _call_site_from_scoped_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
       .to_string();
     // PHP keywords are case-insensitive: `SELF::` / `Static::` are the
     // same late-binding scopes as their lowercase forms.
-    if matches!(
-      text.to_ascii_lowercase().as_str(),
-      "self" | "static" | "parent"
-    ) {
-      None
-    } else {
-      Some(text)
+    match text.to_ascii_lowercase().as_str() {
+      // `parent::__construct()` in `__construct` is no call of itself.
+      "parent" if _in_method_php(node, &name) => Some("super".to_string()),
+      "self" | "static" | "parent" => None,
+      _ => Some(text),
     }
   });
   let line = node.start_pos().line() as u32 + 1;
@@ -656,6 +654,13 @@ fn _call_site_from_scoped_call_php<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -
     receiver_local: false,
     path_in_project: false,
   })
+}
+
+/// Whether `node` stands in a method called `name`, in whatever case.
+fn _in_method_php<'a, D: Doc>(node: &Node<'a, D>, name: &str) -> bool {
+  let method = node.ancestors().find(|n| n.kind() == "method_declaration");
+  let of = method.and_then(|m| m.field("name"));
+  of.is_some_and(|n| n.text().eq_ignore_ascii_case(name))
 }
 
 fn _call_site_from_object_creation_php<'a, D: Doc>(

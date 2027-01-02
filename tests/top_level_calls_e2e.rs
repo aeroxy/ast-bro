@@ -43,7 +43,7 @@ fn a_test_is_a_caller() {
   let rows: Vec<&str> = callers.lines().skip(1).collect();
   assert_eq!(
     rows,
-    ["src/cart.test.ts:6     depth=1 src/cart.test.ts::<module>  (Exact)"]
+    ["src/cart.test.ts:6, 10 depth=1 src/cart.test.ts::<module>  (Exact)"]
   );
   let callers = ok(&r, &["callers", "Cart.add", "."]);
   assert!(

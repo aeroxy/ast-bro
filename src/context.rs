@@ -830,9 +830,13 @@ fn callers_within(
   most: usize,
   shown: &std::collections::HashSet<String>,
 ) -> (Vec<traverse::CallHit>, bool) {
-  let mut callers = traverse::callers(calls, qn, depth, most + 1, |e| {
+  // One that calls it on a line that is less sure too has two rows.
+  let rows = 2 * (most + 1);
+  let mut callers = traverse::callers(calls, qn, depth, rows, |e| {
     !matches!(e.confidence, Confidence::Ambiguous) && !shown.contains(e.source.as_str())
   });
+  let mut listed = std::collections::HashSet::new();
+  callers.retain(|h| listed.insert(h.edge.source.clone()));
   let is_cut = callers.len() > most;
   callers.truncate(most);
   (callers, is_cut)
