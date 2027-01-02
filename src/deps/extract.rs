@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use crate::adapters::base::children_through_conditionals;
+use crate::adapters::base::collapse_ws;
 use crate::deps::graph::ImportKind;
 use crate::deps::resolver::build::Lang;
 use crate::surface::imports as surface_imports;
@@ -586,6 +587,25 @@ fn extract_scala(src: &str) -> Vec<RawImport> {
   out
 }
 
+fn scala_import<'a, D: Doc>(
+  at: &Node<'a, D>,
+  kind: ImportKind,
+  path: &str,
+  local_name: Option<String>,
+) -> RawImport {
+  RawImport {
+    spec: path.trim_start_matches("_root_.").replace('.', "/"),
+    kind,
+    line: (at.start_pos().line() + 1) as u32,
+    statement: at.text().into_owned(),
+    local_name,
+    raw_path: Some(path.to_string()),
+    namespace: false,
+    exports: Vec::new(),
+    require: false,
+  }
+}
+
 fn _walk_scala<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
   for c in node.children() {
     if !c.is_named() {
@@ -594,72 +614,74 @@ fn _walk_scala<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
     let kind = c.kind();
     let kind = kind.as_ref();
     if kind == "import_declaration" {
-      // The import's text is `import a.b.c` or `import a.b.{c, d}`.
-      let line = (c.start_pos().line() + 1) as u32;
-      let stmt = c.text().into_owned();
-      // Heuristic: take the part after `import `, split on `{` for selectors.
-      let after_kw = stmt.trim_start_matches("import").trim_start();
-      let (base, selectors) = match after_kw.split_once('{') {
-        Some((a, sel)) => (a.trim().trim_end_matches('.').to_string(), Some(sel)),
-        None => (after_kw.trim().to_string(), None),
-      };
-      if let Some(sel) = selectors {
-        let inner = sel.trim_end_matches('}');
-        for raw in inner.split(',') {
-          let part = raw.trim();
-          if part.is_empty() {
-            continue;
-          }
-          let (name, alias) = match part.split_once("=>") {
-            Some((n, a)) => (n.trim().to_string(), Some(a.trim().to_string())),
-            None => (part.to_string(), None),
-          };
-          let spec = if name == "_" {
-            base.clone()
-          } else {
-            format!("{}.{}", base, name)
-          };
-          out.push(RawImport {
-            spec: spec.replace('.', "/"),
-            kind: if name == "_" {
-              ImportKind::StarFrom
-            } else {
-              ImportKind::Bare
-            },
-            line,
-            statement: stmt.clone(),
-            local_name: alias,
-            raw_path: Some(spec),
-            namespace: false,
-            exports: Vec::new(),
-            require: false,
-          });
-        }
-      } else {
-        let kind = if base.ends_with("._") {
-          ImportKind::StarFrom
-        } else {
-          ImportKind::Bare
-        };
-        let dotted = base.trim_end_matches("._").to_string();
-        out.push(RawImport {
-          spec: dotted.replace('.', "/"),
-          kind,
-          line,
-          statement: stmt,
-          local_name: None,
-          raw_path: Some(dotted),
-          namespace: false,
-          exports: Vec::new(),
-          require: false,
-        });
-      }
+      _scala_imports(&c, out);
     } else if matches!(
       kind,
       "package_clause" | "object_definition" | "class_definition" | "trait_definition"
     ) {
       // Descend into bodies — Scala 3 allows nested imports.
       _walk_scala(&c, out);
+    }
+  }
+}
+
+/// The imports of one statement: `import a.b, c.{D => E, F => _, _}` has a
+/// path to each comma, and `_` (`*` in Scala 3) stands for every name that the
+/// same braces neither rename nor hide.
+fn _scala_imports<'a, D: Doc>(stmt: &Node<'a, D>, out: &mut Vec<RawImport>) {
+  let mut path: Vec<String> = Vec::new();
+  // A wildcard, a rename or braces end the path, which is then no import.
+  let mut closed = false;
+  for c in stmt.children().skip(1).map(Some).chain([None]) {
+    let Some(c) = c.filter(|c| c.kind() != ",") else {
+      if !closed && !path.is_empty() {
+        out.push(scala_import(stmt, ImportKind::Bare, &path.join("."), None));
+      }
+      path.clear();
+      closed = false;
+      continue;
+    };
+    let braces = c.kind() == "namespace_selectors";
+    let parts = if braces {
+      c.children().collect()
+    } else {
+      vec![c.clone()]
+    };
+    for part in parts.iter().filter(|p| p.is_named()) {
+      let text = part.text().into_owned();
+      let below = |name: &str| [path.as_slice(), &[name.to_string()]].concat().join(".");
+      match part.kind().as_ref() {
+        "comment" | "block_comment" => continue,
+        "namespace_wildcard" => {
+          if matches!(text.as_str(), "_" | "*") {
+            out.push(scala_import(
+              stmt,
+              ImportKind::StarFrom,
+              &path.join("."),
+              None,
+            ));
+          }
+        }
+        "arrow_renamed_identifier" | "as_renamed_identifier" => {
+          let named = |n: &Node<'a, D>| n.is_named() && !n.kind().ends_with("comment");
+          let names: Vec<_> = part.children().filter(named).collect();
+          if let [name, alias] = names.as_slice() {
+            let alias = Some(alias.text().into_owned());
+            out.push(scala_import(
+              stmt,
+              ImportKind::Bare,
+              &below(&name.text()),
+              alias,
+            ));
+          }
+        }
+        _ if braces => out.push(scala_import(stmt, ImportKind::Bare, &below(&text), None)),
+        _ => {
+          path.push(text);
+          continue;
+        }
+      }
+      closed = true;
     }
   }
 }
@@ -737,16 +759,31 @@ fn _walk_kotlin<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
         _walk_kotlin(&c, out);
         continue;
       }
+      // Read the children rather than slicing the node's text: the
+      // grammar swallows a comment that follows the statement into
+      // the `import_header`, so `import a.b.C` written above a KDoc
+      // block used to yield the path `a.b.C\n\n/** … */` and resolve
+      // to nothing.
       let line = (c.start_pos().line() + 1) as u32;
-      let stmt = c.text().into_owned();
-      let body = stmt.trim_start_matches("import").trim();
-      // Optional `as Quux` rename.
-      let (path, alias) = match body.split_once(" as ") {
-        Some((p, a)) => (p.trim().to_string(), Some(a.trim().to_string())),
-        None => (body.to_string(), None),
-      };
-      let is_glob = path.ends_with(".*");
-      let dotted = path.trim_end_matches(".*").to_string();
+      let mut dotted = String::new();
+      let mut alias = None;
+      let mut is_glob = false;
+      for part in c.children() {
+        match part.kind().as_ref() {
+          "identifier" => dotted = collapse_ws(&part.text()),
+          "wildcard_import" => is_glob = true,
+          "import_alias" => {
+            alias = part
+              .children()
+              .find(|a| a.kind() == "type_identifier")
+              .map(|a| collapse_ws(&a.text()))
+          }
+          _ => {}
+        }
+      }
+      if dotted.is_empty() {
+        continue;
+      }
       out.push(RawImport {
         spec: dotted.replace('.', "/"),
         kind: if alias.is_some() {
@@ -757,7 +794,7 @@ fn _walk_kotlin<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
           ImportKind::Bare
         },
         line,
-        statement: stmt,
+        statement: c.text().into_owned(),
         local_name: alias,
         raw_path: Some(dotted),
         namespace: false,

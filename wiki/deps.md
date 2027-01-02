@@ -104,9 +104,9 @@ Storage: `HashMap<String, SmallVec<[PathBuf; 2]>>`. Multi-value because suffix c
 | Rust | `use_declaration`, `mod_item` (`#[path]` aware) | `surface::imports::extract_rust_imports` |
 | Python | `import_from_statement`, `import_statement`, `__all__` | `surface::imports::extract_python_imports` + bare-`import` pass |
 | TS/JS | `import_statement` (with `import_clause`/`namespace_import`/`named_imports`), `export_statement`, top-level `require()` calls | new pass in `extract.rs` |
-| Scala | `import_declaration` with selector lists `{a => b, _}`, descends into bodies | new pass in `extract.rs` |
+| Scala | `import_declaration`: each path between commas, selector lists `{a => b, _}`, `as` and `*` of Scala 3, descends into bodies | new pass in `extract.rs` |
 | Java | `import_declaration` (regular + `static`, `.*` glob, inner-class trailing-segment) | new pass in `extract.rs` |
-| Kotlin | `import_header` / `import_directive` (with `as Quux`, `.*` glob) | new pass in `extract.rs` |
+| Kotlin | `import_header` / `import_directive` (with `as Quux`, `.*` glob), read from its child nodes: the grammar takes a comment below the last import into it, and its text then named no file | new pass in `extract.rs` |
 | C# | `using_directive` (`using A = X.Y;` aliases, `using static`, namespace bodies) | new pass in `extract.rs` |
 | Go | grouped `import (...)` + single `import_spec`; `go.mod` `module` directive | new pass in `extract.rs` |
 | Elixir | `alias` / `import` / `require` / `use` (tuple form, `as:`, `__MODULE__`, earlier aliases expanded), a `defimpl`'s protocol as an `impl` edge, then every other module name the code uses (remote-call targets, structs, modules as values, `for:` types) as `ref` edges; typespecs and `quote` bodies (except their `unquote`s) skipped | `adapters::elixir::scan_modules` |
