@@ -457,3 +457,198 @@ fn a_function_named_in_capitals_is_listed() {
     assert!(callers.contains(&format!("{caller}  (Exact)")), "{callers}");
   }
 }
+
+/// A brace in each branch of an `#if` and one for both at the end: the parser gives
+/// up there, and what follows was lost (#362).
+#[test]
+fn what_follows_an_unreadable_construct_is_kept() {
+  let r = Repo::new();
+  r.write(
+    "split.c",
+    "int first(void) { return 1; }\n#if FAST\nint run(int n) {\n#else\nint run(long n) {\n#endif\n  \
+     return step(n);\n}\nint step(int n) { return n; }\nstruct Later { int x; };\n\
+     int later(int n) { return n; }\n",
+  );
+  let map = ok(r.run(&["map", "split.c"]));
+  for entry in [
+    "int first(void)  L1",
+    "int run(long n)  L5-8",
+    "int step(int n)  L9",
+    "struct Later  L10",
+    "int later(int n)  L11",
+  ] {
+    assert!(map.contains(entry), "{entry}: {map}");
+  }
+  let callers = ok(r.run(&["callers", "step", "."]));
+  assert!(callers.contains("split.c::run"), "{callers}");
+  // A class that is never closed has all that follows as its members.
+  r.write(
+    "open.hpp",
+    "class Open {\n public:\n  int f() {\n    int x = 1;\n};\nclass Later {\n public:\n  \
+     int ok() { return 1; }\n};\nint later(int x) { return x; }\n",
+  );
+  let map = ok(r.run(&["map", "open.hpp"]));
+  for entry in [
+    "class Later  L6-9",
+    "    int ok()  L8",
+    "int later(int x)  L10",
+  ] {
+    assert!(map.contains(entry), "{entry}: {map}");
+  }
+}
+
+/// No function stands in another one, so a `{` too many ends with the next (#362).
+#[test]
+fn a_body_that_is_never_closed_holds_no_function() {
+  let r = Repo::new();
+  r.write(
+    "timer.c",
+    "\
+int poll(int n)
+{
+  for_each(i) {
+    work(i);
+  }
+  if (n) {
+    work(n);
+  return n;
+}
+
+/* Starts it. */
+static int start(void)
+{
+  return work(2);
+}
+
+#ifdef SLOW
+int stop(void) { return work(3); }
+#endif
+
+struct timer { int at; };
+int work(int n) { return n; }
+",
+  );
+  let map = ok(r.run(&["map", "timer.c"]));
+  for entry in [
+    "int poll(int n)  L1-9",
+    "int start(void)  L12-15",
+    "int stop(void)  L18",
+    "struct timer  L21",
+    "int work(int n)  L22",
+  ] {
+    assert!(map.lines().any(|line| line == entry), "{entry}: {map}");
+  }
+  assert!(!map.contains("for_each"), "{map}");
+  let callers = ok(r.run(&["callers", "work", "."]));
+  for (line, caller) in [(7, "poll"), (14, "start"), (18, "stop")] {
+    let row = format!("timer.c:{line} ");
+    let row = callers.lines().find(|l| l.starts_with(&row));
+    let is_its = row.is_some_and(|row| row.contains(&format!("timer.c::{caller} ")));
+    assert!(is_its, "{line}: {callers}");
+  }
+  // A constructor has no type.
+  r.write(
+    "env.cpp",
+    "void poll(int n) {\n  if (n) {\n  return;\n}\nEnv::Env(int n) : n_(n) { work(n); }\n",
+  );
+  let map = ok(r.run(&["map", "env.cpp"]));
+  assert!(
+    map.contains("void poll(int n)  L1-4\n") && map.contains("Env::Env(int n)  L5"),
+    "{map}"
+  );
+  // An `else` behind an `#endif` reads as the type of a function `if`.
+  r.write(
+    "else.c",
+    "int pick(int n)\n{\n#ifdef FAST\n  if (n > 1) {\n    work(1);\n  }\n#endif\n  else if (n) {\n    \
+     work(2);\n  }\n#ifdef SLOW\n  if (n > 2) {\n  }\n#endif\n  else for_each_item(a, n) {\n    \
+     work(3);\n  }\n  return last(n);\n}\nint last(int n) { return n; }\n",
+  );
+  let map = ok(r.run(&["map", "else.c"]));
+  assert!(map.contains("int pick(int n)  L1-19"), "{map}");
+  assert!(!map.contains("if(") && !map.contains("for_each"), "{map}");
+  let callers = ok(r.run(&["callers", "last", "."]));
+  assert!(callers.contains("else.c:18 "), "{callers}");
+  // A function of a macro's type can take any number of arguments.
+  r.write(
+    "log.c",
+    "int first(void)\n{\n  if (1) {\n  return 1;\n}\n\nPyAPI_FUNC(int) write_log(const char *text, ...)\n{\n  \
+     return flush();\n}\nint flush(void) { return 0; }\n",
+  );
+  let map = ok(r.run(&["map", "log.c"]));
+  assert!(
+    map.contains("write_log(const char *text, ...)  L7-10"),
+    "{map}"
+  );
+  // `for_each(i)` and the line behind it read as a function up to the next `{`.
+  r.write(
+    "sum.c",
+    "int sum(void)\n{\n  for_each(i)\n    n += get(i).at;\n  over = (n > max);\n}\n\nint get(int i)\n{\n  \
+     return i;\n}\n",
+  );
+  let map = ok(r.run(&["map", "sum.c"]));
+  assert!(map.contains("int sum(void)  L1-"), "{map}");
+  assert!(!map.contains("for_each"), "{map}");
+  // GNU C has them, and a file without an error stays as it is.
+  r.write(
+    "gnu.c",
+    "int outer(int a)\n{\n  int inner(int b) { return b; }\n  return inner(a);\n}\n",
+  );
+  let map = ok(r.run(&["map", "gnu.c"]));
+  assert!(map.contains("int outer(int a)  L1-5"), "{map}");
+  assert!(!map.contains("inner"), "{map}");
+}
+
+/// Behind a class that is never closed, `Env::open` reads as a field `Env`.
+#[test]
+fn a_method_behind_an_open_class_has_its_name() {
+  let r = Repo::new();
+  r.write(
+    "env.cpp",
+    "class Env {\n#if X\n  void f() {\n#else\n  void g() {\n#endif\n  }\n};\n\
+     void Env::open(int n) { work(n); }\nEnv* Env::get() { return 0; }\nint work(int n) { return n; }\n\
+     std::function<void(int)> Env::handler() { work(1); }\n",
+  );
+  let map = ok(r.run(&["map", "env.cpp"]));
+  for entry in ["void Env::open(int n)  L9", "Env* Env::get()  L10"] {
+    assert!(map.lines().any(|line| line == entry), "{entry}: {map}");
+  }
+  let callers = ok(r.run(&["callers", "work", "."]));
+  for name in ["::open ", "::handler "] {
+    assert!(callers.contains(name), "{name}: {callers}");
+  }
+}
+
+/// Behind such a class `namespace inner { … }` reads as a function of the type `namespace`,
+/// and as a member of the class where a `}` too many closes it.
+#[test]
+fn a_namespace_behind_an_open_class_is_one() {
+  let r = Repo::new();
+  for end in ["", "};\n"] {
+    r.write(
+      "open.hpp",
+      &format!(
+        "class Open {{\n public:\n  void run() {{\n    if (a) {{\n  }}\n}};\nnamespace inner {{\n\
+         int last(int n);\nstruct Late {{ int n; }};\nint last(int n) {{ return n; }}\n}}\n{end}"
+      ),
+    );
+    let map = ok(r.run(&["map", "open.hpp"]));
+    for entry in [
+      "namespace inner\n",
+      "struct Late  L9",
+      "int last(int n)  L10",
+    ] {
+      assert!(map.contains(entry), "{entry}: {map}");
+    }
+    assert!(!map.contains("int last(int n)  L8"), "{map}");
+  }
+  // An unnamed one is its file's alone.
+  r.write(
+    "own.cpp",
+    "class Open {\n public:\n  void run() {\n    if (a) {\n  }\n};\nnamespace {\n\
+     int last(int n) { return n; }\n}\n",
+  );
+  let map = ok(r.run(&["map", "own.cpp"]));
+  assert!(map.contains("namespace ?\n"), "{map}");
+  let map = ok(r.run(&["map", "own.cpp", "--no-private"]));
+  assert!(!map.contains("last"), "{map}");
+}
