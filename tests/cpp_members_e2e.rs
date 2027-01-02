@@ -420,6 +420,26 @@ fn a_macro_before_a_constructor_keeps_the_class() {
   assert!(map.contains("struct Spec<T, char> : Env  L10-13"), "{map}");
 }
 
+/// Where the parser still loses its way in a class, here behind a macro in lowercase, it
+/// gives the class as the type of a function. The class is listed by itself (#363).
+#[test]
+fn a_class_that_reads_as_the_type_of_a_function_is_listed() {
+  let r = Repo::new();
+  r.write(
+    "env.hpp",
+    "class Env {\n public:\n  void open() { start(); }\n  api Env(int n) : n_(n), m_(0) { start(); }\n  int size() const { return n_; }\n};\n\
+     void start() {}\n",
+  );
+  let map = ok(r.run(&["map", "env.hpp"]));
+  assert!(
+    map.contains("class Env  L1-4\n    void open()  L3\n"),
+    "{map}"
+  );
+  assert!(map.contains("size() const  L5\n"), "{map}");
+  let callers = ok(r.run(&["callers", "start", "."]));
+  assert!(callers.contains("env.hpp::Env::open"), "{callers}");
+}
+
 /// Nor does one that is a statement, or what is left of it.
 #[test]
 fn a_macro_statement_hides_no_empty_function() {
