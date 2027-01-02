@@ -1,6 +1,7 @@
 //! Macros in C and C++ source that tree-sitter reads as something else, a type or a
 //! name, and then loses what stands beside them. They are blanked before the parse.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// `source` with such macros blanked to spaces of their own length ([`Tokens::exports`],
@@ -119,6 +120,8 @@ struct Tokens<'s> {
   /// The [`ANNOTATIONS`], and those of Microsoft with their arguments ([`is_sal`]), which
   /// are none of these tokens, and the comments in macros ([`solid_mask`]).
   unknown: Vec<Range<usize>>,
+  /// See [`defined_macros`].
+  defined: HashMap<&'s str, Range<usize>>,
   /// The token that closes each `(`, and the one that opens each `)`.
   other: Vec<Option<usize>>,
   /// Where each stands.
@@ -172,6 +175,7 @@ impl<'s> Tokens<'s> {
     all.push(src.len()..src.len());
     let mut out = Self {
       source,
+      defined: defined_macros(source, &code),
       code,
       other: vec![None; all.len()],
       scopes: Vec::with_capacity(all.len()),
@@ -272,6 +276,17 @@ impl<'s> Tokens<'s> {
       };
     }
     scope
+  }
+
+  /// Whether the word `i` is a macro in front of a `(`: by its capitals, or in no body of
+  /// a class or a function, as one that this file defines.
+  fn is_macro_call(&self, i: usize) -> bool {
+    let defined = self
+      .defined
+      .get(self.text(i))
+      .filter(|_| self.scopes[i] == Scope::File);
+    let is_defined = defined.is_some_and(|bytes| bytes.contains(&self.all[i].start));
+    self.text(i + 1) == "(" && (is_defined || is_macro(self.text(i)))
   }
 
   /// Whether the token `i` stands where things are declared.
@@ -390,7 +405,8 @@ impl<'s> Tokens<'s> {
     // The last token that is no such macro.
     let (mut before, mut i) = (0, 1);
     while i < self.all.len() - 1 {
-      let is_start = is_macro(self.text(i)) && self.is_code(i) && self.begins_behind(before);
+      let may_be = is_macro(self.text(i)) || self.is_macro_call(i);
+      let is_start = may_be && self.is_code(i) && self.begins_behind(before);
       match is_start.then(|| self.past_prefix(i, before)).flatten() {
         Some(past) => {
           out.push(self.all[i].start..self.all[past - 1].end);
@@ -527,7 +543,10 @@ impl<'s> Tokens<'s> {
             ";" => may_be_call,
             _ => self.ends_line(past - 1),
           };
-          return is_constructor || is_line && is_call && is_macro(word) && self.ends_line(at - 1);
+          // Behind `each(a)`, and no `HANDLE`, which can be the type of a function `each`.
+          let is_known = self.text(first - 1) == ")" && end == at + 1 && self.is_macro_call(at);
+          let is_macro = is_known || is_macro(word);
+          return is_constructor || is_line && is_call && is_macro && self.ends_line(at - 1);
         }
         // Another macro, or the type.
         _ if is_macro(word) && end == at + 1 && !matches!(next, "*" | "&") => {
@@ -1219,6 +1238,36 @@ fn solid_mask(src: &[u8], code: &[bool]) -> (Vec<bool>, Vec<Range<usize>>) {
   (solid, in_macros)
 }
 
+/// The macros with arguments that C or C++ source defines, `each` of `#define each(T) …`, and
+/// the bytes up to their `#undef`. No word of the language is one, as `typeof` and
+/// `__attribute__` can be there.
+fn defined_macros<'s>(source: &'s str, code: &[bool]) -> HashMap<&'s str, Range<usize>> {
+  let mut out: HashMap<&str, Range<usize>> = HashMap::new();
+  let mut start = 0;
+  for line in source.split_inclusive('\n') {
+    let text = line.trim_start();
+    let at = start + line.len() - text.len();
+    start += line.len();
+    let Some(directive) = text.strip_prefix('#').filter(|_| code[at]) else {
+      continue;
+    };
+    let directive = directive.trim_start().split_once([' ', '\t']);
+    let (word, rest) = directive.unwrap_or_default();
+    let rest = rest.trim_start();
+    let is_end = |c: char| !c.is_alphanumeric() && c != '_';
+    let (name, behind) = rest.split_at(rest.find(is_end).unwrap_or(rest.len()));
+    let is_word = ATTRIBUTES.contains(&name) || TYPE_OPERATORS.contains(&name);
+    match word {
+      "define" if behind.starts_with('(') && !is_word => {
+        out.entry(name).or_insert(at..0).end = source.len();
+      }
+      "undef" => out.entry(name).or_insert(at..0).end = at,
+      _ => {}
+    }
+  }
+  out
+}
+
 /// Whether the braces opening at `open` declare something, as a class body
 /// does and a braced initializer (`st{}`, `v{1, f(2)}`) does not: a `;` at
 /// their own top level, an access label (`public:`), or a member function
@@ -1454,6 +1503,14 @@ mod tests {
   #[test]
   fn a_comment_in_a_macro() {
     check("#define NEG(a) do { \\\n  `/*` \\\n  `* unsigned` \\\n  `*/` \\\n  use(-(a)); `/* é */` \\\n} while (0) /* x */\n/* y */\n#define ONE 1 /* one */\n");
+  }
+
+  /// One that the file defines needs no capitals, where it is a statement by itself.
+  #[test]
+  fn a_macro_of_the_file() {
+    check("#define each(T) int get_##T;\n# define test(a) \\\n  void test_##a()\n`each(a)`\n`each(b)`\n\nstatic int run() { return 1; }\n`each(c);`\ntest(a) { each(d); }\nother(e)\nint stop() { return 2; }\nstruct A {\n  each(f)\n  int g;\n};\n// #define other(a)\n");
+    check("#define each(T) int get_##T;\n`each(a)`\n`each(b)`\n#undef each\nint h();\n");
+    check("#define close(x) my_close(x)\n#define open(x) my_open(x)\n#undef open\n#define typeof(x) __typeof__(x)\nHANDLE\nclose(fd_t);\nopen(int)\nint f();\ntypeof(0) g(int n);\n");
   }
 
   #[test]
