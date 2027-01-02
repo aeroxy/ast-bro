@@ -152,7 +152,7 @@ pub fn render_reverse_deps_text(
 pub fn ref_cycles_note(report: &Report) -> Option<String> {
   report.with_refs.map(|with_refs| {
         format!(
-            "# note: late imports (in a function, for type checkers, for a script's run) and `ref` edges (modules named without a directive) are left out; with them there are {} cycle(s), not {}: pass --include-refs",
+            "# note: late imports (in a function, `import()`, for type checkers, for a script's run) and `ref` edges (modules named without a directive) are left out; with them there are {} cycle(s), not {}: pass --include-refs",
             with_refs,
             report.cycles.len()
         )

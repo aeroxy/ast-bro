@@ -539,8 +539,9 @@ enum Commands {
     #[arg(long, default_value_t = crate::defaults::MIN_SIZE)]
     min_size: usize,
     /// Also count edges that do not run when a file loads: modules named
-    /// without a directive (Elixir), and Python imports in a function or
-    /// under `if TYPE_CHECKING` or `if __name__ == "__main__"`.
+    /// without a directive (Elixir), Python imports in a function or under
+    /// `if TYPE_CHECKING` or `if __name__ == "__main__"`, and JavaScript's
+    /// `import()` and a `require()` in a function.
     #[arg(long)]
     include_refs: bool,
     /// Force a fresh dep-graph build.

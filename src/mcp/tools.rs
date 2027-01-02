@@ -209,7 +209,7 @@ pub fn list() -> Value {
                   "properties": {
                       "path":     { "type": "string",  "description": format!("Repo root (default \"{}\").", crate::defaults::ROOT) },
                       "min_size": { "type": "integer", "description": format!("Drop SCCs smaller than this (default {}).", crate::defaults::MIN_SIZE), "minimum": 1 },
-                      "include_refs": { "type": "boolean", "description": "Also count edges that do not run when a file loads: modules named without a directive (Elixir), and Python imports in a function or under `if TYPE_CHECKING` or `if __name__ == \"__main__\"`. Default false." },
+                      "include_refs": { "type": "boolean", "description": "Also count edges that do not run when a file loads: modules named without a directive (Elixir), Python imports in a function or under `if TYPE_CHECKING` or `if __name__ == \"__main__\"`, and JavaScript's `import()` and a `require()` in a function. Default false." },
                       "rebuild":  { "type": "boolean", "description": "Drop the cached graph and rebuild." },
                       "json":     { "type": "boolean", "description": "Return JSON (schema `ast-bro.cycles.v1`) instead of text." }
                   }
