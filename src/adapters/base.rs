@@ -488,6 +488,68 @@ pub fn children_through_conditionals<'r, D: Doc>(node: &Node<'r, D>) -> Vec<Node
 /// the rest of the run forward.
 const STEP_BACK_LIMIT: usize = 16;
 
+/// Gives `decl` the doc comments right above `node`: of the comments there, with no blank
+/// line, no statement and no `#if` among them or below, the ones whose text `is_doc` takes.
+/// One behind other code is none of them, as in `int a; /// …`.
+pub fn document<'r, D: Doc>(
+  decl: &mut Declaration,
+  node: &Node<'r, D>,
+  src: &[u8],
+  is_doc: impl Fn(&str) -> bool,
+) {
+  let is_comment = |kind: &str| kind.ends_with("comment");
+  let is_blank = |line: &[u8]| {
+    let line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
+    line.trim_ascii().is_empty()
+  };
+  // What the parser does not see, as `REGISTER(x);` in C.
+  let is_apart = |line: &&[u8]| {
+    let line = line.trim_ascii();
+    is_blank(line) || line.starts_with(b"#") || line.ends_with(b";")
+  };
+  let mut docs = Vec::new();
+  let mut below = node.range().start;
+  // Kotlin's parser takes a comment below the last import into that import.
+  let ends_in_one = src[..below].trim_ascii_end().ends_with(b"*/");
+  let mut inside = node.prev().filter(|_| ends_in_one);
+  while let Some(n) = inside.take_if(|n| !is_comment(&n.kind())) {
+    let last = n.children().last();
+    inside = last;
+  }
+  let mut take = |comment: &Node<'r, D>| {
+    let range = comment.range();
+    let mut before = src[..range.start].rsplit(|b| *b == b'\n');
+    let lines: Vec<&[u8]> = src[range.end..below].split(|b| *b == b'\n').collect();
+    // Between the comment's own line and the one below.
+    let between = lines.get(1..lines.len() - 1).unwrap_or_default();
+    // `/** … */ REGISTER(x);`
+    let is_of_other = lines[0].trim_ascii().ends_with(b";");
+    let is_near =
+      !is_of_other && before.next().is_some_and(is_blank) && !between.iter().any(is_apart);
+    if is_near {
+      below = range.start;
+      docs.push((range.start, comment.text().to_string()));
+    }
+    is_near
+  };
+  match &inside {
+    Some(comment) if take(comment) => walk_back(comment, is_comment, &mut take),
+    Some(_) => None,
+    None => walk_back(node, is_comment, &mut take),
+  };
+  docs.retain(|(_, text)| is_doc(text));
+  if let Some((start, _)) = docs.last() {
+    decl.doc_start_byte = *start;
+    decl.docs = docs.into_iter().rev().map(|(_, text)| text).collect();
+  }
+}
+
+/// Whether the comment `text` is one of the kind `/** … */`, and no `/*** … ***/`.
+pub fn is_block_doc(text: &str) -> bool {
+  let rest = text.strip_prefix("/**");
+  rest.is_some_and(|rest| !rest.starts_with(['*', '/', '<']))
+}
+
 /// Hand `step` the siblings before `node`, nearest first, for as long as
 /// `kind_ok` accepts each one's kind and `step` returns `true`: the walk that
 /// collects a doc comment or a run of attributes above a declaration. Returns

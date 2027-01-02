@@ -1,6 +1,6 @@
 use super::base::{
-  children_through_conditionals, collapse_ws, field_text, walk_preorder, walk_preorder_built,
-  LanguageAdapter,
+  children_through_conditionals, collapse_ws, document, field_text, is_block_doc, walk_preorder,
+  walk_preorder_built, LanguageAdapter,
 };
 use super::cpp_macros::{code_mask, is_macro};
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
@@ -473,12 +473,30 @@ fn _walk_namespace<'a, D: Doc>(
   for child in children {
     let start = out.len();
     _namespace_item(&child, src, protos, out);
+    _document(&mut out[start..], &child, src);
     let item = _templated(&child);
     if item.kind() == "function_definition" {
       if let Some(decl) = item.field("declarator") {
         protos.link(&child, &decl, item.range().start, &mut out[start..]);
       }
     }
+  }
+}
+
+/// Gives the first of `decls` the doc comment above the item `node` that declares them.
+fn _document<'a, D: Doc>(decls: &mut [Declaration], node: &Node<'a, D>, src: &[u8]) {
+  let is_doc = |text: &str| {
+    let line = text.strip_prefix("///").or(text.strip_prefix("//!"));
+    let line = line.or(text.strip_prefix("/*!"));
+    is_block_doc(text) || line.is_some_and(|rest| !rest.starts_with(['/', '<']))
+  };
+  // What stands above `extern "C" {` is about all in it.
+  let body = node
+    .field("body")
+    .filter(|_| node.kind() == "linkage_specification");
+  let is_block = body.is_some_and(|b| b.kind() == "declaration_list");
+  if let Some(first) = decls.first_mut().filter(|_| !is_block) {
+    document(first, node, src, is_doc);
   }
 }
 
@@ -918,6 +936,7 @@ fn _friends<'a, D: Doc>(
       decl.start_line = whole.start_pos().line() + 1;
       decl.start_byte = at;
       decl.doc_start_byte = at;
+      _document(std::slice::from_mut(&mut decl), &whole, src);
       out.push(decl);
     }
     false
@@ -1049,7 +1068,9 @@ fn _class_to_decl_named<'a, D: Doc>(
 
   if let Some(b) = body {
     for child in children_through_conditionals(&b) {
+      let start = children.len();
       _class_member(&child, src, &mut children);
+      _document(&mut children[start..], &child, src);
     }
   }
 
