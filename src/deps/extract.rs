@@ -808,7 +808,8 @@ fn csharp_using<D: Doc>(node: &Node<'_, D>) -> Option<RawImport> {
     if part.kind() == "comment" {
       return false;
     }
-    if part.children().next().is_none() {
+    // `using Point = (int x, int y);` is shown as written.
+    if part.kind() == "tuple_type" || part.children().next().is_none() {
       dotted.push_str(&part.text());
       return false;
     }

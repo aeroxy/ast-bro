@@ -48,6 +48,16 @@ fn csharp_deps_omits_using_directives_after_a_literal_true_branch() {
   );
 }
 
+#[test]
+fn csharp_deps_prints_the_alias_of_a_tuple_as_written() {
+  let d = tempfile::tempdir().unwrap();
+  let source = "using Point = (int x, int y);\nclass A {}\n";
+  write_in(d.path(), "A.cs", source);
+  let (code, out, err) = run_in(d.path(), &["deps", "A.cs"]);
+  assert_eq!(code, 0, "{out}\n{err}");
+  assert!(out.contains("(int x, int y)"), "{out}");
+}
+
 fn assert_csharp_branch_dependency(source: &str) {
   let d = tempfile::tempdir().unwrap();
   write_in(
