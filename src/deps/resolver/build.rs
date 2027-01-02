@@ -412,7 +412,11 @@ fn index_path_suffixes(
 /// well under a second.
 fn extract_package_and_types(path: &Path, lang: Lang) -> Option<(Option<String>, Vec<String>)> {
   let src = crate::file_filter::read_source(path).ok()?;
-  let mut package: Option<String> = None;
+  let src = src.trim_start_matches('\u{feff}');
+  let mut package = match lang {
+    Lang::Scala => scala_package(src),
+    _ => None,
+  };
   let mut types: Vec<String> = Vec::new();
 
   for raw in src.lines() {
@@ -423,22 +427,15 @@ fn extract_package_and_types(path: &Path, lang: Lang) -> Option<(Option<String>,
 
     // Package / namespace declaration.
     if package.is_none() {
-      match lang {
-        Lang::Java | Lang::Kotlin | Lang::Scala => {
-          if let Some(rest) = line.strip_prefix("package ") {
-            package = package_name(rest).map(str::to_string);
-          }
-        }
-        Lang::CSharp => {
-          if let Some(rest) = line
-            .strip_prefix("namespace ")
-            .or_else(|| line.strip_prefix("internal namespace "))
-          {
-            package = package_name(rest).map(str::to_string);
-          }
-        }
-        _ => {}
-      }
+      let name = match lang {
+        Lang::Java | Lang::Kotlin => line.strip_prefix("package "),
+        Lang::CSharp => line
+          .strip_prefix("namespace ")
+          .or_else(|| line.strip_prefix("internal namespace ")),
+        _ => None,
+      };
+      let name = name.map(|rest| package_name(rest.trim_start()).0);
+      package = name.filter(|name| !name.is_empty()).map(str::to_string);
     }
 
     // Top-level types.
@@ -506,11 +503,66 @@ fn extract_package_and_types(path: &Path, lang: Lang) -> Option<(Option<String>,
   Some((package, types))
 }
 
-/// The name in `rest`, what follows `package` or `namespace` on a line.
-fn package_name(rest: &str) -> Option<&str> {
-  let is_end = |c: char| c.is_whitespace() || matches!(c, ';' | '{' | '/');
-  let name = rest.trim_start().split(is_end).next();
-  name.filter(|name| !name.is_empty())
+/// The package that the clauses at the top of a Scala file open together: `shop.data` for
+/// `package shop` and `package data` (#355). One with braces counts only as the first, as
+/// other types can follow it.
+fn scala_package(src: &str) -> Option<String> {
+  let (mut names, mut rest) = (Vec::new(), past_comments(src));
+  while let Some(clause) = rest.strip_prefix("package") {
+    let (name, behind) = package_name(past_comments(clause));
+    if !clause.starts_with([' ', '\t', '\n', '/']) || matches!(name, "" | "object") {
+      break;
+    }
+    rest = past_comments(behind);
+    let is_block = rest.starts_with(['{', ':']);
+    if !is_block || names.is_empty() {
+      names.push(name);
+    }
+    if is_block {
+      break;
+    }
+  }
+  (!names.is_empty()).then(|| names.join("."))
+}
+
+/// `text` behind the blanks, the `;` and the comments at its start, which can be nested.
+fn past_comments(mut text: &str) -> &str {
+  loop {
+    text = text.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+    if text.starts_with("//") {
+      text = text.split_once('\n').map_or("", |(_, rest)| rest);
+      continue;
+    }
+    let (mut depth, mut at) = (0, 0);
+    loop {
+      match text.as_bytes().get(at..at + 2) {
+        Some(b"/*") => (depth, at) = (depth + 1, at + 2),
+        Some(b"*/") if depth > 0 => (depth, at) = (depth - 1, at + 2),
+        Some(_) if depth > 0 => at += 1,
+        None if depth > 0 => return "",
+        _ => {}
+      }
+      if depth == 0 {
+        break;
+      }
+    }
+    if at == 0 {
+      return text;
+    }
+    text = &text[at..];
+  }
+}
+
+/// The name of a package or a namespace that `text` starts with, and the rest. A part in
+/// backticks can have any character.
+fn package_name(text: &str) -> (&str, &str) {
+  let mut is_quoted = false;
+  let end = text.find(|c: char| {
+    is_quoted ^= c == '`';
+    let is_end = c.is_whitespace() || matches!(c, ';' | '{' | '/' | ':');
+    c == '\n' || !is_quoted && is_end
+  });
+  text.split_at(end.unwrap_or(text.len()))
 }
 
 fn pick_after(line: &str, keywords: &[&str]) -> Option<String> {

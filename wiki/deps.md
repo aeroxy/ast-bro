@@ -91,7 +91,7 @@ Plus three language-specific augmentations:
 | Language | Extra index entries |
 |---|---|
 | Python `__init__.py` | parent dir (`pkg/__init__.py` → `pkg`, `pkg/__init__`) so `import a.b` finds `a/b/__init__.py` |
-| Java / Kotlin / Scala / C# | `<package>/<TypeName>` for every top-level type, parsed from each file's `package` / `namespace` declaration |
+| Java / Kotlin / Scala / C# | `<package>/<TypeName>` for every top-level type, parsed from each file's `package` / `namespace` declaration, which Scala can write in several `package` lines (#355) |
 
 Storage: `HashMap<String, SmallVec<[PathBuf; 2]>>`. Multi-value because suffix collisions happen (`utils.py` may exist in two packages); `pick_closest` breaks ties by max common-prefix length with the importer. Built once per `build_graph` call (single parallel walk via `WalkBuilder` + rayon).
 
