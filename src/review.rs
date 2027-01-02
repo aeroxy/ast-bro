@@ -659,8 +659,13 @@ impl<'g> UnresolvedByName<'g> {
     let mut by_name: HashMap<String, Vec<&CallEdge>> = HashMap::new();
     let mut by_receiver: HashMap<String, Vec<&CallEdge>> = HashMap::new();
     let mut outside: HashMap<String, Vec<&CallEdge>> = HashMap::new();
-    // A call of a value, such as a parameter, names no declaration.
-    let is_named = |e: &&CallEdge| e.receiver_scope != ReceiverScope::Own;
+    // A call of a value, such as a parameter, or on a global of the runtime names no declaration.
+    let is_named = |e: &&CallEdge| {
+      !matches!(
+        e.receiver_scope,
+        ReceiverScope::Own | ReceiverScope::Runtime
+      )
+    };
     for edges in calls.forward.values() {
       for e in edges.iter().filter(is_named) {
         // An external target is resolved, to another package: it does not

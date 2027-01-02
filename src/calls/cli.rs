@@ -615,6 +615,10 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
       if matches!(e.kind, CallKindCompat::Construct) {
         continue; // already counted above
       }
+      // `Promise.all()` in a file that binds no `Promise` is the runtime's.
+      if e.receiver_scope == crate::core::ReceiverScope::Runtime {
+        continue;
+      }
       if !same_type_space(&e.source, type_qn) {
         continue;
       }

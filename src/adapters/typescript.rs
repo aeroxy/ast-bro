@@ -1752,6 +1752,37 @@ fn _ts_type_name<'a, D: Doc>(ty: &Node<'a, D>, generics: &[String]) -> Option<St
   (!TS_UNTYPED.contains(&name.as_str()) && !generics.contains(&name)).then_some(name)
 }
 
+/// JavaScript's own globals that have methods of their own, and `console`. Left out are the
+/// DOM's and Node's, which differ by runtime, and `Map` and `Symbol`, as a script without
+/// imports may declare a class of that name for the project's other scripts.
+const TS_GLOBALS: &[&str] = &[
+  "Array", "Date", "Error", "Function", "Intl", "JSON", "Math", "Number", "Object", "Promise",
+  "Reflect", "RegExp", "String", "console",
+];
+
+/// Whether `call` is on one of [`TS_GLOBALS`] that nothing around it binds, or on a
+/// part of one: `JSON.parse()`, `Object.prototype.toString.call()`. What a global
+/// returns may be the project's: `Object.values(carts)[0].total()`.
+fn _ts_on_global<'a, D: Doc>(own: &mut OwnNames, call: &Node<'a, D>) -> bool {
+  let callee = call.field("function").or_else(|| call.field("constructor"));
+  let Some(mut n) = callee.map(|c| _ts_bare(&c, false)) else {
+    return false;
+  };
+  if n.kind() != "member_expression" {
+    return false;
+  }
+  while n.kind() == "member_expression" {
+    match n.field("object") {
+      Some(object) => n = _ts_bare(&object, false),
+      None => return false,
+    }
+  }
+  let name = n.text();
+  n.kind() == "identifier"
+    && TS_GLOBALS.contains(&name.as_ref())
+    && own.at(&name, call.range().start).is_none()
+}
+
 /// The calls in the `body` of the function `func`.
 fn _calls_of<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut calls = Vec::new();
@@ -1764,6 +1795,32 @@ fn _calls_of<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>, src: &[u8]) -> 
 /// What the top of the file `root` binds.
 fn _ts_file_names<'a, D: Doc>(root: &Node<'a, D>) -> FileNames {
   let mut own = OwnNames::default();
+  // Every way to give the file a global's name, for `_ts_on_global`. What is bound below
+  // comes after it and so counts for the other calls.
+  crate::adapters::base::walk_preorder(root, |n| {
+    let kind = n.kind();
+    let name = match kind.as_ref() {
+      "internal_module"
+      | "module"
+      | "class_declaration"
+      | "abstract_class_declaration"
+      | "enum_declaration"
+      | "variable_declarator" => n.field("name"),
+      "import_alias" => n.children().find(|c| c.kind() == "identifier"),
+      "assignment_expression" => n.field("left"),
+      _ => None,
+    };
+    let name = name.map(|n| n.text().to_string()).unwrap_or_default();
+    let of_global = ["globalThis.", "global.", "window."];
+    let name = of_global
+      .iter()
+      .find_map(|g| name.strip_prefix(g))
+      .unwrap_or(&name);
+    if TS_GLOBALS.contains(&name) {
+      own.bind(name, root.range(), Bound::Open);
+    }
+    !kind.contains("function") && kind != "class_body"
+  });
   // An import is there from the start, wherever it stands.
   let is_import = |s: &Node<'a, D>| s.kind() == "import_statement";
   let (imports, others): (Vec<_>, Vec<_>) = root.children().partition(is_import);
@@ -2140,6 +2197,9 @@ fn _walk_calls_in_body<'a, D: Doc>(
       if let Some(cs) = call.as_mut().filter(|_| at.start < object).filter(on_this) {
         cs.receiver = Some("(this)".to_string());
         cs.receiver_scope = ReceiverScope::Own;
+      }
+      if let Some(cs) = call.as_mut().filter(|_| _ts_on_global(&mut own, node)) {
+        cs.receiver_scope = ReceiverScope::Runtime;
       }
       out.extend(call.and_then(|cs| own.mark(cs, at.start)));
     }
