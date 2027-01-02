@@ -4755,3 +4755,27 @@ fn ts_workspace_and_nested_tsconfig_edits_keep_call_graph_in_parity() {
     ],
   );
 }
+
+/// Each class leaves its own method out of what `super().__init__()` can be, and no method
+/// takes `self.sink.close()` for itself, but the edges hold one list each (#198).
+#[test]
+fn calls_that_leave_out_their_caller_share_their_candidates() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path();
+  for i in 0..20 {
+    let text = format!(
+      "import nn\n\n\nclass Net{i}(nn.Module):\n    def __init__(self): super().__init__()\n\n    \
+       def settle(self): self.sink.settle()\n"
+    );
+    write(root, &format!("n{i}.py"), &text);
+  }
+  let graph = ensure_with_calls(root, true).unwrap();
+  let calls = graph.calls.as_ref().unwrap();
+  for name in ["__init__", "settle"] {
+    let edges = calls.forward.values().flatten();
+    let edges = edges.filter(|e| e.target.name_or_raw() == name);
+    let lists: Vec<_> = edges.map(|e| e.candidates.as_ptr()).collect();
+    assert_eq!(lists.len(), 20, "{name}");
+    assert!(lists.iter().all(|list| *list == lists[0]), "{name}");
+  }
+}

@@ -748,6 +748,12 @@ struct JsonUnattributed<'a> {
   candidates: Vec<&'a Qn>,
 }
 
+/// What the open call `e` can reach.
+fn meant(e: &CallEdge) -> Vec<&Qn> {
+  let is_meant = |qn: &&Qn| !crate::calls::resolve::is_below_super(e, qn);
+  e.candidates.iter().filter(is_meant).collect()
+}
+
 fn json_unattributed(edges: &[CallEdge]) -> Vec<JsonUnattributed<'_>> {
   edges
     .iter()
@@ -759,7 +765,7 @@ fn json_unattributed(edges: &[CallEdge]) -> Vec<JsonUnattributed<'_>> {
       line: e.line,
       confidence: e.confidence.as_str(),
       receiver: e.receiver.as_deref(),
-      candidates: e.candidates.iter().collect(),
+      candidates: meant(e),
     })
     .collect()
 }
@@ -836,7 +842,7 @@ pub fn render_callers_json(
         depth: h.depth,
         definition: several.then(|| g.qn.as_str()),
         confidence: h.edge.confidence.as_str(),
-        candidates: h.edge.candidates.iter().collect(),
+        candidates: meant(&h.edge),
       })
     })
     .collect();
@@ -940,7 +946,7 @@ pub fn render_callees_json(
         depth: None,
         definition: several.then(|| g.qn.as_str()),
         confidence: e.confidence.as_str(),
-        candidates: e.candidates.iter().collect(),
+        candidates: meant(e),
       })
     })
     .collect();

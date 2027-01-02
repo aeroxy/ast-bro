@@ -442,7 +442,8 @@ pub fn unattributed_callers(graph: &CallGraph, deps: &DepGraph, targets: &[Qn]) 
           .entry(e.candidates.as_ptr())
           .or_insert_with(|| e.candidates.iter().any(|c| target_set.contains(c)))
       };
-      if hit && receiver_admits(graph, e, &scopes, &modules) {
+      let is_meant = |t: &Qn| !crate::calls::resolve::is_below_super(e, t);
+      if hit && targets.iter().any(is_meant) && receiver_admits(graph, e, &scopes, &modules) {
         out.push(e.clone());
       }
     }

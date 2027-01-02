@@ -1,19 +1,20 @@
-//! What a call without a receiver, or on `self`, reaches in its own file (#380).
+//! What a call without a receiver, on `self` or on `super` reaches in its own file (#380,
+//! #168).
 //!
 //! The scopes around the caller count from the inside out, and a class among them has what it
 //! inherits in the file. Nothing here depends on another file, so the update keeps such a
 //! match, and asks here whether an edge is one.
 
 use crate::calls::graph::{type_key, CallEdge, CallKindCompat, CallableMeta, Qn, TypeMeta};
-use crate::calls::receiver::{TypeTables, WALK_CAP};
+use crate::calls::receiver::{interfaces_have_bodies, TypeTables, WALK_CAP};
 use crate::calls::resolve::{
-  admits_by_method_rule, admits_on_object, bare_call_reaches_methods, qn_lang,
+  admits_by_method_rule, admits_on_object, bare_call_reaches_methods, is_on_base, qn_lang,
 };
 use crate::core::strip_type_arguments;
 use crate::deps::resolver::Lang;
 use std::collections::{HashMap, HashSet};
 
-/// A call without a receiver, or on `self`.
+/// A call without a receiver, on `self` or on `super`.
 pub(crate) struct OwnCall<'a> {
   pub lang: Option<Lang>,
   pub source: &'a Qn,
@@ -86,6 +87,10 @@ impl<'a> OwnCall<'a> {
       let is_cpp = self.lang == Some(Lang::Cpp);
       holds(scope).or_else(|| is_cpp.then(unnamed).flatten())
     };
+    if self.is_on_base() {
+      let class = types.class_around(self.source)?;
+      return self.known_member(class.as_str(), types, &has);
+    }
     // What a C++ class only declares stands outside of it too: `void Env::close() { … }`.
     let outside = |class: &str| {
       let (class, mut around) = (Qn::new(class), class);
@@ -153,6 +158,10 @@ impl<'a> OwnCall<'a> {
     }
   }
 
+  fn is_on_base(&self) -> bool {
+    is_on_base(self.lang, self.receiver, self.source)
+  }
+
   /// What the scope `class` has by `has`, itself or from a type of its file that it extends,
   /// and last from the companions of those in Kotlin. A class comes before an interface, and
   /// there is no answer where that may be one of another file.
@@ -185,23 +194,30 @@ impl<'a> OwnCall<'a> {
     Some(all.iter().find_map(companion))
   }
 
-  /// [`Self::member`] for [`Bases::Known`]. An interface has no method to call.
+  /// [`Self::member`] for [`Bases::Known`]. An interface has a method to call in few
+  /// languages, and a call on `super` is none of the class itself.
   fn known_member(
     &self,
     class: &str,
     types: &TypeTables,
     has: &impl Fn(&str) -> Option<Qn>,
   ) -> Option<Qn> {
-    if let Some(found) = has(class) {
-      return Some(found);
+    let own = has(class).filter(|_| !self.is_on_base());
+    if own.is_some() {
+      return own;
     }
-    for (class, meta, has_all) in self.lineage(class, types) {
-      let found = has(class.as_str()).filter(|_| meta.kind != "interface");
-      if found.is_some() || !has_all {
+    let mut of_interface = None;
+    for (qn, meta, has_all) in self.lineage(class, types) {
+      let found = has(qn.as_str()).filter(|_| qn.as_str() != class);
+      if meta.kind != "interface" && found.is_some() {
         return found;
       }
+      if !has_all {
+        return None;
+      }
+      of_interface = of_interface.or(found);
     }
-    None
+    of_interface.filter(|_| interfaces_have_bodies(self.lang))
   }
 
   /// The type `class` and those of its file that it extends, in the order in which their
@@ -225,7 +241,9 @@ impl<'a> OwnCall<'a> {
         is_shared = true;
         continue;
       }
-      let written: Vec<&String> = meta.bases.iter().chain(&meta.self_types).collect();
+      // `self: Other =>` of a Scala trait is no base.
+      let others = meta.self_types.iter().filter(|_| !self.is_on_base());
+      let written: Vec<&String> = meta.bases.iter().chain(others).collect();
       let bases = written.iter();
       let bases = bases.filter_map(|base| type_in_file(&class, base, types));
       let bases: Vec<Qn> = bases.collect();

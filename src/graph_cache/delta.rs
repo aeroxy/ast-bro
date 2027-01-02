@@ -450,9 +450,12 @@ pub fn apply_delta_to_calls(
     let call = OwnCall::of(e, name);
     let found = call.target(&receiver_tables, &calls.callable_meta, is_defined, only)?;
     let named = symbols.named(name);
+    let receiver = e.receiver.as_deref();
+    let on_self =
+      receiver.is_some() && !resolve::is_on_base(Lang::from_path(&e.file), receiver, &e.source);
     let is_test = || marks.is_marked(&e.source) || test_files.contains(e.source.file());
     let is_sure = || !receiver::is_overridden(&e.source, &found, named, is_test, &receiver_tables);
-    (e.receiver.is_none() || is_sure()).then_some(found)
+    (!on_self || is_sure()).then_some(found)
   };
   // A class below can override what is called on `cls` too, which has no type.
   let is_typed = |e: &crate::calls::graph::CallEdge| {
@@ -461,15 +464,16 @@ pub fn apply_delta_to_calls(
   };
   // Whether an `Exact` match in the caller's own file is pass A's, which no
   // other file changes but by a class below the caller's, and not pass B's by
-  // the name or the type of `self`.
+  // the name or the type of `self` or `super` (#380, #168).
   let is_own_match = |e: &crate::calls::graph::CallEdge, qn: &Qn| {
     let receiver = e.receiver.as_deref();
-    let by_scope = resolve::receiver_is_self_like(receiver)
-      && !resolve::receiver_is_scope_shifting(receiver)
-      && is_function(qn);
+    let on_base = resolve::is_on_base(Lang::from_path(&e.file), receiver, &e.source);
+    let by_scope =
+      resolve::receiver_is_self_like(receiver) && !resolve::receiver_is_scope_shifting(receiver);
     // Most stand beside the caller.
     let scope = |qn: &Qn| qn.as_str().len() - qn.name().len();
-    if !by_scope || qn.as_str()[..scope(qn)] == e.source.as_str()[..scope(&e.source)] {
+    let is_beside = || qn.as_str()[..scope(qn)] == e.source.as_str()[..scope(&e.source)];
+    if !is_function(qn) || !on_base && (!by_scope || is_beside()) {
       return true;
     }
     own_target(e, qn.name()).as_ref() == Some(qn)
@@ -623,6 +627,11 @@ pub fn apply_delta_to_calls(
               && !(e.confidence == crate::calls::graph::Confidence::Exact
                 && Path::new(qn.file()) == e.file
                 && resolve::receiver_is_self_like(e.receiver.as_deref())
+                && is_own_match(e, qn)))
+            // So is one on `super`, whose bases are other files' (#168).
+            || (resolve::is_on_base(Lang::from_path(&e.file), e.receiver.as_deref(), &e.source)
+              && !(e.confidence == crate::calls::graph::Confidence::Exact
+                && Path::new(qn.file()) == e.file
                 && is_own_match(e, qn)))
             // A call whose receiver names an import binding: whether the
             // binding's module is external can change with this update
@@ -997,6 +1006,7 @@ pub fn apply_delta_to_calls(
       let caller_file = crate::calls::pass::file_rel(root, &root.join(&e.file));
       let call = crate::calls::receiver::Call {
         lang,
+        source: &e.source,
         name,
         receiver: recv,
         receiver_type: e.receiver_type.as_deref(),
@@ -1014,7 +1024,13 @@ pub fn apply_delta_to_calls(
         ),
         file: &caller_file,
       };
-      let (cands, hold) = match crate::calls::receiver::narrow(&call, cands, &receiver_tables) {
+      let on_base = resolve::is_on_base(lang, recv, &e.source);
+      let on_base = on_base.then(|| receiver_tables.class_around(&e.source));
+      let narrowed = match on_base.flatten() {
+        Some(class) => receiver::on_base(lang, &class, cands, &receiver_tables),
+        None => receiver::narrow(&call, cands, &receiver_tables),
+      };
+      let (cands, hold, all) = match narrowed {
         Narrowed::Typed { cands, .. } if cands.is_empty() => {
           // What a cold build leaves: bare, with no candidates, ruled out.
           e.confidence = crate::calls::graph::Confidence::Ambiguous;
@@ -1028,8 +1044,9 @@ pub fn apply_delta_to_calls(
           e.candidates.clear();
           continue;
         }
-        Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => (cands, false),
-        Narrowed::Hold(cands) => (cands, true),
+        Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => (cands, false, Vec::new()),
+        Narrowed::Likely { cands, all } => (cands, false, all),
+        Narrowed::Hold(cands) => (cands, true, Vec::new()),
       };
       if cands.is_empty() {
         // What a cold build leaves: bare, with no candidates. Leaving
@@ -1057,20 +1074,24 @@ pub fn apply_delta_to_calls(
         continue;
       }
       let src_file = root.join(&e.file);
-      let (target, confidence, candidates) = crate::calls::resolve::disambiguate(
-        deps,
-        &src_file,
-        &e.source,
-        e.receiver.as_deref(),
-        name,
-        cands,
-        hold,
-        closure(),
-        &lists,
-      );
-      e.target = target;
-      e.confidence = confidence;
-      e.candidates = candidates;
+      let pick = |cands, hold| {
+        crate::calls::resolve::disambiguate(
+          deps,
+          &src_file,
+          &e.source,
+          e.receiver.as_deref(),
+          name,
+          cands,
+          hold,
+          closure(),
+          &lists,
+        )
+      };
+      let mut picked = pick(cands, hold);
+      if !all.is_empty() && !matches!(picked.0, CallTarget::Resolved(_)) {
+        picked = pick(all, true);
+      }
+      (e.target, e.confidence, e.candidates) = picked;
     }
   });
 

@@ -165,7 +165,7 @@ pub fn run_with_table(
   // ---------- Per file: pass A + B, then pass C with the dep graph. ----------
   let resolve_file = |fp: FilePass| {
     let mut forward: HashMap<Qn, Vec<CallEdge>> = HashMap::new();
-    let mut ambiguous_buffer: Vec<(RawEdge, Vec<&Cand>, bool)> = Vec::new();
+    let mut ambiguous_buffer: Vec<(RawEdge, Vec<&Cand>, bool, Vec<&Cand>)> = Vec::new();
     let file_is_test = OnceCell::new();
     // What each import leads to, looked up on disk once rather than per call.
     // A name on `self` is a member, and one the caller binds itself a local:
@@ -336,7 +336,7 @@ pub fn run_with_table(
             forward.entry(edge.source.clone()).or_default().push(edge);
           }
           Scoped::Ambiguous(cands) => {
-            ambiguous_buffer.push((raw, cands, false));
+            ambiguous_buffer.push((raw, cands, false, Vec::new()));
           }
         }
         continue;
@@ -386,7 +386,7 @@ pub fn run_with_table(
             forward.entry(edge.source.clone()).or_default().push(edge);
           }
           Scoped::Ambiguous(cands) => {
-            ambiguous_buffer.push((raw, cands, false));
+            ambiguous_buffer.push((raw, cands, false, Vec::new()));
           }
         }
         continue;
@@ -485,6 +485,9 @@ pub fn run_with_table(
       // `super.m()` receiver names the parent type — also never the
       // caller's own scope.)
       let scope_shifting = receiver_is_scope_shifting(raw.receiver.as_deref());
+      let on_base = is_on_base(lang, raw.receiver.as_deref(), &raw.source)
+        .then(|| types.class_around(&raw.source))
+        .flatten();
 
       // -------- Pass A: same-file -------- //
       // A held import is no call on this file's own declarations, whatever
@@ -493,7 +496,7 @@ pub fn run_with_table(
       // construction there too, and a call.
       let literal = construct::is_literal(lang, raw.kind, raw.receiver.as_deref());
       if held.is_none() && !literal && defined_by_name.contains_key(raw.bare_name.as_str()) {
-        let local_target = if self_like && !scope_shifting {
+        let local_target = if self_like && !scope_shifting || on_base.is_some() {
           let call = OwnCall {
             lang,
             source: &raw.source,
@@ -507,12 +510,13 @@ pub fn run_with_table(
           let only = |callable| only_ones.get(&(callable, call.name)).copied();
           let found = call.target(types, callable_meta, |qn| defined_qns.contains(qn), only);
           let named = symbols.named(&raw.bare_name);
+          let on_self = call.receiver.is_some() && on_base.is_none();
           let is_test = || {
             marks.is_marked(&raw.source)
               || *file_is_test.get_or_init(|| marks.is_test_file(&fp.file))
           };
           let is_sure = |qn: &Qn| !receiver::is_overridden(&raw.source, qn, named, is_test, types);
-          found.filter(|qn| call.receiver.is_none() || is_sure(qn))
+          found.filter(|qn| !on_self || is_sure(qn))
         } else if raw.receiver_type.is_some() {
           // A receiver with a type is a value, also where a local binding
           // shadows a class of its name (`go(Service: Other)`, then
@@ -923,6 +927,7 @@ pub fn run_with_table(
       // The receiver's type, or a builtin method name; see `calls::receiver`.
       let call = receiver::Call {
         lang,
+        source: &raw.source,
         name: &raw.bare_name,
         receiver: raw.receiver.as_deref(),
         receiver_type: raw.receiver_type.as_deref(),
@@ -940,7 +945,11 @@ pub fn run_with_table(
         ),
         file: &caller_file,
       };
-      let (cands, hold) = match receiver::narrow(&call, cands, types) {
+      let narrowed = match &on_base {
+        Some(class) => receiver::on_base(lang, class, cands, types),
+        None => receiver::narrow(&call, cands, types),
+      };
+      let (cands, hold, all) = match narrowed {
         Narrowed::Typed { cands, exact: true } => {
           let edge = raw_to_edge(
             raw,
@@ -966,8 +975,9 @@ pub fn run_with_table(
           forward.entry(edge.source.clone()).or_default().push(edge);
           continue;
         }
-        Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => (cands, false),
-        Narrowed::Hold(cands) => (cands, true),
+        Narrowed::Typed { cands, .. } | Narrowed::Unchanged(cands) => (cands, false, Vec::new()),
+        Narrowed::Likely { cands, all } => (cands, false, all),
+        Narrowed::Hold(cands) => (cands, true, Vec::new()),
       };
       if cands.len() == 1 && !has_receiver && !hold {
         let edge = raw_to_edge(
@@ -981,7 +991,7 @@ pub fn run_with_table(
       } else if !cands.is_empty() {
         // Defer to pass C — either ambiguous (>1) or
         // receiver-bearing single match.
-        ambiguous_buffer.push((raw, cands, hold));
+        ambiguous_buffer.push((raw, cands, hold, all));
       } else {
         // 0 candidates: keep as Bare. Could be external, could
         // be dynamically dispatched. We don't try to distinguish
@@ -1000,18 +1010,25 @@ pub fn run_with_table(
 
     // ---------- Pass C: dep-graph disambiguation for ambiguous bares. ----------
     let closure = OnceCell::new();
-    for (raw, cands, hold) in ambiguous_buffer {
-      let (target, confidence, candidates) = disambiguate(
-        deps,
-        &fp.file,
-        &raw.source,
-        raw.receiver.as_deref(),
-        &raw.bare_name,
-        cands,
-        hold,
-        closure.get_or_init(|| reach.closure(&fp.file)),
-        lists,
-      );
+    for (raw, cands, hold, all) in ambiguous_buffer {
+      let pick = |cands, hold| {
+        disambiguate(
+          deps,
+          &fp.file,
+          &raw.source,
+          raw.receiver.as_deref(),
+          &raw.bare_name,
+          cands,
+          hold,
+          closure.get_or_init(|| reach.closure(&fp.file)),
+          lists,
+        )
+      };
+      let mut picked = pick(cands, hold);
+      if !all.is_empty() && !matches!(picked.0, CallTarget::Resolved(_)) {
+        picked = pick(all, true);
+      }
+      let (target, confidence, candidates) = picked;
       let edge = raw_to_edge(
         raw,
         target,
@@ -1168,6 +1185,56 @@ pub(crate) fn receiver_is_self_like(recv: Option<&str>) -> bool {
   )
 }
 
+/// Whether a call in `source` is on the base of its class: `super.run()`, also
+/// for PHP's `parent::run()`, Python's `super().run()` and C#'s `base.Run()`.
+pub(crate) fn is_on_base(lang: Option<Lang>, recv: Option<&str>, source: &Qn) -> bool {
+  let Some(recv) = recv else {
+    return false;
+  };
+  match lang {
+    // Not `super().client().run()`, and `super(Mid, self).run()` begins above
+    // `Mid`, which may be another class.
+    Some(Lang::Python) => {
+      let given = recv.strip_prefix("super(");
+      let given = given.and_then(|r| r.strip_suffix(')'));
+      given.is_some_and(|given| {
+        let class = given.split(',').next().unwrap_or_default().trim();
+        let own = source.as_str().rsplit("::").nth(1);
+        !given.contains(['(', ')']) && (class.is_empty() || own == Some(class))
+      })
+    }
+    Some(Lang::CSharp) => recv == "base",
+    _ => recv == "super" && lang != Some(Lang::Rust) && has_super(lang),
+  }
+}
+
+/// Whether `qn` is a method of the caller's own class and `e` a call on its base, which is
+/// never that one. It can be in the list of `e`, which other classes share.
+pub(crate) fn is_below_super(e: &CallEdge, qn: &Qn) -> bool {
+  let class = |qn: &Qn| qn.as_str().len() - qn.name().len();
+  let is_own = e.source.as_str()[..class(&e.source)] == qn.as_str()[..class(qn)];
+  is_own && is_on_base(Lang::from_path(&e.file), e.receiver.as_deref(), &e.source)
+}
+
+/// Whether `super` is a keyword of `lang` for what is around or above: the base
+/// of a class, in Rust a module. Elsewhere it is a name as any other, and in
+/// Ruby a call, whose result may be any object.
+fn has_super(lang: Option<Lang>) -> bool {
+  matches!(
+    lang,
+    Some(
+      Lang::Rust
+        | Lang::TypeScript
+        | Lang::Tsx
+        | Lang::JavaScript
+        | Lang::Java
+        | Lang::Kotlin
+        | Lang::Scala
+        | Lang::Php
+    )
+  )
+}
+
 /// Whether a call is on the caller's own object or type, `self.run()` or
 /// Rust's `Self::run()`, which has methods and no functions. `self::run()`
 /// is one of the module (`through_path`).
@@ -1183,7 +1250,7 @@ pub(crate) fn receiver_is_self_like_for(lang: Option<Lang>, recv: Option<&str>) 
   if lang == Some(Lang::C) {
     return recv.is_none();
   }
-  receiver_is_self_like(recv)
+  receiver_is_self_like(recv) && (recv != Some("super") || has_super(lang))
 }
 
 /// A scope-keyword receiver that names a scope *other than* the caller's
@@ -2852,7 +2919,8 @@ fn rust_path_ends_at_file(module: &str, name: &str, rel: &str) -> bool {
 ///
 /// `hold` keeps one survivor `Ambiguous`: a builtin method name on a value
 /// of unknown type has a candidate outside the project too
-/// (`receiver::Narrowed::Hold`, #277).
+/// (`receiver::Narrowed::Hold`, #277). With no other than the caller itself
+/// in reach, it is one that is not (`sink.close()` in `close`, #168).
 #[allow(clippy::too_many_arguments)] // resolution context is genuinely wide
 pub(crate) fn disambiguate(
   deps: &DepGraph,
@@ -2875,10 +2943,11 @@ pub(crate) fn disambiguate(
   // (`http.Get()`, whose package is outside the project).
   let own = crate::calls::go::in_package_of(source);
   let in_package = |c: &&Cand| own(c.qn);
-  if cands.iter().any(in_closure) {
+  let is_other = |c: &&Cand| !hold || c.qn != source;
+  if cands.iter().any(|c| in_closure(c) && is_other(c)) {
     cands.retain(in_closure);
   } else if Lang::from_path(src_file) == Some(Lang::Go)
-    && cands.iter().any(in_package)
+    && cands.iter().any(|c| in_package(c) && is_other(c))
     && !crate::calls::go::names_an_import(deps, src_file, receiver)
   {
     cands.retain(in_package);
