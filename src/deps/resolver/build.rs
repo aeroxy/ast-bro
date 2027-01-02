@@ -426,10 +426,7 @@ fn extract_package_and_types(path: &Path, lang: Lang) -> Option<(Option<String>,
       match lang {
         Lang::Java | Lang::Kotlin | Lang::Scala => {
           if let Some(rest) = line.strip_prefix("package ") {
-            let p = rest.trim_end_matches(';').trim();
-            if !p.is_empty() {
-              package = Some(p.to_string());
-            }
+            package = package_name(rest).map(str::to_string);
           }
         }
         Lang::CSharp => {
@@ -437,10 +434,7 @@ fn extract_package_and_types(path: &Path, lang: Lang) -> Option<(Option<String>,
             .strip_prefix("namespace ")
             .or_else(|| line.strip_prefix("internal namespace "))
           {
-            let p = rest.trim_end_matches(';').trim_end_matches('{').trim();
-            if !p.is_empty() {
-              package = Some(p.to_string());
-            }
+            package = package_name(rest).map(str::to_string);
           }
         }
         _ => {}
@@ -510,6 +504,13 @@ fn extract_package_and_types(path: &Path, lang: Lang) -> Option<(Option<String>,
   types.dedup();
 
   Some((package, types))
+}
+
+/// The name in `rest`, what follows `package` or `namespace` on a line.
+fn package_name(rest: &str) -> Option<&str> {
+  let is_end = |c: char| c.is_whitespace() || matches!(c, ';' | '{' | '/');
+  let name = rest.trim_start().split(is_end).next();
+  name.filter(|name| !name.is_empty())
 }
 
 fn pick_after(line: &str, keywords: &[&str]) -> Option<String> {
