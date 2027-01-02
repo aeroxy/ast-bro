@@ -42,7 +42,7 @@ impl Version {
     let text = crate::file_filter::decode_source(bytes);
     let p = Path::new(path);
     let tree = crate::main_helpers::tree_language(p, text.as_bytes())
-      .and_then(|l| crate::parse::ast_grep(l, &text));
+      .and_then(|l| crate::parse::ast_of(l, &text));
     let mut line_starts = vec![0];
     line_starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
     let result = crate::main_helpers::parse_source(p, text)?;

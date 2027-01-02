@@ -2,7 +2,11 @@ use super::base::{
   collapse_ws, document, field_text, is_block_doc, without_comments, LanguageAdapter,
 };
 use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
-use ast_grep_core::{Doc, Node};
+use ast_grep_core::tree_sitter::StrDoc;
+use ast_grep_core::{AstGrep, Doc, Node};
+use ast_grep_language::SupportLang;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 
 pub struct KotlinAdapter;
@@ -18,6 +22,8 @@ impl LanguageAdapter for KotlinAdapter {
     let calls = super::base::loose_calls(&root, &decls, |part, calls| {
       _walk_calls_in_body(part, source, calls)
     });
+    let mut self_types = _extensions(&root);
+    _restore_heads(&root, source, &mut decls, &mut self_types);
     ParseResult {
       path: path.to_path_buf(),
       language: self.language_name(),
@@ -29,9 +35,308 @@ impl LanguageAdapter for KotlinAdapter {
       object_properties: Vec::new(),
       local_classes: Vec::new(),
       inner_imports: Vec::new(),
-      self_types: _extensions(&root),
+      self_types,
       calls,
     }
+  }
+}
+
+/// What starts a declaration, and is never a name.
+const KEYWORDS: [&str; 7] = [
+  "class",
+  "fun",
+  "interface",
+  "object",
+  "typealias",
+  "val",
+  "var",
+];
+
+const MODIFIERS: [&str; 24] = [
+  "abstract",
+  "actual",
+  "annotation",
+  "companion",
+  "const",
+  "data",
+  "enum",
+  "expect",
+  "external",
+  "final",
+  "infix",
+  "inline",
+  "inner",
+  "internal",
+  "lateinit",
+  "open",
+  "operator",
+  "override",
+  "private",
+  "protected",
+  "public",
+  "sealed",
+  "suspend",
+  "value",
+];
+
+/// Those that say how the grammar has to read what follows, as an `enum` has entries.
+const STRUCTURAL: [&str; 4] = ["annotation", "companion", "data", "enum"];
+
+/// Where the modifiers that end at the end of `text` start, if it ends with any. A line above
+/// has nothing else but annotations, and is no comment and no end of `val x = value`.
+fn _modifiers_start(text: &str) -> Option<usize> {
+  let (mut start, mut rest) = (None, text);
+  loop {
+    let head = rest.trim_ascii_end();
+    let at = head.trim_end_matches(_is_word).len();
+    // `@file:internal`, `a.data`
+    let is_part = head[..at].ends_with(['@', '.', ':']);
+    if head.len() == rest.len() || is_part || !MODIFIERS.contains(&&head[at..]) {
+      return start;
+    }
+    if rest[head.len()..].contains('\n') {
+      let line = head.rfind('\n').map_or(0, |end| end + 1);
+      let is_whole = line + _head(&rest[line..]).2 >= head.len() && !head[line..].contains("//");
+      let above = rest[..line].trim_ascii_end();
+      let is_open = above.ends_with(['=', '(', ',', '.', '+', '-', '*', '/', ':', '&', '|'])
+        || above.ends_with("->");
+      if !is_whole || is_open && !above.ends_with("*/") {
+        return start;
+      }
+    }
+    (start, rest) = (Some(at), &rest[..at]);
+  }
+}
+
+fn _is_word(c: char) -> bool {
+  c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The syntax tree of the file `source`, parsed again where the grammar misreads it. `None`
+/// where a parse gave up.
+pub(crate) fn tree(source: &str) -> Option<AstGrep<StrDoc<SupportLang>>> {
+  let mut ast = crate::parse::ast_grep(SupportLang::Kotlin, source)?;
+  // One without an error is one of an `object`, or a statement of the file.
+  let is_deep = ast.root().get_inner_node().has_error() || source.contains("object");
+  let mut text = source.to_string();
+  // One round brings out the next in few files.
+  for _ in 0..4 {
+    let Some(again) = _reworded(&ast.root(), &text, is_deep) else {
+      break;
+    };
+    let tree = crate::parse::ast_grep(SupportLang::Kotlin, &again)?;
+    (ast, text) = (tree, again);
+  }
+  Some(ast)
+}
+
+/// `text`, which parsed as `root`, with what the grammar misreads changed, in place, to what
+/// it reads right, or `None` if there is nothing of it.
+///
+/// - Some declarations read as a call with functions called `public` and `class`, with no
+///   error: an annotated `public class A { … }` that holds a `public companion object { … }`.
+///   Each shows by a keyword that reads as a name. The modifiers before it are blanked, or
+///   else the annotations.
+/// - `data object A { … }` at the top of a file, or `object A` with no body, does so with what
+///   follows, and the `object` reads as a value. Where there is nothing else to change, it
+///   turns into a `class`, which is never one.
+/// - A body on one line lacks the end of its last member: `object A { val b = 1 }` reads as
+///   a call, and `interface A { fun b() }` as an error. Each `}` in there gets a `;`.
+fn _reworded<D: Doc>(root: &Node<'_, D>, text: &str, is_deep: bool) -> Option<String> {
+  let (mut keywords, mut annotations, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+  let mut objects = Vec::new();
+  // The end of the last line that is misread.
+  let mut until = 0;
+  crate::adapters::base::walk_preorder(root, |n| {
+    let (kind, range) = (n.kind(), n.range());
+    // `object` and `data object`, with none of what an object as a value has.
+    let bare_object = |n: &Node<'_, D>| {
+      let is_object = n.kind() == "object_literal" && text[n.range()].ends_with("object");
+      is_object.then(|| n.range().end - "object".len())
+    };
+    match kind.as_ref() {
+      "annotation" => annotations.push(range.clone()),
+      "simple_identifier" if KEYWORDS.contains(&&text[range.clone()]) => keywords.push(range.start),
+      "object_literal" => objects.extend(bare_object(n)),
+      "}" if range.end <= until && text[..range.start].ends_with([' ', '\t']) => {
+        let is_empty = text[..range.start].trim_ascii_end().ends_with('{');
+        ends.extend((!is_empty).then_some(range.start - 1));
+      }
+      _ => {}
+    }
+    let is_value = |n: &Node<'_, D>| n.children().any(|c| c.kind() == "class_body");
+    let is_misread = match kind.as_ref() {
+      "ERROR" => true,
+      "class_body" | "enum_class_body" => n.children().any(|c| c.is_error()),
+      "infix_expression" | "call_expression" => n
+        .child(0)
+        .is_some_and(|c| c.kind() == "object_literal" && !is_value(&c)),
+      _ => false,
+    };
+    if is_misread && n.start_pos().line() == n.end_pos().line() {
+      until = until.max(range.end);
+    }
+    is_deep || !kind.ends_with("_declaration") && kind != "import_list"
+  });
+  let blanked = keywords.iter().chain(&objects).filter_map(|at| {
+    let first = _modifiers_start(&text[..*at]).unwrap_or(*at);
+    let mut kept = text[first..*at].split_ascii_whitespace();
+    let is_object = text[*at..].starts_with("object");
+    let kept = kept.find(|word| STRUCTURAL.contains(word) && !(is_object && *word == "data"));
+    let kept = kept.and_then(|word| text[first..*at].find(word));
+    let end = kept.map_or(*at, |n| first + n);
+    if first < end {
+      return Some(first..end);
+    }
+    let is_behind = |from: usize, a: &Range<usize>| {
+      a.end <= from && text[a.end..from].bytes().all(|b| b.is_ascii_whitespace())
+    };
+    let mut from = first;
+    loop {
+      // One can hold others.
+      let before = annotations.partition_point(|a| a.start < from);
+      let mut before = annotations[..before].iter().rev().take(8);
+      match before.find(|a| is_behind(from, a)) {
+        Some(a) => from = a.start,
+        None => break,
+      }
+    }
+    (from < first).then_some(from..first)
+  });
+  let blanked: Vec<_> = blanked.collect();
+  let is_last = blanked.is_empty() && ends.is_empty();
+  if is_last && objects.is_empty() {
+    return None;
+  }
+  let mut text = super::cpp_macros::blank(text, blanked);
+  for end in ends {
+    text.replace_range(end..end + 1, ";");
+  }
+  for at in objects.into_iter().filter(|_| is_last) {
+    text.replace_range(at..at + "object".len(), "class ");
+  }
+  Some(text)
+}
+
+/// Gives each of `decls` the modifiers and the annotations back that [`_reworded`] took from
+/// the text that parsed as `root`, and the `extensions` their place.
+fn _restore_heads<D: Doc>(
+  root: &Node<'_, D>,
+  source: &[u8],
+  decls: &mut [Declaration],
+  extensions: &mut [(usize, Vec<String>)],
+) {
+  // The root starts at the first token, and only blanks stand before it.
+  let (parsed, first) = (root.text(), root.range().start);
+  let bom = source.len() - source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source).len();
+  let is_whole = source[bom.min(first)..first].trim_ascii().is_empty();
+  let source = String::from_utf8_lossy(source);
+  if is_whole && source.get(first..) == Some(&*parsed) {
+    return;
+  }
+  let mut moved = HashMap::new();
+  let mut rest: Vec<&mut Declaration> = decls.iter_mut().collect();
+  while let Some(d) = rest.pop() {
+    let (at, text) = (d.start_byte, &*source);
+    // The blanks in front of it.
+    let before = parsed[..at - first].trim_ascii_end().len();
+    let before = if before == 0 {
+      bom.min(first)
+    } else {
+      first + before
+    };
+    let start = at - text[before..at].trim_ascii_start().len();
+    let (annotations, modifiers, head) = _head(&text[start..]);
+    let taken = at..(start + head).max(at);
+    if start < at || text[taken.clone()] != parsed[taken.start - first..taken.end - first] {
+      let (.., own) = _head(&d.signature);
+      let words = modifiers.iter().map(String::as_str);
+      let words: Vec<_> = words.chain([d.signature[own..].trim_start()]).collect();
+      let limits = ["internal", "private", "protected"];
+      let visibility = modifiers
+        .iter()
+        .find(|word| limits.contains(&word.as_str()));
+      d.visibility = visibility.map_or("public", String::as_str).to_string();
+      d.signature = words.join(" ");
+      d.attrs = annotations;
+      d.start_line -= text[start..at].matches('\n').count();
+      d.doc_start_byte = d.doc_start_byte.min(start);
+      d.start_byte = start;
+      _document(d, start, text.as_bytes());
+      moved.insert(at, start);
+    }
+    rest.extend(&mut d.children);
+  }
+  for (start, _) in extensions {
+    *start = moved.get(start).copied().unwrap_or(*start);
+  }
+}
+
+/// Gives `decl`, which starts at the byte `start`, the doc comment right above it where the
+/// tree has none: the grammar loses one in the line below a `}`.
+fn _document(decl: &mut Declaration, start: usize, src: &[u8]) {
+  let above = src[..start].trim_ascii_end();
+  if !decl.docs.is_empty() || !above.ends_with(b"*/") {
+    return;
+  }
+  let Some(from) = _comment_start(above) else {
+    return;
+  };
+  let doc = String::from_utf8_lossy(&above[from..]);
+  let is_near = src[above.len()..start]
+    .iter()
+    .filter(|b| **b == b'\n')
+    .count()
+    < 2;
+  let line = above[..from]
+    .rsplit(|b| *b == b'\n')
+    .next()
+    .unwrap_or_default();
+  let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+  if is_near && is_block_doc(&doc) && line.trim_ascii().is_empty() {
+    decl.docs = vec![doc.into_owned()];
+    decl.doc_start_byte = from;
+  }
+}
+
+/// Where the `/* … */` at the end of `text` starts. They can be nested.
+fn _comment_start(text: &[u8]) -> Option<usize> {
+  let (mut depth, mut at) = (0, text.len());
+  while at >= 2 {
+    match &text[at - 2..at] {
+      b"*/" => (depth, at) = (depth + 1, at - 2),
+      b"/*" => (depth, at) = (depth - 1, at - 2),
+      _ => at -= 1,
+    }
+    if depth == 0 {
+      return Some(at);
+    }
+  }
+  None
+}
+
+/// The annotations and the modifiers that `text` starts with, and how far they reach.
+fn _head(text: &str) -> (Vec<String>, Vec<String>, usize) {
+  let (mut annotations, mut modifiers, mut rest) = (Vec::new(), Vec::new(), text);
+  loop {
+    let here = rest.trim_ascii_start();
+    if let Some(behind) = _past_comment(here) {
+      rest = behind;
+      continue;
+    }
+    let behind = match _past_annotation(here) {
+      Some(behind) => behind,
+      None => here.trim_start_matches(_is_word),
+    };
+    let word = &here[..here.len() - behind.len()];
+    if word.starts_with('@') {
+      annotations.push(collapse_ws(word));
+    } else if MODIFIERS.contains(&word) && behind.starts_with(|c: char| c.is_ascii_whitespace()) {
+      modifiers.push(word.to_string());
+    } else {
+      return (annotations, modifiers, text.len() - rest.len());
+    }
+    rest = behind;
   }
 }
 
@@ -216,6 +521,7 @@ fn _decl_from_node<'a, D: Doc>(
     _ => None,
   }?;
   document(&mut decl, node, src, is_block_doc);
+  _document(&mut decl, node.range().start, src);
   Some(decl)
 }
 
@@ -449,6 +755,7 @@ fn _class_parameter_to_field<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Opti
     calls,
   };
   document(&mut decl, node, src, is_block_doc);
+  _document(&mut decl, node.range().start, src);
   Some(decl)
 }
 
@@ -694,7 +1001,7 @@ fn _property_signature<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> String {
 
 /// The supertypes a class, interface or object names after its `:`.
 ///
-/// The bundled grammar (tree-sitter-kotlin-sg 0.4.0) puts each
+/// The bundled grammar (tree-sitter-kotlin-sg 0.4.1) puts each
 /// `delegation_specifier` directly under the declaration (#178); a grammar that
 /// wraps them in `delegation_specifiers` is read through the wrapper.
 fn _delegation_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
@@ -777,50 +1084,80 @@ fn _visibility<'a, D: Doc>(node: &Node<'a, D>) -> String {
 
 fn _strip_leading_annotations(text: &str) -> String {
   let mut s = text.trim_start();
-  while s.starts_with('@') {
-    let mut i = 1;
-    let bytes = s.as_bytes();
-    while i < bytes.len()
-      && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
-    {
-      i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b':' {
-      i += 1;
-      while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
-      {
-        i += 1;
-      }
-    }
-    if i < bytes.len() && bytes[i] == b'(' {
-      let mut depth = 1;
-      i += 1;
-      while i < bytes.len() && depth > 0 {
-        let ch = bytes[i];
-        if ch == b'"' || ch == b'\'' {
-          i = _skip_string_literal(s, i, ch);
-          continue;
-        }
-        if ch == b'(' {
-          depth += 1;
-        } else if ch == b')' {
-          depth -= 1;
-        }
-        i += 1;
-      }
-    }
-    if i < s.len() {
-      s = s[i..].trim_start();
-    } else {
-      s = "";
-      break;
-    }
+  while let Some(rest) = _past_annotation(s) {
+    s = rest.trim_start();
   }
   s.to_string()
 }
 
+/// `s` behind the annotation that it starts with, if there is one: `@Dsl`, `@get:Rule`,
+/// `@Of<Int>("x")`, `@[A B]`.
+fn _past_annotation(s: &str) -> Option<&str> {
+  let s = s.strip_prefix('@')?;
+  let past_name = |s: &str| s.trim_start_matches(|c| _is_word(c) || c == '.').len();
+  let mut rest = &s[s.len() - past_name(s)..];
+  if let Some(behind) = rest.strip_prefix(':') {
+    rest = &behind[behind.len() - past_name(behind)..];
+  }
+  for (open, close) in [(b'[', b']'), (b'<', b'>'), (b'(', b')')] {
+    if rest.as_bytes().first() == Some(&open) {
+      rest = _past_brackets(rest, open, close);
+    }
+  }
+  Some(rest)
+}
+
+/// `s` behind the brackets that it starts with.
+fn _past_brackets(s: &str, open: u8, close: u8) -> &str {
+  let (bytes, mut depth, mut i) = (s.as_bytes(), 0, 0);
+  while i < bytes.len() {
+    match bytes[i] {
+      quote @ (b'"' | b'\'') => {
+        i = _skip_string_literal(s, i, quote);
+        continue;
+      }
+      b'/' => {
+        if let Some(behind) = _past_comment(&s[i..]) {
+          i = s.len() - behind.len();
+          continue;
+        }
+      }
+      b if b == open => depth += 1,
+      b if b == close => depth -= 1,
+      _ => {}
+    }
+    i += 1;
+    if depth == 0 {
+      break;
+    }
+  }
+  &s[i..]
+}
+
+/// `s` behind the comment that it starts with, if there is one. They can be nested.
+fn _past_comment(s: &str) -> Option<&str> {
+  if s.starts_with("//") {
+    return Some(s.find('\n').map_or("", |end| &s[end..]));
+  }
+  let (bytes, mut depth, mut at) = (s.as_bytes(), 0, 0);
+  loop {
+    match bytes.get(at..at + 2) {
+      Some(b"/*") => (depth, at) = (depth + 1, at + 2),
+      Some(b"*/") if depth > 1 => (depth, at) = (depth - 1, at + 2),
+      Some(b"*/") if depth == 1 => return Some(&s[at + 2..]),
+      Some(_) if depth > 0 => at += 1,
+      None if depth > 0 => return Some(""),
+      _ => return None,
+    }
+  }
+}
+
 fn _skip_string_literal(s: &str, mut i: usize, quote: u8) -> usize {
+  const RAW: &str = "\"\"\"";
+  if let Some(raw) = s[i..].strip_prefix(RAW) {
+    let behind = raw.find(RAW).map_or("", |end| &raw[end..]);
+    return s.len() - behind.trim_start_matches('"').len();
+  }
   i += 1;
   let bytes = s.as_bytes();
   while i < bytes.len() {
