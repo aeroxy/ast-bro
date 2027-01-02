@@ -820,19 +820,7 @@ fn resolve_qn_source(
   let name = qn.name();
 
   if let Some(pr) = parse_file_cached(&file_abs, cache) {
-    let matches = crate::core::find_symbols(pr, name);
-    for m in &matches {
-      if m.start_line.abs_diff(line as usize) <= 1 {
-        return (
-          Some(m.source.trim_end().to_string()),
-          Some(first_line(&m.source).to_string()),
-          rel,
-          m.start_line as u32,
-          kind,
-        );
-      }
-    }
-    if let Some(m) = matches.into_iter().next() {
+    if let Some(m) = nearest(crate::core::find_symbols(pr, name), line) {
       return (
         Some(m.source.trim_end().to_string()),
         Some(first_line(&m.source).to_string()),
@@ -874,16 +862,16 @@ fn signature_from_meta(
     Some(p) => p,
     None => return None,
   };
-  let matches = crate::core::find_symbols(pr, name);
-  for m in &matches {
-    if m.start_line.abs_diff(line as usize) <= 1 {
-      return Some(first_line(&m.source).to_string());
-    }
-  }
+  nearest(crate::core::find_symbols(pr, name), line).map(|m| first_line(&m.source).to_string())
+}
+
+/// Of the declarations that share a name, the one at the graph's `line`, or the
+/// nearest to it. No prototype is in the graph.
+fn nearest(matches: Vec<crate::core::SymbolMatch>, line: u32) -> Option<crate::core::SymbolMatch> {
   matches
     .into_iter()
-    .next()
-    .map(|m| first_line(&m.source).to_string())
+    .filter(|m| !m.is_prototype)
+    .min_by_key(|m| m.start_line.abs_diff(line as usize))
 }
 
 fn first_line(s: &str) -> &str {

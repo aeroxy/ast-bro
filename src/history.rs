@@ -18,6 +18,7 @@ use crate::changes::compare::{self, Located, Part, Version};
 use crate::changes::range::{Range, Side};
 use crate::changes::render::printable;
 use crate::cli_error::ErrorKind;
+use crate::core::SymbolMatch;
 use crate::git::Repo;
 
 pub const JSON_SCHEMA_LOG: &str = "ast-bro.log.v1";
@@ -278,11 +279,31 @@ fn locate(
   tree.remap(&mut results);
   let outcome = crate::show::resolve(results, skipped, &symbols, crate::UNLIMITED, true);
   let mut found: Vec<(String, String, String, usize)> = Vec::new();
+  // A prototype in a header names the function that another file defines, under its full
+  // name or with the rest of its scopes in front of the name: `void Alpha::run() { … }`.
+  let all = outcome.files.iter().flat_map(|f| &f.matches);
+  let defined: Vec<&SymbolMatch> = all.filter(|m| !m.is_prototype).collect();
+  let is_defined = |name: &str| {
+    let parts: Vec<&str> = name.split('.').collect();
+    let (bare, scopes) = parts.split_last().unwrap_or((&name, &[]));
+    (0..=scopes.len()).any(|n| {
+      let around = [&scopes[..n], &[*bare]].concat().join(".");
+      let written = [&scopes[n..], &[*bare]].concat().join("::");
+      let is_written = |m: &SymbolMatch| {
+        let head = m.source.split('{').next().unwrap_or_default();
+        let mut found = head.match_indices(&written);
+        found.any(|(at, _)| !head[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+      };
+      let mut all = defined.iter().filter(|m| m.qualified_name == around);
+      all.any(|m| n == scopes.len() || is_written(m))
+    })
+  };
   for f in &outcome.files {
     let rel = repo
       .repo_rel(&f.result.path)
       .unwrap_or_else(|| f.result.path.to_string_lossy().into_owned());
-    for m in &f.matches {
+    let stands_back = |m: &&SymbolMatch| m.is_prototype && is_defined(&m.qualified_name);
+    for m in f.matches.iter().filter(|m| !stands_back(m)) {
       found.push((
         rel.clone(),
         m.qualified_name.clone(),
@@ -415,18 +436,18 @@ pub fn log(
   // Overloads share a name, so the declaration is followed by its name and
   // its place among the declarations that share it. `locate` refused a
   // name more than one declaration answers to, so the one it found is the
-  // only declaration of that name in its file; its identity is read off
-  // the parsed file rather than off its dotted name, which a Markdown
-  // heading's own dots (`Release 1.2`) would split.
+  // only declaration of that name in its file but for the prototypes that
+  // stood back; its identity is read off the parsed file rather than off
+  // its dotted name, which a Markdown heading's own dots (`Release 1.2`)
+  // would split.
   let cur: Ident = versions
     .at(&start_commit, &rel)
     .map_err(index_error)?
     .and_then(|v| {
-      idents(&v)
-        .at
-        .into_iter()
-        .find(|(_, l)| l.qualified_name() == qualified)
-        .map(|(id, _)| id)
+      let all = idents(&v).at.into_iter();
+      let named = all.filter(|(_, l)| l.qualified_name() == qualified);
+      let found = named.min_by_key(|(_, l)| crate::adapters::cpp::is_prototype(l.decl));
+      found.map(|(id, _)| id)
     })
     .ok_or_else(|| {
       reject(
