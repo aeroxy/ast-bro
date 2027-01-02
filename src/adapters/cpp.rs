@@ -863,6 +863,59 @@ fn _namespace_item<'a, D: Doc>(
     }
     _ => {}
   }
+  _friends(child, src, protos, out);
+}
+
+/// The functions that a class in `item` defines as its friends. Such a function is no
+/// method but one of the namespace around the class: `swap(a, b)` calls it without an
+/// object.
+fn _friends<'a, D: Doc>(
+  item: &Node<'a, D>,
+  src: &[u8],
+  protos: &mut Prototypes,
+  out: &mut Vec<Declaration>,
+) {
+  walk_preorder_built(item, |node| {
+    let kind = node.kind();
+    if kind != "friend_declaration" {
+      return kind.starts_with("preproc_")
+        || matches!(
+          kind.as_ref(),
+          "class_specifier"
+            | "struct_specifier"
+            | "union_specifier"
+            | "field_declaration_list"
+            | "field_declaration"
+            | "declaration"
+            | "type_definition"
+            | "template_declaration"
+        );
+    }
+    let function = node.children().find(|c| c.kind() == "function_definition");
+    let Some(function) = function else {
+      return false;
+    };
+    // With its `template <…>`.
+    let whole = node.parent().filter(|p| p.kind() == "template_declaration");
+    let whole = whole.unwrap_or_else(|| node.clone());
+    let at = whole.range().start;
+    let declarator = function.field("declarator");
+    let key = declarator.as_ref();
+    let key = key.and_then(|d| _function_key(&whole, d, &protos.path, protos.is_c));
+    if let Some(key) = key {
+      protos.defined.entry(key).or_default().push(at);
+    }
+    if let Some(mut decl) = _function_to_decl(&function, src, false) {
+      if let Some(declarator) = &declarator {
+        protos.link(&whole, declarator, at, std::slice::from_mut(&mut decl));
+      }
+      decl.start_line = whole.start_pos().line() + 1;
+      decl.start_byte = at;
+      decl.doc_start_byte = at;
+      out.push(decl);
+    }
+    false
+  });
 }
 
 fn _namespace_to_decl<'a, D: Doc>(

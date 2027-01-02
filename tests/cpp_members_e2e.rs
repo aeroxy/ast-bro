@@ -716,3 +716,49 @@ fn a_definition_behind_two_template_lists_is_read() {
   let map = ok(r.run(&["map", "catch.hpp"]));
   assert!(map.contains("struct Held  L2-6"), "{map}");
 }
+
+/// A function that a class defines as its friend belongs to the namespace around it
+/// (#370).
+#[test]
+fn a_friend_function_is_listed() {
+  let r = Repo::new();
+  r.write(
+    "money.hpp",
+    "namespace bank {\nvoid swap(Money &a, Money &b);\nstruct Money {\n  int cents;\n  \
+     friend bool operator==(const Money &a, const Money &b) { return same(a, b); }\n  \
+     template <class H>\n  friend H hash(H h, const Money &m) { return mix(h, m.cents); }\n  \
+     class Part {\n    friend void swap(Money &a, Money &b) { same(a, b); }\n  };\n  \
+     friend class Bank;\n  friend void audit(Money &m);\n#if 0\n  \
+     friend void off(Money &m) { same(m, m); }\n#endif\n};\n\
+     inline bool same(const Money &a, const Money &b) { return a.cents == b.cents; }\n}\n",
+  );
+  r.write(
+    "use.cpp",
+    "#include \"money.hpp\"\nvoid use(bank::Money a, bank::Money b) { swap(a, b); }\n",
+  );
+  let map = ok(r.run(&["map", "money.hpp"]));
+  for entry in [
+    "    bool operator==(const Money &a, const Money &b)  L5",
+    "    H hash(H h, const Money &m)  L6-7",
+    "    void swap(Money &a, Money &b)  L9",
+  ] {
+    assert!(map.lines().any(|line| line == entry), "{entry}: {map}");
+  }
+  for other in ["audit", "  L2", "off"] {
+    assert!(!map.contains(other), "{other}: {map}");
+  }
+  let callers = ok(r.run(&["callers", "same", "."]));
+  for caller in ["money.hpp::bank::operator==", "money.hpp::bank::swap"] {
+    assert!(callers.contains(&format!("{caller}  (Exact)")), "{callers}");
+  }
+  let callers = ok(r.run(&["callers", "swap", "."]));
+  assert!(callers.contains("use.cpp::use  (Exact)"), "{callers}");
+  // One that is declared `static` before is its file's alone.
+  r.write(
+    "own.cpp",
+    "static void settle(int n);\nstruct Own {\n  friend void settle(int n) { same(n, n); }\n};\n",
+  );
+  r.write("other.cpp", "void other() { settle(1); }\n");
+  let callers = ok(r.run(&["callers", "settle", "."]));
+  assert!(!callers.contains("other.cpp"), "{callers}");
+}
