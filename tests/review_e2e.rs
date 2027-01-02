@@ -591,3 +591,43 @@ fn a_function_moved_and_renamed_is_still_called_through_its_old_module() {
   );
   assert!(s.contains("src/app.rs:4  run"), "{s}");
 }
+
+#[test]
+fn a_kotlin_class_whose_header_changes_names_the_calls_that_build_it() {
+  // Kotlin builds a class by a plain call, and its header is its constructor.
+  let r = Repo::new();
+  r.write("Tax.kt", "package p\n\nclass Tax(val rate: Int)\n");
+  r.write("Near.kt", "package p\n\nfun near() = Tax(1)\n");
+  r.write("Far.kt", "package q\n\nfun far() = Tax(1)\n");
+  r.commit("one");
+  r.write(
+    "Tax.kt",
+    "package p\n\nclass Tax(val rate: Int, val kind: Int)\n",
+  );
+  let o = r.run(&["review"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(s.contains("~ class p.Tax  Tax.kt:3"), "{s}");
+  assert!(s.contains("Near.kt:3  p::near  (unchanged)"), "{s}");
+  // Nothing says which `Tax` this one means.
+  let possible = s
+    .split("possible: 1 unresolved call site(s) name `Tax`\n")
+    .nth(1)
+    .unwrap_or_else(|| panic!("{s}"));
+  assert!(possible.contains("Far.kt:3  q::far"), "{s}");
+}
+
+#[test]
+fn an_unresolved_new_is_a_construction_and_no_possible_call_too() {
+  let r = Repo::new();
+  r.write("Tax.scala", "class Tax(rate: Int)\n");
+  r.write("Use.scala", "object Use { def go() = new Tax(1) }\n");
+  r.commit("one");
+  r.write("Tax.scala", "class Tax(rate: Int, kind: Int)\n");
+  let o = r.run(&["review"]);
+  assert!(o.status.success(), "{}", stderr(&o));
+  let s = stdout(&o);
+  assert!(s.contains("constructions at the head: 1"), "{s}");
+  assert!(s.contains("Use.scala:1  Use::go"), "{s}");
+  assert!(!s.contains("possible"), "{s}");
+}

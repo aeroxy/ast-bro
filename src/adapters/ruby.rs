@@ -34,6 +34,7 @@ impl LanguageAdapter for RubyAdapter {
       object_properties: Vec::new(),
       local_classes: Vec::new(),
       inner_imports: Vec::new(),
+      self_types: Vec::new(),
     }
   }
 }

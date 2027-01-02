@@ -13,8 +13,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::calls::cli_helpers::{
-  never_called, resolve_call_targets, resolve_target_full, stands_for_type, ResolvedTarget,
-  SymbolKind,
+  is_function, never_called, resolve_call_targets, resolve_target_full, stands_for_type,
+  ResolvedTarget, SymbolKind,
 };
 use crate::calls::graph::{
   same_type_space, type_key, type_key_of, CallEdge, CallGraph, CallKindCompat, CallTarget,
@@ -22,6 +22,7 @@ use crate::calls::graph::{
 };
 use crate::calls::resolve::qn_lang;
 use crate::calls::{render, traverse};
+use crate::deps::DepGraph;
 use crate::graph_cache;
 use crate::UNLIMITED;
 
@@ -55,6 +56,7 @@ pub fn run_callers(
   }
   let answer = collect_callers(
     calls,
+    graph.deps(),
     &candidates,
     &CallersQuery {
       depth,
@@ -123,6 +125,7 @@ pub(crate) struct CallersAnswer {
 
 pub(crate) fn collect_callers(
   calls: &CallGraph,
+  deps: &DepGraph,
   candidates: &[ResolvedTarget],
   q: &CallersQuery,
 ) -> CallersAnswer {
@@ -189,32 +192,21 @@ pub(crate) fn collect_callers(
 
   // A type constructed where it is called reaches the answer twice: through
   // its function side, which the construction targets, and among its
-  // constructions. A depth-1 row that is one of the type's constructions is
-  // left to the constructions; the deeper rows, the callers of the
-  // constructing functions, stay, which is what the function side is for
+  // constructions, which hold every edge that resolves to it. The function
+  // side keeps the deeper rows, the callers of the constructing functions
   // (#252).
   for g in groups.iter_mut().filter(|g| g.of_type) {
-    let Some(t) = type_groups.iter().find(|t| t.target_qn == g.qn) else {
-      continue;
-    };
-    // The same edge, not merely the same line: `Foo.ping(); return Foo()`
-    // is a receiver use of the type among its constructions and a call of
-    // its function side, two uses on one line.
-    let key = |e: &'_ crate::calls::graph::CallEdge| {
-      (
-        e.source.clone(),
-        e.file.clone(),
-        e.line,
-        e.kind.as_str(),
-        e.receiver.clone(),
-        e.target.display(),
-      )
-    };
-    let built: std::collections::HashSet<_> = t.constructions.iter().map(key).collect();
-    g.rows
-      .retain(|h| h.depth != 1 || !built.contains(&key(&h.edge)));
+    g.rows.retain(|h| h.depth != 1);
     g.total = g.rows.len();
   }
+
+  // The constructions below, before `--limit` cuts them: an unresolved one
+  // (`new Foo()` in Java) is a row there, not one more possible caller.
+  let listed: std::collections::HashSet<(PathBuf, u32, Qn)> = type_groups
+    .iter()
+    .flat_map(|g| &g.constructions)
+    .map(|e| (e.file.clone(), e.line, e.source.clone()))
+    .collect();
 
   // Combined true total across every section — callable hits plus type
   // groups — so `callers <Type> --limit N` cannot report a small total
@@ -229,7 +221,9 @@ pub(crate) fn collect_callers(
   // their true totals stay on the section. The budget goes to production
   // rows first, across all the sections in their order, and to test rows
   // only with what is left, so a test implementation cannot take the slot of
-  // a production construction listed after it (#191).
+  // a production construction listed after it (#191). A type's function side
+  // comes last: it holds the callers of the constructing functions, which
+  // must not take the slots of the constructions themselves.
   for g in &mut type_groups {
     g.implementations
       .sort_by_cached_key(|h| marks.is_test(&h.file, &h.qn));
@@ -258,7 +252,16 @@ pub(crate) fn collect_callers(
       ]
     }))
     .collect();
-  let keep = traverse::share_budget(&sections, q.limit);
+  let mut order: Vec<usize> = (0..sections.len()).collect();
+  order.sort_by_key(|&i| groups.get(i).is_some_and(|g| g.of_type));
+  let ranked: Vec<(usize, usize)> = order.iter().map(|&i| sections[i]).collect();
+  let mut keep = vec![0; sections.len()];
+  for (i, kept) in order
+    .into_iter()
+    .zip(traverse::share_budget(&ranked, q.limit))
+  {
+    keep[i] = kept;
+  }
   let (callable_keep, type_keep) = keep.split_at(groups.len());
   for (g, kept) in groups.iter_mut().zip(callable_keep) {
     g.rows.truncate(*kept);
@@ -269,16 +272,28 @@ pub(crate) fn collect_callers(
   }
   // Bare edges naming the target never enter the reverse index, so the
   // BFS above cannot count them. Surface them (or say they were hidden)
-  // so the caller count is never silently low — issue #31.
-  let callable_qns: Vec<Qn> = candidates
+  // so the caller count is never silently low — issue #31. A type that a
+  // plain call builds has them too: an unresolved `Tax(2)` may build it.
+  let mut named_qns: Vec<Qn> = candidates
     .iter()
-    .filter(|c| matches!(c.kind, SymbolKind::Callable))
+    .filter(|c| {
+      let function = c.kind == SymbolKind::Callable && !stands_for_type(calls, &c.qn);
+      function || calls.types.get(&c.qn).is_some_and(|m| m.by_call)
+    })
     .map(|c| c.qn.clone())
     .collect();
-  let unattributed =
-    render::UnattributedFacts::collect(calls, &callable_qns, q.include_ambiguous, q.limit, &|e| {
-      !(q.tests || q.exclude_tests) || wanted(marks.is_test(&e.file, &e.source))
-    });
+  named_qns.dedup();
+  let unattributed = render::UnattributedFacts::collect(
+    calls,
+    deps,
+    &named_qns,
+    q.include_ambiguous,
+    q.limit,
+    &|e| {
+      let wanted = !(q.tests || q.exclude_tests) || wanted(marks.is_test(&e.file, &e.source));
+      wanted && !listed.contains(&(e.file.clone(), e.line, e.source.clone()))
+    },
+  );
 
   CallersAnswer {
     groups,
@@ -531,8 +546,9 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
   implementations.sort_by(|a, b| (&a.file, a.line, &a.qn).cmp(&(&b.file, b.line, &b.qn)));
 
   // Constructions — call edges with kind == Construct that resolve to the
-  // type, or, unresolved, name it. Caller-side metadata (source qn, file,
-  // line) already lives on the edge.
+  // type, or, unresolved, name it, and any call resolved to the type: a
+  // language without `new` builds it with a plain one (`Tax(2)`, #324).
+  // Caller-side metadata (source qn, file, line) already lives on the edge.
   let mut constructions: Vec<CallEdge> = Vec::new();
   // Built on the first call through a path that needs it.
   let scopes = std::cell::OnceCell::new();
@@ -541,7 +557,16 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
   // an Elixir struct another language's type (`same_type_space`).
   for edges in calls.forward.values() {
     for e in edges {
-      if !matches!(e.kind, CallKindCompat::Construct) || !same_type_space(&e.source, type_qn) {
+      if !matches!(e.kind, CallKindCompat::Construct) {
+        // One that may build this type or another of its name is a possible
+        // caller, and listed as one.
+        let builds = matches!(&e.target, CallTarget::Resolved(qn) if qn == type_qn);
+        if builds && !is_function(calls, type_qn) {
+          constructions.push(e.clone());
+        }
+        continue;
+      }
+      if !same_type_space(&e.source, type_qn) {
         continue;
       }
       // An unresolved Go literal was already looked up in its package: it
@@ -560,9 +585,7 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
         // Go package, a TS `new`, an Elixir struct literal's module. A qn
         // that is a function too (PHP `function Foo` beside `class Foo`)
         // may have named the function, so it falls back to the name.
-        CallTarget::Resolved(qn)
-          if calls.types.contains_key(qn) && !calls.callable_meta.contains_key(qn) =>
-        {
+        CallTarget::Resolved(qn) if calls.types.contains_key(qn) && !is_function(calls, qn) => {
           if qn == type_qn {
             constructions.push(e.clone());
           }

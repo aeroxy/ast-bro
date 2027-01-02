@@ -42,6 +42,24 @@ pub enum ImportKind {
   Reference,
   /// The protocol an Elixir `defimpl` implements.
   Impl,
+  /// An outer `package` line of a Scala file, whose members the file sees:
+  /// `package cats` above `package data`. No import, so it has no edge.
+  Package,
+  /// The `__all__` of a Python module: the names that a star import of it
+  /// brings in (`RawImport::exports`), with `*` among them where there may be
+  /// more. No import either.
+  Exports,
+  /// A name that a Python module binds other than by an import, a function or
+  /// a class. No import either.
+  Assigned,
+}
+
+impl ImportKind {
+  /// Whether this is an import, and not a fact about the file that its
+  /// imports are read with.
+  pub fn is_import(self) -> bool {
+    !matches!(self, Self::Package | Self::Exports | Self::Assigned)
+  }
 }
 
 impl ImportKind {
@@ -58,6 +76,9 @@ impl ImportKind {
       Self::Glob => "glob",
       Self::Reference => "ref",
       Self::Impl => "impl",
+      Self::Package => "package",
+      Self::Exports => "__all__",
+      Self::Assigned => "assigned",
     }
   }
 }

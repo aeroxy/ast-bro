@@ -16,10 +16,12 @@ impl LanguageAdapter for RustAdapter {
     let _macros = MacroScope::enter(&root, source);
     SCOPE_USES.with(|c| c.borrow_mut().clear());
     SUPER_GLOBS.with(|c| c.borrow_mut().clear());
+    MODULE_NAMES.with(|c| c.borrow_mut().clear());
     let mut decls = Vec::new();
     _walk_mod(&root, source, &mut decls);
     SCOPE_USES.with(|c| c.borrow_mut().clear());
     SUPER_GLOBS.with(|c| c.borrow_mut().clear());
+    MODULE_NAMES.with(|c| c.borrow_mut().clear());
     let mut imports = Vec::new();
     _walk_imports(&root, source, &mut imports);
     let mut inner_imports = Vec::new();
@@ -35,6 +37,7 @@ impl LanguageAdapter for RustAdapter {
       object_properties: Vec::new(),
       local_classes: Vec::new(),
       inner_imports,
+      self_types: Vec::new(),
     }
   }
 }
@@ -282,9 +285,14 @@ fn _struct_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
     .field("body")
     .map(|b| b.range().start)
     .unwrap_or(node.range().end);
-  let sig = collapse_ws(&String::from_utf8_lossy(&src[node.range().start..sig_end]))
+  let mut sig = collapse_ws(&String::from_utf8_lossy(&src[node.range().start..sig_end]))
     .trim_end_matches(&[' ', '{', ';'][..])
     .to_string();
+  // `struct Foo();` has no field to show that `Foo()` builds it.
+  let body = node.field("body").map(|b| b.kind().into_owned());
+  if body.as_deref() == Some("ordered_field_declaration_list") && children.is_empty() {
+    sig.push_str("()");
+  }
 
   Declaration {
     kind: DeclarationKind::Struct,
@@ -541,6 +549,7 @@ fn _function_to_decl<'a, D: Doc>(
     // of an inline module around the function.
     let mut typed_local = local;
     typed_local.extend(_body_use_names(&body, src));
+    _mark_own_names(node, &body, &typed_local, src, &mut calls);
     typed_local.extend(_inline_module_use_names(node, src));
     _receiver_types(node, &body, src, &typed_local, owner).fill(&mut calls);
   }
@@ -1080,7 +1089,7 @@ fn _bind_macro_names<'a, D: Doc>(out: &mut super::base::ReceiverTypes, mac: &Nod
   for tree in mac.children().filter(|c| c.kind() == "token_tree") {
     crate::adapters::base::walk_preorder(&tree, |t| {
       match t.kind().as_ref() {
-        "identifier" => names.push(t.text().to_string()),
+        "identifier" if _may_bind(&t.text()) => names.push(t.text().to_string()),
         "let" | "for" | "match" | "|" => binds = true,
         _ => {}
       }
@@ -1151,7 +1160,7 @@ fn _receiver_types<'a, D: Doc>(
       "closure_parameters" => {
         let closure = n.parent().unwrap_or_else(|| n.clone());
         crate::adapters::base::walk_preorder(n, |c| {
-          if c.kind() == "identifier" {
+          if c.kind() == "identifier" && _may_bind(&c.text()) {
             out.bind_in(&closure, &c.text(), None);
           }
           !matches!(
@@ -1234,6 +1243,12 @@ fn _impl_around<'a, D: Doc>(func: &Node<'a, D>) -> Option<Node<'a, D>> {
   None
 }
 
+/// Whether the identifier `name` in a pattern can be one that it binds. In capitals
+/// it is a struct, a variant or a constant: `Err(Tax(n)) => Tax(n + 1)`.
+fn _may_bind(name: &str) -> bool {
+  !name.starts_with(char::is_uppercase)
+}
+
 /// Bind every name a pattern binds: `t` for a plain name, none for the
 /// names of a destructuring pattern.
 fn _bind_pattern<'a, D: Doc>(
@@ -1251,7 +1266,7 @@ fn _bind_pattern<'a, D: Doc>(
     return;
   }
   crate::adapters::base::walk_preorder(pat, |n| {
-    if n.kind() == "identifier" {
+    if n.kind() == "identifier" && _may_bind(&n.text()) {
       out.bind(&n.text(), None);
     }
     // A path in a pattern (`Some(x)`, `Foo { a }`) names no binding.
@@ -1412,10 +1427,14 @@ thread_local! {
 /// names the glob brings in; `None` without such a glob.
 type SuperGlobs = std::collections::HashMap<(usize, usize), Option<Vec<String>>>;
 
+/// The names of each inline module, by the byte range of its body.
+type ModulesNames = std::collections::HashMap<(usize, usize), std::rc::Rc<ModuleNames>>;
+
 thread_local! {
   /// [`_super_glob_items`] of each module of the file being parsed, read
   /// once per module as [`SCOPE_USES`] is.
   static SUPER_GLOBS: std::cell::RefCell<SuperGlobs> = std::cell::RefCell::default();
+  static MODULE_NAMES: std::cell::RefCell<ModulesNames> = std::cell::RefCell::default();
 }
 
 /// [`_super_glob_items`], scanned once per module of the file.
@@ -1444,29 +1463,33 @@ fn _super_glob_items<'a, D: Doc>(scope: &Node<'a, D>, src: &[u8]) -> Option<Vec<
             .is_some_and(|p| p.kind() == "super" && &src[p.range()] == b"super")
       })
   });
-  if !glob {
-    return None;
-  }
-  Some(
-    scope
-      .children()
-      .filter(|c| {
-        matches!(
-          c.kind().as_ref(),
-          "struct_item"
-            | "enum_item"
-            | "union_item"
-            | "trait_item"
-            | "type_item"
-            | "mod_item"
-            | "function_item"
-            | "const_item"
-            | "static_item"
-        )
-      })
-      .filter_map(|c| c.field("name").map(|n| n.text().to_string()))
-      .collect(),
-  )
+  glob.then(|| _items(scope).into_iter().map(|(name, _)| name).collect())
+}
+
+/// The items directly in the module body `scope`, each with whether it is a
+/// struct or a union.
+fn _items<'a, D: Doc>(scope: &Node<'a, D>) -> Vec<(String, bool)> {
+  scope
+    .children()
+    .filter(|c| {
+      matches!(
+        c.kind().as_ref(),
+        "struct_item"
+          | "enum_item"
+          | "union_item"
+          | "trait_item"
+          | "type_item"
+          | "mod_item"
+          | "function_item"
+          | "const_item"
+          | "static_item"
+      )
+    })
+    .filter_map(|c| {
+      let is_struct = matches!(c.kind().as_ref(), "struct_item" | "union_item");
+      Some((c.field("name")?.text().to_string(), is_struct))
+    })
+    .collect()
 }
 
 /// [`_scope_uses`], scanned once per scope of the file.
@@ -1588,6 +1611,140 @@ fn _inline_module_use_names<'a, D: Doc>(func: &Node<'a, D>, src: &[u8]) -> Vec<S
     node = n.parent();
   }
   out
+}
+
+/// Notes on each call without a receiver whether its name is none of the
+/// file's own module (`CallSite::receiver_local`): `own` are the types `body`
+/// declares and the names it `use`s, its functions and constants hide the name
+/// from a call, and an inline module around `item` can hide the rest
+/// ([`_is_hidden`]). `Self` is the type that the `impl` around `item` names.
+fn _mark_own_names<'a, D: Doc>(
+  item: &Node<'a, D>,
+  body: &Node<'a, D>,
+  own: &[String],
+  src: &[u8],
+  calls: &mut [CallSite],
+) {
+  let mut values = Vec::new();
+  // `use a::b::*;` may bind any name, and `use Color::*;` binds variants.
+  let (mut any, mut variants) = (false, false);
+  crate::adapters::base::walk_preorder(body, |n| {
+    let kind = n.kind();
+    let is_value = matches!(
+      kind.as_ref(),
+      "function_item" | "const_item" | "static_item"
+    );
+    let name = n.field("name").filter(|_| is_value);
+    values.extend(name.map(|n| n.text().to_string()));
+    if kind == "use_wildcard" {
+      let path = n.text();
+      let of = path.trim_end_matches('*').trim_end_matches("::");
+      let last = of.rsplit("::").next().unwrap_or_default();
+      let is_enum = last.starts_with(char::is_uppercase);
+      (any, variants) = (any || !is_enum, variants || is_enum);
+    }
+    // What an item holds is none of the body's.
+    !is_value && !matches!(kind.as_ref(), "impl_item" | "trait_item" | "mod_item")
+  });
+  let mut around = item.ancestors();
+  let owner = around
+    .find(|a| a.kind() == "impl_item")
+    .and_then(|i| i.field("type"));
+  let owner = owner.map(|t| t.text().split('<').next().unwrap_or("").to_string());
+  for cs in calls {
+    let name = match (cs.name.as_str(), owner.as_deref()) {
+      ("Self", Some(owner)) => owner,
+      (name, _) => name,
+    };
+    // No function and no constant builds a struct literal.
+    let is_call = cs.kind == CallKind::Call;
+    let in_body = match cs.receiver.as_deref() {
+      None => any || own.contains(&cs.name) || is_call && values.contains(&cs.name),
+      // `self::Tax(1)` starts at the module.
+      Some("self") if cs.through_path => false,
+      Some(_) => continue,
+    };
+    cs.receiver_local = in_body || _is_hidden(name, item, src);
+    if variants && cs.receiver.is_none() {
+      cs.receiver_scope = ReceiverScope::Implicit;
+    }
+  }
+}
+
+/// Whether `name`, written in `item`, is no struct of the file's that an
+/// inline module around `item` holds or sees. Such a module sees the names of
+/// those around it only through a `use`: of the name (`use super::Tax;`) or of
+/// all of them (`use super::*;`).
+fn _is_hidden<'a, D: Doc>(name: &str, item: &Node<'a, D>, src: &[u8]) -> bool {
+  // The modules that `use super::super::Tax;` passes over.
+  let mut over = 0;
+  for n in item.ancestors() {
+    if n.kind() != "declaration_list" || n.parent().is_none_or(|p| p.kind() != "mod_item") {
+      continue;
+    }
+    let module = _module_names_once(&n, src);
+    let is_struct = module.items.get(name).copied();
+    if over > 0 {
+      if is_struct == Some(true) {
+        return true;
+      }
+      over -= 1;
+      continue;
+    }
+    match (is_struct, module.uses.get(name)) {
+      (Some(is_struct), _) => return !is_struct,
+      (None, Some(None)) => return true,
+      (None, Some(Some(up))) => over = up - 1,
+      (None, None) if !module.all_around => return true,
+      (None, None) => {}
+    }
+  }
+  false
+}
+
+/// What the inline module with the body `scope` declares and brings in.
+struct ModuleNames {
+  /// Each item, and whether it is a struct, which a call or a literal builds.
+  items: std::collections::HashMap<String, bool>,
+  /// Each name a `use` binds, and how many modules further out the item of
+  /// that name stands. `None` for one from elsewhere, or under another name.
+  uses: std::collections::HashMap<String, Option<usize>>,
+  /// `use super::*;`
+  all_around: bool,
+}
+
+/// [`ModuleNames`], read once per module as [`SCOPE_USES`] is.
+fn _module_names_once<'a, D: Doc>(scope: &Node<'a, D>, src: &[u8]) -> std::rc::Rc<ModuleNames> {
+  let range = scope.range();
+  let id = (range.start, range.end);
+  if let Some(found) = MODULE_NAMES.with(|c| c.borrow().get(&id).cloned()) {
+    return found;
+  }
+  let depth = scope.ancestors().filter(|a| a.kind() == "mod_item").count();
+  // `use crate::Tax;` binds what the same line at the top of the file does.
+  let root = scope.ancestors().last();
+  let top = root.map_or_else(Vec::new, |root| _scope_uses_once(&root, src));
+  let up = |b: &ImportBinding| {
+    let same = |t: &ImportBinding| (&t.local, &t.module) == (&b.local, &b.module);
+    if b.module.starts_with("crate::") && top.iter().any(same) {
+      return Some(depth);
+    }
+    let before: Vec<&str> = b.module.rsplit("::").skip(1).collect();
+    let around = before.iter().all(|s| *s == "super") && b.imported.as_ref() == Some(&b.local);
+    (around && (1..=depth).contains(&before.len())).then_some(before.len())
+  };
+  let mut items = std::collections::HashMap::new();
+  for (name, is_struct) in _items(scope) {
+    *items.entry(name).or_insert(false) |= is_struct;
+  }
+  let uses = _scope_uses_once(scope, src);
+  let found = std::rc::Rc::new(ModuleNames {
+    items,
+    uses: uses.iter().map(|b| (b.local.clone(), up(b))).collect(),
+    all_around: _super_glob_items_once(scope, src).is_some(),
+  });
+  MODULE_NAMES.with(|c| c.borrow_mut().insert(id, found.clone()));
+  found
 }
 
 /// In the names a function's types may not mean: a glob `use` in its body,
@@ -2038,6 +2195,9 @@ fn _const_or_static_to_field<'a, D: Doc>(
   if let Some(value) = node.field("value") {
     _walk_calls_in_body(&value, src, &mut calls);
     _settle_path_roots(node, &value, src, &mut calls);
+    let mut own = _local_type_names(node, &value);
+    own.extend(_body_use_names(&value, src));
+    _mark_own_names(node, &value, &own, src, &mut calls);
   }
 
   Some(Declaration {

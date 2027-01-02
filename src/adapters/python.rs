@@ -33,6 +33,7 @@ impl LanguageAdapter for PythonAdapter {
       object_properties: Vec::new(),
       local_classes,
       inner_imports: Vec::new(),
+      self_types: Vec::new(),
     }
   }
 }
@@ -442,6 +443,14 @@ fn _function_to_decl<'a, D: Doc>(
   if let Some(b) = body.as_ref() {
     _walk_calls_in_body(b, src, &mut calls);
     _receiver_types(node, b).fill(&mut calls);
+    // `cls(..)` builds the class around the method, as `new` does elsewhere.
+    if _py_takes_its_class(node) {
+      let own = |c: &&mut CallSite| c.receiver.is_none() && c.name == "cls" && !c.receiver_local;
+      calls
+        .iter_mut()
+        .filter(own)
+        .for_each(|c| c.kind = CallKind::Construct);
+    }
   }
   Declaration {
     kind,
@@ -607,13 +616,14 @@ fn _receiver_types_with<'a, D: Doc>(
   }
   // A static method's first parameter is no instance of the class.
   let is_static = _py_is_static(func);
+  let takes_its_class = _py_takes_its_class(func);
   // The first names of the classes the body calls (`Make` of `Make()`).
   let mut called = Vec::new();
   // A parameter `self`'s type, bound after the body, which shows whether
   // the body binds `self` again.
   let mut self_param = None;
   if let Some(params) = func.field("parameters") {
-    for (i, p) in params.children().filter(|c| c.is_named()).enumerate() {
+    for (i, p) in _py_parameters(&params).enumerate() {
       let (name, ty) = match p.kind().as_ref() {
         "identifier" => (Some(p.clone()), None),
         // `*a` and `**a`: a tuple and a dict, of no type the syntax names.
@@ -646,6 +656,11 @@ fn _receiver_types_with<'a, D: Doc>(
       };
       if name == "self" {
         self_param = Some(ty);
+        continue;
+      }
+      // A class method's `cls` is the class around it, so only a `cls` the
+      // body binds again is a local.
+      if i == 0 && takes_its_class {
         continue;
       }
       out.bind(&name, ty);
@@ -810,6 +825,7 @@ fn _py_target_names<'a, D: Doc>(target: &Node<'a, D>, f: &mut impl FnMut(&str)) 
       false
     }
     "pattern_list"
+    | "expression_list"
     | "tuple_pattern"
     | "list_pattern"
     | "as_pattern_target"
@@ -843,13 +859,44 @@ fn _py_type_params<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
 
 /// Whether `func` is decorated `@staticmethod`.
 fn _py_is_static<'a, D: Doc>(func: &Node<'a, D>) -> bool {
+  _py_has_decorator(func, |d| d == "staticmethod")
+}
+
+fn _py_parameters<'a, 'p, D: Doc>(
+  params: &'p Node<'a, D>,
+) -> impl Iterator<Item = Node<'a, D>> + 'p {
+  params
+    .children()
+    .filter(|c| c.is_named() && c.kind() != "comment")
+}
+
+/// Whether the first parameter of `func` is `cls`, the class around it. A
+/// metaclass calls the first parameter of a plain method `cls` too, where it
+/// is the class that the metaclass has made.
+fn _py_takes_its_class<'a, D: Doc>(func: &Node<'a, D>) -> bool {
+  let is_cls = |p: Node<'a, D>| match p.kind().as_ref() {
+    "typed_parameter" => p.children().next().is_some_and(|n| n.text() == "cls"),
+    _ => p.text() == "cls",
+  };
+  let name = func.field("name").map(|n| n.text().into_owned());
+  let implicit = ["__new__", "__init_subclass__", "__class_getitem__"];
+  let is_classmethod = |d: &str| matches!(d, "classmethod" | "abstractclassmethod");
+  func
+    .field("parameters")
+    .is_some_and(|ps| _py_parameters(&ps).next().is_some_and(is_cls))
+    && _enclosing_class(func).is_some()
+    && (name.is_some_and(|n| implicit.contains(&n.as_str()))
+      || _py_has_decorator(func, |d| d.rsplit('.').next().is_some_and(is_classmethod)))
+}
+
+fn _py_has_decorator<'a, D: Doc>(func: &Node<'a, D>, is: impl Fn(&str) -> bool) -> bool {
   func
     .parent()
     .filter(|p| p.kind() == "decorated_definition")
     .is_some_and(|p| {
       p.children()
         .filter(|c| c.kind() == "decorator")
-        .any(|d| d.text().trim_start_matches('@').trim() == "staticmethod")
+        .any(|d| is(d.text().trim_start_matches('@').trim()))
     })
 }
 
@@ -867,8 +914,80 @@ pub fn module_names(source: &[u8]) -> Vec<String> {
     return Vec::new();
   };
   let mut out = Vec::new();
-  let mut add = |name: &str| out.push(name.to_string());
-  crate::adapters::base::walk_preorder(&ast.root(), |n| {
+  _bound_names(&ast.root(), &mut |name, _| out.push(name.to_string()));
+  out
+}
+
+/// The names that the module `root` gives to something else than an import, a
+/// `def` or a `class` at its top, or drops (`del Tax`), each with its line. One
+/// of an `except` is left
+/// out, as it stands in for what the `try` binds, and so are `Tax = wrap(Tax)`,
+/// which still means the `Tax` above, an import below the top, which is not
+/// read (#331), and what is under `if __name__ == "__main__":`.
+pub fn rebound_names<'a, D: Doc>(root: &Node<'a, D>) -> Vec<(String, u32)> {
+  let is_read = |s: &Node<'a, D>| match s.kind().as_ref() {
+    "import_statement"
+    | "import_from_statement"
+    | "function_definition"
+    | "class_definition"
+    | "decorated_definition" => false,
+    "if_statement" => {
+      let condition = s.field("condition");
+      let is_main = |c: &str| c.contains("__name__") && !c.contains("!=");
+      !condition.is_some_and(|c| is_main(&c.text()))
+    }
+    _ => true,
+  };
+  let mut out = Vec::new();
+  for statement in root.children().filter(is_read) {
+    _bound_names(&statement, &mut |name, by| {
+      let mut around = by.ancestors();
+      let in_except = around.any(|a| a.kind().starts_with("except"));
+      let value = by.field("right").filter(|_| by.kind() == "assignment");
+      // Not the `Tax` of `b.Tax` or of `make(Tax=1)`, nor that of `Tax()`,
+      // `Tax.make()` or `Tax[int]()`, which give an object.
+      let is_name = |n: &Node<'a, D>| {
+        let parent = n.parent();
+        let mut parts = ["attribute", "name", "function", "object"].into_iter();
+        let part_of = |f| parent.as_ref().and_then(|p| p.field(f));
+        let is_part = parts.any(|f| part_of(f).is_some_and(|part| part.range() == n.range()));
+        n.kind() == "identifier" && n.text() == name && !is_part
+      };
+      let mut wraps = false;
+      if let Some(value) = value {
+        crate::adapters::base::walk_preorder(&value, |n| {
+          wraps |= is_name(n);
+          let is_called =
+            |p: Node<'a, D>| p.field("function").is_some_and(|f| f.range() == n.range());
+          n.kind() != "lambda" && !n.parent().is_some_and(is_called)
+        });
+      }
+      if !in_except && !wraps && !by.kind().starts_with("import") {
+        out.push((name.to_string(), by.start_pos().line() as u32 + 1));
+      }
+    });
+    crate::adapters::base::walk_preorder(&statement, |n| {
+      if n.kind() == "delete_statement" {
+        let line = n.start_pos().line() as u32 + 1;
+        let mut drop = |name: &str| out.push((name.to_string(), line));
+        for target in n.children().filter(|c| c.is_named()) {
+          _py_target_names(&target, &mut drop);
+        }
+      }
+      !matches!(
+        n.kind().as_ref(),
+        "function_definition" | "class_definition" | "lambda"
+      )
+    });
+  }
+  out
+}
+
+/// The names that `node` binds in the scope it stands in, each with what binds
+/// it.
+fn _bound_names<'a, D: Doc>(node: &Node<'a, D>, found: &mut impl FnMut(&str, &Node<'a, D>)) {
+  crate::adapters::base::walk_preorder(node, |n| {
+    let mut add = |name: &str| found(name, n);
     match n.kind().as_ref() {
       "function_definition" | "class_definition" => {
         if let Some(name) = n.field("name") {
@@ -933,7 +1052,6 @@ pub fn module_names(source: &[u8]) -> Vec<String> {
     }
     true
   });
-  out
 }
 
 /// The class around a method, past a decorator.

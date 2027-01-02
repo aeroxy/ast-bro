@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::calls::cli::collect_type_callers;
 use crate::calls::cli_helpers::{
-  never_called, resolve_call_targets, stands_for_type, ResolvedTarget, SymbolKind,
+  never_called, resolve_call_targets, without_function_sides, ResolvedTarget, SymbolKind,
 };
 use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Confidence, Qn};
 use crate::calls::traverse::{self, CallHit};
@@ -113,13 +113,12 @@ pub fn run_impact(target: &str, path: &Path, opts: &ImpactOptions, rebuild: bool
     };
     return crate::cli_error::no_call_target("impact", target, path, reason, &near, opts.json);
   }
+  let candidates = without_function_sides(calls, candidates);
 
   let reports: Vec<ImpactReport> = candidates
     .iter()
     .map(|c| compute_impact(c, calls, graph.deps(), &root, opts))
     .collect();
-  let reports = fold_function_sides(calls, &candidates, reports);
-
   if reports.len() > 1 {
     eprintln!(
             "# note: '{}' matched {} symbols; showing all. Use a more specific suffix (e.g. 'Type.method') to narrow.",
@@ -144,57 +143,6 @@ pub fn run_impact(target: &str, path: &Path, opts: &ImpactOptions, rebuild: bool
     print!("{}", render_text(&reports, reports.len()));
   }
   0
-}
-
-/// `reports` without the report of a callable match that stands for a type
-/// matched too, when the type's report already says everything it does: a
-/// TS `new Foo()` is one of the class's constructions, so the function side
-/// only repeats it under `matched 2 symbols` (#100). Each entry must appear
-/// at the same depth, so a direct caller is not taken for the same name
-/// two levels down, and a depth cut the function side's walk reports must
-/// show in the type's too. A Rust tuple-struct call `TFoo(3)` reaches the
-/// type through its function side alone, so that report stays, and so does
-/// any report a `--limit` cut, whose entries say too little to compare.
-fn fold_function_sides(
-  calls: &CallGraph,
-  candidates: &[ResolvedTarget],
-  reports: Vec<ImpactReport>,
-) -> Vec<ImpactReport> {
-  let entries = |r: &ImpactReport| -> Option<std::collections::HashSet<(String, Option<usize>)>> {
-    let sections = r.sections.as_deref().unwrap_or_default();
-    if sections.iter().any(|s| s.truncated) {
-      return None;
-    }
-    Some(
-      sections
-        .iter()
-        .flat_map(|s| s.entries.iter().map(|e| (e.qn.clone(), e.depth)))
-        .collect(),
-    )
-  };
-  let repeats: Vec<bool> = candidates
-    .iter()
-    .enumerate()
-    .map(|(i, c)| {
-      c.kind == SymbolKind::Callable
-        && stands_for_type(calls, &c.qn)
-        && candidates
-          .iter()
-          .position(|t| t.kind == SymbolKind::Type && t.qn == c.qn)
-          .is_some_and(|j| {
-            (!reports[i].frontier_truncated || reports[j].frontier_truncated)
-              && match (entries(&reports[i]), entries(&reports[j])) {
-                (Some(mine), Some(theirs)) => mine.is_subset(&theirs),
-                _ => false,
-              }
-          })
-    })
-    .collect();
-  reports
-    .into_iter()
-    .zip(repeats)
-    .filter_map(|(r, repeat)| (!repeat).then_some(r))
-    .collect()
 }
 
 fn compute_impact(
@@ -379,6 +327,7 @@ fn compute_impact(
             through_path: false,
             receiver_type_import: None,
             ruled_out_by_type: false,
+            receiver_local: false,
           },
         });
       }
@@ -500,6 +449,7 @@ fn compute_impact(
               through_path: false,
               receiver_type_import: None,
               ruled_out_by_type: false,
+              receiver_local: false,
             },
           });
         }
@@ -800,6 +750,7 @@ fn build_callers_section(
               through_path: false,
               receiver_type_import: None,
               ruled_out_by_type: false,
+              receiver_local: false,
             },
           });
         }
@@ -1147,6 +1098,7 @@ pub mod mcp {
         calls, &a.target,
       ));
     }
+    let candidates = without_function_sides(calls, candidates);
     let opts = ImpactOptions {
       depth: a.depth,
       limit: a.limit,
@@ -1161,7 +1113,6 @@ pub mod mcp {
       .iter()
       .map(|c| compute_impact(c, calls, &graph.deps, &root, &opts))
       .collect();
-    let reports = fold_function_sides(calls, &candidates, reports);
     let body = if a.json {
       render_json(&a.target, &reports, true, reports.len())
     } else {

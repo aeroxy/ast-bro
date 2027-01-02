@@ -71,21 +71,34 @@ fn tuple_struct(b: &str) -> Repo {
 }
 
 #[test]
-fn a_direct_caller_is_not_covered_by_the_same_name_deeper() {
-  // The struct's report reaches `make` only at depth 2, through `literal`;
-  // the function side lists it as a direct caller, so it stays.
+fn a_tuple_struct_s_own_report_lists_its_calls() {
+  // `make` both calls `TFoo(3)` and reaches the struct at depth 2, through
+  // `literal`. Its own report has it as a direct dependent, so no second one
+  // for the function side is needed.
   let r = tuple_struct(
     "use crate::a::TFoo;\npub fn literal() -> TFoo { TFoo { 0: 3 } }\n\
      pub fn make() -> TFoo { literal(); TFoo(3) }\n",
   );
   let doc = json(&r, &["impact", "TFoo", "--depth", "2", "--json", "."]);
-  assert_eq!(doc["impacts"].as_array().map(Vec::len), Some(2), "{doc}");
+  assert_eq!(doc["impacts"].as_array().map(Vec::len), Some(1), "{doc}");
+  let sections = doc["impacts"][0]["sections"].as_array().unwrap();
+  let direct = sections
+    .iter()
+    .find(|s| s["title"].as_str().unwrap().contains("called by"))
+    .unwrap();
+  let direct: Vec<&str> = direct["entries"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|e| e["qn"].as_str().unwrap())
+    .collect();
+  assert_eq!(direct, ["src/b.rs::literal", "src/b.rs::make"], "{doc}");
 }
 
 #[test]
-fn a_depth_cut_the_type_does_not_report_keeps_its_report() {
-  // The struct has no construction to start a walk from, so only the
-  // function side's walk meets the depth cut before the test.
+fn a_depth_cut_shows_in_the_one_report() {
+  // The walk from the struct's constructions stops before the test, and the
+  // report says so.
   let r = tuple_struct(
     "use crate::a::TFoo;\npub fn make() -> TFoo { TFoo(3) }\npub fn mid() -> TFoo { make() }\n\
      #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { super::mid(); }\n}\n",
@@ -96,10 +109,7 @@ fn a_depth_cut_the_type_does_not_report_keeps_its_report() {
       "impact", "TFoo", "--mode", "tests", "--depth", "2", "--json", ".",
     ],
   );
-  let cut = doc["impacts"]
-    .as_array()
-    .unwrap()
-    .iter()
-    .any(|r| r["frontier_truncated"] == true);
-  assert!(cut, "{doc}");
+  let impacts = doc["impacts"].as_array().unwrap();
+  assert_eq!(impacts.len(), 1, "{doc}");
+  assert_eq!(impacts[0]["frontier_truncated"], true, "{doc}");
 }

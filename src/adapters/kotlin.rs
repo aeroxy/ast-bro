@@ -24,8 +24,27 @@ impl LanguageAdapter for KotlinAdapter {
       object_properties: Vec::new(),
       local_classes: Vec::new(),
       inner_imports: Vec::new(),
+      self_types: _extensions(&root),
     }
   }
+}
+
+/// Where each extension (`fun Foo.bar()`, `val Foo.x`) starts; see
+/// `ParseResult::self_types`.
+fn _extensions<'a, D: Doc>(root: &Node<'a, D>) -> Vec<(usize, Vec<String>)> {
+  let mut out = Vec::new();
+  crate::adapters::base::walk_preorder(root, |n| {
+    let kind = n.kind();
+    if matches!(
+      kind.as_ref(),
+      "function_declaration" | "property_declaration"
+    ) && n.children().any(|c| c.kind() == ".")
+    {
+      out.push((n.range().start, Vec::new()));
+    }
+    kind != "function_body"
+  });
+  out
 }
 
 fn _walk_top<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declaration>) {
@@ -409,6 +428,7 @@ fn _class_parameter_to_field<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Opti
   // property's (#181).
   let mut calls = Vec::new();
   _walk_calls_in_body(node, src, &mut calls);
+  crate::adapters::base::mark_own_names(&mut calls, &_constructor_names(node.parent()));
 
   let range = node.range();
   Some(Declaration {
@@ -894,14 +914,54 @@ fn _property_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> 
       _walk_calls_in_body(&c, src, &mut out);
     }
   }
+  // The parameters of the class's constructor are in scope in its initializers.
+  let class = node.parent().and_then(|body| body.parent());
+  let constructor = class.and_then(|c| c.children().find(|c| c.kind() == "primary_constructor"));
+  crate::adapters::base::mark_own_names(&mut out, &_constructor_names(constructor));
+  _mark_implicit(node, &mut out);
   out
+}
+
+/// The names of the parameters in a class's `constructor`, also of those that
+/// are no properties.
+fn _constructor_names<'a, D: Doc>(
+  constructor: Option<Node<'a, D>>,
+) -> std::collections::HashSet<String> {
+  let mut names = std::collections::HashSet::new();
+  if let Some(constructor) = constructor {
+    crate::adapters::base::walk_preorder(&constructor, |n| {
+      if n.kind() == "class_parameter" {
+        names.insert(_decl_name_or(n, ""));
+      }
+      n.kind() != "class_parameter"
+    });
+  }
+  names
 }
 
 fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
   let body = _callable_body(node).unwrap_or_else(|| node.clone());
   _walk_calls_in_body(&body, src, &mut out);
+  // The parameters stand outside the body.
+  let parameters = node
+    .children()
+    .filter(|c| c.kind() == "function_value_parameters")
+    .flat_map(|c| c.children().collect::<Vec<_>>())
+    .filter(|c| c.kind() == "parameter");
+  let bound = parameters.map(|p| _decl_name_or(&p, "")).collect();
+  crate::adapters::base::mark_own_names(&mut out, &bound);
+  _mark_implicit(node, &mut out);
   out
+}
+
+/// Notes on the calls of the extension `node` (`fun Foo.bar()`, `val Foo.x`)
+/// that they may have its receiver.
+fn _mark_implicit<'a, D: Doc>(node: &Node<'a, D>, calls: &mut [CallSite]) {
+  let extension = node.children().any(|c| c.kind() == ".");
+  for c in calls.iter_mut().filter(|_| extension) {
+    c.receiver_scope = ReceiverScope::Implicit;
+  }
 }
 
 fn _callable_body<'a, D: Doc>(node: &Node<'a, D>) -> Option<Node<'a, D>> {
@@ -911,9 +971,32 @@ fn _callable_body<'a, D: Doc>(node: &Node<'a, D>) -> Option<Node<'a, D>> {
 }
 
 fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
+  let first = out.len();
+  // `Tax(1)` beside a local `class Tax` builds no other `Tax`.
+  let mut bound = std::collections::HashSet::new();
+  // Where the last lambda ends, inside which a call may have its receiver, and
+  // the last anonymous object, which sees what its base has.
+  let (mut lambda, mut object) = (0, 0);
   crate::adapters::base::walk_preorder(node, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
+    if matches!(kind, "lambda_literal" | "anonymous_function") {
+      lambda = lambda.max(node.range().end);
+    }
+    if kind == "class_body" {
+      object = object.max(node.range().end);
+    }
+    if matches!(
+      kind,
+      "function_declaration"
+        | "class_declaration"
+        | "object_declaration"
+        | "variable_declaration"
+        | "parameter"
+        | "catch_block"
+    ) {
+      bound.insert(_decl_name_or(node, ""));
+    }
     if matches!(
       kind,
       // A lambda or an anonymous `fun` is walked through: an anonymous closure
@@ -935,12 +1018,17 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
     }
 
     if kind == "call_expression" {
-      if let Some(cs) = _call_site_from_call_kt(node, src) {
+      if let Some(mut cs) = _call_site_from_call_kt(node, src) {
+        if node.range().start < lambda {
+          cs.receiver_scope = ReceiverScope::Implicit;
+        }
+        cs.receiver_local = node.range().start < object;
         out.push(cs);
       }
     }
     true
   });
+  crate::adapters::base::mark_own_names(&mut out[first..], &bound);
 }
 
 fn _call_site_from_call_kt<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {

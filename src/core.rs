@@ -76,6 +76,13 @@ pub const JSON_SCHEMA_RUN: &str = "ast-bro.run.v1";
 /// reverse index (`graph_cache::repeats`, #198). v20 adds
 /// `RawImport::require` and `ImportBinding::require` so conditional package
 /// exports distinguish `require()` from ESM `import` (#302).
+/// It adds `TypeMeta::by_call`, `TypeMeta::visible`, `TypeMeta::companion`,
+/// `TypeMeta::object`, `TypeMeta::self_types`, `TypeMeta::twins`,
+/// `TypeMeta::inner`, `TypeMeta::private_in`, `CallableMeta::private`,
+/// `CallableMeta::extension`, `CallGraph::values`, `CallEdge::receiver_local`,
+/// `ReceiverScope::Implicit`, `RawImport::scope`, `ImportKind::Exports` and
+/// `ImportKind::Assigned`, so an update finds the type a plain call builds as a
+/// cold build does (#324).
 ///
 /// Since v9 the cache also stores the crate version, and another version's
 /// cache is rebuilt (#81). So bump this only when the layout changes: an
@@ -332,7 +339,9 @@ pub struct CallSite {
   /// itself: a parameter, a local, a loop, `with`, `catch` or `except`
   /// variable, a callback's parameter on the call's line. Such a value
   /// shadows a module binding of the same name (`import a`), so
-  /// `a.helper()` is no call through the module. Resolver input only.
+  /// `a.helper()` is no call through the module. For a call without a
+  /// receiver it is the callee's own name: `Tax(2)` in `def f(Tax)` builds no
+  /// class `Tax` in scope (#324). Resolver input only.
   #[serde(skip)]
   pub receiver_local: bool,
   /// The callee is a Rust path whose first segment a `use` in an inline
@@ -342,6 +351,47 @@ pub struct CallSite {
   /// name a module (`resolve::module_ref_of`). Resolver input only.
   #[serde(skip)]
   pub path_in_project: bool,
+}
+
+impl CallSite {
+  /// The first name of the call as written: `Tax` of `Tax(1)`, `config` of
+  /// `config.Item()`.
+  pub fn first_name(&self) -> &str {
+    let whole = self.receiver.as_deref().unwrap_or(&self.name);
+    whole.split(['.', '?', '!']).next().unwrap_or(whole)
+  }
+}
+
+/// Who sees a declaration, or the name that a Rust `use` binds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Visible {
+  #[default]
+  All,
+  /// The type that holds it, and those that extend that: `protected`.
+  Heirs,
+  /// Its own crate.
+  Crate,
+  /// The module around its own, and every one below that: `pub(super)`.
+  Parent,
+  /// Its own module and those below it. In Kotlin a private declaration's
+  /// file, in Scala its package.
+  Own,
+}
+
+impl Visible {
+  /// Of a visibility as an adapter or `surface::imports` gives it. A Rust
+  /// `pub(in a::b)` counts as `Own`, as the path is not followed.
+  pub fn of(visibility: &str) -> Self {
+    let word: String = visibility.split_whitespace().collect();
+    match word.as_str() {
+      "private" | "pub(self)" | "pub(inself)" => Self::Own,
+      "pub(super)" | "pub(insuper)" => Self::Parent,
+      "pub(crate)" | "pub(incrate)" => Self::Crate,
+      w if w.starts_with("pub(in") => Self::Own,
+      w if w.starts_with("protected") => Self::Heirs,
+      _ => Self::All,
+    }
+  }
 }
 
 /// A module named by an `import` in scope at a call site (Elixir).
@@ -395,10 +445,22 @@ pub enum ReceiverScope {
   Lexical,
   /// A full path from the top level: Ruby's `::Foo.baz()`.
   Absolute,
+  /// What is written around the call may change what it means. A Kotlin lambda
+  /// or extension function can give it a receiver (`with(foo) { Tax() }`,
+  /// `fun Foo.bar() = Tax()`), and a Scala star import in the body or the class
+  /// another `Tax` (`{ import q._; Tax(1) }`), as can a Rust glob of an enum.
+  Implicit,
+}
+
+impl ReceiverScope {
+  /// Whether the receiver is the path of a scope.
+  pub fn is_path(self) -> bool {
+    matches!(self, Self::Lexical | Self::Absolute)
+  }
 }
 
 fn _receiver_scope_is_default(s: &ReceiverScope) -> bool {
-  matches!(s, ReceiverScope::None)
+  !s.is_path()
 }
 
 /// The longest receiver a call site keeps whole; a longer one is cut to
@@ -578,6 +640,11 @@ pub struct ParseResult {
   /// see `binding_lookups`.
   #[serde(skip)]
   pub inner_imports: Vec<ImportBinding>,
+  /// What the self type of a Scala type names, by the byte the type starts at:
+  /// `B` and `C` for `trait A { self: B with C => … }`. In Kotlin nothing, by where
+  /// each extension starts (`fun Foo.bar()`). Resolver input only.
+  #[serde(skip)]
+  pub self_types: Vec<(usize, Vec<String>)>,
 }
 
 /// A class with a base declared inside a function (Python and

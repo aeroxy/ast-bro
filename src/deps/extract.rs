@@ -13,9 +13,11 @@ use std::path::Path;
 
 use crate::adapters::base::children_through_conditionals;
 use crate::adapters::base::collapse_ws;
+use crate::core::Visible;
 use crate::deps::graph::ImportKind;
 use crate::deps::resolver::build::Lang;
 use crate::surface::imports as surface_imports;
+use crate::surface::imports::Listed;
 
 /// One extracted import. Targets are normalised slash-joined module
 /// paths (e.g. `com/foo/Bar`, `crate/net/client`); resolver does the
@@ -52,6 +54,23 @@ pub struct RawImport {
   /// than `"import"`.
   #[serde(default)]
   pub require: bool,
+  #[serde(default)]
+  pub scope: UseScope,
+}
+
+/// Where a Rust `use` binds its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UseScope {
+  /// In the file's module, and who else sees it there.
+  Module(Visible),
+  /// In an inline module of the file (`mod tests { use …; }`).
+  Inline,
+}
+
+impl Default for UseScope {
+  fn default() -> Self {
+    Self::Module(Visible::Own)
+  }
 }
 
 /// Top-level dispatch — extract every import from `path`. Returns
@@ -113,6 +132,11 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
       namespace: false,
       exports: Vec::new(),
       require: false,
+      scope: match u.visibility.as_str() {
+        _ if !u.inline.is_empty() => UseScope::Inline,
+        "" => UseScope::default(),
+        visibility => UseScope::Module(Visible::of(visibility)),
+      },
     });
   }
   for m in imports.mods {
@@ -137,6 +161,7 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
       namespace: false,
       exports: Vec::new(),
       require: false,
+      scope: UseScope::default(),
     });
   }
   out
@@ -195,7 +220,11 @@ pub(crate) fn rust_path_from_file(path: &str, inline: &[String]) -> String {
 
 fn extract_python(src: &str) -> Vec<RawImport> {
   let mut out = Vec::new();
-  let imports = surface_imports::extract_python_imports(src);
+  let Some(ast) = crate::parse::ast_grep(SupportLang::Python, src) else {
+    return out;
+  };
+  let root = ast.root();
+  let imports = surface_imports::python_imports_of(&root, src);
   for fi in imports.from_imports {
     let prefix: String = ".".repeat(fi.relative_dots);
     let module = if fi.module.is_empty() {
@@ -216,6 +245,7 @@ fn extract_python(src: &str) -> Vec<RawImport> {
         namespace: false,
         exports: Vec::new(),
         require: false,
+        scope: UseScope::default(),
       });
       continue;
     }
@@ -234,6 +264,7 @@ fn extract_python(src: &str) -> Vec<RawImport> {
         namespace: false,
         exports: Vec::new(),
         require: false,
+        scope: UseScope::default(),
       });
       continue;
     }
@@ -254,12 +285,41 @@ fn extract_python(src: &str) -> Vec<RawImport> {
         namespace: false,
         exports: Vec::new(),
         require: false,
+        scope: UseScope::default(),
       });
     }
   }
-  // Bare `import x.y` — surface::imports doesn't extract these, so
-  // we run a small ast-grep pass directly.
-  out.extend(extract_python_bare(src));
+  // Bare `import x.y` — surface::imports doesn't extract these.
+  _walk_python_bare(&root, &mut out);
+  let about = |kind, line, name: Option<String>, exports| RawImport {
+    spec: String::new(),
+    kind,
+    line,
+    statement: String::new(),
+    local_name: name,
+    raw_path: None,
+    namespace: false,
+    exports,
+    require: false,
+    scope: UseScope::default(),
+  };
+  // A name that the module gives to something else is none of its imports or
+  // classes from there on, and a star import of the module brings it in.
+  let rebound = crate::adapters::python::rebound_names(&root).into_iter();
+  out.extend(rebound.map(|(name, line)| about(ImportKind::Assigned, line, Some(name), Vec::new())));
+  // `*` stands for names that `__all__` may have too, `?` for a list that is not
+  // known.
+  let listed = imports.dunder_all_is;
+  if imports.dunder_all.is_some() || listed > Listed::Whole {
+    let sure = imports.dunder_all.filter(|_| listed < Listed::Unsure);
+    let more = match listed {
+      Listed::Whole => None,
+      Listed::Part => Some("*"),
+      Listed::Unsure => Some("?"),
+    };
+    let names = sure.into_iter().flatten().chain(more.map(str::to_string));
+    out.push(about(ImportKind::Exports, 0, None, names.collect()));
+  }
   out
 }
 
@@ -285,17 +345,6 @@ pub(crate) fn normalise_python(module: &str, dots: usize) -> String {
   s
 }
 
-fn extract_python_bare(src: &str) -> Vec<RawImport> {
-  let mut out = Vec::new();
-  let lang = SupportLang::Python;
-  let Some(ast) = crate::parse::ast_grep(lang, src) else {
-    return Vec::new();
-  };
-  let root = ast.root();
-  _walk_python_bare(&root, &mut out);
-  out
-}
-
 fn _walk_python_bare<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
   for c in node.children() {
     if !c.is_named() {
@@ -319,6 +368,7 @@ fn _walk_python_bare<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
             namespace: false,
             exports: Vec::new(),
             require: false,
+            scope: UseScope::default(),
           });
         } else if k == "aliased_import" {
           let name = n.field("name").map(|f| f.text().into_owned());
@@ -334,6 +384,7 @@ fn _walk_python_bare<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
               namespace: false,
               exports: Vec::new(),
               require: false,
+              scope: UseScope::default(),
             });
           }
         }
@@ -403,6 +454,7 @@ fn consume_ts_require_declaration<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<
       namespace: false,
       exports: Vec::new(),
       require: true,
+      scope: UseScope::default(),
     });
   }
 }
@@ -469,6 +521,7 @@ fn consume_ts_import<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
     namespace: star_seen,
     exports: Vec::new(),
     require: false,
+    scope: UseScope::default(),
   });
 }
 
@@ -498,6 +551,7 @@ fn consume_ts_export<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
         namespace: false,
         exports: ts_exported_names(&c),
         require: false,
+        scope: UseScope::default(),
       });
       return;
     } else if k == "*" || k.as_ref() == "namespace_export" {
@@ -519,6 +573,7 @@ fn consume_ts_export<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
     namespace,
     exports: Vec::new(),
     require: false,
+    scope: UseScope::default(),
   });
 }
 
@@ -555,6 +610,7 @@ fn consume_ts_require<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) 
         namespace: false,
         exports: Vec::new(),
         require: true,
+        scope: UseScope::default(),
       });
     }
   }
@@ -583,6 +639,19 @@ fn extract_scala(src: &str) -> Vec<RawImport> {
   };
   let root = ast.root();
   let mut out = Vec::new();
+  // `package cats` and then `package data` sees the members of `cats` as well
+  // as those of `cats.data`; `package cats.data` sees only the latter.
+  let mut package = String::new();
+  for c in root.children().filter(|c| c.kind() == "package_clause") {
+    let Some(name) = c.field("name").filter(|_| c.field("body").is_none()) else {
+      break;
+    };
+    if !package.is_empty() {
+      out.push(scala_import(&c, ImportKind::Package, &package, None));
+      package.push('.');
+    }
+    package.push_str(&collapse_ws(&name.text()));
+  }
   _walk_scala(&root, &mut out);
   out
 }
@@ -603,6 +672,7 @@ fn scala_import<'a, D: Doc>(
     namespace: false,
     exports: Vec::new(),
     require: false,
+    scope: UseScope::default(),
   }
 }
 
@@ -623,6 +693,18 @@ fn _walk_scala<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
       _walk_scala(&c, out);
     }
   }
+}
+
+/// The names that the Scala import `stmt` binds, with `*` for a wildcard.
+pub(crate) fn scala_import_names<'a, D: Doc>(stmt: &Node<'a, D>) -> Vec<String> {
+  let mut imports = Vec::new();
+  _scala_imports(stmt, &mut imports);
+  let name = |i: RawImport| {
+    let path = i.raw_path.filter(|_| i.kind == ImportKind::Bare);
+    let last = path.as_deref().and_then(|p| p.rsplit('.').next());
+    i.local_name.unwrap_or(last.unwrap_or("*").to_string())
+  };
+  imports.into_iter().map(name).collect()
 }
 
 /// The imports of one statement: `import a.b, c.{D => E, F => _, _}` has a
@@ -726,6 +808,7 @@ fn extract_java(src: &str) -> Vec<RawImport> {
         namespace: false,
         exports: Vec::new(),
         require: false,
+        scope: UseScope::default(),
       });
     }
   }
@@ -800,6 +883,7 @@ fn _walk_kotlin<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
         namespace: false,
         exports: Vec::new(),
         require: false,
+        scope: UseScope::default(),
       });
     }
   }
@@ -869,6 +953,7 @@ fn csharp_using<D: Doc>(node: &Node<'_, D>) -> Option<RawImport> {
     namespace: false,
     exports: Vec::new(),
     require: false,
+    scope: UseScope::default(),
   })
 }
 
@@ -926,6 +1011,7 @@ fn consume_go_spec<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
     namespace: false,
     exports: Vec::new(),
     require: false,
+    scope: UseScope::default(),
   });
 }
 
@@ -999,6 +1085,7 @@ fn consume_cpp_include<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>)
         namespace: false,
         exports: Vec::new(),
         require: false,
+        scope: UseScope::default(),
       });
     } else if k == "system_lib_string" {
       // `#include <vector>` — system header. Emit so it shows up in
@@ -1022,6 +1109,7 @@ fn consume_cpp_include<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>)
         namespace: false,
         exports: Vec::new(),
         require: false,
+        scope: UseScope::default(),
       });
     }
   }
@@ -1100,6 +1188,7 @@ fn consume_php_use<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
         namespace: false,
         exports: Vec::new(),
         require: false,
+        scope: UseScope::default(),
       });
     } else if k == "namespace_use_group" {
       // `use App\Core\{Foo, Bar};` — find the prefix qualified_name and
@@ -1143,6 +1232,7 @@ fn consume_php_use<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
             namespace: false,
             exports: Vec::new(),
             require: false,
+            scope: UseScope::default(),
           });
         }
       }
@@ -1185,6 +1275,7 @@ fn consume_php_require<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>)
         namespace: false,
         exports: Vec::new(),
         require: false,
+        scope: UseScope::default(),
       });
       break;
     }
@@ -1244,6 +1335,7 @@ fn extract_elixir(src: &str) -> Vec<RawImport> {
       namespace: false,
       exports: Vec::new(),
       require: false,
+      scope: UseScope::default(),
     })
     .collect()
 }
@@ -1339,6 +1431,7 @@ fn consume_ruby_call<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
       namespace: false,
       exports: Vec::new(),
       require: false,
+      scope: UseScope::default(),
     });
   } else {
     // `require 'gem'`, `load`, `autoload` — without a `./` these target
@@ -1354,6 +1447,7 @@ fn consume_ruby_call<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
       namespace: false,
       exports: Vec::new(),
       require: false,
+      scope: UseScope::default(),
     });
   }
 }

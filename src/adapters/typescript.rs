@@ -37,6 +37,7 @@ impl LanguageAdapter for TypeScriptAdapter {
       object_properties,
       local_classes,
       inner_imports: Vec::new(),
+      self_types: Vec::new(),
     }
   }
 }

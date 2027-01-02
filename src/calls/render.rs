@@ -12,6 +12,7 @@
 use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Confidence, Qn};
 use crate::calls::traverse::CallHit;
 use crate::core::{JSON_SCHEMA_CALLEES, JSON_SCHEMA_CALLERS};
+use crate::deps::DepGraph;
 use colored::Colorize;
 use serde::Serialize;
 use serde_json::json;
@@ -222,13 +223,14 @@ pub struct UnattributedFacts {
 impl UnattributedFacts {
   pub fn collect(
     calls: &CallGraph,
+    deps: &DepGraph,
     qns: &[Qn],
     include_ambiguous: bool,
     limit: usize,
     keep: &dyn Fn(&CallEdge) -> bool,
   ) -> Self {
     use crate::calls::traverse;
-    let mut edges = traverse::unattributed_callers(calls, qns);
+    let mut edges = traverse::unattributed_callers(calls, deps, qns);
     edges.retain(|e| keep(e));
     let mut hidden = 0usize;
     if !include_ambiguous && !edges.is_empty() {

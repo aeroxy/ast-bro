@@ -81,6 +81,7 @@ fn normalize(v: Value) -> Value {
   sort_list(&mut obj["tests"]);
   sort_list(&mut obj["external_modules"]);
   sort_list(&mut obj["type_aliases"]);
+  sort_list(&mut obj["values"]);
   sort_list(&mut obj["package_names"]);
   v
 }
@@ -869,7 +870,6 @@ fn a_python_module_added_later_and_removed_again() {
 }
 
 #[test]
-#[ignore = "#91"]
 fn a_second_definition_in_a_new_file() {
   // `pct` has one definition, so the call resolves to it. A new file
   // with a second `pct` makes the call ambiguous.
@@ -884,7 +884,27 @@ fn a_second_definition_in_a_new_file() {
 }
 
 #[test]
-#[ignore = "#91"]
+fn a_second_definition_that_goes_away() {
+  // The star import reaches one of two `pct`, which makes the call Inferred.
+  // With one `pct` left it is Exact.
+  let setup = |root: &Path| {
+    write(root, "near.py", "def pct(n):\n    return n\n");
+    write(root, "far.py", "def pct(n):\n    return n * 2\n");
+    write(
+      root,
+      "caller.py",
+      "from near import *\n\n\ndef run():\n    return pct(1)\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[&|r| remove(r, "far.py"), &|r| {
+      write(r, "far.py", "def pct(n):\n    return n * 2\n")
+    }],
+  );
+}
+
+#[test]
 fn a_nearer_override_in_a_middle_class() {
   // `Dog.run` calls `self.speak()`, which only `Animal` defines. Once
   // `Mid` defines `speak` too, the call must resolve again.
@@ -918,7 +938,6 @@ fn a_nearer_override_in_a_middle_class() {
 }
 
 #[test]
-#[ignore = "#91"]
 fn an_import_edit_in_a_third_file() {
   // `main.ts` defines nothing new and imports nothing new, but the
   // import closure of `main.ts` now reaches a second `save`.
@@ -4281,6 +4300,384 @@ fn a_rust_receiver_type_through_a_path_module_follows_the_attribute_s_edits() {
       },
       &move |r| write(r, "src/lib.rs", lib),
       &|r| write(r, "src/arch/general.rs", "pub struct U;\n"),
+    ],
+  );
+}
+
+/// A class built by a plain call (#324), in files nobody edits, while the way
+/// to it changes: a re-export drops and regains it, a second module overrides
+/// it, the class leaves, and it turns into a function and back.
+#[test]
+fn a_python_class_call_whose_re_exports_change() {
+  let class = "class Tax:\n    pass\n\n\nclass Low:\n    pass\n";
+  let setup = |root: &Path| {
+    write(
+      root,
+      "pkg/__init__.py",
+      "from .api import *\nfrom .impl import Low as High\n",
+    );
+    write(root, "pkg/api.py", "from .impl import Tax\n");
+    write(root, "pkg/impl.py", class);
+    write(
+      root,
+      "named.py",
+      "from pkg import Tax, High\nimport pkg\n\n\ndef named():\n    Tax()\n    High()\n    pkg.Tax()\n    pkg.High()\n",
+    );
+    write(
+      root,
+      "star.py",
+      "from pkg import *\n\n\ndef star():\n    return Tax()\n\n\ndef given(Tax):\n    return Tax()\n",
+    );
+    write(
+      root,
+      "member.py",
+      "from pkg import Tax\n\n\nclass Shop:\n    def go(self):\n        return self.Tax()\n\n\ndef held():\n    Tax = object\n    return Tax()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "other.py", "x = 1\n"),
+      &|r| write(r, "pkg/api.py", "x = 1\n"),
+      &|r| write(r, "pkg/api.py", "from .impl import Tax\n"),
+      &|r| {
+        write(r, "pkg/two.py", "class Tax:\n    pass\n");
+        write(
+          r,
+          "pkg/api.py",
+          "from .impl import Tax\nfrom .two import Tax\n",
+        );
+      },
+      &|r| remove(r, "pkg/two.py"),
+      &|r| write(r, "pkg/impl.py", "def Tax():\n    return 1\n"),
+      &|r| write(r, "pkg/impl.py", class),
+      &|r| remove(r, "pkg/impl.py"),
+      &|r| write(r, "pkg/impl.py", class),
+    ],
+  );
+}
+
+/// `cls()` builds the class around it, also in a file whose star import is
+/// looked at again.
+#[test]
+fn a_python_cls_call_below_a_star_import() {
+  let setup = |root: &Path| {
+    write(root, "util.py", "def helper():\n    return 1\n");
+    write(
+      root,
+      "m.py",
+      "from util import *\n\n\nclass Host:\n    class Inner:\n        @classmethod\n        def make(cls):\n            return cls()\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "util.py", "def helper():\n    return 2\n"),
+      &|r| write(r, "util.py", "class Inner:\n    pass\n"),
+    ],
+  );
+}
+
+#[test]
+fn a_rust_struct_call_whose_re_exports_change() {
+  let lib = "pub mod a;\npub mod b;\npub mod c;\npub use a::Tax;\n";
+  let setup = |root: &Path| {
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write(root, "src/lib.rs", lib);
+    write(root, "src/a.rs", "pub struct Tax(pub i32);\n");
+    write(
+      root,
+      "src/b.rs",
+      "use crate::Tax;\npub fn named() { Tax(1); crate::Tax(2); self::Tax(3); }\nimpl Tax { pub fn two() -> Self { Self(2) } }\n",
+    );
+    write(
+      root,
+      "src/c.rs",
+      "use crate::a::*;\npub fn globbed() { Tax(1); }\npub struct Own(u8);\npub fn own() -> Own { Own(1) }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n"),
+      &|r| write(r, "src/lib.rs", lib),
+      &|r| write(r, "src/a.rs", "pub fn Tax(x: i32) -> i32 { x }\n"),
+      &|r| write(r, "src/a.rs", "pub struct Tax { pub x: i32 }\n"),
+      &|r| write(r, "src/a.rs", "pub struct Tax(pub i32);\n"),
+      &|r| remove(r, "src/a.rs"),
+      &|r| write(r, "src/a.rs", "pub struct Tax(pub i32);\n"),
+    ],
+  );
+}
+
+/// The Kotlin and Scala lookup reads the types and functions of every file, so
+/// each of these moves a call in a file that stays as it is.
+#[test]
+fn a_kotlin_class_call_whose_scopes_change() {
+  let tax = "package p\n\nclass Tax(val rate: Int)\n\nfun beside() = Tax(1)\n";
+  let setup = |root: &Path| {
+    write(root, "p/Tax.kt", tax);
+    write(
+      root,
+      "p/Near.kt",
+      "package p\n\nclass Box {\n  class Deep\n  fun go() {\n    Tax(1)\n    Deep()\n  }\n}\n",
+    );
+    write(
+      root,
+      "q/Star.kt",
+      "package q\n\nimport p.*\n\nfun star() = Tax(1)\n\nfun own() {\n  class Tax\n  Tax()\n}\n",
+    );
+    write(
+      root,
+      "r/Named.kt",
+      "package r\n\nimport p.Tax\n\nfun named() = Tax(1)\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      // A function of its qualified name takes the calls, and gives them back.
+      &|r| {
+        write(
+          r,
+          "p/Fun.kt",
+          "package p\n\nfun Tax(s: String) = s.length\n",
+        )
+      },
+      &|r| remove(r, "p/Fun.kt"),
+      // So does one of a nested class's.
+      &|r| write(r, "p/Fun.kt", "package p\n\nfun Deep() = 1\n"),
+      &|r| remove(r, "p/Fun.kt"),
+      // A second class of the name, in the package and then in a nearer one.
+      &|r| write(r, "p/Two.kt", tax),
+      &|r| remove(r, "p/Two.kt"),
+      &|r| write(r, "q/Own.kt", "package q\n\nclass Tax\n"),
+      &|r| remove(r, "q/Own.kt"),
+      // It stops being one that can be built, leaves, and returns.
+      &|r| write(r, "p/Tax.kt", "package p\n\nobject Tax\n"),
+      &|r| remove(r, "p/Tax.kt"),
+      &|r| write(r, "p/Tax.kt", tax),
+    ],
+  );
+}
+
+#[test]
+fn a_scala_class_call_whose_scopes_change() {
+  let shop =
+    "package shop\n\ncase class Tax(rate: Int)\nobject Store { case class Item(n: Int) }\n";
+  let setup = |root: &Path| {
+    write(root, "Shop.scala", shop);
+    write(
+      root,
+      "Use.scala",
+      "package shop\npackage inner\n\nimport Store.Item\n\nobject Use { def use() = { Item(2); Tax(3) } }\n",
+    );
+    write(
+      root,
+      "Far.scala",
+      "package far\n\nimport shop.Store._\n\nobject Far { def far() = Item(2) }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "Inner.scala",
+          "package shop.inner\n\ncase class Tax(x: Int)\n",
+        )
+      },
+      &|r| remove(r, "Inner.scala"),
+      &|r| {
+        write(
+          r,
+          "Shop.scala",
+          "package shop\n\nobject Store { def Item(n: Int) = n }\n",
+        )
+      },
+      &|r| write(r, "Shop.scala", shop),
+    ],
+  );
+}
+
+/// What a base passes on, what is private and what is test code decide which
+/// class a name means, all of it in files the call is not in.
+#[test]
+fn a_kotlin_or_scala_class_call_whose_base_and_neighbours_change() {
+  let setup = |root: &Path| {
+    write(root, "Base.kt", "package p\n\nopen class Base\n");
+    write(root, "Item.kt", "package p\n\nclass Item\n");
+    write(
+      root,
+      "Child.kt",
+      "package p\n\nclass Child : Base() {\n  fun below() = Item()\n}\n",
+    );
+    write(root, "q/Tax.kt", "package q\n\nclass Tax\n");
+    write(
+      root,
+      "s/Star.kt",
+      "package s\n\nimport q.*\n\nfun star() = Tax()\n",
+    );
+    write(root, "Proto.scala", "package a\n\ntrait Proto\n");
+    write(root, "Req.scala", "package a\n\ncase class Req(x: Int)\n");
+    write(
+      root,
+      "Server.scala",
+      "package a\n\nobject Server extends Proto { def go = Req(1) }\n",
+    );
+  };
+  let base = |body: &'static str| move |r: &Path| write(r, "Base.kt", body);
+  let proto = |body: &'static str| move |r: &Path| write(r, "Proto.scala", body);
+  incremental_matches_cold(
+    &setup,
+    &[
+      &base("package p\n\nopen class Base {\n  class Item\n}\n"),
+      &base("package p\n\nopen class Base {\n  private class Item\n}\n"),
+      &base("package p\n\ninterface Base {\n  class Item\n}\n"),
+      &base("package p\n\nopen class Base {\n  fun Item() = 1\n}\n"),
+      &base("package p\n\nopen class Base\n"),
+      &|r| write(r, "s/Tax.kt", "package s\n\nprivate class Tax\n"),
+      &|r| write(r, "s/Tax.kt", "package s\n\nclass Tax\n"),
+      &|r| {
+        remove(r, "s/Tax.kt");
+        write(r, "src/test/s/Tax.kt", "package s\n\nclass Tax\n");
+      },
+      &|r| write(r, "s/Tax.java", "package s;\n\npublic class Tax {}\n"),
+      &|r| {
+        write(
+          r,
+          "s/Tax.java",
+          "package s;\n\npublic class Tax { public Tax() {} }\n",
+        )
+      },
+      &|r| remove(r, "s/Tax.java"),
+      &proto("package a\n\ntrait Proto { case class Req(x: Int) }\n"),
+      &proto("package a\n\ntrait Proto { private case class Req(x: Int) }\n"),
+      &proto("package a\n\ntrait Proto\n"),
+    ],
+  );
+}
+
+/// What a module passes on to a star import of it changes, in a file between
+/// the class and its call.
+#[test]
+fn a_class_call_whose_star_import_passes_on_other_names() {
+  let low = "class Tax:\n    pass\n";
+  let setup = |root: &Path| {
+    write(root, "low.py", low);
+    write(root, "high.py", "from low import *\n");
+    write(
+      root,
+      "app.py",
+      "from high import *\n\n\ndef run():\n    return Tax()\n",
+    );
+    write(
+      root,
+      "Cargo.toml",
+      "[package]\nname = \"x\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write(root, "src/lib.rs", "pub mod o;\npub mod a;\npub mod b;\n");
+    write(
+      root,
+      "src/o.rs",
+      "pub struct Tax(pub i32);\npub struct Rate(pub i32);\n",
+    );
+    write(root, "src/a.rs", "pub use crate::o::Tax;\n");
+    write(
+      root,
+      "src/b.rs",
+      "use crate::a::*;\npub fn run() { Tax(1); }\n",
+    );
+  };
+  let all = |list: &'static str| move |r: &Path| write(r, "low.py", &format!("{list}\n\n{low}"));
+  let a = |body: &'static str| move |r: &Path| write(r, "src/a.rs", body);
+  incremental_matches_cold(
+    &setup,
+    &[
+      &all("__all__ = []"),
+      &all("__all__ = [\"Tax\"]"),
+      &all("__all__ = [\"Rate\"]"),
+      &all("__all__ = [] + [\"Tax\"]"),
+      &|r| write(r, "low.py", low),
+      &a("use crate::o::Tax;\n"),
+      &a("pub(crate) use crate::o::Tax;\n"),
+      &a("pub use crate::o::Rate as Tax;\n"),
+      &a("mod inner { pub use crate::o::Tax; }\n"),
+      &a("struct Tax(i32);\n"),
+      &a("pub struct Tax(pub i32);\n"),
+      &a("pub struct Tax();\n"),
+      &a("pub struct Tax;\n"),
+      &a("pub use crate::o::Tax;\n"),
+    ],
+  );
+}
+
+/// The same turn, in the file that holds the call too: the update resolves that
+/// file afresh, and must keep the answer.
+#[test]
+fn a_class_that_becomes_a_function_and_back_beside_its_call() {
+  let (py, rs, kt) = (
+    "class Tax:\n    pass\n\n\ndef make():\n    return Tax()\n",
+    "pub struct Tax(i32);\npub fn make() -> Tax { Tax(1) }\n",
+    "package p\n\nclass Tax\n\nfun make() = Tax()\n",
+  );
+  let setup = |root: &Path| {
+    write(root, "m.py", py);
+    write(root, "src/lib.rs", rs);
+    write(root, "Tax.kt", kt);
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| {
+        write(
+          r,
+          "m.py",
+          "def Tax():\n    return 1\n\n\ndef make():\n    return Tax()\n",
+        );
+        write(
+          r,
+          "src/lib.rs",
+          "pub fn Tax(x: i32) -> i32 { x }\npub fn make() -> i32 { Tax(1) }\n",
+        );
+        write(
+          r,
+          "Tax.kt",
+          "package p\n\nfun Tax() = 1\n\nfun make() = Tax()\n",
+        );
+      },
+      &|r| {
+        write(r, "m.py", py);
+        write(r, "src/lib.rs", rs);
+        write(r, "Tax.kt", kt);
+      },
+    ],
+  );
+}
+
+/// A call finds a function and a type by other rules, so one that becomes the
+/// other under the same qualified name is decided again (#91).
+#[test]
+fn a_method_that_becomes_a_nested_class_and_back() {
+  let method = "class App { static int helper() { return 1; } }\n";
+  let setup = |root: &Path| {
+    write(root, "App.java", method);
+    write(
+      root,
+      "Use.java",
+      "class Use { int go() { return helper(); } }\n",
+    );
+  };
+  incremental_matches_cold(
+    &setup,
+    &[
+      &|r| write(r, "App.java", "class App { static class helper {} }\n"),
+      &|r| write(r, "App.java", method),
     ],
   );
 }

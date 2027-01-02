@@ -27,6 +27,7 @@
 //! candidates kept under `CallEdge::candidates`.
 
 use crate::calls::candidates::{Cand, Closure, Lists, Reach, Symbols};
+use crate::calls::construct::{self, Built, Lookup, Reexports};
 use crate::calls::graph::{
   CallEdge, CallKindCompat, CallTarget, CallableMeta, Candidates, Confidence, ModuleRef, Qn,
 };
@@ -145,6 +146,20 @@ pub fn run_with_table(
   let suffix_idx = build_suffix_index(root);
   let aliases = detect_aliases(root, &suffix_idx.ts_configs, &suffix_idx.package_jsons);
   let path_mods = crate::deps::rust_path_mods(deps, &suffix_idx);
+  let reexports = Reexports {
+    root,
+    deps,
+    scopes,
+    types,
+    callable_meta,
+    rust: receiver::RustFollowCtx {
+      idx: &suffix_idx,
+      aliases: &aliases,
+      types,
+      callable_meta,
+      path_mods: &path_mods,
+    },
+  };
 
   // ---------- Per file: pass A + B, then pass C with the dep graph. ----------
   let resolve_file = |fp: FilePass| {
@@ -152,7 +167,10 @@ pub fn run_with_table(
     let mut ambiguous_buffer: Vec<(RawEdge, Vec<&Cand>, bool)> = Vec::new();
     let file_is_test = OnceCell::new();
     // What each import leads to, looked up on disk once rather than per call.
-    let mut imported: HashMap<String, Imported> = HashMap::new();
+    // A name on `self` is a member, and one the caller binds itself a local:
+    // no re-export brings either in.
+    let mut imported: HashMap<(String, bool, CallKindCompat), Imported> = HashMap::new();
+    let lookup = Lookup::new(&reexports, marks, fp.file.clone());
     // Pass A's lookups, built once per file rather than searched per call:
     // a scan of the file's definitions for every call made a large file's
     // graph quadratic (#197).
@@ -199,8 +217,32 @@ pub fn run_with_table(
       .collect();
     // The file's namespaces, for the inline modules around a caller.
     let namespaces: HashSet<&str> = fp.namespaces.iter().map(|q| q.as_str()).collect();
+    let in_inline_module = |source: &Qn| {
+      receiver::in_inline_module(source, |q| {
+        fp.namespaces.contains(q) && !fp.external_modules.contains(q)
+      })
+    };
 
     for mut raw in fp.raw_edges {
+      // `Self { .. }`, `Self(..)` and `cls(..)` build the type around the
+      // method. In an `impl` of another file's type, `Self` stands for its
+      // name, which the lookups below take like any other.
+      if let Some(qn) = construct::own_type(&built(&raw, lang), types) {
+        let edge = raw_to_edge(
+          raw,
+          CallTarget::Resolved(qn),
+          Confidence::Exact,
+          rel_path(root, &fp.file),
+          Candidates::default(),
+        );
+        forward.entry(edge.source.clone()).or_default().push(edge);
+        continue;
+      }
+      if lang == Some(Lang::Rust) && raw.receiver.is_none() && raw.bare_name == "Self" {
+        if let Some(name) = construct::self_name(&raw.source) {
+          raw.bare_name = name.to_string();
+        }
+      }
       // A call through a property of a module-level object that holds an
       // imported name is a call to that import (`api.get()` with
       // `const api = { get: fetchUser }`, #147): the import block below
@@ -267,7 +309,7 @@ pub fn run_with_table(
       // The receiver says where the callee lives: the scope it names,
       // in this file or another, decides the target. The name-based
       // passes below would bind `File.join()` to a project `join`.
-      if raw.receiver_scope != ReceiverScope::None {
+      if raw.receiver_scope.is_path() {
         let receiver = raw.receiver.as_deref().unwrap_or_default();
         match resolve_scoped(
           &raw.source,
@@ -426,8 +468,11 @@ pub fn run_with_table(
 
       // -------- Pass A: same-file -------- //
       // A held import is no call on this file's own declarations, whatever
-      // the object is called (`cls.get()` in TypeScript).
-      if held.is_none() && defined_by_name.contains_key(raw.bare_name.as_str()) {
+      // the object is called (`cls.get()` in TypeScript), and a Rust literal
+      // (`Conf { .. }`) names a type, never a function. `Conf::new()` is a
+      // construction there too, and a call.
+      let literal = construct::is_literal(lang, raw.kind, raw.receiver.as_deref());
+      if held.is_none() && !literal && defined_by_name.contains_key(raw.bare_name.as_str()) {
         let local_target = if self_like && !scope_shifting {
           // A call without a receiver reaches no method where the language
           // calls a method only through one; see `bare_call_reaches_methods`.
@@ -619,6 +664,25 @@ pub fn run_with_table(
         // through to pass B/C rather than mis-bind.
       }
 
+      // -------- Pass A (cont): a type of the file, built by a call -------- //
+      // `Tax(2)` beside `class Tax`; see `calls::construct`.
+      let in_file = if raw.receiver_local {
+        None
+      } else {
+        lookup.in_file(&built(&raw, lang))
+      };
+      if let Some(qn) = in_file {
+        let edge = raw_to_edge(
+          raw,
+          CallTarget::Resolved(qn),
+          Confidence::Exact,
+          rel_path(root, &fp.file),
+          Candidates::default(),
+        );
+        forward.entry(edge.source.clone()).or_default().push(edge);
+        continue;
+      }
+
       // -------- Pass A (cont): the module the receiver names -------- //
       // `crate::engine::compute()`, `util::helper()` after
       // `use super::util;` and `utils.run()` after `import utils` name one
@@ -631,6 +695,7 @@ pub fn run_with_table(
         let found = module_call(
           &module,
           &raw.bare_name,
+          raw.kind,
           &fp.file,
           &aliases,
           &suffix_idx,
@@ -640,6 +705,7 @@ pub fn run_with_table(
           package_names,
           marks.namespaces(),
           marks.external_modules(),
+          &lookup,
         );
         raw.module_ref = Some(Box::new(module));
         if let Some(qn) = found {
@@ -660,10 +726,15 @@ pub fn run_with_table(
       // function `parse`. Scope-shifting receivers bypass imports too:
       // `crate::helper()` explicitly names a path, not the imported
       // `helper` binding. A property of a module-level object that holds
-      // an import passes it (`held`).
-      if (self_like && !scope_shifting) || held.is_some() {
+      // an import passes it (`held`). A name that a Python function binds
+      // itself is not the one the file imports.
+      let python = lang == Some(Lang::Python);
+      let own_name = python && raw.receiver.is_none() && raw.receiver_local;
+      if (self_like && !scope_shifting && !own_name) || held.is_some() {
         if let Some(binding) = import_lookup.get(&raw.bare_name) {
-          let found = imported.entry(raw.bare_name.clone()).or_insert_with(|| {
+          let bare = !raw.receiver_local && (raw.receiver.is_none() || raw.through_path);
+          let key = (raw.bare_name.clone(), bare, raw.kind);
+          let found = imported.entry(key).or_insert_with(|| {
             resolve_via_imports(
               binding,
               &fp.file,
@@ -675,6 +746,8 @@ pub fn run_with_table(
               type_by_name,
               callable_meta,
               marks.external_modules(),
+              bare.then_some(&reexports),
+              raw.kind,
             )
           });
           match found.clone() {
@@ -705,6 +778,43 @@ pub fn run_with_table(
             Imported::Outside => raw.import = Some(Box::new(binding.clone())),
           }
         }
+      }
+
+      // -------- Pass A (cont): a type no binding names -------- //
+      // A Kotlin or Scala class in scope, and a Python or Rust type a star
+      // import brings in; see `calls::construct`. The update repeats it.
+      let in_scope = if raw.receiver_local || raw.import.is_some() {
+        None
+      } else {
+        let functions = symbols.named(&raw.bare_name);
+        lookup.unbound(&built(&raw, lang), functions, || {
+          in_inline_module(&raw.source)
+        })
+      };
+      if let Some((target, confidence, candidates)) = in_scope {
+        let edge = raw_to_edge(
+          raw,
+          target,
+          confidence,
+          rel_path(root, &fp.file),
+          candidates,
+        );
+        forward.entry(edge.source.clone()).or_default().push(edge);
+        continue;
+      }
+
+      // No function builds a struct literal.
+      if literal {
+        let target = CallTarget::Bare(raw.bare_name.clone());
+        let edge = raw_to_edge(
+          raw,
+          target,
+          Confidence::Ambiguous,
+          rel_path(root, &fp.file),
+          Candidates::default(),
+        );
+        forward.entry(edge.source.clone()).or_default().push(edge);
+        continue;
       }
 
       // -------- Pass B: global symbol table -------- //
@@ -783,17 +893,7 @@ pub fn run_with_table(
           deps,
           &fp.file,
           scopes,
-          Some(&receiver::RustFollowCtx {
-            idx: &suffix_idx,
-            aliases: &aliases,
-            type_by_name,
-            path_mods: &path_mods,
-          })
-          .filter(|_| {
-            !receiver::in_inline_module(&raw.source, |q| {
-              fp.namespaces.contains(q) && !fp.external_modules.contains(q)
-            })
-          }),
+          (!in_inline_module(&raw.source)).then_some(&reexports.rust),
         ),
         file: &caller_file,
       };
@@ -894,6 +994,19 @@ pub fn run_with_table(
     forward.entry(qn).or_default().extend(edges);
   }
   forward
+}
+
+/// What `calls::construct` reads of a raw edge.
+fn built(raw: &RawEdge, lang: Option<Lang>) -> Built<'_> {
+  Built {
+    lang,
+    source: &raw.source,
+    receiver: construct::scope_written(raw.receiver.as_deref(), raw.through_path),
+    name: &raw.bare_name,
+    kind: raw.kind,
+    line: raw.line,
+    implicit: raw.receiver_scope == ReceiverScope::Implicit,
+  }
 }
 
 /// Import bindings by local name.
@@ -1114,7 +1227,7 @@ pub(crate) fn names_a_resolved_alias(deps: &DepGraph, file: &Path, head: &str) -
         }
       };
       let spec = i.raw_path.as_deref().unwrap_or(&i.spec);
-      names && !external.is_some_and(|ext| ext.iter().any(|x| x == spec))
+      names && i.kind.is_import() && !external.is_some_and(|ext| ext.iter().any(|x| x == spec))
     })
   })
 }
@@ -1961,7 +2074,7 @@ pub(crate) fn resolve_scoped<'a>(
         .map(|depth| dotted_path(&enclosing[..depth]))
         .collect()
     }
-    ReceiverScope::None | ReceiverScope::Absolute => vec![Vec::new()],
+    _ => vec![Vec::new()],
   };
   let found = bases.into_iter().find_map(|mut scope| {
     scope.extend(&path);
@@ -2058,6 +2171,8 @@ pub(crate) fn resolve_via_imports(
   type_by_name: &HashMap<String, Vec<Qn>>,
   callable_meta: &HashMap<Qn, CallableMeta>,
   external_modules: &HashSet<Qn>,
+  reexports: Option<&Reexports>,
+  kind: CallKindCompat,
 ) -> Imported {
   let Some(lang) = lang else {
     return Imported::Outside;
@@ -2069,6 +2184,20 @@ pub(crate) fn resolve_via_imports(
   // a whole module or a default export has none, and goes by its local name.
   let name = binding.imported.as_deref().unwrap_or(&binding.local);
 
+  // No function builds a struct literal (`Conf { x: 1 }`). `self::new()` is none.
+  let is_new = binding.local == "new";
+  let literal = lang == Lang::Rust && kind == CallKindCompat::Construct && !is_new;
+  let is_function = |qn: &&Qn| {
+    let meta = callable_meta.get(*qn).filter(|_| !literal);
+    meta.is_some_and(|m| m.kind == "function")
+  };
+  // `Some(1)` after `use crate::a::Some;` is the prelude's where that is a
+  // struct with named fields, which no call builds. It is also not the file's
+  // where the function or its inline module binds the name.
+  let can_build = |qn: &&Qn| {
+    let builds = |r: &Reexports| construct::can_build_as(kind, qn, r.types);
+    lang != Lang::Rust || reexports.is_some_and(builds)
+  };
   // A function in `file`, or a type there: a construction targets its
   // type's qn. A method is not something a module exports, so `A::real`
   // is not the `real` it exports.
@@ -2078,13 +2207,13 @@ pub(crate) fn resolve_via_imports(
       .get(name)
       .into_iter()
       .flatten()
-      .filter(|qn| callable_meta.get(*qn).is_some_and(|m| m.kind == "function"))
+      .filter(is_function)
       .chain(
         type_by_name
           .get(&crate::calls::graph::type_key(Lang::from_path(file), name))
           .into_iter()
           .flatten()
-          .filter(|qn| qn.name() == name),
+          .filter(|qn| qn.name() == name && can_build(qn)),
       )
       .filter(|cand| cand.file() == rel)
       .filter_map(|cand| Some((import_scope(cand, &rel, name, binding, lang)?, cand)))
@@ -2106,12 +2235,19 @@ pub(crate) fn resolve_via_imports(
   // `helper.py`. The binding's module is `X.name` either way (see
   // `joined_module` in the adapter), and `resolve_from_import` tries the
   // submodule first.
+  // For a class the last binding of its name counts (`Reexports::python`).
   if lang == Lang::Python {
     if let Some(imported) = binding.imported.as_deref() {
       let parent =
         python_import_parent(&module, imported).and_then(|p| resolve_spec(&p, &ctx, idx));
-      if let Some(qn) = parent.and_then(|parent| declared_in(&parent)) {
-        return Imported::Declared(qn);
+      let declared = parent.and_then(|parent| declared_in(&parent));
+      if let Some(qn) = declared {
+        let held = reexports.and_then(|r| r.of_binding(binding, lang, from_file, kind));
+        let function = callable_meta.contains_key(&qn).then_some(qn);
+        return held.or(function).map_or_else(
+          || Imported::Undeclared(name.to_string()),
+          Imported::Declared,
+        );
       }
     }
   }
@@ -2151,12 +2287,13 @@ pub(crate) fn resolve_via_imports(
           .get(name)
           .into_iter()
           .flatten()
-          .filter(|qn| callable_meta.get(*qn).is_some_and(|m| m.kind == "function"))
+          .filter(is_function)
           .chain(
             type_by_name
               .get(&crate::calls::graph::type_key(Some(lang), name))
               .into_iter()
-              .flatten(),
+              .flatten()
+              .filter(can_build),
           )
           .find(|qn| qn.as_str() == want);
         return match found {
@@ -2177,14 +2314,18 @@ pub(crate) fn resolve_via_imports(
   let Some(target_file) = target_file else {
     return Imported::Outside;
   };
-  match declared_in(&target_file) {
+  // A module that passes the type on is followed to where it is declared. In
+  // Python the import is of the module itself here, and no class in it is meant.
+  let declared =
+    declared_in(&target_file).filter(|qn| lang != Lang::Python || callable_meta.contains_key(qn));
+  match declared.or_else(|| reexports?.of_binding(binding, lang, from_file, kind)) {
     Some(qn) => Imported::Declared(qn),
     None => Imported::Undeclared(name.to_string()),
   }
 }
 
 /// The context the dep resolver reads an import of `from_file` in.
-fn resolve_ctx<'a>(
+pub(crate) fn resolve_ctx<'a>(
   from_file: &'a Path,
   lang: Lang,
   aliases: &'a crate::deps::manifest::ProjectAliases,
@@ -2197,7 +2338,7 @@ fn resolve_ctx<'a>(
 /// relative binding keeps its leading dots (`.globals.helper`), while the
 /// resolver reads the `./` form the dep graph builds from the same import
 /// (#150): one conversion for both.
-fn binding_module(binding: &ImportBinding, lang: Lang) -> String {
+pub(crate) fn binding_module(binding: &ImportBinding, lang: Lang) -> String {
   match binding.module.strip_prefix('.') {
     Some(_) if lang == Lang::Python => {
       let dots = binding.module.len() - binding.module.trim_start_matches('.').len();
@@ -2338,9 +2479,10 @@ pub(crate) fn module_ref_of(
 /// Look `name` up in the module `module` names (`CallEdge::module_ref`),
 /// for a call in `from_file`. The answer is the declaration of `name`
 /// there, which a cold build and the update both bind `Exact`. `None`
-/// when the module is not a project file, or does not declare the name:
-/// a re-export (`pub use`, a barrel, a name an `__init__.py` imports) is
-/// left to passes B and C.
+/// when the module is not a project file, or does not declare the name. A
+/// type it only passes on is followed to its declaration (`lookup`); a
+/// function (`pub use`, a barrel, a name an `__init__.py` imports) is left
+/// to passes B and C.
 ///
 /// Rust: the module walk (`resolve_rust_item`) gives the file and the
 /// items of the path inside it, and the declaration must sit under them:
@@ -2356,6 +2498,7 @@ pub(crate) fn module_ref_of(
 pub(crate) fn module_call(
   module: &ModuleRef,
   name: &str,
+  kind: CallKindCompat,
   from_file: &Path,
   aliases: &crate::deps::manifest::ProjectAliases,
   idx: &crate::deps::resolver::SuffixIndex,
@@ -2365,6 +2508,7 @@ pub(crate) fn module_call(
   package_names: &HashSet<Qn>,
   namespaces: &HashSet<Qn>,
   external_modules: &HashSet<Qn>,
+  lookup: &Lookup,
 ) -> Option<Qn> {
   let lang = Lang::from_path(from_file)?;
   // Rust: the modules the file declares at its top (`mod engine;` is the
@@ -2442,7 +2586,9 @@ pub(crate) fn module_call(
       // A `const` or `static` is a field: `HANDLER()` calls the function
       // the value holds, and the value's own calls are its initializer's.
       let callable = callable_meta.get(&qn).is_some_and(|m| m.kind != "field");
-      (callable || is_type(&qn)).then_some(qn)
+      (callable || is_type(&qn) && lookup.can_build(&qn, kind))
+        .then_some(qn)
+        .or_else(|| lookup.at_rust_path(&format!("{path}::{name}"), kind))
     }
     ModuleRef::Binding(binding) => {
       let spec = binding_module(binding, lang);
@@ -2486,14 +2632,20 @@ pub(crate) fn module_call(
         }
         _ => return None,
       };
-      top(&file, name)
+      if lang != Lang::Python {
+        return top(&file, name);
+      }
+      // A class only where nothing below binds its name again.
+      let is_function = |qn: &Qn| callable_meta.contains_key(qn);
+      let class = lookup.in_python_module(&file, name);
+      class.or_else(|| top(&file, name).filter(is_function))
     }
   }
 }
 /// The module `from X import name` imports `name` from, given the binding's
 /// spec `X.name` (or `./name`, `../name` for a relative one): `X`, or the
 /// importer's own package (`./`) for `from . import name`.
-fn python_import_parent(module: &str, name: &str) -> Option<String> {
+pub(crate) fn python_import_parent(module: &str, name: &str) -> Option<String> {
   let with_separator = module.strip_suffix(name)?;
   let parent = with_separator.strip_suffix(['/', '.'])?;
   // `./` and `../` name a package by its dots alone and keep the separator;

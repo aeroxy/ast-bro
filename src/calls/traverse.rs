@@ -3,7 +3,9 @@
 //! Mirrors `src/deps/traverse.rs` shape so the rendering code stays
 //! symmetric. Both directions traverse over `CallEdge`s.
 
+use crate::calls::cli_helpers::is_function;
 use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Qn};
+use crate::deps::DepGraph;
 use crate::UNLIMITED;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -276,16 +278,24 @@ pub fn callers_multi<F: Fn(&CallEdge) -> bool>(
 /// symbol (or something outside the project). Nine (`new` in this repo) or
 /// thirty-nine (`close` in pgjdbc) means it names all of them equally, i.e.
 /// none of them in particular. Only declarers in the target's language
-/// family count, as only a call from that family is listed (issue #96).
+/// family count, as only a call from that family is listed (issue #96). A
+/// type that a plain call builds shares its name with the other such types.
 pub fn name_declarers(graph: &CallGraph, targets: &[Qn]) -> usize {
   use crate::calls::resolve::{can_reach, qn_lang};
+  let built = |q: &Qn| graph.types.get(q).is_some_and(|m| m.by_call);
   targets
     .iter()
     .map(|q| {
       let lang = qn_lang(q);
-      graph.symbol_table.get(q.name()).map_or(1, |qns| {
-        qns.iter().filter(|d| can_reach(lang, d)).count().max(1)
-      })
+      let functions = graph.symbol_table.get(q.name()).into_iter().flatten();
+      let types = graph.type_by_name.get(q.name()).into_iter().flatten();
+      let types = types.filter(|d| built(q) && built(d) && d.name() == q.name());
+      let all: HashSet<&Qn> = functions.chain(types).collect();
+      all
+        .into_iter()
+        .filter(|d| can_reach(lang, d))
+        .count()
+        .max(1)
     })
     .max()
     .unwrap_or(0)
@@ -334,7 +344,10 @@ fn enclosing_scope(qn: &Qn) -> Option<&str> {
 ///
 /// Results are ordered by evidence strength (narrowest candidate set first),
 /// so a capped sample keeps the rows worth triaging.
-pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> {
+///
+/// A type that a plain call builds has possible callers of its name too, less
+/// those whose import names something else (`deps`).
+pub fn unattributed_callers(graph: &CallGraph, deps: &DepGraph, targets: &[Qn]) -> Vec<CallEdge> {
   use crate::calls::graph::CallTarget;
   let target_set: HashSet<&Qn> = targets.iter().collect();
   let names: HashSet<&str> = targets.iter().map(|q| q.name()).collect();
@@ -373,6 +386,9 @@ pub fn unattributed_callers(graph: &CallGraph, targets: &[Qn]) -> Vec<CallEdge> 
                 graph.callable_meta.get(t),
               )
               && crate::calls::resolve::admits_by_linkage(&e.file, graph.callable_meta.get(t))
+              && (is_function(graph, t)
+                || e.kind != crate::calls::graph::CallKindCompat::Macro
+                  && !crate::calls::construct::is_ruled_out(e, t, deps))
           })
         }
       } else {

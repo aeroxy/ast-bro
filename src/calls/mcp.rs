@@ -76,6 +76,7 @@ pub fn run_callers_text(
   // MCP arguments yet (#58).
   let answer = crate::calls::cli::collect_callers(
     calls,
+    &promoted.deps,
     &candidates,
     &crate::calls::cli::CallersQuery {
       depth,
