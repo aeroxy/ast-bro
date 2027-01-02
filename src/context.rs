@@ -449,24 +449,20 @@ fn build_context(
       if !seen_qns.insert(h.edge.source.as_str().to_string()) {
         continue;
       }
-      let Some(sig) = signature_from_meta(calls, &h.edge.source, root, &mut parse_cache) else {
+      let Some((sig, decl_file, decl_line, kind)) =
+        caller_of(calls, &h.edge, root, &mut parse_cache)
+      else {
         continue;
       };
       let sig_tok = estimate_tokens(sig.len());
       if sig_tok <= budget_tokens.saturating_sub(used) {
         used += sig_tok;
-        let meta = calls.callable_meta.get(&h.edge.source);
-        // Signature entries point at the declaration, not the call
-        // site the traversal edge happens to carry.
-        let (decl_file, decl_line) = meta
-          .map(|m| (m.file.display().to_string(), m.line))
-          .unwrap_or_else(|| (h.edge.file.display().to_string(), h.edge.line));
         entries.push(ContextEntry {
           label: "direct dependent (signature)".into(),
           qn: h.edge.source.as_str().to_string(),
           file: decl_file,
           line: decl_line,
-          kind: meta.map(|m| m.kind.clone()),
+          kind,
           body: None,
           signature: Some(sig),
           tokens: sig_tok,
@@ -534,24 +530,20 @@ fn build_context(
       if !seen_qns.insert(h.edge.source.as_str().to_string()) {
         continue;
       }
-      let Some(sig) = signature_from_meta(calls, &h.edge.source, root, &mut parse_cache) else {
+      let Some((sig, decl_file, decl_line, kind)) =
+        caller_of(calls, &h.edge, root, &mut parse_cache)
+      else {
         continue;
       };
       let sig_tok = estimate_tokens(sig.len());
       if sig_tok <= budget_tokens.saturating_sub(used) {
         used += sig_tok;
-        let meta = calls.callable_meta.get(&h.edge.source);
-        // Signature entries point at the declaration, not the call
-        // site the traversal edge happens to carry.
-        let (decl_file, decl_line) = meta
-          .map(|m| (m.file.display().to_string(), m.line))
-          .unwrap_or_else(|| (h.edge.file.display().to_string(), h.edge.line));
         entries.push(ContextEntry {
           label: "transitive dependent (signature)".into(),
           qn: h.edge.source.as_str().to_string(),
           file: decl_file,
           line: decl_line,
-          kind: meta.map(|m| m.kind.clone()),
+          kind,
           body: None,
           signature: Some(sig),
           tokens: sig_tok,
@@ -729,24 +721,20 @@ fn build_context(
         if !seen_qns.insert(h.edge.source.as_str().to_string()) {
           continue;
         }
-        let Some(sig) = signature_from_meta(calls, &h.edge.source, root, &mut parse_cache) else {
+        let Some((sig, decl_file, decl_line, kind)) =
+          caller_of(calls, &h.edge, root, &mut parse_cache)
+        else {
           continue;
         };
         let sig_tok = estimate_tokens(sig.len());
         if sig_tok <= budget_tokens.saturating_sub(used) {
           used += sig_tok;
-          let meta = calls.callable_meta.get(&h.edge.source);
-          // Signature entries point at the declaration, not the call
-          // site the traversal edge happens to carry.
-          let (decl_file, decl_line) = meta
-            .map(|m| (m.file.display().to_string(), m.line))
-            .unwrap_or_else(|| (h.edge.file.display().to_string(), h.edge.line));
           entries.push(ContextEntry {
             label: "dependent (signature)".into(),
             qn: h.edge.source.as_str().to_string(),
             file: decl_file,
             line: decl_line,
-            kind: meta.map(|m| m.kind.clone()),
+            kind,
             body: None,
             signature: Some(sig),
             tokens: sig_tok,
@@ -850,6 +838,29 @@ fn callers_within(
   (callers, is_cut)
 }
 
+/// What shows the caller of `edge`: its signature, and the file, the line and the kind of
+/// its declaration. A file that calls at its top has the line of the call (#345).
+fn caller_of(
+  calls: &CallGraph,
+  edge: &crate::calls::graph::CallEdge,
+  root: &Path,
+  cache: &mut ParsedFileCache,
+) -> Option<(String, String, u32, Option<String>)> {
+  let meta = calls.callable_meta.get(&edge.source);
+  let at_call = || (edge.file.display().to_string(), edge.line);
+  let kind = meta.map(|m| m.kind.clone());
+  if edge.source.name() == crate::calls::build::TOP_LEVEL {
+    let parsed = parse_file_cached(&root.join(&edge.file), cache).as_ref()?;
+    let text = String::from_utf8_lossy(&parsed.source);
+    let line = text.lines().nth(edge.line.checked_sub(1)? as usize)?;
+    let (file, at) = at_call();
+    return Some((line.trim().to_string(), file, at, kind));
+  }
+  let signature = signature_from_meta(calls, &edge.source, root, cache)?;
+  let (file, line) = meta.map_or_else(at_call, |m| (m.file.display().to_string(), m.line));
+  Some((signature, file, line, kind))
+}
+
 fn signature_from_meta(
   calls: &CallGraph,
   qn: &crate::calls::graph::Qn,
@@ -894,10 +905,12 @@ fn render_text(report: &ContextReport) -> String {
     ));
   }
   if report.body_unavailable {
-    out.push_str(&format!(
-      "{}\n",
-      "# note: target body could not be resolved (parse failure or unsupported language)".dimmed()
-    ));
+    let target = report.entries.first();
+    let note = match target.is_some_and(|t| t.kind.as_deref() == Some("module")) {
+      true => "# note: the code at the top of a file has no body of its own; read the file",
+      false => "# note: target body could not be resolved (parse failure or unsupported language)",
+    };
+    out.push_str(&format!("{}\n", note.dimmed()));
   }
   if report.truncated {
     out.push_str(&format!(

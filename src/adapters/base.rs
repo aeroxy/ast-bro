@@ -1,4 +1,4 @@
-use crate::core::{CallKind, CallSite, ParseResult, ReceiverScope};
+use crate::core::{CallKind, CallSite, Declaration, DeclarationKind, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
 
@@ -283,6 +283,66 @@ pub fn mark_own_names(calls: &mut [CallSite], bound: &std::collections::HashSet<
       cs.receiver_scope = ReceiverScope::Implicit;
     }
   }
+}
+
+/// The calls in the statements of the file `root` that stand in none of its
+/// declarations `declared` (#345), as `read` finds them in each.
+pub fn loose_calls<'a, D: Doc>(
+  root: &Node<'a, D>,
+  declared: &[Declaration],
+  read: impl Fn(&Node<'a, D>, &mut Vec<CallSite>),
+) -> Vec<CallSite> {
+  let mut out = Vec::new();
+  for part in loose(root, declared) {
+    let mut calls = Vec::new();
+    read(&part, &mut calls);
+    // What the parser could not read can give a whole head as a name. Kotlin has names with
+    // blanks in backticks.
+    calls.retain(|c| c.name.starts_with('`') || !c.name.contains(char::is_whitespace));
+    out.append(&mut calls);
+  }
+  out
+}
+
+/// The outermost nodes in `root` that hold none of the declarations `declared` and
+/// stand in none.
+fn loose<'a, D: Doc>(root: &Node<'a, D>, declared: &[Declaration]) -> Vec<Node<'a, D>> {
+  // What stands in a package beside its declarations is the file's. A Ruby module
+  // runs its own.
+  fn ranges_of(declared: &[Declaration], out: &mut Vec<(usize, usize)>) {
+    for d in declared {
+      let is_package = d.kind == DeclarationKind::Namespace;
+      match is_package && d.native_kind.as_deref() != Some("module") {
+        true => ranges_of(&d.children, out),
+        false => out.push((d.start_byte, d.end_byte)),
+      }
+    }
+  }
+  let mut ranges = Vec::new();
+  ranges_of(declared, &mut ranges);
+  ranges.sort_unstable();
+  let push_parts = |node: &Node<'a, D>, stack: &mut Vec<Node<'a, D>>| {
+    let parts = children_through_conditionals(node).into_iter().rev();
+    stack.extend(parts.filter(|c| !c.kind().contains("comment")));
+  };
+  let mut out = Vec::new();
+  let mut stack = Vec::new();
+  push_parts(root, &mut stack);
+  while let Some(node) = stack.pop() {
+    let (start, end) = (node.range().start, node.range().end);
+    let after = ranges.partition_point(|r| r.0 <= start);
+    let is_declared = ranges[..after].last().is_some_and(|r| end <= r.1);
+    let next = ranges.partition_point(|r| r.0 < start);
+    let holds_one = ranges.get(next).is_some_and(|r| r.1 <= end);
+    if is_declared {
+      continue;
+    }
+    match holds_one {
+      true => push_parts(&node, &mut stack),
+      false => out.push(node),
+    }
+  }
+  out
 }
 
 /// Visits a C-family body in preorder, applying literal preprocessor rules.

@@ -38,6 +38,7 @@ impl LanguageAdapter for RustAdapter {
       local_classes: Vec::new(),
       inner_imports,
       self_types: Vec::new(),
+      calls: Vec::new(),
     }
   }
 }

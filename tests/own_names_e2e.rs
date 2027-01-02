@@ -352,7 +352,8 @@ fn a_value_of_the_file_is_what_is_called() {
   r.write(
     "use.ts",
     "const render = makeRenderer();\nexport const { wait } = setup();\nlet total: () => number;\n\
-     total = fake;\nexport function f() { render(); wait(); total(); }\n",
+     total = fake;\nexport function f() { render(); wait(); total(); }\n\
+     describe('x', () => { it('y', () => { render(); wait(); total(); }); });\n",
   );
   r.write(
     "use.py",
@@ -362,6 +363,8 @@ fn a_value_of_the_file_is_what_is_called() {
   assert_eq!(callees("f"), open);
   assert_eq!(callees("g"), open);
   assert_eq!(callees("h"), ["util.py::Tax (Exact)"]);
+  let module = callees("use.ts::<module>");
+  assert!(open.iter().all(|row| module.contains(row)), "{module:?}");
   // It is no possible caller of the function either.
   let out = stdout(&r.run(&["callers", "util.ts::render", "."]));
   assert!(!out.contains("use."), "{out}");
@@ -371,16 +374,31 @@ fn a_value_of_the_file_is_what_is_called() {
     "use.test.ts",
     "export let total: any = null;\nlet wait: any;\nbeforeEach(async () => {\n  \
      const util = await import('./util');\n  total = util.total;\n  wait = fake();\n});\n\
-     declare var render: () => void;\nexport function check() { total(); wait(); render(); }\n",
+     declare var render: () => void;\nit('adds', () => { total(); wait(); render(); });\n",
   );
-  assert_eq!(
-    callees("check"),
-    [
-      &open[2],
-      "util.ts::render (Exact)",
-      "util.ts::total (Exact)"
-    ]
+  let module = callees("use.test.ts::<module>");
+  for row in [
+    "util.ts::total (Exact)",
+    "util.ts::render (Exact)",
+    &open[2],
+  ] {
+    assert!(module.iter().any(|m| m == row), "{row}: {module:?}");
+  }
+}
+
+/// A statement at the top of a Python file binds the file's names.
+#[test]
+fn a_python_statement_at_the_top_binds_names_of_the_file() {
+  let r = repo();
+  r.write(
+    "use.py",
+    "from util import render, total, wait\n\nif __name__ == '__main__':\n    render = render()\n\ntry:\n    \
+     total()\nexcept ValueError as total:\n    pass\n",
   );
+  let module = callees(&r, "use.py::<module>", false);
+  for row in ["util.py::render (Exact)", "util.py::total (Exact)"] {
+    assert!(module.iter().any(|m| m == row), "{row}: {module:?}");
+  }
 }
 
 /// A star import may bind any name, but one that has its value behind it, and no function in

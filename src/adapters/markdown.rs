@@ -156,6 +156,7 @@ pub fn parse_markdown(path: &Path, source: &[u8]) -> Option<ParseResult> {
     local_classes: Vec::new(),
     inner_imports: Vec::new(),
     self_types: Vec::new(),
+    calls: Vec::new(),
   })
 }
 
