@@ -299,7 +299,7 @@ fn _walk_class_body<'a, D: Doc>(block: &Node<'a, D>, src: &[u8]) -> Vec<Declarat
 /// `at = _make()` in the body of a class calls the `_make` above it, one of its `names`: a
 /// method, which others reach through the class, or a value or a class, which hides the
 /// file's `_make`.
-/// A comprehension in the field sees none of them ([`_py_outside`]).
+/// A lambda or a comprehension in the field sees none of them ([`_py_outside`]).
 fn _call_the_class<'a, D: Doc>(
   field: &Node<'a, D>,
   src: &[u8],
@@ -551,7 +551,7 @@ fn _assignment_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Dec
 
   // The value runs with the module or the class body around it (#287).
   let value = node.field("right");
-  let calls = value.map_or_else(Vec::new, |v| _calls_of(&v, &v, src, false));
+  let calls = value.map_or_else(Vec::new, |v| _calls_of(node, &v, src, false));
 
   let range = node.range();
   Some(Declaration {
@@ -861,13 +861,16 @@ fn _receiver_types_with<'a, D: Doc>(
 }
 
 /// The calls in the `body` of the function `func`, or in a statement of no function, which is
-/// both where it `is_top`. A comprehension has names of its own, which hide the others there.
+/// both where it `is_top`. A lambda or a comprehension has names of its own, which hide the
+/// others there. It is no declaration, so its calls are among them (#179).
 fn _calls_of<'a, D: Doc>(
   func: &Node<'a, D>,
   body: &Node<'a, D>,
   src: &[u8],
   is_top: bool,
 ) -> Vec<CallSite> {
+  let statement = func.parent().filter(|_| func.kind() == "assignment");
+  let class_body = statement.and_then(|s| _enclosing_class(&s));
   let (mut calls, mut own) = (Vec::new(), Vec::new());
   let mut parts = vec![(body.clone(), HashSet::new())];
   while let Some((part, given)) = parts.pop() {
@@ -881,8 +884,21 @@ fn _calls_of<'a, D: Doc>(
         continue;
       }
       cs.receiver_local = true;
-      if cs.receiver.is_none() {
-        cs.receiver_scope = ReceiverScope::Own;
+      match cs.receiver.as_deref() {
+        None => cs.receiver_scope = ReceiverScope::Own,
+        // In a method, `lambda self: self.run()` is given another object than the method's.
+        // In `at = property(lambda self: self.run())` it is the class's.
+        Some(name @ ("self" | "cls")) => match &class_body {
+          Some(class) if name == "self" => {
+            cs.receiver_type = class.field("name").map(|n| n.text().to_string());
+          }
+          Some(_) => {}
+          None => {
+            cs.receiver = Some(format!("({name})"));
+            cs.receiver_scope = ReceiverScope::Own;
+          }
+        },
+        Some(_) => {}
       }
       own.push(cs);
     }
@@ -893,22 +909,41 @@ fn _calls_of<'a, D: Doc>(
   calls
 }
 
-/// What the comprehension `scope` has that is read outside of it, its first iterable: `[total
-/// for total in total()]`.
+/// What the lambda or the comprehension `scope` has that is read outside of it, its defaults
+/// or its first iterable: `lambda total=total(): total`, `[total for total in total()]`.
 fn _py_outside<'a, D: Doc>(scope: &Node<'a, D>) -> Option<Node<'a, D>> {
   scope.children().find_map(|c| match c.kind().as_ref() {
+    "lambda_parameters" => Some(c),
     "for_in_clause" => c.field("right"),
     _ => None,
   })
 }
 
-/// The parts of the comprehension `scope`, each with the names that the scopes
+/// The parts of the lambda or the comprehension `scope`, each with the names that the scopes
 /// around it bind, `given` the ones around `scope`.
 fn _py_scope_parts<'a, D: Doc>(
   scope: &Node<'a, D>,
   given: &HashSet<String>,
 ) -> Vec<(Node<'a, D>, HashSet<String>)> {
   let mut within = given.clone();
+  if let Some(parameters) = scope.field("parameters") {
+    let name = |p: Node<'a, D>| match p.kind().as_ref() {
+      "identifier" => Some(p),
+      "default_parameter" => p.field("name"),
+      _ => p.children().find(|c| c.kind() == "identifier"),
+    };
+    let names = _py_parameters(&parameters).filter_map(name);
+    within.extend(names.map(|name| name.text().to_string()));
+  }
+  // `lambda: (total := count())` binds it in the lambda.
+  let body = scope.field("body").filter(|_| scope.kind() == "lambda");
+  if let Some(body) = body {
+    crate::adapters::base::walk_preorder(&body, |n| {
+      let name = n.field("name").filter(|_| n.kind() == "named_expression");
+      within.extend(name.map(|name| name.text().to_string()));
+      n.kind() != "lambda"
+    });
+  }
   let clauses = scope.children().filter(|c| c.kind() == "for_in_clause");
   for target in clauses.filter_map(|c| c.field("left")) {
     _py_target_names(&target, &mut |name| {
@@ -1547,7 +1582,8 @@ fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
   }
 }
 
-/// The calls in `node`, and the comprehensions in it, whose calls are not among them.
+/// The calls in `node`, and the lambdas and comprehensions in it, whose calls are not among
+/// them.
 fn _walk_calls_in_body<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
@@ -1555,10 +1591,9 @@ fn _walk_calls_in_body<'a, D: Doc>(
   let (mut out, mut scopes) = (Vec::new(), Vec::new());
   crate::adapters::base::walk_preorder(node, |node| {
     match node.kind().as_ref() {
-      "function_definition" | "class_definition" | "lambda" | "decorated_definition" => {
-        return false
-      }
-      "list_comprehension"
+      "function_definition" | "class_definition" | "decorated_definition" => return false,
+      "lambda"
+      | "list_comprehension"
       | "set_comprehension"
       | "dictionary_comprehension"
       | "generator_expression" => {

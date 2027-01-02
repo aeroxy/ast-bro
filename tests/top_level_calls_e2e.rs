@@ -202,6 +202,11 @@ fn a_script_is_a_caller() {
     ),
     ("build.kts", "fun wire() = 1\nwire()\n", "wire"),
     (
+      "CartTest.php",
+      "<?php\nfunction sum() { return 1; }\nit('adds', function () { sum(); });\n",
+      "sum",
+    ),
+    (
       "lib.js",
       "function helper() {}\nmodule.exports = { run: () => helper() };\n",
       "helper",
