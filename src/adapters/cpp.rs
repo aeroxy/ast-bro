@@ -2043,12 +2043,13 @@ fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec
   walk_preorder_built(node, |node| {
     let kind = node.kind();
     let kind: &str = kind.as_ref();
-    if matches!(
+    // A lambda is walked through: an anonymous closure is no declaration of its own, so its calls
+    // are the enclosing one's (#179).
+    let is_other = matches!(
       kind,
-      // A lambda is walked through: an anonymous closure is no declaration of its own, so its calls
-      // are the enclosing one's (#179).
-      "function_definition" | "class_specifier" | "struct_specifier" | "namespace_definition"
-    ) {
+      "class_specifier" | "struct_specifier" | "namespace_definition"
+    );
+    if is_other || _is_function(node) {
       return false;
     }
 

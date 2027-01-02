@@ -574,7 +574,7 @@ int work(int n) { return n; }
   }
   assert!(!map.contains("for_each"), "{map}");
   let callers = ok(r.run(&["callers", "work", "."]));
-  for (line, caller) in [(7, "poll"), (14, "start"), (18, "stop")] {
+  for (line, caller) in [(4, "poll"), (14, "start"), (18, "stop")] {
     let row = format!("timer.c:{line} ");
     let row = callers.lines().find(|l| l.starts_with(&row));
     let is_its = row.is_some_and(|row| row.contains(&format!("timer.c::{caller} ")));
@@ -685,6 +685,37 @@ fn a_namespace_behind_an_open_class_is_one() {
   assert!(map.contains("namespace ?\n"), "{map}");
   let map = ok(r.run(&["map", "own.cpp", "--no-private"]));
   assert!(!map.contains("last"), "{map}");
+}
+
+/// A macro's call with a block reads as a function in a function.
+#[test]
+fn the_calls_in_a_macros_block_belong_to_the_function() {
+  let heads = [
+    "for_each(i)",
+    "for_each_entry(a, b)",
+    "foreach (const QString &s, list)",
+    "BOOST_FOREACH(int x, list)",
+    "SECTION(\"opens\")",
+    "for_each(i)\n  if (i)",
+    "for_each(i)\n  for_each(k)",
+  ];
+  let text: String = (heads.iter().enumerate())
+    .map(|(n, head)| format!("void f{n}(void) {{\n  {head} {{\n    work({n});\n  }}\n}}\n"))
+    .collect();
+  for file in ["a.c", "b.cpp"] {
+    let r = Repo::new();
+    r.write(file, &format!("{text}int work(int n) {{ return n; }}\n"));
+    let callers = ok(r.run(&["callers", "work", "."]));
+    for (n, head) in heads.iter().enumerate() {
+      let before = text.split(&format!("work({n});")).next().unwrap();
+      let line = before.lines().count();
+      let row = callers
+        .lines()
+        .find(|l| l.starts_with(&format!("{file}:{line} ")));
+      let is_its = row.is_some_and(|row| row.contains(&format!("::f{n} ")));
+      assert!(is_its, "{file}: {head}: {callers}");
+    }
+  }
 }
 
 /// A member template of a class template is defined behind two lists (#359).
