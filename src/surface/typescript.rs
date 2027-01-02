@@ -512,7 +512,7 @@ impl Walker {
     self.entries.push(SurfaceEntry {
       qualified_path: qpath.clone(),
       kind: decl.kind,
-      signature: decl.signature.clone(),
+      signature: decl.shown_signature(),
       source_path: source.to_path_buf(),
       source_line: decl.start_line,
       source_name: decl.name.clone(),
@@ -536,7 +536,7 @@ impl Walker {
         self.entries.push(SurfaceEntry {
           qualified_path: child_q,
           kind: child.kind,
-          signature: child.signature.clone(),
+          signature: child.shown_signature(),
           source_path: source.to_path_buf(),
           source_line: child.start_line,
           source_name: child.name.clone(),

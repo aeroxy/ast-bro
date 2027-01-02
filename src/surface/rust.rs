@@ -258,7 +258,7 @@ impl SurfaceWalker {
     self.entries.push(SurfaceEntry {
       qualified_path: qpath,
       kind: decl.kind,
-      signature: decl.signature.clone(),
+      signature: decl.shown_signature(),
       source_path: source_file.to_path_buf(),
       source_line: decl.start_line,
       source_name: decl.name.clone(),
@@ -285,7 +285,7 @@ impl SurfaceWalker {
     self.entries.push(SurfaceEntry {
       qualified_path: qpath,
       kind: source_decl.kind,
-      signature: source_decl.signature.clone(),
+      signature: source_decl.shown_signature(),
       source_path: source_file.to_path_buf(),
       source_line: source_decl.start_line,
       source_name: source_decl.name.clone(),

@@ -80,7 +80,7 @@ pub fn resolve(
     out.push(SurfaceEntry {
       qualified_path: k.clone(),
       kind: d.kind,
-      signature: d.signature.clone(),
+      signature: d.shown_signature(),
       source_path: file.clone(),
       source_line: d.start_line,
       source_name: d.name.clone(),
@@ -140,7 +140,7 @@ pub fn resolve(
                 out.push(SurfaceEntry {
                   qualified_path: local_q,
                   kind: d.kind,
-                  signature: d.signature.clone(),
+                  signature: d.shown_signature(),
                   source_path: src_file.clone(),
                   source_line: d.start_line,
                   source_name: d.name.clone(),
@@ -177,7 +177,7 @@ pub fn resolve(
                 out.push(SurfaceEntry {
                   qualified_path: local_q,
                   kind: d.kind,
-                  signature: d.signature.clone(),
+                  signature: d.shown_signature(),
                   source_path: src_file.clone(),
                   source_line: d.start_line,
                   source_name: d.name.clone(),
