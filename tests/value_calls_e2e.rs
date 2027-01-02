@@ -235,6 +235,10 @@ fn an_imported_variable_is_no_function_elsewhere() {
       "import * as dom from './dom';\nexport const render = (dom.render) as Render;\n",
       "dom.ts::render  (Exact)",
     ),
+    (
+      "import * as dom from './dom';\nexport const render:Render=dom.render;\n",
+      "dom.ts::render  (Exact)",
+    ),
   ] {
     r.write("test.ts", module);
     let updated = ok(&r, &["callees", "go", "."]);

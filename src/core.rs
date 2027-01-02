@@ -224,6 +224,14 @@ const MAX_VALUE: usize = 80;
 const MIN_VALUE: usize = 20;
 
 impl Declaration {
+  /// The value of a constant, a variable or a field, as its signature has it.
+  pub(crate) fn value(&self) -> Option<&str> {
+    let at = name_in(&self.signature, &self.name)?;
+    let behind = &self.signature[at + self.name.len()..];
+    let value = behind[_value_start(behind)?..].trim_start();
+    value.strip_prefix('=').map(str::trim_start)
+  }
+
   /// The signature as an outline shows it. The value of a constant, a variable
   /// or a field ends early where it is long: a table or a component is most of
   /// its file (#383).

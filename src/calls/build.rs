@@ -1036,7 +1036,7 @@ fn names_another(d: &Declaration) -> bool {
     let is_module = value.starts_with("require(") && !value.contains(')');
     is_module || owner.is_some_and(|owner| owner.ends_with('.'))
   };
-  let value = d.signature.split_once(" = ").map(|(_, value)| value);
+  let value = d.value();
   let before_type = value.and_then(|value| value.rsplit_once(" as "));
   value.is_some_and(is_one) || before_type.is_some_and(|(value, _)| is_one(value))
 }
