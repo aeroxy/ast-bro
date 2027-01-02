@@ -69,6 +69,8 @@ fn parse_c_family<'a, D: Doc>(
     inner_imports: Vec::new(),
     self_types: Vec::new(),
     calls: Vec::new(),
+    hierarchy_imports: Default::default(),
+    java_imports: Vec::new(),
   }
 }
 

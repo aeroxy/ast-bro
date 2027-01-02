@@ -294,3 +294,49 @@ fn an_enum_implements_too() {
   assert_eq!(names("Shape"), ["Dot", "Solid"]);
   assert_eq!(names("HasLabel"), ["Kind", "Suit", "Tag"]);
 }
+
+#[test]
+fn a_declared_csharp_enum_is_a_valid_query_target() {
+  let repo = Repo::new();
+  repo.write("Enums.cs", "namespace P { enum Small : byte { A } }");
+
+  let out = repo.run(&["implements", "P.Small", "Enums.cs", "--json"]);
+  assert_eq!(match_names(&out), Vec::<String>::new());
+}
+
+#[test]
+fn java_enum_is_a_subtype_of_an_interface_it_implements() {
+  let repo = Repo::new();
+  repo.write(
+    "Choice.java",
+    "package p; interface Root {} enum Choice implements Root { FIRST }",
+  );
+
+  let out = repo.run(&["implements", "p.Root", "Choice.java", "--json"]);
+  assert_eq!(match_names(&out), ["Choice"]);
+}
+
+#[test]
+fn a_generic_superclass_can_come_from_an_object_property() {
+  let repo = Repo::new();
+  repo.write("a.ts", "export class Box<T> {}");
+  repo.write("b.ts", "export class Box<T> {}");
+  repo.write(
+    "app.ts",
+    "import { Box } from './a';\n\
+     import { Box as Other } from './b';\n\
+     const ns = { Base: Other };\n\
+     class ThroughObject extends ns.Base<number> {}\n\
+     class Plain extends Box<number> {}\n",
+  );
+
+  let local = repo.run(&["implements", "a.Box", ".", "--json"]);
+  let aliased = repo.run(&["implements", "b.Box", ".", "--json"]);
+  assert_eq!(
+    (match_names(&local), match_names(&aliased)),
+    (
+      vec![String::from("Plain")],
+      vec![String::from("ThroughObject")]
+    )
+  );
+}

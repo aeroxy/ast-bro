@@ -11,13 +11,14 @@ use ast_grep_language::SupportLang;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use crate::adapters::base::children_through_conditionals;
-use crate::adapters::base::collapse_ws;
+use crate::adapters::base::{children_through_conditionals, collapse_ws};
 use crate::core::Visible;
 use crate::deps::graph::ImportKind;
 use crate::deps::resolver::build::Lang;
 use crate::surface::imports as surface_imports;
 use crate::surface::imports::Listed;
+
+mod java_static;
 
 /// One extracted import. Targets are normalised slash-joined module
 /// paths (e.g. `com/foo/Bar`, `crate/net/client`); resolver does the
@@ -100,6 +101,283 @@ pub fn extract(path: &Path, lang: Lang) -> Vec<RawImport> {
     crate::parse::note_gave_up(path);
   }
   imports
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CjsExportTarget {
+  Local(String),
+  RequireDefault(String),
+  RequireMember { specifier: String, name: String },
+}
+
+#[derive(Debug)]
+pub(crate) struct ScriptExports {
+  pub es: surface_imports::TsExports,
+  pub cjs_default: Option<CjsExportTarget>,
+  pub cjs_named: Vec<(String, CjsExportTarget)>,
+  pub cjs_stars: Vec<String>,
+  pub cjs_dynamic: bool,
+  pub has_module_syntax: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) enum HierarchyImports {
+  #[default]
+  Adapter,
+  Script(ScriptExports),
+  Java {
+    static_member_types: std::collections::HashSet<usize>,
+  },
+  Php(Vec<(std::ops::Range<usize>, RawImport)>),
+  Plain {
+    lang: Lang,
+    bindings: Vec<RawImport>,
+  },
+}
+
+pub(crate) fn hierarchy_imports<D: Doc>(
+  lang: SupportLang,
+  root: &Node<'_, D>,
+  source: &str,
+) -> HierarchyImports {
+  let (lang, bindings) = match lang {
+    SupportLang::TypeScript | SupportLang::Tsx | SupportLang::JavaScript => {
+      return HierarchyImports::Script(extract_script_exports(root, source));
+    }
+    SupportLang::Java => {
+      return HierarchyImports::Java {
+        static_member_types: java_static::static_member_types(root),
+      };
+    }
+    SupportLang::Php => return HierarchyImports::Php(php_imports_from_tree(root, source)),
+    SupportLang::Python => (Lang::Python, python_imports_from_tree(root, source, true)),
+    SupportLang::Scala => (Lang::Scala, scala_imports_from_tree(root)),
+    SupportLang::Kotlin => (Lang::Kotlin, kotlin_imports_from_tree(root)),
+    SupportLang::Go => (Lang::Go, go_imports_from_tree(root)),
+    _ => return HierarchyImports::Adapter,
+  };
+  HierarchyImports::Plain { lang, bindings }
+}
+
+fn extract_script_exports<D: Doc>(root: &Node<'_, D>, source: &str) -> ScriptExports {
+  let es = surface_imports::ts_exports_from_tree(root, source);
+  let mut out = ScriptExports {
+    es,
+    cjs_default: None,
+    cjs_named: Vec::new(),
+    cjs_stars: Vec::new(),
+    cjs_dynamic: false,
+    has_module_syntax: false,
+  };
+  for child in root.children() {
+    match child.kind().as_ref() {
+      "import_statement" => out.has_module_syntax = true,
+      "export_statement" => {
+        out.has_module_syntax = true;
+        // TypeScript `export = Foo;` (`seq('export', '=', $.expression, ...)`,
+        // where the expression is a named child rather than `field("value")`).
+        if child.children().any(|c| c.kind() == "=") {
+          let rhs = child.field("value").or_else(|| {
+            child
+              .children()
+              .find(|c| c.is_named() && c.kind() != "comment")
+          });
+          match rhs.and_then(|v| cjs_rhs_target(&v)) {
+            Some(target) => {
+              if let CjsExportTarget::RequireDefault(spec) = &target {
+                out.cjs_stars.push(spec.clone());
+              }
+              out.cjs_default = Some(target);
+            }
+            None => out.cjs_dynamic = true,
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  if source.contains("exports") {
+    collect_cjs_exports(root, &mut out);
+  }
+  out
+}
+
+fn cjs_rhs_target<'a, D: Doc>(node: &Node<'a, D>) -> Option<CjsExportTarget> {
+  let node = unwrap_parens(node);
+  match node.kind().as_ref() {
+    "identifier" => Some(CjsExportTarget::Local(node.text().into_owned())),
+    "call_expression" => ts_require_spec(&node).map(CjsExportTarget::RequireDefault),
+    "member_expression" => {
+      let obj = node.field("object")?;
+      let prop = node.field("property")?;
+      if prop.kind() != "property_identifier" {
+        return None;
+      }
+      let specifier = ts_require_spec(&obj)?;
+      Some(CjsExportTarget::RequireMember {
+        specifier,
+        name: prop.text().into_owned(),
+      })
+    }
+    _ => None,
+  }
+}
+
+fn unwrap_parens<'a, D: Doc>(node: &Node<'a, D>) -> Node<'a, D> {
+  let mut cur = node.clone();
+  while cur.kind() == "parenthesized_expression" {
+    let Some(inner) = cur.children().find(|c| c.is_named()) else {
+      break;
+    };
+    cur = inner;
+  }
+  cur
+}
+
+fn is_module_exports<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  node.kind() == "member_expression"
+    && node
+      .field("object")
+      .is_some_and(|o| o.kind() == "identifier" && o.text() == "module")
+    && node
+      .field("property")
+      .is_some_and(|p| p.kind() == "property_identifier" && p.text() == "exports")
+}
+
+fn is_exports_ident<'a, D: Doc>(node: &Node<'a, D>) -> bool {
+  node.kind() == "identifier" && node.text() == "exports"
+}
+
+fn cjs_named_target_prop<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
+  if node.kind() != "member_expression" {
+    return None;
+  }
+  let obj = node.field("object")?;
+  let prop = node.field("property")?;
+  if prop.kind() != "property_identifier" {
+    return None;
+  }
+  (is_exports_ident(&obj) || is_module_exports(&obj)).then(|| prop.text().into_owned())
+}
+
+fn collect_cjs_exports<'a, D: Doc>(node: &Node<'a, D>, out: &mut ScriptExports) {
+  for child in node.children() {
+    match child.kind().as_ref() {
+      "expression_statement" => {
+        if let Some(expr) = child.children().find(|c| c.is_named()) {
+          inspect_cjs_expr(&expr, out);
+        }
+      }
+      "statement_block" | "if_statement" | "else_clause" | "try_statement" | "catch_clause" => {
+        collect_cjs_exports(&child, out);
+      }
+      _ => {}
+    }
+  }
+}
+
+fn inspect_cjs_expr<'a, D: Doc>(expr: &Node<'a, D>, out: &mut ScriptExports) {
+  let expr = unwrap_parens(expr);
+  match expr.kind().as_ref() {
+    "assignment_expression" => {
+      let (Some(left), Some(right)) = (expr.field("left"), expr.field("right")) else {
+        return;
+      };
+      // Unwrap chained `module.exports = exports = Base`.
+      let effective_right = if right.kind() == "assignment_expression"
+        && right
+          .field("left")
+          .is_some_and(|l| is_exports_ident(&l) || is_module_exports(&l))
+      {
+        right.field("right").unwrap_or(right)
+      } else {
+        right
+      };
+      if is_module_exports(&left) {
+        let rhs = unwrap_parens(&effective_right);
+        if rhs.kind() == "object" {
+          for prop in rhs.children().filter(|c| c.is_named()) {
+            match prop.kind().as_ref() {
+              "shorthand_property_identifier" => {
+                let name = prop.text().into_owned();
+                out
+                  .cjs_named
+                  .push((name.clone(), CjsExportTarget::Local(name)));
+              }
+              "pair" => {
+                let key = prop.field("key").and_then(|k| match k.kind().as_ref() {
+                  "property_identifier" => Some(k.text().into_owned()),
+                  "string" => Some(strip_quotes(&k.text())),
+                  _ => None,
+                });
+                let val = prop.field("value").and_then(|v| cjs_rhs_target(&v));
+                match (key, val) {
+                  (Some(k), Some(v)) if !k.is_empty() => out.cjs_named.push((k, v)),
+                  _ => out.cjs_dynamic = true,
+                }
+              }
+              "spread_element" => {
+                if let Some(spec) = prop
+                  .children()
+                  .find(|c| c.is_named())
+                  .and_then(|c| ts_require_spec(&c))
+                {
+                  out.cjs_stars.push(spec);
+                } else {
+                  out.cjs_dynamic = true;
+                }
+              }
+              _ => out.cjs_dynamic = true,
+            }
+          }
+        } else if let Some(target) = cjs_rhs_target(&rhs) {
+          if let CjsExportTarget::RequireDefault(spec) = &target {
+            out.cjs_stars.push(spec.clone());
+          }
+          out.cjs_default = Some(target);
+        } else {
+          out.cjs_dynamic = true;
+        }
+      } else if let Some(prop) = cjs_named_target_prop(&left) {
+        match cjs_rhs_target(&effective_right) {
+          Some(target) => out.cjs_named.push((prop, target)),
+          None => out.cjs_dynamic = true,
+        }
+      } else if left.kind() == "subscript_expression"
+        && left
+          .field("object")
+          .is_some_and(|o| is_exports_ident(&o) || is_module_exports(&o))
+      {
+        out.cjs_dynamic = true;
+      }
+    }
+    "call_expression" => {
+      let Some(args) = expr.field("arguments") else {
+        return;
+      };
+      let named_args: Vec<_> = args
+        .children()
+        .filter(|c| c.is_named() && c.kind() != "comment")
+        .collect();
+      let touches_exports = named_args
+        .iter()
+        .any(|a| is_exports_ident(a) || is_module_exports(a));
+      if touches_exports {
+        // TypeScript compiled `__exportStar(require('./a'), exports)`.
+        if expr
+          .field("function")
+          .is_some_and(|f| f.text() == "__exportStar")
+        {
+          if let Some(spec) = named_args.first().and_then(ts_require_spec) {
+            out.cjs_stars.push(spec);
+            return;
+          }
+        }
+        out.cjs_dynamic = true;
+      }
+    }
+    _ => {}
+  }
 }
 
 // ---- Rust ----
@@ -219,12 +497,23 @@ pub(crate) fn rust_path_from_file(path: &str, inline: &[String]) -> String {
 // ---- Python ----
 
 fn extract_python(src: &str) -> Vec<RawImport> {
-  let mut out = Vec::new();
   let Some(ast) = crate::parse::ast_grep(SupportLang::Python, src) else {
-    return out;
+    return Vec::new();
   };
-  let root = ast.root();
-  let imports = surface_imports::python_imports_of(&root, src);
+  python_imports_from_tree(&ast.root(), src, false)
+}
+
+fn python_imports_from_tree<D: Doc>(
+  root: &Node<'_, D>,
+  src: &str,
+  include_conditionals: bool,
+) -> Vec<RawImport> {
+  let mut out = Vec::new();
+  let imports = if include_conditionals {
+    surface_imports::python_imports_from_tree_with_conditionals(root, src)
+  } else {
+    surface_imports::python_imports_of(root, src)
+  };
   for fi in imports.from_imports {
     let prefix: String = ".".repeat(fi.relative_dots);
     let module = if fi.module.is_empty() {
@@ -290,7 +579,7 @@ fn extract_python(src: &str) -> Vec<RawImport> {
     }
   }
   // Bare `import x.y` — surface::imports doesn't extract these.
-  _walk_python_bare(&root, &mut out);
+  _walk_python_bare(root, include_conditionals, &mut out);
   let about = |kind, line, name: Option<String>, exports| RawImport {
     spec: String::new(),
     kind,
@@ -305,7 +594,7 @@ fn extract_python(src: &str) -> Vec<RawImport> {
   };
   // A name that the module gives to something else is none of its imports or
   // classes from there on, and a star import of the module brings it in.
-  let rebound = crate::adapters::python::rebound_names(&root).into_iter();
+  let rebound = crate::adapters::python::rebound_names(root).into_iter();
   out.extend(rebound.map(|(name, line)| about(ImportKind::Assigned, line, Some(name), Vec::new())));
   // `*` stands for names that `__all__` may have too, `?` for a list that is not
   // known.
@@ -345,7 +634,11 @@ pub(crate) fn normalise_python(module: &str, dots: usize) -> String {
   s
 }
 
-fn _walk_python_bare<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
+fn _walk_python_bare<'a, D: Doc>(
+  node: &Node<'a, D>,
+  include_conditionals: bool,
+  out: &mut Vec<RawImport>,
+) {
   for c in node.children() {
     if !c.is_named() {
       continue;
@@ -389,6 +682,22 @@ fn _walk_python_bare<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
           }
         }
       }
+    } else if include_conditionals
+      && matches!(
+        c.kind().as_ref(),
+        "if_statement"
+          | "elif_clause"
+          | "else_clause"
+          | "try_statement"
+          | "except_clause"
+          | "finally_clause"
+          | "with_statement"
+          | "match_statement"
+          | "case_clause"
+          | "block"
+      )
+    {
+      _walk_python_bare(&c, true, out);
     }
   }
 }
@@ -637,7 +946,10 @@ fn extract_scala(src: &str) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return Vec::new();
   };
-  let root = ast.root();
+  scala_imports_from_tree(&ast.root())
+}
+
+fn scala_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<RawImport> {
   let mut out = Vec::new();
   // `package cats` and then `package data` sees the members of `cats` as well
   // as those of `cats.data`; `package cats.data` sees only the latter.
@@ -652,7 +964,7 @@ fn extract_scala(src: &str) -> Vec<RawImport> {
     }
     package.push_str(&collapse_ws(&name.text()));
   }
-  _walk_scala(&root, &mut out);
+  _walk_scala(root, &mut out);
   out
 }
 
@@ -771,48 +1083,65 @@ fn _scala_imports<'a, D: Doc>(stmt: &Node<'a, D>, out: &mut Vec<RawImport>) {
 // ---- Java ----
 
 fn extract_java(src: &str) -> Vec<RawImport> {
-  let lang = SupportLang::Java;
-  let Some(ast) = crate::parse::ast_grep(lang, src) else {
+  let Some(ast) = crate::parse::ast_grep(SupportLang::Java, src) else {
     return Vec::new();
   };
-  let root = ast.root();
-  let mut out = Vec::new();
-  for c in root.children() {
-    if !c.is_named() {
-      continue;
-    }
-    if c.kind() == "import_declaration" {
-      let line = (c.start_pos().line() + 1) as u32;
-      let stmt = c.text().into_owned();
-      let body = stmt
-        .trim_start_matches("import")
-        .trim_end_matches(';')
-        .trim();
-      let is_static = body.starts_with("static ");
-      let body = body.trim_start_matches("static ").trim();
-      let is_glob = body.ends_with(".*");
-      let dotted = body.trim_end_matches(".*").to_string();
-      out.push(RawImport {
-        spec: dotted.replace('.', "/"),
-        kind: if is_static {
+  ast
+    .root()
+    .children()
+    .filter(|node| node.kind() == "import_declaration")
+    .filter_map(|node| {
+      let import = java_import(&node)?;
+      Some(RawImport {
+        spec: import.segments.join("/"),
+        kind: if import.is_static {
           ImportKind::Static
-        } else if is_glob {
+        } else if import.on_demand {
           ImportKind::Glob
         } else {
           ImportKind::Bare
         },
-        line,
-        statement: stmt,
+        line: (node.start_pos().line() + 1) as u32,
+        statement: node.text().into_owned(),
         local_name: None,
-        raw_path: Some(dotted),
+        raw_path: Some(import.segments.join(".")),
         namespace: false,
         exports: Vec::new(),
         require: false,
         scope: UseScope::default(),
-      });
+      })
+    })
+    .collect()
+}
+
+pub(crate) fn java_import<D: Doc>(node: &Node<'_, D>) -> Option<crate::core::JavaImport> {
+  let mut import = crate::core::JavaImport {
+    segments: Vec::new(),
+    is_static: false,
+    on_demand: false,
+  };
+  for child in node.children() {
+    match child.kind().as_ref() {
+      "static" => import.is_static = true,
+      "asterisk" | "*" => import.on_demand = true,
+      "identifier" | "scoped_identifier" => java_import_segments(&child, &mut import.segments),
+      _ => {}
     }
   }
-  out
+  (!import.segments.is_empty()).then_some(import)
+}
+
+fn java_import_segments<D: Doc>(node: &Node<'_, D>, out: &mut Vec<String>) {
+  if node.kind() == "identifier" {
+    out.push(node.text().into_owned());
+  } else {
+    for child in node
+      .children()
+      .filter(|child| matches!(child.kind().as_ref(), "identifier" | "scoped_identifier"))
+    {
+      java_import_segments(&child, out);
+    }
+  }
 }
 
 // ---- Kotlin ----
@@ -822,9 +1151,12 @@ fn extract_kotlin(src: &str) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return Vec::new();
   };
-  let root = ast.root();
+  kotlin_imports_from_tree(&ast.root())
+}
+
+fn kotlin_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<RawImport> {
   let mut out = Vec::new();
-  _walk_kotlin(&root, &mut out);
+  _walk_kotlin(root, &mut out);
   out
 }
 
@@ -895,8 +1227,12 @@ fn extract_csharp(src: &str) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(SupportLang::CSharp, src) else {
     return Vec::new();
   };
+  csharp_imports_from_tree(&ast.root())
+}
+
+fn csharp_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<RawImport> {
   let mut out = Vec::new();
-  _walk_csharp(&ast.root(), &mut out);
+  _walk_csharp(root, &mut out);
   out
 }
 
@@ -964,7 +1300,10 @@ fn extract_go(src: &str) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return Vec::new();
   };
-  let root = ast.root();
+  go_imports_from_tree(&ast.root())
+}
+
+fn go_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<RawImport> {
   let mut out = Vec::new();
   for c in root.children() {
     if !c.is_named() {
@@ -1021,9 +1360,12 @@ fn extract_c_family(src: &str, lang: SupportLang) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return Vec::new();
   };
-  let root = ast.root();
+  cpp_imports_from_tree(&ast.root())
+}
+
+fn cpp_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<RawImport> {
   let mut out = Vec::new();
-  _walk_cpp(&root, &mut out);
+  _walk_cpp(root, &mut out);
   out
 }
 
@@ -1063,13 +1405,8 @@ fn consume_cpp_include<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>)
     }
     let k = sub.kind();
     let k = k.as_ref();
-    if k == "string_literal" {
+    if let Some(path) = cpp_quoted_include_path(&sub) {
       // `#include "local.h"` — local include, resolve relative.
-      let raw = sub.text().into_owned();
-      let path = raw.trim().trim_matches('"').to_string();
-      if path.is_empty() {
-        continue;
-      }
       let spec = if path.starts_with("./") || path.starts_with("../") {
         path.clone()
       } else {
@@ -1115,6 +1452,15 @@ fn consume_cpp_include<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>)
   }
 }
 
+fn cpp_quoted_include_path<D: Doc>(node: &Node<'_, D>) -> Option<String> {
+  if node.kind() != "string_literal" {
+    return None;
+  }
+  let raw = node.text();
+  let path = raw.trim().strip_prefix('"')?.strip_suffix('"')?;
+  (!path.is_empty()).then(|| path.to_owned())
+}
+
 // ---- PHP ----
 
 fn extract_php(src: &str) -> Vec<RawImport> {
@@ -1126,6 +1472,235 @@ fn extract_php(src: &str) -> Vec<RawImport> {
   let mut out = Vec::new();
   _walk_php(&root, &mut out);
   out
+}
+
+/// Type imports apply from the directive to the end of its namespace block.
+fn php_imports_from_tree<D: Doc>(
+  root: &Node<'_, D>,
+  source: &str,
+) -> Vec<(std::ops::Range<usize>, RawImport)> {
+  let source_end = source.len();
+  let mut namespaces = root
+    .children()
+    .filter(|node| node.kind() == "namespace_definition")
+    .map(|node| node.range().start)
+    .peekable();
+  let mut out = Vec::new();
+  let mut recovered_until = 0usize;
+  for node in root.children() {
+    if node.kind() == "namespace_definition" {
+      namespaces.next();
+      if let Some(body) = node.field("body") {
+        let end = body.range().end;
+        let mut inner_until = 0usize;
+        for directive in body.children() {
+          if directive.range().start < inner_until {
+            continue;
+          }
+          if directive.kind() == "ERROR" {
+            if let Some(after) = recover_php_leading_backslash_group_use(
+              source,
+              directive.range().start,
+              end,
+              (directive.start_pos().line() + 1) as u32,
+              &mut out,
+            ) {
+              inner_until = after;
+              continue;
+            }
+          }
+          scoped_php_use(&directive, end, &mut out);
+        }
+      }
+    } else {
+      if node.range().start < recovered_until {
+        continue;
+      }
+      let end = namespaces.peek().copied().unwrap_or(source_end);
+      if node.kind() == "ERROR" {
+        if let Some(after) = recover_php_leading_backslash_group_use(
+          source,
+          node.range().start,
+          end,
+          (node.start_pos().line() + 1) as u32,
+          &mut out,
+        ) {
+          recovered_until = after;
+          continue;
+        }
+      }
+      scoped_php_use(&node, end, &mut out);
+    }
+  }
+  out
+}
+
+/// Recover `use \App\Api\{Base, Foo as Bar};` which tree-sitter-php 0.24 fails
+/// to parse because `_namespace_use_group` omits `optional('\\')` before `namespace_name`.
+fn recover_php_leading_backslash_group_use(
+  source: &str,
+  start: usize,
+  end: usize,
+  line: u32,
+  out: &mut Vec<(std::ops::Range<usize>, RawImport)>,
+) -> Option<usize> {
+  let slice = source.get(start..end)?;
+  let rest = slice.trim_start();
+  let lead_ws = slice.len() - rest.len();
+  if rest.len() < 4
+    || !rest[..3].eq_ignore_ascii_case("use")
+    || !rest.as_bytes()[3].is_ascii_whitespace()
+  {
+    return None;
+  }
+  let after_use = rest[3..].trim_start();
+  // Skip `use function \...` and `use const \...`.
+  for kw in ["function", "const"] {
+    if after_use.len() > kw.len()
+      && after_use[..kw.len()].eq_ignore_ascii_case(kw)
+      && after_use.as_bytes()[kw.len()].is_ascii_whitespace()
+    {
+      return None;
+    }
+  }
+  if !after_use.starts_with('\\') {
+    return None;
+  }
+  let open = after_use.find('{')?;
+  let prefix_raw = after_use[..open].trim();
+  if prefix_raw.contains(';') {
+    return None;
+  }
+  let close = after_use[open + 1..].find('}')? + open + 1;
+  let body = &after_use[open + 1..close];
+  let semi_rel = after_use[close + 1..].find(';')?;
+  let stmt_end_in_after = close + 1 + semi_rel + 1;
+  let after_use_offset = start + lead_ws + (rest.len() - after_use.len());
+  let stmt_end = after_use_offset + stmt_end_in_after;
+  let statement = source[start + lead_ws..stmt_end].to_owned();
+  let prefix = prefix_raw.trim_matches('\\').trim();
+  if prefix.is_empty() {
+    return None;
+  }
+  let scope = stmt_end..end;
+  for raw_item in body.split(',') {
+    let item = raw_item.trim();
+    if item.is_empty() {
+      continue;
+    }
+    let mut skip_non_type = false;
+    for kw in ["function", "const"] {
+      if item.len() > kw.len()
+        && item[..kw.len()].eq_ignore_ascii_case(kw)
+        && item.as_bytes()[kw.len()].is_ascii_whitespace()
+      {
+        skip_non_type = true;
+        break;
+      }
+    }
+    if skip_non_type {
+      continue;
+    }
+    let (name_part, alias) = split_php_as(item);
+    let name_part = name_part.trim().trim_start_matches('\\');
+    if name_part.is_empty() {
+      continue;
+    }
+    let path = format!("{prefix}\\{name_part}");
+    out.push((
+      scope.clone(),
+      RawImport {
+        spec: path.replace('\\', "/"),
+        kind: ImportKind::Use,
+        line,
+        statement: statement.clone(),
+        local_name: alias.map(str::to_owned),
+        raw_path: Some(path),
+        namespace: false,
+        exports: Vec::new(),
+        require: false,
+        scope: UseScope::default(),
+      },
+    ));
+  }
+  Some(stmt_end)
+}
+
+fn split_php_as(item: &str) -> (&str, Option<&str>) {
+  let bytes = item.as_bytes();
+  for i in 1..bytes.len().saturating_sub(3) {
+    if bytes[i - 1].is_ascii_whitespace()
+      && bytes[i..i + 2].eq_ignore_ascii_case(b"as")
+      && bytes[i + 2].is_ascii_whitespace()
+    {
+      let alias = item[i + 2..].trim();
+      if !alias.is_empty() {
+        return (&item[..i], Some(alias));
+      }
+    }
+  }
+  (item, None)
+}
+
+fn scoped_php_use<'a, D: Doc>(
+  node: &Node<'a, D>,
+  end: usize,
+  out: &mut Vec<(std::ops::Range<usize>, RawImport)>,
+) {
+  if node.kind() != "namespace_use_declaration" || node.field("type").is_some() {
+    return;
+  }
+  let group = node.field("body");
+  let clauses = group.as_ref().unwrap_or(node);
+  let mut items = clauses
+    .children()
+    .filter(|c| c.kind() == "namespace_use_clause")
+    .peekable();
+  // In an ungrouped list, a leading `function` or `const` applies to every item.
+  if group.is_none() && items.peek().is_some_and(|c| c.field("type").is_some()) {
+    return;
+  }
+  let prefix = group.as_ref().and_then(|_| {
+    node
+      .children()
+      .find(|c| {
+        matches!(
+          c.kind().as_ref(),
+          "namespace_name" | "qualified_name" | "namespace_name_as_prefix"
+        )
+      })
+      .map(|p| p.text().trim_matches('\\').to_owned())
+      .filter(|p| !p.is_empty())
+  });
+  let scope = node.range().end..end;
+  for clause in items.filter(|c| c.field("type").is_none()) {
+    let Some(name) = clause
+      .children()
+      .find(|c| matches!(c.kind().as_ref(), "name" | "qualified_name"))
+    else {
+      continue;
+    };
+    let item = name.text().trim_start_matches('\\').to_owned();
+    let path = match &prefix {
+      Some(prefix) => format!("{}\\{}", prefix, item),
+      None => item,
+    };
+    out.push((
+      scope.clone(),
+      RawImport {
+        spec: path.replace('\\', "/"),
+        kind: ImportKind::Use,
+        line: (node.start_pos().line() + 1) as u32,
+        statement: node.text().into_owned(),
+        local_name: clause.field("alias").map(|a| a.text().into_owned()),
+        raw_path: Some(path),
+        namespace: false,
+        exports: Vec::new(),
+        require: false,
+        scope: UseScope::default(),
+      },
+    ));
+  }
 }
 
 fn _walk_php<'a, D: Doc>(node: &Node<'a, D>, out: &mut Vec<RawImport>) {
@@ -1312,8 +1887,12 @@ fn _php_extract_string_arg<'a, D: Doc>(node: &Node<'a, D>) -> Option<String> {
 /// `alias` / `import` / `require` / `use`, then every other module the file
 /// names (`Foo.Bar.baz()` needs no directive). The spec is the module name.
 fn extract_elixir(src: &str) -> Vec<RawImport> {
+  elixir_directives(src, crate::adapters::elixir::scan_modules(src))
+}
+
+fn elixir_directives(src: &str, scan: crate::adapters::elixir::ModuleScan) -> Vec<RawImport> {
   let lines: Vec<&str> = src.lines().collect();
-  crate::adapters::elixir::scan_modules(src)
+  scan
     .directives
     .into_iter()
     .map(|d| RawImport {
@@ -1345,9 +1924,12 @@ fn extract_ruby(src: &str) -> Vec<RawImport> {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return Vec::new();
   };
-  let root = ast.root();
+  ruby_imports_from_tree(&ast.root())
+}
+
+fn ruby_imports_from_tree<D: Doc>(root: &Node<'_, D>) -> Vec<RawImport> {
   let mut out = Vec::new();
-  _walk_ruby(&root, &mut out);
+  _walk_ruby(root, &mut out);
   out
 }
 

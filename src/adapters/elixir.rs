@@ -71,6 +71,7 @@ impl LanguageAdapter for ElixirAdapter {
       .directives
       .into_iter()
       .map(|d| ImportBinding {
+        is_default: false,
         local: d.local,
         module: d.module,
         imported: None,
@@ -92,6 +93,8 @@ impl LanguageAdapter for ElixirAdapter {
       inner_imports: Vec::new(),
       self_types: Vec::new(),
       calls: Vec::new(),
+      hierarchy_imports: Default::default(),
+      java_imports: Vec::new(),
     }
   }
 }
@@ -187,9 +190,13 @@ fn scan(source: &str) -> ModuleScan {
       directives: Vec::new(),
     };
   };
+  scan_modules_from_tree(&grep.root(), source)
+}
+
+pub(crate) fn scan_modules_from_tree<D: Doc>(root: &Node<'_, D>, source: &str) -> ModuleScan {
   let mut walker = Walker::new(source.as_bytes());
   walker.scan_references = true;
-  walker.walk_body(&grep.root(), "");
+  walker.walk_body(root, "");
   // Directives first, so an edge takes the kind of its directive.
   let (mut directives, references): (Vec<_>, Vec<_>) = walker
     .directives

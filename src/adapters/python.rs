@@ -41,6 +41,8 @@ impl LanguageAdapter for PythonAdapter {
       inner_imports: Vec::new(),
       self_types: Vec::new(),
       calls,
+      hierarchy_imports: Default::default(),
+      java_imports: Vec::new(),
     }
   }
 }
@@ -1596,6 +1598,7 @@ fn _handle_import_statement<'a, D: Doc>(
         let whole_module = !module.contains('.');
         let local = module.split('.').next_back().unwrap_or(&module).to_string();
         out.push(ImportBinding {
+          is_default: false,
           local,
           module,
           imported: None,
@@ -1611,6 +1614,7 @@ fn _handle_import_statement<'a, D: Doc>(
           let module = String::from_utf8_lossy(&src[n.range()]).to_string();
           let local = String::from_utf8_lossy(&src[a.range()]).to_string();
           out.push(ImportBinding {
+            is_default: false,
             local,
             module,
             imported: None,
@@ -1669,6 +1673,7 @@ fn _handle_import_from<'a, D: Doc>(
         let bare = String::from_utf8_lossy(&src[child.range()]).to_string();
         let module = joined_module(&module_prefix, &bare);
         out.push(ImportBinding {
+          is_default: false,
           imported: Some(bare.clone()),
           local: bare,
           module,
@@ -1685,6 +1690,7 @@ fn _handle_import_from<'a, D: Doc>(
           let module = joined_module(&module_prefix, &bare);
           let local = String::from_utf8_lossy(&src[a.range()]).to_string();
           out.push(ImportBinding {
+            is_default: false,
             local,
             module,
             imported: Some(bare),
