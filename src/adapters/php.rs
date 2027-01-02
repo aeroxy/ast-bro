@@ -82,6 +82,9 @@ fn _node_to_decls<'a, D: Doc>(
   src: &[u8],
   adapter: PhpAdapter,
 ) -> Vec<Declaration> {
+  if node.kind() == "if_statement" {
+    return _branch_decls(node, src, adapter);
+  }
   let mut decls = _undocumented_decls(node, src, adapter);
   let first = decls.first_mut();
   if let Some(first) = first.filter(|d| d.kind != DeclarationKind::Namespace) {
@@ -108,6 +111,30 @@ fn _undocumented_decls<'a, D: Doc>(
     _ => None,
   };
   decl.into_iter().collect()
+}
+
+/// The declarations in the branches of the `if` statement `node`: `if (! function_exists('app'))
+/// { function app() { … } }`.
+fn _branch_decls<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  adapter: PhpAdapter,
+) -> Vec<Declaration> {
+  let (mut out, mut rest) = (Vec::new(), vec![node.clone()]);
+  while let Some(node) = rest.pop() {
+    let is_branch = matches!(
+      node.kind().as_ref(),
+      "if_statement" | "else_if_clause" | "else_clause" | "compound_statement" | "colon_block"
+    );
+    if is_branch {
+      let first = rest.len();
+      rest.extend(node.children().filter(|c| c.is_named()));
+      rest[first..].reverse();
+    } else {
+      out.extend(_node_to_decls(&node, src, adapter));
+    }
+  }
+  out
 }
 
 fn _class_to_decl<'a, D: Doc>(
