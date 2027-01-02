@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::calls::cli_helpers::{
-  is_function, never_called, resolve_call_targets, resolve_target_full, stands_for_type,
+  is_function, is_member, never_called, resolve_call_targets, resolve_target_full, stands_for_type,
   ResolvedTarget, SymbolKind,
 };
 use crate::calls::graph::{
@@ -408,7 +408,8 @@ pub(crate) fn collect_callees(
         frontier_truncated |= frontier;
         groups.push(render::DefinitionRows {
           qn: c.qn.clone(),
-          of_type: stands_for_type(calls, &c.qn),
+          // `const Box = make()` beside `interface Box` is a variable that calls `make`.
+          of_type: stands_for_type(calls, &c.qn) && !is_member(calls, &c.qn),
           total: rows.len(),
           rows,
         });

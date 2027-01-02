@@ -32,7 +32,7 @@ pub struct ResolvedTarget {
 /// itself, not a second definition. A PHP `function Foo` beside `class Foo`
 /// declares one, and stays apart.
 pub fn stands_for_type(calls: &CallGraph, qn: &Qn) -> bool {
-  calls.types.contains_key(qn) && !calls.callable_meta.contains_key(qn)
+  calls.types.contains_key(qn) && !is_function(calls, qn)
 }
 
 /// `candidates` without a callable match that stands for a type matched too.
