@@ -189,7 +189,24 @@ fn _walk_module<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declar
   }
 }
 
+/// The declaration `node`. Its calls start with those that run where it stands: in its
+/// decorators and in the base of a class (#333).
 fn _node_to_decl<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+  _inside_class: bool,
+  _inside_interface: bool,
+) -> Option<Declaration> {
+  let mut decl = _node_to_decl_alone(node, src, _inside_class, _inside_interface)?;
+  let base = node.children().find(|c| c.kind() == "class_heritage");
+  let parts = _decorators(node).into_iter().chain(base);
+  let mut calls: Vec<_> = parts.flat_map(|p| _calls_of(&p, &p, src)).collect();
+  calls.append(&mut decl.calls);
+  decl.calls = calls;
+  Some(decl)
+}
+
+fn _node_to_decl_alone<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
   _inside_class: bool,
@@ -198,12 +215,7 @@ fn _node_to_decl<'a, D: Doc>(
   let kind = node.kind();
 
   if kind == "export_statement" {
-    let mut export_decorators = Vec::new();
-    for c in node.children() {
-      if c.kind() == "decorator" {
-        export_decorators.push(collapse_ws(&c.text()));
-      }
-    }
+    let export_decorators = _decorator_texts(node);
     for inner in node.children() {
       if !inner.is_named() {
         continue;
@@ -310,7 +322,7 @@ fn _is_handled_top_level(kind: &str) -> bool {
 fn _class_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Declaration {
   let name = field_text(node, "name").unwrap_or_else(|| "?".to_string());
   let bases = _class_bases(node, src);
-  let attrs = _decorators(node, src);
+  let attrs = _decorator_texts(node);
   let docs = _collect_docs(node);
 
   let signature = _class_signature(node, src);
@@ -448,6 +460,8 @@ fn _enum_member_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<De
 
   let sig = collapse_ws(&without_comments(node, node.range(), src));
   let range = node.range();
+  let value = node.field("value");
+  let calls = value.map_or_else(Vec::new, |v| _calls_of(&v, &v, src));
   Some(Declaration {
     kind: DeclarationKind::EnumMember,
     name,
@@ -467,7 +481,7 @@ fn _enum_member_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<De
     modifiers: Vec::new(),
     deprecated: false,
     children: Vec::new(),
-    calls: Vec::new(),
+    calls,
   })
 }
 
@@ -562,7 +576,7 @@ fn _method_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declara
     visibility = "public".to_string();
   }
 
-  let attrs = _decorators(node, src);
+  let attrs = _decorator_texts(node);
   let range = node.range();
   let mut calls = Vec::new();
   if let Some(body) = node.field("body") {
@@ -693,7 +707,7 @@ fn _class_field_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<De
     name,
     signature,
     bases: Vec::new(),
-    attrs: _decorators(node, src),
+    attrs: _decorator_texts(node),
     docs: _collect_docs(node),
     docs_inside: false,
     group: None,
@@ -945,28 +959,26 @@ fn _interface_bases<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> 
   out
 }
 
-fn _decorators<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> {
+/// The decorators of `node`: those before it, as a class body holds them, and
+/// its own.
+fn _decorators<'a, D: Doc>(node: &Node<'a, D>) -> Vec<Node<'a, D>> {
   let mut out = Vec::new();
-  let mut preceding = Vec::new();
-
   walk_back(
     node,
     |k| k == "decorator",
     |s| {
-      preceding.push(collapse_ws(&s.text()));
+      out.push(s.clone());
       true
     },
   );
-  preceding.reverse();
+  out.reverse();
+  out.extend(node.children().filter(|c| c.kind() == "decorator"));
+  out
+}
 
-  for c in node.children() {
-    if c.kind() == "decorator" {
-      out.push(collapse_ws(&c.text()));
-    }
-  }
-
-  preceding.extend(out);
-  preceding
+fn _decorator_texts<'a, D: Doc>(node: &Node<'a, D>) -> Vec<String> {
+  let decorators = _decorators(node).into_iter();
+  decorators.map(|d| collapse_ws(&d.text())).collect()
 }
 
 fn _signature_from_range<'a, D: Doc>(
@@ -1855,7 +1867,10 @@ fn _ts_on_global<'a, D: Doc>(own: &mut OwnNames, call: &Node<'a, D>) -> bool {
 /// The calls in the `body` of the function `func`.
 fn _calls_of<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut calls = Vec::new();
-  _walk_calls_in_body(func, body, src, &mut calls);
+  // The defaults of its parameters stand outside of it (#333).
+  for part in func.field("parameters").iter().chain([body]) {
+    _walk_calls_in_body(func, part, src, &mut calls);
+  }
   let on_value = calls.iter_mut().filter(|c| c.receiver.is_some());
   _receiver_types(func, body).fill(on_value);
   // The `this` of an object or of a `function`, and of a class that extends none.
@@ -2250,8 +2265,11 @@ fn _walk_calls_in_body<'a, D: Doc>(
       around.enter(node, Some(("this", Rc::new(_method_names(node)))));
     } else if _ts_binds_this(kind) {
       around.enter(node, _own_object(node, &mut methods));
-    } else if matches!(kind, "call_expression" | "new_expression") {
-      let mut call = _call_site_from_call(node, src, kind == "new_expression");
+    } else if matches!(kind, "call_expression" | "new_expression" | "decorator") {
+      let mut call = match kind {
+        "decorator" => _call_site_from_decorator(node, src),
+        _ => _call_site_from_call(node, src, kind == "new_expression"),
+      };
       if let Some(cs) = call.as_mut().filter(|_| _ts_on_global(&mut own, node)) {
         cs.receiver_scope = ReceiverScope::Runtime;
       }
@@ -2341,6 +2359,13 @@ fn _method_names<'a, D: Doc>(body: &Node<'a, D>) -> HashSet<String> {
   methods.filter_map(|m| name(&m)).collect()
 }
 
+/// The call of `sealed` that `@sealed` makes. `@Get("/")` holds a call already.
+fn _call_site_from_decorator<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
+  let mut named = node.children().filter(|c| c.is_named());
+  let func = named.find(|c| matches!(c.kind().as_ref(), "identifier" | "member_expression"))?;
+  _call_site(&func, src, func.start_pos().line(), false)
+}
+
 fn _call_site_from_call<'a, D: Doc>(
   node: &Node<'a, D>,
   src: &[u8],
@@ -2351,8 +2376,18 @@ fn _call_site_from_call<'a, D: Doc>(
   let func = node
     .field("function")
     .or_else(|| node.field("constructor"))?;
-  let (name, receiver) = _extract_callee_name_ts(&func, src)?;
-  let line = node.start_pos().line() as u32 + 1;
+  _call_site(&func, src, node.start_pos().line(), is_construct)
+}
+
+/// A call on `line` (from 0) of what the expression `func` names.
+fn _call_site<'a, D: Doc>(
+  func: &Node<'a, D>,
+  src: &[u8],
+  line: usize,
+  is_construct: bool,
+) -> Option<CallSite> {
+  let (name, receiver) = _extract_callee_name_ts(func, src)?;
+  let line = line as u32 + 1;
   let kind = if is_construct {
     CallKind::Construct
   } else {

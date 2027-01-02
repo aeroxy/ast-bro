@@ -2128,8 +2128,15 @@ fn _drill_function_declarator_qname<'a, D: Doc>(node: &Node<'a, D>) -> Option<St
 
 fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
-  let body = node.field("body").unwrap_or_else(|| node.clone());
-  _walk_calls_in_body(&body, src, &mut out);
+  let mut parts = super::base::calling_parts(node, node.field("body"), "field_initializer_list");
+  if node.field("body").is_some() {
+    let declarator = node.field("declarator");
+    let function = declarator.and_then(|d| _function_declarator(&d));
+    parts.extend(function.and_then(|(f, _)| f.field("parameters")));
+  }
+  for part in parts {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
   out
 }
 

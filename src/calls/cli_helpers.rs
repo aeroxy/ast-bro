@@ -133,7 +133,8 @@ pub fn methods_of(calls: &CallGraph, type_qn: &Qn, any_depth: bool) -> Vec<Qn> {
     .keys()
     .chain(calls.callable_meta.keys())
     .filter(|q| {
-      under_type(q).is_some_and(|rest| any_depth || !rest.contains("::")) && !is_member(calls, q)
+      let under = under_type(q).is_some_and(|rest| any_depth || !rest.contains("::"));
+      under && !is_member(calls, q) && !stands_for_type(calls, q)
     })
     .cloned()
     .collect();

@@ -273,6 +273,13 @@ fn _walk_scope<'a, D: Doc>(
   let mut out: Vec<Declaration> = Vec::new();
   // Whether each name that the class has bound so far is a method.
   let mut names = HashMap::new();
+  let add = |n: &Node<'a, D>, names: &HashMap<String, bool>| {
+    let mut decl = _node_to_decl(n, src, inside_class)?;
+    let mut calls = _calls_outside(n, src, names);
+    calls.append(&mut decl.calls);
+    decl.calls = calls;
+    Some(decl)
+  };
   for child in scope.children().filter(|c| c.is_named()) {
     if child.kind() == "delete_statement" {
       for target in child.children().filter(|t| t.is_named()) {
@@ -283,8 +290,8 @@ fn _walk_scope<'a, D: Doc>(
     }
     let first = out.len();
     if _is_compound(&child.kind()) {
-      _visit_definitions(&child, |n| out.extend(_node_to_decl(n, src, inside_class)));
-    } else if let Some(mut decl) = _node_to_decl(&child, src, inside_class) {
+      _visit_definitions(&child, |n| out.extend(add(n, &names)));
+    } else if let Some(mut decl) = add(&child, &names) {
       if inside_class && decl.kind == DeclarationKind::Field {
         _call_the_class(&child, src, &names, &mut decl.calls);
       }
@@ -334,6 +341,29 @@ fn _is_compound(kind: &str) -> bool {
       | "match_statement"
       | "case_clause"
   )
+}
+
+/// The calls that the definition `n` makes where it stands (#333): in its decorators, its
+/// parameters and the bases of a class. `names` are what the class around has bound above it.
+fn _calls_outside<'a, D: Doc>(
+  n: &Node<'a, D>,
+  src: &[u8],
+  names: &HashMap<String, bool>,
+) -> Vec<CallSite> {
+  let definition = n.field("definition").unwrap_or_else(|| n.clone());
+  let mut out = Vec::new();
+  if !definition.kind().ends_with("_definition") {
+    return out;
+  }
+  let decorators = n.children().filter(|c| c.kind() == "decorator");
+  let parts = ["parameters", "return_type", "superclasses"];
+  let parts = parts.into_iter().filter_map(|p| definition.field(p));
+  for part in decorators.chain(parts) {
+    let mut calls = _calls_of(&part, &part, src, true);
+    _call_the_class(&part, src, names, &mut calls);
+    out.append(&mut calls);
+  }
+  out
 }
 
 /// `at = _make()` in the body of a class calls the `_make` above it, one of its `names`: a
@@ -954,7 +984,11 @@ fn _calls_in_scopes<'a, D: Doc>(
   src: &[u8],
   own: &mut Vec<CallSite>,
 ) -> (Vec<CallSite>, Vec<Node<'a, D>>) {
-  let statement = func.parent().filter(|_| func.kind() == "assignment");
+  let statement = match func.kind().as_ref() {
+    "assignment" => func.parent(),
+    "decorator" => Some(func.clone()),
+    _ => None,
+  };
   let class_body = statement.and_then(|s| _enclosing_class(&s));
   let (mut calls, mut functions) = (Vec::new(), Vec::new());
   let mut parts = vec![(body.clone(), HashSet::new())];
@@ -1742,6 +1776,7 @@ fn _walk_calls_in_body<'a, D: Doc>(
         return false;
       }
       "call" => out.extend(_call_site_from_call(node, src)),
+      "decorator" => out.extend(_call_site_from_decorator(node, src)),
       _ => {}
     }
     true
@@ -1749,10 +1784,29 @@ fn _walk_calls_in_body<'a, D: Doc>(
   (out, scopes)
 }
 
+/// The call of `cached` that `@cached` makes. `@option("--url")` holds a call already, and
+/// Python's own `@property` and the like are none to record.
+fn _call_site_from_decorator<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
+  let text = node.text();
+  let name = _decorator_name(&text).unwrap_or_default();
+  let name = name.trim_start_matches('@').rsplit('.').next();
+  let is_of_python = matches!(name, Some("staticmethod" | "classmethod" | "property"));
+  if is_of_python || _is_property_decorator(&text) {
+    return None;
+  }
+  let mut parts = node.children();
+  let named = parts.find(|c| matches!(c.kind().as_ref(), "identifier" | "attribute"))?;
+  _call_site(&named, src)
+}
+
 fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
-  let func = node.field("function")?;
-  let (name, receiver) = _extract_callee_name(&func, src)?;
-  let line = node.start_pos().line() as u32 + 1;
+  _call_site(&node.field("function")?, src)
+}
+
+/// A call of what the expression `func` names.
+fn _call_site<'a, D: Doc>(func: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {
+  let (name, receiver) = _extract_callee_name(func, src)?;
+  let line = func.start_pos().line() as u32 + 1;
   Some(CallSite {
     name,
     receiver: crate::core::bounded_receiver(receiver),

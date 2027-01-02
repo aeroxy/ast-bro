@@ -1003,8 +1003,9 @@ fn _field_text<'a, D: Doc>(node: &Node<'a, D>, field_name: &str) -> Option<Strin
 
 fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
-  let body = node.field("body").unwrap_or_else(|| node.clone());
-  _walk_calls_in_body(&body, src, &mut out);
+  for part in super::base::calling_parts(node, node.field("body"), "parameters") {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
   crate::adapters::base::mark_own_names(&mut out, &_parameter_names(node, true));
   crate::adapters::base::mark_given(&mut out, &_parameter_names(node, false));
   out

@@ -745,6 +745,10 @@ fn walk(
       }
     } else if is_type(d) && !d.name.is_empty() {
       let qn = qn_from(rel_file, &next_parents);
+      // A type makes calls itself: in a decorator, a base's arguments (#333).
+      for cs in &d.calls {
+        raw_edges.push(call_to_raw(qn.clone(), cs, nesting, &[]));
+      }
       types.push((
         qn,
         TypeMeta {

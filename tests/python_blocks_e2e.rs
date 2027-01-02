@@ -148,3 +148,36 @@ fn a_class_in_a_block_gives_way() {
     assert!(out.contains(want), "{want}: {module}: {out}");
   }
 }
+
+#[test]
+fn a_class_in_a_block_is_sure_only_where_nothing_else_has_the_name() {
+  let class = "    class Tax:\n        pass\n";
+  let go = "def go():\n    return Tax()\n";
+  for (top, target) in [
+    (
+      format!("if fast:\n{class}else:\n{class}"),
+      "app.py::Tax  (Exact)",
+    ),
+    (
+      format!("try:\n    import fast\nexcept ImportError:\n    @final\n{class}"),
+      "app.py::Tax  (Exact)",
+    ),
+    (
+      format!("from low import Tax\nif slow:\n{class}"),
+      "[unresolved] Tax  (Ambiguous)",
+    ),
+    (
+      format!("try:\n    from fast import Tax\nexcept ImportError:\n{class}"),
+      "[unresolved] Tax  (Ambiguous)",
+    ),
+  ] {
+    let r = Repo::new();
+    r.write("low.py", "class Tax:\n    pass\n");
+    r.write("app.py", &format!("{top}{go}"));
+    let callees = ok(&r, &["callees", "go", "."]);
+    assert!(
+      callees.trim_end().ends_with(target),
+      "{target}:\n{top}{callees}"
+    );
+  }
+}

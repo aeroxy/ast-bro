@@ -392,6 +392,22 @@ fn loose<'a, D: Doc>(root: &Node<'a, D>, declared: &[Declaration]) -> Vec<Node<'
   out
 }
 
+/// What of the callable `node` makes calls: its `body`, and before it the
+/// children of the kind `outside`, which hold the defaults of its parameters
+/// (#333) or what a constructor gives to its base. All of `node` where it has no
+/// body.
+pub fn calling_parts<'a, D: Doc>(
+  node: &Node<'a, D>,
+  body: Option<Node<'a, D>>,
+  outside: &str,
+) -> Vec<Node<'a, D>> {
+  let Some(body) = body else {
+    return vec![node.clone()];
+  };
+  let outside = node.children().filter(|c| c.kind() == outside);
+  outside.chain([body]).collect()
+}
+
 /// The functions and classes a body declares that are around the node its walk
 /// is at, innermost last. None is a declaration of its own, so their calls are
 /// the body's. What they bind is theirs: names, and the object that is `this`.

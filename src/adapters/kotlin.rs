@@ -1239,9 +1239,10 @@ fn _constructor_names<'a, D: Doc>(constructor: Option<Node<'a, D>>) -> HashSet<S
 
 fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
-  let body = _callable_body(node).unwrap_or_else(|| node.clone());
-  _walk_calls_in_body(&body, src, &mut out);
-  // The parameters stand outside the body.
+  for part in super::base::calling_parts(node, _callable_body(node), "function_value_parameters") {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
+  // What the parameters bind, which the walk of a body does not see.
   let parameters = _parameters(node);
   let bound = parameters.iter().map(|p| _decl_name_or(p, "")).collect();
   crate::adapters::base::mark_own_names(&mut out, &bound);

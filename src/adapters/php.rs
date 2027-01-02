@@ -532,8 +532,9 @@ fn _function_params<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Vec<String> 
 
 fn _extract_calls<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
   let mut out = Vec::new();
-  let body = node.field("body").unwrap_or_else(|| node.clone());
-  _walk_calls_in_body(&body, src, &mut out);
+  for part in super::base::calling_parts(node, node.field("body"), "formal_parameters") {
+    _walk_calls_in_body(&part, src, &mut out);
+  }
   out
 }
 

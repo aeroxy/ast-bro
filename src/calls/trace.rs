@@ -240,7 +240,8 @@ fn meta_line(calls: &CallGraph, qn: &Qn) -> Option<u32> {
   callable.or_else(|| calls.types.get(qn).map(|m| m.line))
 }
 
-fn meta_loc(calls: &CallGraph, qn: &Qn) -> (String, u32, String) {
+/// Where `qn` is declared, and what it is.
+pub(crate) fn meta_loc(calls: &CallGraph, qn: &Qn) -> (String, u32, String) {
   if let Some(m) = calls.callable_meta.get(qn) {
     return (m.file.display().to_string(), m.line, m.kind.clone());
   }
