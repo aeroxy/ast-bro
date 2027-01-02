@@ -48,6 +48,71 @@ fn csharp_deps_omits_using_directives_after_a_literal_true_branch() {
   );
 }
 
+/// A Scala package can be opened in several lines, and a comment opens none (#355).
+#[test]
+fn scala_deps_join_the_package_lines() {
+  let d = tempfile::tempdir().unwrap();
+  let text = "package app\n\nimport shop.data.Tax\n\nclass Use { val t = new Tax(1) }\n";
+  write_in(d.path(), "use.scala", text);
+  for (head, want) in [
+    ("package shop.data // the data\n", true),
+    ("package shop\npackage data\n", true),
+    (
+      "/*\n * package none\n */\npackage shop // the shop\n\npackage data\n",
+      true,
+    ),
+    ("/* package none */ package shop\npackage data\n", true),
+    ("/* a /* b */ c */\npackage shop.data\n", true),
+    ("\u{feff}package shop\npackage data\n", true),
+    ("package shop.data { class Tax(x: Int) }\n", true),
+    (
+      "package shop.data\nobject Css { val all = \"\"\"\n/* a\n\"\"\" }\n",
+      true,
+    ),
+    ("package shop /* of\n */\npackage data // }\n", true),
+    ("package shop; package data\n", true),
+    ("package shop\npackage data {\n  class Inner\n}\n", false),
+    (
+      "package shop\n/* a /* b */\npackage none\n*/\npackage data\n",
+      true,
+    ),
+    ("package shop /* was:\npackage data\n*/\n", false),
+    ("package shop\nimport x.y\n", false),
+    ("package shop\npackage object none {}\n", false),
+  ] {
+    let tax = if head.contains("class Tax") {
+      ""
+    } else {
+      "class Tax(x: Int)"
+    };
+    write_in(d.path(), "types.scala", &format!("{head}\n{tax}\n"));
+    let (code, out, err) = run_in(d.path(), &["deps", "use.scala"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(out.contains("types.scala"), want, "{head}: {out}");
+  }
+  let quoted = "package app\n\nimport shop.`data model`.Tax\n\nclass Use { val t = new Tax(1) }\n";
+  write_in(d.path(), "use.scala", quoted);
+  let types = "package shop\npackage `data model`\n\nclass Tax(x: Int)\n";
+  write_in(d.path(), "types.scala", types);
+  let (_, out, err) = run_in(d.path(), &["deps", "use.scala"]);
+  assert!(out.contains("types.scala"), "{out}\n{err}");
+}
+
+/// `object` is a name as any other in Java.
+#[test]
+fn java_deps_find_a_package_called_object() {
+  let d = tempfile::tempdir().unwrap();
+  write_in(
+    d.path(),
+    "A.java",
+    "package object;\npublic class Tax { }\n",
+  );
+  let text = "package app;\nimport object.Tax;\nclass Use { Tax tax; }\n";
+  write_in(d.path(), "Use.java", text);
+  let (_, out, err) = run_in(d.path(), &["deps", "Use.java"]);
+  assert!(out.contains("A.java"), "{out}\n{err}");
+}
+
 /// A namespace is no type of its name; `using static` and an alias name one (#352).
 #[test]
 fn csharp_deps_take_no_namespace_for_a_type() {
@@ -75,6 +140,7 @@ fn csharp_deps_take_no_namespace_for_a_type() {
     let found = ["Cart.cs", "Category.cs"];
     let found = found.into_iter().find(|f| out.contains(f));
     assert_eq!(found, want, "{using}: {out}");
+    assert_eq!(out.contains("[external]"), want.is_none(), "{using}: {out}");
   }
 }
 
