@@ -209,7 +209,7 @@ pub fn apply_delta_to_calls(
   calls.types.retain(|qn, _| !changed.contains(qn.file()));
   calls.namespaces.retain(|qn| !changed.contains(qn.file()));
   calls.type_aliases.retain(|qn| !changed.contains(qn.file()));
-  calls.values.retain(|(qn, _)| !changed.contains(qn.file()));
+  calls.values.retain(|(qn, ..)| !changed.contains(qn.file()));
   calls
     .local_classes
     .retain(|qn, _| !changed.contains(qn.file()));

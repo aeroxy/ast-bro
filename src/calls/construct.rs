@@ -1200,7 +1200,7 @@ impl<'l, 'a> Place<'l, 'a> {
     let objects = self.tables.named(name).iter();
     let objects = objects.filter(|qn| self.is_object(qn) && self.sees(qn));
     let values = |name: &str| {
-      let values = self.tables.values(name).iter().map(|(qn, _)| *qn);
+      let values = self.tables.values(name).iter().map(|(qn, ..)| qn);
       values.filter(|qn| is_scala(qn) && !self.lookup.is_hidden(qn))
     };
     let starts: Vec<&Qn> = objects.chain(values(name)).collect();
@@ -1282,8 +1282,9 @@ impl<'l, 'a> Place<'l, 'a> {
   /// for.
   fn is_value(&self, name: &str, want: Want, is: impl Fn(&Qn) -> bool) -> bool {
     let mut values = self.tables.values(name).iter();
-    let meant = |(qn, takes_calls): &(&Qn, bool)| {
-      *takes_calls == want.is_called() && is(qn) && !self.lookup.is_hidden(qn)
+    let meant = |(qn, takes_calls, private): &&(Qn, bool, bool)| {
+      let is_seen = qn.file() == self.file || !private;
+      *takes_calls == want.is_called() && is_seen && is(qn) && !self.lookup.is_hidden(qn)
     };
     self.functions.is_some() && values.any(meant)
   }

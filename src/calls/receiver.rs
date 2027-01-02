@@ -42,7 +42,7 @@ pub struct TypeTables<'a> {
   types: &'a HashMap<Qn, TypeMeta>,
   type_by_name: &'a HashMap<String, Vec<Qn>>,
   /// `CallGraph::values`, by name.
-  values: HashMap<&'a str, Vec<(&'a Qn, bool)>>,
+  values: HashMap<&'a str, Vec<&'a (Qn, bool, bool)>>,
   namespaces: &'a HashSet<Qn>,
   /// See [`Self::scala_package`].
   scala_packages: OnceLock<HashMap<String, Vec<Qn>>>,
@@ -140,7 +140,7 @@ impl<'a> TypeTables<'a> {
     types: &'a HashMap<Qn, TypeMeta>,
     type_by_name: &'a HashMap<String, Vec<Qn>>,
     aliases: &HashSet<Qn>,
-    values: &'a HashSet<(Qn, bool)>,
+    values: &'a HashSet<(Qn, bool, bool)>,
     namespaces: &'a HashSet<Qn>,
     local_classes: &HashMap<Qn, Vec<crate::core::LocalClass>>,
     implementors: &'a HashMap<String, Vec<Qn>>,
@@ -154,9 +154,9 @@ impl<'a> TypeTables<'a> {
       })
       .collect();
     let (renamed_bases, aliased_bases) = renamed_bases(types, deps);
-    let mut by_name: HashMap<&str, Vec<(&Qn, bool)>> = HashMap::new();
-    for (qn, takes) in values {
-      by_name.entry(qn.name()).or_default().push((qn, *takes));
+    let mut by_name: HashMap<&str, Vec<&(Qn, bool, bool)>> = HashMap::new();
+    for value in values {
+      by_name.entry(value.0.name()).or_default().push(value);
     }
     let mut tables = Self {
       types,
@@ -223,8 +223,8 @@ impl<'a> TypeTables<'a> {
     found.get(path).map_or(&[], Vec::as_slice)
   }
 
-  /// The project's values called `name`, each with what it takes.
-  pub(crate) fn values(&self, name: &str) -> &[(&'a Qn, bool)] {
+  /// The project's values called `name` (`CallGraph::values`).
+  pub(crate) fn values(&self, name: &str) -> &[&'a (Qn, bool, bool)] {
     self.values.get(name).map_or(&[], Vec::as_slice)
   }
 }
@@ -658,7 +658,7 @@ fn look_in(
   let own = format!("{rel}::{name}");
   let function = ctx.callable_meta.get(&Qn::new(own.as_str()));
   let mut values = ctx.types.values(name).iter();
-  let other = values.any(|(v, takes)| v.as_str() == own && *takes == via.called);
+  let other = values.any(|(v, takes, _)| v.as_str() == own && *takes == via.called);
   if other || via.called && function.is_some_and(|f| f.kind == "function") {
     return Followed::Unknown;
   }

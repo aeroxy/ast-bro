@@ -587,9 +587,10 @@ pub struct CallGraph {
   /// and Scala the properties, aliases and enum entries with a capitalised name,
   /// in Rust the constants, statics and aliases at the top of a file. With `true`
   /// it takes a call (`Tax(1)`), with `false` what else starts with the name, a
-  /// path (`Tax.Rate()`) or a Rust literal. Most take both.
+  /// path (`Tax.Rate()`) or a Rust literal. Most take both. The last is `true` for
+  /// a private one of Kotlin, which no other file sees.
   #[serde(default)]
-  pub values: HashSet<(Qn, bool)>,
+  pub values: HashSet<(Qn, bool, bool)>,
   /// Python and TypeScript: by file, the classes with a base declared
   /// inside a function, which `types` does not hold (`LocalClass`). A
   /// method of one may override the one a call on its base reaches

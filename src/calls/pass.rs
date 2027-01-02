@@ -53,7 +53,7 @@ pub struct FilePass {
   /// The type aliases; see `CallGraph::type_aliases`.
   pub type_aliases: Vec<Qn>,
   /// See `CallGraph::values`.
-  pub values: Vec<(Qn, bool)>,
+  pub values: Vec<(Qn, bool, bool)>,
   /// See `CallGraph::local_classes`.
   pub local_classes: Vec<crate::core::LocalClass>,
   /// The module-level names of a Python `__init__.py`; see
