@@ -11,6 +11,7 @@
 
 use crate::core::{Declaration, DeclarationKind, ParseResult, JSON_SCHEMA_IMPLEMENTS};
 mod java_resolution;
+mod rust_modules;
 
 use crate::deps::extract::HierarchyImports;
 use crate::deps::graph::ImportKind;
@@ -18,11 +19,13 @@ use crate::deps::resolver::Lang;
 
 use crate::type_reference::{normalize_type_name, TypeReference};
 use colored::Colorize;
+use rust_modules::{Anchor, Module, ModuleScope, RustIndex};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Whether any *type* declaration in `results` matches `target`. Only
 /// type-shaped kinds count as proof: a function named `helper` must not
@@ -173,7 +176,7 @@ pub fn find_implementations(
   transitive: bool,
 ) -> ImplementsReport {
   let imports = ImportIndex::new(results);
-  let types = _collect_types(results);
+  let types = _collect_types(results, &imports.rust_index.file_modules);
   let index = _name_index(&types);
   let member_ancestors = RefCell::new(HashMap::new());
 
@@ -194,7 +197,8 @@ pub fn find_implementations(
   let target_simple = target_segments.last().cloned().unwrap_or_default();
   let declared = index.get_target(&target_simple);
   let has_declared = !declared.is_empty();
-  let mut roots: Vec<usize> = _resolve_target(&types, &imports, &declared, &target_reference);
+  let (mut roots, rust_exact_roots) =
+    _resolve_target(&types, &imports, &index, &declared, &target_reference);
   let absolute_target = type_name.trim_start().starts_with('\\');
   let native_global_target = type_name.trim_start().starts_with("::");
   if scala_rooted_target {
@@ -293,6 +297,9 @@ pub fn find_implementations(
         .all(|(a, b)| _eq_ident(path.lang, a, b))
   };
   let exact_declaration = |index: usize| {
+    if rust_exact_roots.contains(&index) {
+      return true;
+    }
     let ty = &types[index];
     ty.qname.split('.').count() == target_reference.segments.len()
       && ty
@@ -309,11 +316,11 @@ pub fn find_implementations(
       .map(|(_, path)| path)
       .chain(unpinned.iter().flat_map(|(_, _, _, outside)| outside))
       .any(exact_spelling);
-  // While deferred languages (e.g. Rust before #348) keep legacy bare-name
-  // matching, a qualified target such as `crate::adapters::Adapter` may point
-  // through a `pub use` re-export that `_qualifiers_agree` cannot follow yet.
-  // Fall back to matching declarations of that simple name in that deferred
-  // language when no direct path match or exact external spelling matched.
+  // While deferred languages (TypeScript, C++, Ruby, C#) keep legacy bare-name
+  // matching, a qualified target may point through a re-export or namespace
+  // alias that `_qualifiers_agree` cannot follow yet. Fall back to matching
+  // declarations of that simple name in that deferred language when no direct
+  // path match or exact external spelling matched.
   if qualified
     && roots.is_empty()
     && !external_exact
@@ -327,7 +334,7 @@ pub fn find_implementations(
       .copied()
       .filter(|&c| {
         let lang = types[c].lang;
-        _uses_legacy_bare_matching(lang) && (!matches!(lang, "rust" | "cpp" | "ruby") || has_colons)
+        _uses_legacy_bare_matching(lang) && (!matches!(lang, "cpp" | "ruby") || has_colons)
       })
       .collect();
     roots.sort_unstable();
@@ -918,6 +925,7 @@ struct TypeEntry<'a> {
   lang: &'static str,
   path: &'a Path,
   decl: &'a Declaration,
+  rust_modules: Vec<Rc<Module>>,
   /// Enclosing `Namespace` chain, dot-joined. Empty for languages whose
   /// module is a file rather than a declaration (Python, TypeScript) —
   /// the same-package rule then simply does not apply, which is correct:
@@ -931,10 +939,16 @@ struct TypeEntry<'a> {
   qname: String,
 }
 
-fn _collect_types<'a>(results: &'a [ParseResult]) -> Vec<TypeEntry<'a>> {
+fn _collect_types<'a>(
+  results: &'a [ParseResult],
+  rust_modules: &[Vec<Rc<Module>>],
+) -> Vec<TypeEntry<'a>> {
   let mut out = Vec::new();
   for (file, r) in results.iter().enumerate() {
     _collect_types_in(&r.declarations, r, file, "", None, &[], &mut out);
+  }
+  for entry in &mut out {
+    entry.rust_modules = rust_modules[entry.file].clone();
   }
   out
 }
@@ -978,6 +992,7 @@ fn _collect_types_in<'a>(
             lang: result.language,
             path: &result.path,
             decl: d,
+            rust_modules: Vec::new(),
             owner: None,
             identity: index,
             package: String::new(),
@@ -1000,6 +1015,7 @@ fn _collect_types_in<'a>(
           lang: result.language,
           path: &result.path,
           decl: d,
+          rust_modules: Vec::new(),
           owner,
           identity: index,
           package: package.to_string(),
@@ -1073,6 +1089,11 @@ fn _name_index<'a>(types: &[TypeEntry<'a>]) -> NameIndex {
   let mut exact: HashMap<String, Vec<usize>> = HashMap::new();
   let mut php_lower: HashMap<String, Vec<usize>> = HashMap::new();
   for (i, t) in types.iter().enumerate() {
+    // Rust foreign-type `impl` placeholders (`impl_ext::Value`) are subtypes,
+    // not type declarations, and must not collide with a trait named `Value`.
+    if t.lang == "rust" && t.decl.name.starts_with("impl_") {
+      continue;
+    }
     let key = normalize_type_name(&t.decl.name);
     if t.lang == "php" {
       php_lower
@@ -1116,6 +1137,7 @@ enum Bind {
 enum ImportScope {
   Php(std::ops::Range<usize>),
   Line(u32),
+  Rust(String),
 }
 
 #[derive(Clone)]
@@ -1128,6 +1150,9 @@ struct RelativeModule {
 /// it: the name it binds and the path it names.
 #[derive(Clone)]
 struct FileImport {
+  rust_anchor: Option<Anchor>,
+  rust_reexport: bool,
+  rust_leading_colon: bool,
   scope: ImportScope,
   line: u32,
   binds: Bind,
@@ -1157,6 +1182,7 @@ struct PythonModuleIndex {
 
 /// Bindings from the syntax trees that supplied the walked declarations.
 struct ImportIndex<'a> {
+  rust_index: RustIndex,
   results: &'a [ParseResult],
   source_identities: Vec<OnceCell<PathBuf>>,
   python_modules: OnceCell<PythonModuleIndex>,
@@ -1166,10 +1192,18 @@ struct ImportIndex<'a> {
 impl<'a> ImportIndex<'a> {
   fn new(results: &'a [ParseResult]) -> Self {
     Self {
+      rust_index: rust_modules::index(results),
       results,
       source_identities: (0..results.len()).map(|_| OnceCell::new()).collect(),
       python_modules: OnceCell::new(),
       cache: RefCell::new(HashMap::new()),
+    }
+  }
+
+  fn rust_has_macro_scope(&self, file: usize, inline: &str) -> bool {
+    match &self.results[file].hierarchy_imports {
+      HierarchyImports::Rust { macro_scopes, .. } => macro_scopes.iter().any(|s| s == inline),
+      _ => false,
     }
   }
 
@@ -1253,6 +1287,7 @@ impl<'a> ImportIndex<'a> {
     imports: &'imports [FileImport],
     file: usize,
     decl: &Declaration,
+    package: &str,
   ) -> Cow<'imports, [FileImport]> {
     let lang = self.results[file].language;
     if lang == "java" {
@@ -1263,6 +1298,7 @@ impl<'a> ImportIndex<'a> {
       .filter_map(|i| {
         let span = match &i.scope {
           ImportScope::Php(bytes) => bytes.contains(&decl.start_byte).then_some(0),
+          ImportScope::Rust(scope) => (scope == package).then_some(0),
           ImportScope::Line(line) => {
             let scope = if lang == "scala" {
               _innermost_scala_scope(&self.results[file].declarations, *line as usize)
@@ -1304,6 +1340,9 @@ impl<'a> ImportIndex<'a> {
             Bind::Name(import.segments.last()?.clone())
           };
           Some(FileImport {
+            rust_anchor: None,
+            rust_reexport: false,
+            rust_leading_colon: false,
             scope: ImportScope::Line(0),
             line: 0,
             binds,
@@ -1322,6 +1361,40 @@ impl<'a> ImportIndex<'a> {
           .filter_map(|(bytes, raw)| {
             let mut binding = FileImport::from_raw(raw, path, Some(Lang::Php))?;
             binding.scope = ImportScope::Php(bytes.clone());
+            Some(binding)
+          })
+          .collect(),
+        HierarchyImports::Rust { imports, .. } => imports
+          .iter()
+          .filter_map(|item| {
+            let raw = &item.raw;
+            if raw.kind == ImportKind::Use && raw.local_name.as_deref() == Some("_") {
+              return None;
+            }
+            let (scope, _) = _namespace_at_byte(&result.declarations, item.start_byte);
+            let mut binding = FileImport::from_raw(raw, path, Some(Lang::Rust))?;
+            if raw.kind == ImportKind::Use
+              && binding.segments.len() > 1
+              && binding.segments.last().is_some_and(|s| s == "self")
+            {
+              binding.segments.pop();
+              if raw.local_name.is_none() {
+                if let Some(last) = binding.segments.last().cloned() {
+                  binding.binds = Bind::Name(last);
+                }
+              }
+            }
+            if raw.kind == ImportKind::Mod {
+              binding.binds = Bind::ModuleName(binding.segments.join("."));
+              binding.segments.insert(0, "self".to_string());
+            }
+            binding.rust_anchor =
+              self
+                .rust_index
+                .anchor_path(file, &scope, &mut binding.segments, item.leading_colon);
+            binding.rust_reexport = item.is_reexport;
+            binding.rust_leading_colon = item.leading_colon;
+            binding.scope = ImportScope::Rust(scope);
             Some(binding)
           })
           .collect(),
@@ -1368,6 +1441,9 @@ impl FileImport {
         None => Bind::Module,
       };
       return Some(Self {
+        rust_anchor: None,
+        rust_reexport: false,
+        rust_leading_colon: false,
         scope: ImportScope::Line(raw.line),
         line: raw.line,
         binds,
@@ -1386,6 +1462,9 @@ impl FileImport {
     }
     if lang == Some(Lang::Scala) && raw.kind == Package {
       return Some(Self {
+        rust_anchor: None,
+        rust_reexport: false,
+        rust_leading_colon: false,
         scope: ImportScope::Line(raw.line),
         line: raw.line,
         binds: Bind::Package,
@@ -1400,6 +1479,9 @@ impl FileImport {
       // `import a.{B => _}` hides `B` from a sibling wildcard rather than binding `_`.
       let hidden = segments.pop()?;
       return Some(Self {
+        rust_anchor: None,
+        rust_reexport: false,
+        rust_leading_colon: false,
         scope: ImportScope::Line(raw.line),
         line: raw.line,
         binds: Bind::Hide(hidden),
@@ -1443,6 +1525,9 @@ impl FileImport {
       _ => &raw.spec,
     };
     Some(Self {
+      rust_anchor: None,
+      rust_reexport: false,
+      rust_leading_colon: false,
       scope: ImportScope::Line(raw.line),
       line: raw.line,
       binds,
@@ -1460,7 +1545,7 @@ impl FileImport {
 /// keep legacy bare-name matching in Core so no existing edge is dropped
 /// before its resolver lands.
 fn _uses_legacy_bare_matching(lang: &str) -> bool {
-  matches!(lang, "rust" | "typescript" | "cpp" | "ruby" | "csharp")
+  matches!(lang, "typescript" | "cpp" | "ruby" | "csharp")
 }
 
 /// Does this extension name a source file rather than part of a module's
@@ -1481,7 +1566,7 @@ fn _module_is_a_file(lang: &str) -> bool {
 /// that its last segment is a type name rather than a module name?
 fn _specifier_ends_at_the_item(lang: crate::deps::resolver::build::Lang) -> bool {
   use crate::deps::resolver::build::Lang::*;
-  matches!(lang, Java | Kotlin | Scala | Python | Php)
+  matches!(lang, Java | Kotlin | Scala | Python | Php | Rust)
 }
 
 /// Where `spec` points when it is relative to the file that wrote it.
@@ -1515,6 +1600,21 @@ fn _relative_module(spec: &str, from: &Path) -> Option<RelativeModule> {
     root: dir,
     prefix_len: _module_segments(spec).len(),
   })
+}
+
+/// The innermost namespace block containing the byte, or the compilation unit.
+fn _namespace_at_byte(mut decls: &[Declaration], byte: usize) -> (String, std::ops::Range<usize>) {
+  let mut name = String::new();
+  let mut bytes = 0..usize::MAX;
+  while let Some(d) = decls
+    .iter()
+    .find(|d| d.kind == DeclarationKind::Namespace && d.start_byte < byte && byte < d.end_byte)
+  {
+    name = _join_dot(&name, &d.name);
+    bytes = d.start_byte..d.end_byte;
+    decls = &d.children;
+  }
+  (name, bytes)
 }
 
 /// The line range of the innermost namespace containing `line`, if any.
@@ -1593,6 +1693,27 @@ fn _same_qualified_type(types: &[TypeEntry<'_>], candidates: &[usize]) -> bool {
     return false;
   };
   let t0 = &types[first];
+  if t0.lang == "rust" {
+    if t0.qname.is_empty() {
+      return false;
+    }
+    if !candidates.iter().all(|&c| types[c].qname == t0.qname) {
+      return false;
+    }
+    if t0.rust_modules.is_empty() {
+      return candidates
+        .iter()
+        .all(|&c| types[c].rust_modules.is_empty() && types[c].file == t0.file);
+    }
+    return t0.rust_modules.iter().any(|m0| {
+      candidates.iter().all(|&c| {
+        types[c]
+          .rust_modules
+          .iter()
+          .any(|mc| mc.root == m0.root && mc.path == m0.path)
+      })
+    });
+  }
   if _module_is_a_file(t0.lang) || t0.qname.is_empty() {
     return false;
   }
@@ -1627,9 +1748,13 @@ fn _candidates_for(
   from: usize,
   name: &str,
 ) -> Vec<usize> {
+  let family = _lang_family(types[from].lang);
   _type_candidates_for(types, index, from, name)
     .into_iter()
-    .filter(|&c| _can_be_supertype(&types[c]))
+    .filter(|&c| {
+      _can_be_supertype(&types[c])
+        && (family != "rust" || types[c].decl.kind == DeclarationKind::Interface)
+    })
     .collect()
 }
 
@@ -1770,9 +1895,10 @@ impl Lookup<'_, '_> {
       return BaseRef::None;
     }
     let file_imports = self.imports.all(file);
-    let visible = self
-      .imports
-      .visible_from(&file_imports, file, types[from].decl);
+    let visible =
+      self
+        .imports
+        .visible_from(&file_imports, file, types[from].decl, &types[from].package);
     let spelling = Spelling {
       reference,
       lang,
@@ -1794,7 +1920,639 @@ impl Lookup<'_, '_> {
         self.resolve_php(&visible, spelling, php_global, php_relative)
       }
       "elixir" => self.resolve_elixir(spelling),
+      "rust" => self.resolve_rust(&visible, spelling, base.trim_start().starts_with("::")),
       _ => BaseRef::External(spelling),
+    }
+  }
+
+  fn resolve_rust(
+    &self,
+    visible: &[FileImport],
+    mut spelling: Spelling,
+    leading_colon: bool,
+  ) -> BaseRef {
+    let from = self.from;
+    let file = self.types[from].file;
+    let inline_scope = &self.types[from].package;
+    let segments = &spelling.reference.segments;
+    if segments.is_empty() {
+      return BaseRef::None;
+    }
+
+    // 1. Direct `crate::`, `self::`, `super::` path in the base itself.
+    if !leading_colon && matches!(segments[0].as_str(), "crate" | "self" | "super") {
+      if segments.len() == 2 && segments[0] == "self" {
+        let name = &segments[1];
+        let local = self.rust_local_traits(name);
+        if !local.is_empty() {
+          return self.finish(local, spelling);
+        }
+      }
+      let mut path_segs = segments.clone();
+      let is_self_path = segments[0] == "self";
+      if let Some(anchor) =
+        self
+          .imports
+          .rust_index
+          .anchor_path(file, inline_scope, &mut path_segs, false)
+      {
+        spelling.reference = TypeReference {
+          arities: vec![0; path_segs.len()],
+          segments: path_segs,
+        };
+        let allow_private = is_self_path.then_some((file, inline_scope.as_str()));
+        return self.resolve_rust_anchor(&anchor, &[], spelling, allow_private);
+      }
+    }
+
+    // 2. Leading `::crate_name::...` absolute crate path.
+    if leading_colon {
+      if let Some(anchor) = self
+        .imports
+        .rust_index
+        .anchor_lib_crate(&segments[0], &segments[1..])
+      {
+        return self.resolve_rust_anchor(&anchor, &[], spelling, None);
+      }
+      return BaseRef::External(spelling);
+    }
+
+    let head = &segments[0];
+    let rest = &segments[1..];
+
+    // 3. Bare trait name (`impl AsyncRead for Foo {}`).
+    if rest.is_empty() {
+      // Local trait in the same module outranks imports: in Rust a module
+      // cannot declare a trait and import another trait under the same name,
+      // so `pub use derive::Base` beside `pub trait Base` is a derive macro.
+      let local = self.rust_local_traits(head);
+      if !local.is_empty() {
+        return self.finish(local, spelling);
+      }
+
+      // Explicit `use` bindings for `head`.
+      let explicit: Vec<&FileImport> = visible
+        .iter()
+        .filter(|i| matches!(&i.binds, Bind::Name(n) if n == head))
+        .collect();
+      if !explicit.is_empty() {
+        return self.resolve_rust_bindings(visible, &explicit, &[], &spelling);
+      }
+
+      // Glob imports (`use super::*;`, `use crate::prelude::*;`, `use my_crate::prelude::*;`).
+      if let Some(from_glob) = self.resolve_rust_globs(visible, segments, &spelling) {
+        return from_glob;
+      }
+
+      // Rust prelude traits (`Clone`, `From`, `Iterator`, `Future`, ...) are
+      // always in scope externally when not declared or imported locally.
+      if _is_rust_prelude_trait(head) {
+        return BaseRef::External(spelling);
+      }
+
+      // Bare unimported non-prelude trait name: could come from a macro
+      // (`cfg_if! { use ...; }`), `include!()`, or standalone fixture files.
+      return self.rust_unfollowable_fallback(&spelling, None);
+    }
+
+    // 4. Qualified multi-segment path (`api::Base`, `my_crate::io::AsyncRead`, `std::ops::Index`).
+    // 4a. Explicit `use` binding for the head segment (`use crate::one as Api; impl Api::Base`).
+    let explicit: Vec<&FileImport> = visible
+      .iter()
+      .filter(|i| matches!(&i.binds, Bind::Name(n) | Bind::ModuleName(n) if n == head))
+      .collect();
+    if !explicit.is_empty() {
+      return self.resolve_rust_bindings(visible, &explicit, rest, &spelling);
+    }
+
+    // 4b. Local child module (inline `mod private { ... }` or external `mod base;`).
+    if let Some(anchor) =
+      self
+        .imports
+        .rust_index
+        .anchor_path(file, inline_scope, &mut segments.clone(), false)
+    {
+      return self.resolve_rust_anchor(&anchor, &[], spelling, None);
+    }
+    // Inline child module inside an unreached file (`file_modules` empty).
+    if self.types[from].rust_modules.is_empty() {
+      let mut child_pkg = inline_scope.clone();
+      for seg in &segments[..segments.len() - 1] {
+        child_pkg = _join_dot(&child_pkg, seg);
+      }
+      let local_child: Vec<usize> = self
+        .candidates(&spelling.reference)
+        .into_iter()
+        .filter(|&c| {
+          self.types[c].file == file
+            && self.types[c].package == child_pkg
+            && self.types[c].owner.is_none()
+        })
+        .collect();
+      if !local_child.is_empty() {
+        return self.finish(local_child, spelling);
+      }
+    }
+
+    // 4c. Rust sysroot / stdlib crates never match local project traits.
+    if _is_rust_stdlib_crate(head) {
+      return BaseRef::External(spelling);
+    }
+
+    // 4d. Glob imports that bring a submodule into scope (`use crate::foo::*; impl bar::Trait`).
+    if let Some(from_glob) = self.resolve_rust_globs(visible, segments, &spelling) {
+      return from_glob;
+    }
+
+    // 4e. Standalone Rust files without a Cargo package (e.g. fixture directories).
+    let mut live = self.candidates(&spelling.reference);
+    live.retain(|&c| _qualifiers_agree(&self.types[c], self.imports, segments));
+    if !live.is_empty() {
+      return self.finish(live, spelling);
+    }
+
+    // If the current scope contains a macro invocation, a macro could have
+    // declared a child module `head` hiding a same-package trait.
+    if self.imports.rust_has_macro_scope(file, inline_scope)
+      && self.imports.rust_index.file_package[file].is_some()
+    {
+      let pkg = self.imports.rust_index.file_package[file].as_ref();
+      let matching_unreached: Vec<usize> = self
+        .candidates(&spelling.reference)
+        .into_iter()
+        .filter(|&c| {
+          self.types[c].rust_modules.is_empty()
+            && self.imports.rust_index.file_package[self.types[c].file].as_ref() == pkg
+        })
+        .collect();
+      if !matching_unreached.is_empty() {
+        return BaseRef::Several {
+          candidates: matching_unreached,
+          outside: vec![spelling],
+        };
+      }
+    }
+
+    BaseRef::External(spelling)
+  }
+
+  fn rust_local_traits(&self, name: &str) -> Vec<usize> {
+    let file = self.types[self.from].file;
+    let package = &self.types[self.from].package;
+    _candidates_for(self.types, self.index, self.from, name)
+      .into_iter()
+      .filter(|&c| {
+        self.types[c].file == file
+          && self.types[c].package == *package
+          && self.types[c].owner.is_none()
+      })
+      .collect()
+  }
+
+  fn resolve_rust_bindings(
+    &self,
+    visible: &[FileImport],
+    bindings: &[&FileImport],
+    rest: &[String],
+    original: &Spelling,
+  ) -> BaseRef {
+    let mut candidates = Vec::new();
+    let mut outside = Vec::new();
+    let mut unpinned = false;
+    let mut visited_aliases = HashSet::new();
+    for binding in bindings {
+      let mut expanded_segs = binding.segments.clone();
+      expanded_segs.extend_from_slice(rest);
+      let expanded = Spelling {
+        reference: TypeReference {
+          arities: vec![0; expanded_segs.len()],
+          segments: expanded_segs,
+        },
+        lang: "rust",
+        module: None,
+      };
+      let resolved =
+        self.resolve_one_rust_binding(visible, binding, rest, expanded, &mut visited_aliases);
+      match resolved {
+        BaseRef::One(one) => candidates.push(one),
+        BaseRef::SameType(copies) => candidates.extend(copies),
+        BaseRef::Several {
+          candidates: more,
+          outside: ext,
+        } => {
+          unpinned = true;
+          candidates.extend(more);
+          for s in ext {
+            if !outside.contains(&s) {
+              outside.push(s);
+            }
+          }
+        }
+        BaseRef::External(s) => {
+          if !outside.contains(&s) {
+            outside.push(s);
+          }
+        }
+        BaseRef::None => {}
+      }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    if unpinned {
+      return BaseRef::Several {
+        candidates,
+        outside,
+      };
+    }
+    match (candidates.as_slice(), outside.len()) {
+      ([], 0) => BaseRef::None,
+      ([], 1) => BaseRef::External(outside.pop().unwrap()),
+      ([], _) => BaseRef::Several {
+        candidates,
+        outside,
+      },
+      (_, 0) => self.finish(candidates, original.clone()),
+      _ => BaseRef::Several {
+        candidates,
+        outside,
+      },
+    }
+  }
+
+  fn resolve_one_rust_binding(
+    &self,
+    visible: &[FileImport],
+    binding: &FileImport,
+    rest: &[String],
+    expanded: Spelling,
+    visited_aliases: &mut HashSet<String>,
+  ) -> BaseRef {
+    if let Some(anchor) = &binding.rust_anchor {
+      return self.resolve_rust_anchor(anchor, rest, expanded, None);
+    }
+    // Unanchored binding: check stdlib first, then same-scope alias chaining,
+    // then standalone file path matching (for fixture directories without lib.rs).
+    let Some(first) = binding.segments.first() else {
+      return BaseRef::None;
+    };
+    if binding.rust_leading_colon || _is_rust_stdlib_crate(first) {
+      return BaseRef::External(expanded);
+    }
+    if binding.segments.len() > 1 && visited_aliases.insert(first.clone()) {
+      let mut chain_rest = binding.segments[1..].to_vec();
+      chain_rest.extend_from_slice(rest);
+      let chained: Vec<&FileImport> = visible
+        .iter()
+        .filter(|i| {
+          !std::ptr::eq(*i, binding)
+            && matches!(&i.binds, Bind::Name(n) | Bind::ModuleName(n) if n == first)
+        })
+        .collect();
+      if !chained.is_empty() {
+        let mut cands = Vec::new();
+        let mut ext = Vec::new();
+        let mut unpinned = false;
+        for next in chained {
+          let mut next_segs = next.segments.clone();
+          next_segs.extend_from_slice(&chain_rest);
+          let next_sp = Spelling {
+            reference: TypeReference {
+              arities: vec![0; next_segs.len()],
+              segments: next_segs,
+            },
+            lang: "rust",
+            module: None,
+          };
+          match self.resolve_one_rust_binding(visible, next, &chain_rest, next_sp, visited_aliases)
+          {
+            BaseRef::One(one) => cands.push(one),
+            BaseRef::SameType(copies) => cands.extend(copies),
+            BaseRef::Several {
+              candidates: more,
+              outside: o,
+            } => {
+              unpinned = true;
+              cands.extend(more);
+              ext.extend(o);
+            }
+            BaseRef::External(s) if !ext.contains(&s) => ext.push(s),
+            _ => {}
+          }
+        }
+        visited_aliases.remove(first);
+        cands.sort_unstable();
+        cands.dedup();
+        if unpinned {
+          return BaseRef::Several {
+            candidates: cands,
+            outside: ext,
+          };
+        }
+        return match (cands.as_slice(), ext.len()) {
+          ([], 0) => BaseRef::None,
+          ([], 1) => BaseRef::External(ext.pop().unwrap()),
+          ([], _) => BaseRef::Several {
+            candidates: cands,
+            outside: ext,
+          },
+          (_, 0) => self.finish(cands, expanded),
+          _ => BaseRef::Several {
+            candidates: cands,
+            outside: ext,
+          },
+        };
+      }
+      visited_aliases.remove(first);
+    }
+    let mut live = self.candidates(&expanded.reference);
+    live.retain(|&c| {
+      _matches_import_path(
+        &self.types[c],
+        self.imports,
+        binding,
+        &expanded.reference.segments,
+      )
+    });
+    self.finish(live, expanded)
+  }
+
+  fn resolve_rust_globs(
+    &self,
+    visible: &[FileImport],
+    segments: &[String],
+    spelling: &Spelling,
+  ) -> Option<BaseRef> {
+    let globs: Vec<&FileImport> = visible
+      .iter()
+      .filter(|i| i.binds == Bind::OnDemand)
+      .collect();
+    if globs.is_empty() {
+      return None;
+    }
+    let mut found = Vec::new();
+    let mut outside = Vec::new();
+    let mut any_unfollowable = false;
+    let mut unfollowable_root: Option<Rc<Path>> = None;
+    for imp in globs {
+      match &imp.rust_anchor {
+        Some(Anchor::Crates(targets)) => {
+          for (root, base_path) in targets {
+            let mut rem = base_path[1..].to_vec();
+            rem.extend_from_slice(segments);
+            let mut visited = HashSet::new();
+            let mut outcome = RustPathOutcome::default();
+            _walk_rust_path(
+              self.types,
+              self.imports,
+              self.index,
+              Some(self.from),
+              root,
+              &[],
+              &rem,
+              None,
+              &mut visited,
+              0,
+              &mut outcome,
+            );
+            found.extend(outcome.candidates);
+            for s in outcome.external {
+              if !outside.contains(&s) {
+                outside.push(s);
+              }
+            }
+            if outcome.unfollowable {
+              any_unfollowable = true;
+              if unfollowable_root.is_none() && targets.len() == 1 {
+                unfollowable_root = Some(root.clone());
+              }
+            }
+          }
+        }
+        Some(Anchor::Unreached) => {
+          any_unfollowable = true;
+        }
+        Some(Anchor::AboveRoot) => {}
+        None => {
+          // External glob import (`use std::io::prelude::*;`, `use futures::prelude::*;`).
+          let mut segs = imp.segments.clone();
+          segs.extend_from_slice(segments);
+          let ext = Spelling {
+            reference: TypeReference {
+              arities: vec![0; segs.len()],
+              segments: segs,
+            },
+            lang: "rust",
+            module: None,
+          };
+          if !outside.contains(&ext) {
+            outside.push(ext);
+          }
+        }
+      }
+    }
+    found.sort_unstable();
+    found.dedup();
+    if !found.is_empty() {
+      return Some(self.finish(found, spelling.clone()));
+    }
+    if any_unfollowable {
+      return Some(self.rust_unfollowable_fallback(spelling, unfollowable_root.as_ref()));
+    }
+    if !outside.is_empty() {
+      if outside.len() == 1 {
+        return Some(BaseRef::External(outside.pop().unwrap()));
+      }
+      return Some(BaseRef::Several {
+        candidates: Vec::new(),
+        outside,
+      });
+    }
+    None
+  }
+
+  fn resolve_rust_anchor(
+    &self,
+    anchor: &Anchor,
+    extra_tail: &[String],
+    spelling: Spelling,
+    allow_private: Option<(usize, &str)>,
+  ) -> BaseRef {
+    match anchor {
+      Anchor::AboveRoot => return BaseRef::None,
+      Anchor::Unreached => return self.rust_unfollowable_fallback(&spelling, None),
+      Anchor::Crates(_) => {}
+    }
+    let Some(targets) = anchor.targets() else {
+      return BaseRef::None;
+    };
+    let mut candidates = Vec::new();
+    let mut outside = Vec::new();
+    let mut any_unfollowable = false;
+    let mut unfollowable_roots: Vec<Rc<Path>> = Vec::new();
+    for (root, base_path) in targets {
+      let mut remaining = base_path[1..].to_vec();
+      remaining.extend(extra_tail.iter().cloned());
+      if remaining.is_empty() {
+        continue;
+      }
+      let mut visited = HashSet::new();
+      let mut outcome = RustPathOutcome::default();
+      _walk_rust_path(
+        self.types,
+        self.imports,
+        self.index,
+        Some(self.from),
+        root,
+        &[],
+        &remaining,
+        allow_private,
+        &mut visited,
+        0,
+        &mut outcome,
+      );
+      if !outcome.candidates.is_empty() {
+        candidates.extend(outcome.candidates);
+      } else if outcome.unfollowable {
+        any_unfollowable = true;
+        if !unfollowable_roots.contains(root) {
+          unfollowable_roots.push(root.clone());
+        }
+      } else if !outcome.external.is_empty() {
+        for s in outcome.external {
+          if !outside.contains(&s) {
+            outside.push(s);
+          }
+        }
+      } else {
+        let mut full = base_path.clone();
+        full.extend(extra_tail.iter().cloned());
+        let sp = Spelling {
+          reference: TypeReference {
+            arities: vec![0; full.len()],
+            segments: full,
+          },
+          lang: "rust",
+          module: Some(root.to_path_buf()),
+        };
+        if !outside.contains(&sp) {
+          outside.push(sp);
+        }
+      }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    if !candidates.is_empty() {
+      if outside.is_empty() && !any_unfollowable {
+        return self.finish(
+          candidates,
+          Spelling {
+            module: anchor.root().map(Path::to_owned),
+            ..spelling
+          },
+        );
+      }
+      if outside.is_empty() {
+        outside.push(spelling);
+      }
+      return BaseRef::Several {
+        candidates,
+        outside,
+      };
+    }
+    if any_unfollowable {
+      let mut fallback_cands = Vec::new();
+      for root in &unfollowable_roots {
+        fallback_cands.extend(self.rust_unfollowable_candidates(&spelling, Some(root)));
+      }
+      fallback_cands.sort_unstable();
+      fallback_cands.dedup();
+      if !fallback_cands.is_empty() {
+        if outside.is_empty() {
+          outside.push(spelling);
+        }
+        return BaseRef::Several {
+          candidates: fallback_cands,
+          outside,
+        };
+      }
+      return BaseRef::External(spelling);
+    }
+    if outside.is_empty() {
+      return BaseRef::External(spelling);
+    }
+    let same_path = outside
+      .windows(2)
+      .all(|w| w[0].reference.segments == w[1].reference.segments);
+    if same_path {
+      BaseRef::External(outside.pop().unwrap())
+    } else {
+      BaseRef::Several {
+        candidates,
+        outside,
+      }
+    }
+  }
+
+  fn rust_unfollowable_candidates(
+    &self,
+    spelling: &Spelling,
+    target_root: Option<&Rc<Path>>,
+  ) -> Vec<usize> {
+    let Some(name) = spelling.reference.segments.last() else {
+      return Vec::new();
+    };
+    let all = _candidates_for(self.types, self.index, self.from, name);
+    if all.is_empty() {
+      return all;
+    }
+    let rust = &self.imports.rust_index;
+    if let Some(root) = target_root {
+      let target_pkg = rust.root_package.get(root);
+      return all
+        .into_iter()
+        .filter(|&c| {
+          let t = &self.types[c];
+          if t.rust_modules.iter().any(|m| m.root == *root) {
+            return true;
+          }
+          if !t.rust_modules.is_empty() {
+            return false;
+          }
+          match target_pkg {
+            Some(pkg) => rust.file_package[t.file].as_ref() == Some(pkg),
+            None => {
+              rust.file_package[t.file].is_none()
+                && root
+                  .parent()
+                  .is_none_or(|dir| self.imports.source_identity(t.file).starts_with(dir))
+            }
+          }
+        })
+        .collect();
+    }
+    let from_pkg = &rust.file_package[self.types[self.from].file];
+    all
+      .into_iter()
+      .filter(|&c| match from_pkg {
+        Some(pkg) => rust.file_package[self.types[c].file].as_ref() == Some(pkg),
+        None => rust.file_package[self.types[c].file].is_none(),
+      })
+      .collect()
+  }
+
+  fn rust_unfollowable_fallback(
+    &self,
+    spelling: &Spelling,
+    target_root: Option<&Rc<Path>>,
+  ) -> BaseRef {
+    let candidates = self.rust_unfollowable_candidates(spelling, target_root);
+    if candidates.is_empty() {
+      BaseRef::External(spelling.clone())
+    } else {
+      BaseRef::Several {
+        candidates,
+        outside: vec![spelling.clone()],
+      }
     }
   }
 
@@ -3198,6 +3956,382 @@ fn _prefer_python_impl(types: &[TypeEntry<'_>], live: &mut Vec<usize>) {
   }
 }
 
+#[derive(Default)]
+struct RustPathOutcome {
+  candidates: Vec<usize>,
+  external: Vec<Spelling>,
+  unfollowable: bool,
+}
+
+/// Walk a Rust module path `(root, cur_mod)` + `remaining` through declared
+/// modules, inline modules, and `pub use` / glob re-exports with cycle
+/// protection. Shared by both supertype resolution (`exclude = Some(from)`)
+/// and qualified `implements` target resolution (`exclude = None`).
+#[allow(clippy::too_many_arguments)]
+fn _walk_rust_path(
+  types: &[TypeEntry<'_>],
+  imports: &ImportIndex<'_>,
+  index: &NameIndex,
+  exclude: Option<usize>,
+  root: &Rc<Path>,
+  cur_mod: &[String],
+  remaining: &[String],
+  allow_private_in: Option<(usize, &str)>,
+  visited: &mut HashSet<(Rc<Path>, Vec<String>, Vec<String>)>,
+  depth: usize,
+  out: &mut RustPathOutcome,
+) {
+  if remaining.is_empty() || depth >= 32 {
+    return;
+  }
+  let visit_key = (root.clone(), cur_mod.to_vec(), remaining.to_vec());
+  if !visited.insert(visit_key) {
+    return;
+  }
+  let scopes = imports
+    .rust_index
+    .module_scopes
+    .get(&(root.clone(), cur_mod.to_vec()));
+
+  if remaining.len() == 1 {
+    let item = &remaining[0];
+    let Some(scopes) = scopes else {
+      out.unfollowable = true;
+      return;
+    };
+    let mut found_here = false;
+    let mut any_macro = false;
+    for ModuleScope { file, inline } in scopes {
+      let direct: Vec<usize> = index
+        .get_exact(item)
+        .iter()
+        .copied()
+        .filter(|&c| {
+          Some(c) != exclude
+            && types[c].lang == "rust"
+            && types[c].decl.kind == DeclarationKind::Interface
+            && types[c].file == *file
+            && types[c].package == *inline
+            && types[c].owner.is_none()
+        })
+        .collect();
+      if !direct.is_empty() {
+        out.candidates.extend(direct);
+        found_here = true;
+        continue;
+      }
+      if imports.rust_has_macro_scope(*file, inline) {
+        any_macro = true;
+      }
+      let file_imports = imports.all(*file);
+      let allow_private = allow_private_in.is_some_and(|(f, s)| f == *file && s == inline.as_str());
+      let scope_imports: Vec<&FileImport> = file_imports
+        .iter()
+        .filter(|i| {
+          matches!(&i.scope, ImportScope::Rust(s) if s == inline)
+            && (i.rust_reexport || allow_private)
+        })
+        .collect();
+
+      let mut matched_explicit = false;
+      for imp in &scope_imports {
+        if !matches!(&imp.binds, Bind::Name(n) if n == item) {
+          continue;
+        }
+        matched_explicit = true;
+        _follow_rust_reexport_binding(
+          types,
+          imports,
+          index,
+          exclude,
+          *file,
+          inline,
+          &file_imports,
+          imp,
+          &[],
+          visited,
+          depth + 1,
+          out,
+        );
+      }
+      if matched_explicit && !out.candidates.is_empty() {
+        found_here = true;
+      }
+      if !matched_explicit {
+        for imp in &scope_imports {
+          if imp.binds != Bind::OnDemand {
+            continue;
+          }
+          let mut glob_out = RustPathOutcome::default();
+          _follow_rust_reexport_binding(
+            types,
+            imports,
+            index,
+            exclude,
+            *file,
+            inline,
+            &file_imports,
+            imp,
+            std::slice::from_ref(item),
+            visited,
+            depth + 1,
+            &mut glob_out,
+          );
+          if !glob_out.candidates.is_empty() {
+            found_here = true;
+          }
+          out.candidates.extend(glob_out.candidates);
+          for s in glob_out.external {
+            if !out.external.contains(&s) {
+              out.external.push(s);
+            }
+          }
+          if glob_out.unfollowable {
+            out.unfollowable = true;
+          }
+        }
+      }
+    }
+    if !found_here && out.candidates.is_empty() && any_macro {
+      out.unfollowable = true;
+    }
+    return;
+  }
+
+  let head = &remaining[0];
+  let rest = &remaining[1..];
+  let mut stepped = false;
+
+  // 1. Direct child module (file or inline).
+  let mut next_mod = cur_mod.to_vec();
+  next_mod.push(head.clone());
+  if imports
+    .rust_index
+    .module_scopes
+    .contains_key(&(root.clone(), next_mod.clone()))
+  {
+    stepped = true;
+    _walk_rust_path(
+      types,
+      imports,
+      index,
+      exclude,
+      root,
+      &next_mod,
+      rest,
+      None,
+      visited,
+      depth + 1,
+      out,
+    );
+  }
+
+  // 2. Re-exported module (`pub use internal::io as pub_io;` or `pub use internal::*;`).
+  let mut any_macro = false;
+  if let Some(scopes) = scopes {
+    for ModuleScope { file, inline } in scopes {
+      if imports.rust_has_macro_scope(*file, inline) {
+        any_macro = true;
+      }
+      let file_imports = imports.all(*file);
+      let allow_private = allow_private_in.is_some_and(|(f, s)| f == *file && s == inline.as_str());
+      let scope_imports: Vec<&FileImport> = file_imports
+        .iter()
+        .filter(|i| {
+          matches!(&i.scope, ImportScope::Rust(s) if s == inline)
+            && (i.rust_reexport || allow_private)
+        })
+        .collect();
+      for imp in &scope_imports {
+        match &imp.binds {
+          Bind::Name(n) | Bind::ModuleName(n) if n == head => {
+            stepped = true;
+            _follow_rust_reexport_binding(
+              types,
+              imports,
+              index,
+              exclude,
+              *file,
+              inline,
+              &file_imports,
+              imp,
+              rest,
+              visited,
+              depth + 1,
+              out,
+            );
+          }
+          Bind::OnDemand => {
+            let mut glob_out = RustPathOutcome::default();
+            _follow_rust_reexport_binding(
+              types,
+              imports,
+              index,
+              exclude,
+              *file,
+              inline,
+              &file_imports,
+              imp,
+              remaining,
+              visited,
+              depth + 1,
+              &mut glob_out,
+            );
+            if !glob_out.candidates.is_empty() || !glob_out.external.is_empty() {
+              stepped = true;
+            }
+            out.candidates.extend(glob_out.candidates);
+            for s in glob_out.external {
+              if !out.external.contains(&s) {
+                out.external.push(s);
+              }
+            }
+            if glob_out.unfollowable {
+              out.unfollowable = true;
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+
+  if !stepped && (scopes.is_none() || any_macro || imports.rust_index.has_unreached_for_root(root))
+  {
+    out.unfollowable = true;
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn _follow_rust_reexport_binding(
+  types: &[TypeEntry<'_>],
+  imports: &ImportIndex<'_>,
+  index: &NameIndex,
+  exclude: Option<usize>,
+  _file: usize,
+  inline: &str,
+  file_imports: &[FileImport],
+  imp: &FileImport,
+  tail: &[String],
+  visited: &mut HashSet<(Rc<Path>, Vec<String>, Vec<String>)>,
+  depth: usize,
+  out: &mut RustPathOutcome,
+) {
+  match &imp.rust_anchor {
+    Some(Anchor::Crates(targets)) => {
+      for (t_root, t_path) in targets {
+        let mut next = t_path[1..].to_vec();
+        next.extend_from_slice(tail);
+        _walk_rust_path(
+          types,
+          imports,
+          index,
+          exclude,
+          t_root,
+          &[],
+          &next,
+          None,
+          visited,
+          depth,
+          out,
+        );
+      }
+    }
+    Some(Anchor::Unreached) => {
+      out.unfollowable = true;
+    }
+    Some(Anchor::AboveRoot) => {}
+    None => {
+      // Check same-scope alias chaining (e.g. `use crate::a as alias; pub use alias::Base;`).
+      if let Some(first) = imp.segments.first() {
+        if !imp.rust_leading_colon && !_is_rust_stdlib_crate(first) && imp.segments.len() > 1 {
+          let chained: Vec<&FileImport> = file_imports
+            .iter()
+            .filter(|other| {
+              !std::ptr::eq(*other, imp)
+                && matches!(&other.scope, ImportScope::Rust(s) if s == inline)
+                && matches!(&other.binds, Bind::Name(n) | Bind::ModuleName(n) if n == first)
+            })
+            .collect();
+          if !chained.is_empty() && depth < 32 {
+            let mut next_tail = imp.segments[1..].to_vec();
+            next_tail.extend_from_slice(tail);
+            for other in chained {
+              _follow_rust_reexport_binding(
+                types,
+                imports,
+                index,
+                exclude,
+                _file,
+                inline,
+                file_imports,
+                other,
+                &next_tail,
+                visited,
+                depth + 1,
+                out,
+              );
+            }
+            return;
+          }
+        }
+      }
+      let mut segs = imp.segments.clone();
+      segs.extend_from_slice(tail);
+      let sp = Spelling {
+        reference: TypeReference {
+          arities: vec![0; segs.len()],
+          segments: segs,
+        },
+        lang: "rust",
+        module: None,
+      };
+      if !out.external.contains(&sp) {
+        out.external.push(sp);
+      }
+    }
+  }
+}
+
+fn _is_rust_stdlib_crate(name: &str) -> bool {
+  matches!(name, "std" | "core" | "alloc" | "proc_macro" | "test")
+}
+
+fn _is_rust_prelude_trait(name: &str) -> bool {
+  matches!(
+    name,
+    "Copy"
+      | "Clone"
+      | "Send"
+      | "Sync"
+      | "Sized"
+      | "Unpin"
+      | "Drop"
+      | "Fn"
+      | "FnMut"
+      | "FnOnce"
+      | "Default"
+      | "PartialEq"
+      | "Eq"
+      | "PartialOrd"
+      | "Ord"
+      | "AsRef"
+      | "AsMut"
+      | "Into"
+      | "From"
+      | "TryFrom"
+      | "TryInto"
+      | "FromIterator"
+      | "IntoIterator"
+      | "Iterator"
+      | "Extend"
+      | "ToOwned"
+      | "ToString"
+      | "Future"
+      | "IntoFuture"
+  )
+}
+
 /// The declarations a target names. An unqualified target names every
 /// declaration of that simple name — the answer then covers all of them and
 /// says so. A qualified one names only what the qualifier fits, and fitting
@@ -3206,16 +4340,114 @@ fn _prefer_python_impl(types: &[TypeEntry<'_>], live: &mut Vec<usize>) {
 fn _resolve_target(
   types: &[TypeEntry<'_>],
   imports: &ImportIndex<'_>,
+  index: &NameIndex,
   candidates: &[usize],
   target: &TypeReference,
-) -> Vec<usize> {
-  candidates
+) -> (Vec<usize>, HashSet<usize>) {
+  let mut roots: Vec<usize> = candidates
     .iter()
     .copied()
     .filter(|&c| {
       target.segments.len() < 2 || _qualifiers_agree(&types[c], imports, &target.segments)
     })
-    .collect()
+    .collect();
+  let mut rust_exact = HashSet::new();
+  if target.segments.len() >= 2 {
+    let (rust_roots, exact) = _resolve_rust_target(types, imports, index, &target.segments);
+    if exact {
+      rust_exact.extend(rust_roots.iter().copied());
+    }
+    roots.extend(rust_roots);
+  }
+  (roots, rust_exact)
+}
+
+/// Resolve a qualified Rust target through module trees and `pub use`
+/// re-exports (`crate::io::AsyncRead`, `my_crate::io::AsyncRead`, or
+/// module-suffixed `io::AsyncRead`).
+fn _resolve_rust_target(
+  types: &[TypeEntry<'_>],
+  imports: &ImportIndex<'_>,
+  index: &NameIndex,
+  segments: &[String],
+) -> (Vec<usize>, bool) {
+  let rust = &imports.rust_index;
+  if rust.all_roots.is_empty() || segments.len() < 2 {
+    return (Vec::new(), false);
+  }
+  let mut out = Vec::new();
+  let mut exact = false;
+  if segments[0] == "crate" {
+    exact = true;
+    for root in &rust.all_roots {
+      let mut visited = HashSet::new();
+      let mut outcome = RustPathOutcome::default();
+      _walk_rust_path(
+        types,
+        imports,
+        index,
+        None,
+        root,
+        &[],
+        &segments[1..],
+        None,
+        &mut visited,
+        0,
+        &mut outcome,
+      );
+      out.extend(outcome.candidates);
+    }
+  } else if let Some(lib_roots) = rust.lib_crates.get(&segments[0]) {
+    exact = true;
+    for root in lib_roots {
+      let mut visited = HashSet::new();
+      let mut outcome = RustPathOutcome::default();
+      _walk_rust_path(
+        types,
+        imports,
+        index,
+        None,
+        root,
+        &[],
+        &segments[1..],
+        None,
+        &mut visited,
+        0,
+        &mut outcome,
+      );
+      out.extend(outcome.candidates);
+    }
+  } else {
+    // Suffix module path (e.g. `io::AsyncRead` or `adapters.Adapter`) that may
+    // point at a `pub use` re-export in a module whose path ends with the prefix.
+    let mod_suffix = &segments[..segments.len() - 1];
+    let item = &segments[segments.len() - 1..];
+    for (root, mod_path) in rust.module_scopes.keys() {
+      if mod_path.len() >= mod_suffix.len()
+        && mod_path[mod_path.len() - mod_suffix.len()..] == *mod_suffix
+      {
+        let mut visited = HashSet::new();
+        let mut outcome = RustPathOutcome::default();
+        _walk_rust_path(
+          types,
+          imports,
+          index,
+          None,
+          root,
+          mod_path,
+          item,
+          None,
+          &mut visited,
+          0,
+          &mut outcome,
+        );
+        out.extend(outcome.candidates);
+      }
+    }
+  }
+  out.sort_unstable();
+  out.dedup();
+  (out, exact)
 }
 
 /// The distinct qualified spellings a bare external target answered for.
@@ -3237,6 +4469,12 @@ fn _external_spellings(mut out: Vec<String>) -> Vec<String> {
 /// the qname `Client`, and the segments the qname does not account for have to
 /// show up in the path of the file that declares it.
 fn _qualifiers_agree(t: &TypeEntry<'_>, imports: &ImportIndex<'_>, segments: &[String]) -> bool {
+  if t.lang == "rust" && segments.first().is_some_and(|s| s == "crate") {
+    return t
+      .rust_modules
+      .iter()
+      .any(|m| m.declares(segments, &t.qname));
+  }
   let have: Vec<&str> = t.qname.split('.').collect();
   if have.len() >= segments.len() {
     return have[have.len() - segments.len()..]
@@ -3253,12 +4491,6 @@ fn _qualifiers_agree(t: &TypeEntry<'_>, imports: &ImportIndex<'_>, segments: &[S
   }
   let extra = if t.lang == "csharp" && extra.first().is_some_and(|s| s == "global") {
     &extra[1..]
-  } else if t.lang == "rust" {
-    let skip = extra
-      .iter()
-      .take_while(|s| matches!(s.as_str(), "crate" | "self" | "super"))
-      .count();
-    &extra[skip..]
   } else {
     extra
   };

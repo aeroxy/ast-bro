@@ -122,6 +122,9 @@ fn next_segment(raw: &str) -> (&str, usize, &str) {
       }
       ',' if depth == 1 && in_arguments => arity += 1,
       _ if depth > 0 => {}
+      '#'
+        if raw[..at].trim() == "r"
+          && raw[at + 1..].starts_with(|c: char| c.is_ascii_lowercase() || c == '_') => {}
       '.' | '#' | '\\' => return (raw[..name_end.min(at)].trim(), arity, &raw[at + 1..]),
       ':' if raw[at..].starts_with("::") => {
         return (raw[..name_end.min(at)].trim(), arity, &raw[at + 2..])

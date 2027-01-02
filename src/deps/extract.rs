@@ -103,6 +103,14 @@ pub fn extract(path: &Path, lang: Lang) -> Vec<RawImport> {
   imports
 }
 
+#[derive(Debug)]
+pub(crate) struct RustHierarchyImport {
+  pub(crate) start_byte: usize,
+  pub(crate) raw: RawImport,
+  pub(crate) is_reexport: bool,
+  pub(crate) leading_colon: bool,
+}
+
 #[derive(Debug, Default)]
 pub(crate) enum HierarchyImports {
   #[default]
@@ -111,6 +119,10 @@ pub(crate) enum HierarchyImports {
     static_member_types: std::collections::HashSet<usize>,
   },
   Php(Vec<(std::ops::Range<usize>, RawImport)>),
+  Rust {
+    imports: Vec<RustHierarchyImport>,
+    macro_scopes: Vec<String>,
+  },
   Plain {
     lang: Lang,
     bindings: Vec<RawImport>,
@@ -129,6 +141,13 @@ pub(crate) fn hierarchy_imports<D: Doc>(
       };
     }
     SupportLang::Php => return HierarchyImports::Php(php_imports_from_tree(root, source)),
+    SupportLang::Rust => {
+      let (imports, macro_scopes) = rust_imports_from_tree(root, source);
+      return HierarchyImports::Rust {
+        imports,
+        macro_scopes,
+      };
+    }
     SupportLang::Python => (Lang::Python, python_imports_from_tree(root, source, true)),
     SupportLang::Scala => (Lang::Scala, scala_imports_from_tree(root)),
     SupportLang::Kotlin => (Lang::Kotlin, kotlin_imports_from_tree(root)),
@@ -141,7 +160,10 @@ pub(crate) fn hierarchy_imports<D: Doc>(
 // ---- Rust ----
 
 fn extract_rust(src: &str) -> Vec<RawImport> {
-  let imports = surface_imports::extract_rust_imports(src);
+  let Some(ast) = crate::parse::ast_grep(SupportLang::Rust, src) else {
+    return Vec::new();
+  };
+  let imports = surface_imports::rust_imports_from_tree(&ast.root(), src);
   let mut out = Vec::new();
   for u in imports.uses {
     let kind = match u.kind {
@@ -201,6 +223,67 @@ fn extract_rust(src: &str) -> Vec<RawImport> {
     });
   }
   out
+}
+
+fn rust_imports_from_tree<D: Doc>(
+  root: &Node<'_, D>,
+  src: &str,
+) -> (Vec<RustHierarchyImport>, Vec<String>) {
+  let imports = surface_imports::rust_imports_from_tree(root, src);
+  let mut out = Vec::new();
+  for u in imports.uses {
+    let kind = match u.kind {
+      surface_imports::UseSegmentKind::Item => ImportKind::Use,
+      surface_imports::UseSegmentKind::Glob => ImportKind::Glob,
+    };
+    let is_reexport = !u.visibility.is_empty() && u.visibility != "pub(self)";
+    let leading_colon = u.path.trim_start().starts_with("::");
+    out.push(RustHierarchyImport {
+      start_byte: u.start_byte,
+      is_reexport,
+      leading_colon,
+      raw: RawImport {
+        spec: u.path.clone(),
+        kind,
+        line: u.line as u32,
+        statement: u.statement,
+        local_name: u.alias,
+        raw_path: Some(u.path),
+        namespace: false,
+        exports: Vec::new(),
+        require: false,
+        scope: UseScope::default(),
+      },
+    });
+  }
+  for m in imports.mods {
+    if !m.is_external_file {
+      continue;
+    }
+    out.push(RustHierarchyImport {
+      start_byte: m.start_byte,
+      is_reexport: false,
+      leading_colon: false,
+      raw: RawImport {
+        spec: format!("self::{}", m.name),
+        kind: ImportKind::Mod,
+        line: m.line as u32,
+        statement: format!("mod {};", m.name),
+        local_name: None,
+        raw_path: Some(m.name),
+        namespace: false,
+        exports: Vec::new(),
+        require: false,
+        scope: UseScope::default(),
+      },
+    });
+  }
+  let macro_scopes = imports
+    .macro_scopes
+    .into_iter()
+    .map(|segs| segs.join("."))
+    .collect();
+  (out, macro_scopes)
 }
 
 /// The start of the spec of a Rust `mod x;` with `#[path = "…"]`: the

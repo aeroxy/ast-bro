@@ -1,29 +1,163 @@
-//! Tiny line-oriented parsers for `Cargo.toml` and `pyproject.toml`.
-//!
-//! We deliberately avoid the `toml` crate — these manifests vary a lot in
-//! the wild, and we only need a handful of fields:
-//! - `[package].name` for the crate name
-//! - `[lib].path` for an explicit lib root
-//! - `[[bin]].path` (and the matching `name`) for binary roots
-//! - `[workspace].members` / `[workspace].exclude` for workspace fan-out
-//! - `[project].name` for Python pkg name
-//!
-//! The parser is strict-enough-for-our-needs: it understands sections,
-//! quoted strings, and inline arrays of strings. Anything fancier (nested
-//! tables, dotted keys, multi-line strings, comments mid-value) we tolerate
-//! gracefully — unrecognized lines just get ignored.
+//! Manifest fields used to locate a package and its public entry points.
 
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone)]
 pub struct CargoManifest {
   pub package_name: Option<String>,
+  pub lib_name: Option<String>,
   pub lib_path: Option<PathBuf>,
   pub bins: Vec<BinTarget>,
   pub workspace_members: Vec<String>,
   pub workspace_exclude: Vec<String>,
   pub manifest_dir: PathBuf,
+}
+
+impl CargoManifest {
+  pub(crate) fn configured_library_path(&self) -> Option<PathBuf> {
+    self
+      .lib_path
+      .as_ref()
+      .map(|path| self.manifest_dir.join(path))
+  }
+
+  pub(crate) fn configured_binary_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+    self
+      .bins
+      .iter()
+      .filter_map(|bin| bin.path.as_ref())
+      .map(|path| self.manifest_dir.join(path))
+  }
+}
+
+pub(crate) struct CargoTargetDiscovery {
+  pub(crate) manifest: CargoManifest,
+  tests: Vec<BinTarget>,
+  examples: Vec<BinTarget>,
+  benches: Vec<BinTarget>,
+  build_path: Option<PathBuf>,
+  autobuild: bool,
+  autolib: bool,
+  autobins: bool,
+  autotests: bool,
+  autoexamples: bool,
+  autobenches: bool,
+  library_table: bool,
+}
+
+impl CargoTargetDiscovery {
+  pub(crate) fn library_crate_name(&self) -> Option<String> {
+    let raw = self
+      .manifest
+      .lib_name
+      .as_deref()
+      .or(self.manifest.package_name.as_deref())?;
+    Some(raw.replace('-', "_"))
+  }
+
+  pub(crate) fn library_path(&self) -> Option<PathBuf> {
+    self.manifest.configured_library_path().or_else(|| {
+      (self.autolib || self.library_table).then(|| self.manifest.manifest_dir.join("src/lib.rs"))
+    })
+  }
+
+  pub(crate) fn configured_target_paths(&self) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = self.manifest.configured_binary_paths().collect();
+    for (targets, dir) in [
+      (&self.tests, "tests"),
+      (&self.examples, "examples"),
+      (&self.benches, "benches"),
+    ] {
+      for target in targets {
+        if let Some(path) = &target.path {
+          paths.push(self.manifest.manifest_dir.join(path));
+        } else if let Some(name) = &target.name {
+          paths.push(
+            self
+              .manifest
+              .manifest_dir
+              .join(dir)
+              .join(format!("{name}.rs")),
+          );
+          paths.push(
+            self
+              .manifest
+              .manifest_dir
+              .join(dir)
+              .join(name)
+              .join("main.rs"),
+          );
+        }
+      }
+    }
+    if let Some(build) = &self.build_path {
+      paths.push(self.manifest.manifest_dir.join(build));
+    } else if self.autobuild {
+      paths.push(self.manifest.manifest_dir.join("build.rs"));
+    }
+    paths
+  }
+
+  pub(crate) fn infers_binary_at(&self, path: &Path) -> bool {
+    self.binary_name_at(path).is_some_and(|name| {
+      self
+        .manifest
+        .bins
+        .iter()
+        .find(|bin| bin.name.as_deref().map(OsStr::new) == Some(name))
+        .map_or(self.autobins, |bin| bin.path.is_none())
+    })
+  }
+
+  pub(crate) fn infers_auto_target_at(&self, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(&self.manifest.manifest_dir) else {
+      return false;
+    };
+    for (dir, enabled, targets) in [
+      ("tests", self.autotests, &self.tests),
+      ("examples", self.autoexamples, &self.examples),
+      ("benches", self.autobenches, &self.benches),
+    ] {
+      let Ok(in_dir) = relative.strip_prefix(dir) else {
+        continue;
+      };
+      let Some(parent) = in_dir.parent() else {
+        continue;
+      };
+      let name = if parent.as_os_str().is_empty() {
+        in_dir.file_stem()
+      } else if in_dir.ends_with("main.rs") && parent.components().count() == 1 {
+        parent.file_name()
+      } else {
+        None
+      };
+      if let Some(name) = name {
+        return targets
+          .iter()
+          .find(|t| t.name.as_deref().map(OsStr::new) == Some(name))
+          .map_or(enabled, |t| t.path.is_none());
+      }
+    }
+    false
+  }
+
+  fn binary_name_at<'a>(&'a self, path: &'a Path) -> Option<&'a OsStr> {
+    let relative = path.strip_prefix(&self.manifest.manifest_dir).ok()?;
+    if relative == Path::new("src/main.rs") {
+      return self.manifest.package_name.as_deref().map(OsStr::new);
+    }
+    let path_in_bin = relative.strip_prefix("src/bin").ok()?;
+    let parent = path_in_bin.parent()?;
+    if parent.as_os_str().is_empty() {
+      path_in_bin.file_stem()
+    } else if path_in_bin.ends_with("main.rs") && parent.components().count() == 1 {
+      parent.file_name()
+    } else {
+      None
+    }
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -67,76 +201,100 @@ pub const EXPORT_CONDITIONS: &[&str] = &[
 ];
 
 pub fn parse_cargo_toml(path: &Path) -> Option<CargoManifest> {
+  parse_cargo_targets(path).map(|config| config.manifest)
+}
+
+pub(crate) fn parse_cargo_targets(path: &Path) -> Option<CargoTargetDiscovery> {
   let raw = crate::file_filter::read_regular_to_string(path).ok()?;
-  let manifest_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-  let mut m = CargoManifest {
-    manifest_dir,
-    ..Default::default()
+  let toml = raw.parse::<toml_edit::DocumentMut>().ok()?;
+  let package = toml.get("package");
+  let lib = toml.get("lib");
+  let workspace = toml.get("workspace");
+  let workspace_paths = |name| {
+    workspace
+      .and_then(|table| table.get(name))
+      .and_then(toml_edit::Item::as_array)
+      .into_iter()
+      .flat_map(|paths| paths.iter())
+      .filter_map(toml_edit::Value::as_str)
+      .map(str::to_owned)
+      .collect()
   };
-
-  let mut section = String::new();
-  let mut current_bin: Option<BinTarget> = None;
-
-  for raw_line in raw.lines() {
-    let line = _strip_comment(raw_line).trim();
-    if line.is_empty() {
-      continue;
-    }
-
-    // Section header: `[package]` or `[[bin]]`.
-    if let Some(hdr) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-      // Flush any open `[[bin]]` before switching.
-      if section == "[[bin]]" {
-        if let Some(b) = current_bin.take() {
-          m.bins.push(b);
-        }
-      }
-      section = format!("[{}]", hdr);
-      if hdr == "[bin]" {
-        section = "[[bin]]".to_string();
-        current_bin = Some(BinTarget {
-          name: None,
-          path: None,
-        });
-      }
-      continue;
-    }
-
-    // Key = value.
-    let (key, value) = match line.split_once('=') {
-      Some(kv) => (kv.0.trim(), kv.1.trim()),
-      None => continue,
-    };
-
-    match section.as_str() {
-      "[package]" if key == "name" => {
-        m.package_name = _unquote(value);
-      }
-      "[lib]" if key == "path" => {
-        m.lib_path = _unquote(value).map(PathBuf::from);
-      }
-      "[[bin]]" => {
-        if let Some(b) = current_bin.as_mut() {
-          if key == "name" {
-            b.name = _unquote(value);
-          } else if key == "path" {
-            b.path = _unquote(value).map(PathBuf::from);
-          }
-        }
-      }
-      "[workspace]" => match key {
-        "members" => m.workspace_members = _parse_string_array(value),
-        "exclude" => m.workspace_exclude = _parse_string_array(value),
-        _ => {}
-      },
-      _ => {}
-    }
-  }
-  if let Some(b) = current_bin.take() {
-    m.bins.push(b);
-  }
-
-  Some(m)
+  let read_targets = |key: &str| -> Vec<BinTarget> {
+    toml
+      .get(key)
+      .and_then(toml_edit::Item::as_array_of_tables)
+      .into_iter()
+      .flat_map(|items| items.iter())
+      .map(|item| BinTarget {
+        name: item
+          .get("name")
+          .and_then(toml_edit::Item::as_str)
+          .map(str::to_owned),
+        path: item
+          .get("path")
+          .and_then(toml_edit::Item::as_str)
+          .map(PathBuf::from),
+      })
+      .collect()
+  };
+  let bins = read_targets("bin");
+  let tests = read_targets("test");
+  let examples = read_targets("example");
+  let benches = read_targets("bench");
+  let build_item = package.and_then(|table| table.get("build"));
+  let build_path = build_item
+    .and_then(toml_edit::Item::as_str)
+    .map(PathBuf::from);
+  let autobuild = build_item
+    .and_then(toml_edit::Item::as_bool)
+    .unwrap_or(true);
+  Some(CargoTargetDiscovery {
+    manifest: CargoManifest {
+      manifest_dir: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+      package_name: package
+        .and_then(|table| table.get("name"))
+        .and_then(toml_edit::Item::as_str)
+        .map(str::to_owned),
+      lib_name: lib
+        .and_then(|table| table.get("name"))
+        .and_then(toml_edit::Item::as_str)
+        .map(str::to_owned),
+      lib_path: lib
+        .and_then(|table| table.get("path"))
+        .and_then(toml_edit::Item::as_str)
+        .map(PathBuf::from),
+      bins,
+      workspace_members: workspace_paths("members"),
+      workspace_exclude: workspace_paths("exclude"),
+    },
+    tests,
+    examples,
+    benches,
+    build_path,
+    autobuild,
+    autolib: package
+      .and_then(|table| table.get("autolib"))
+      .and_then(toml_edit::Item::as_bool)
+      .unwrap_or(true),
+    autobins: package
+      .and_then(|table| table.get("autobins"))
+      .and_then(toml_edit::Item::as_bool)
+      .unwrap_or(true),
+    autotests: package
+      .and_then(|table| table.get("autotests"))
+      .and_then(toml_edit::Item::as_bool)
+      .unwrap_or(true),
+    autoexamples: package
+      .and_then(|table| table.get("autoexamples"))
+      .and_then(toml_edit::Item::as_bool)
+      .unwrap_or(true),
+    autobenches: package
+      .and_then(|table| table.get("autobenches"))
+      .and_then(toml_edit::Item::as_bool)
+      .unwrap_or(true),
+    library_table: lib.is_some(),
+  })
 }
 
 pub fn parse_pyproject_toml(path: &Path) -> Option<PyProject> {
@@ -350,17 +508,4 @@ fn _unquote(v: &str) -> Option<String> {
       .and_then(|s| s.strip_suffix('\''))
       .map(|s| s.to_string())
   }
-}
-
-fn _parse_string_array(v: &str) -> Vec<String> {
-  let v = v.trim();
-  let inner = v.strip_prefix('[').and_then(|s| s.strip_suffix(']'));
-  let inner = match inner {
-    Some(s) => s,
-    None => return Vec::new(),
-  };
-  inner
-    .split(',')
-    .filter_map(|item| _unquote(item.trim()))
-    .collect()
 }

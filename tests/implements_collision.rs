@@ -349,7 +349,7 @@ fn an_implicit_java_platform_base_has_its_qualified_hierarchy() {
 /// the import can say what was meant.
 #[test]
 fn a_renamed_import_still_names_its_target() {
-  for lang in ["kotlin"] {
+  for lang in ["kotlin", "rust"] {
     let dir = format!("{}/{lang}", fixture("rename"));
     let (code, stdout, _) = run(&["implements", "Base", &dir]);
     assert_eq!(code, Some(0), "{lang}");
@@ -637,7 +637,7 @@ fn an_edge_never_crosses_a_language() {
   // walked next to the others, and nothing may be reported as ambiguous.
   let (code, stdout, stderr) = run(&["implements", "Base", &fixture("")]);
   assert_eq!(code, Some(0));
-  for lang in ["python", "kotlin"] {
+  for lang in ["python", "kotlin", "rust"] {
     assert!(
       stdout.contains(
         &Path::new("alias_qualifier")
@@ -889,6 +889,26 @@ fn a_rebinding_the_walk_cannot_follow_still_claims_the_name() {
   assert!(
     stdout.contains("class Child"),
     "the alias's real target lost its implementor:\n{stdout}"
+  );
+
+  let rs = format!("{}/rust", fixture("unresolved_rename"));
+  let (code, stdout, stderr) = run(&["implements", "Handle", &rs]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(
+    stdout.contains("0 match(es)"),
+    "an aliased qualifier claimed a local declaration:\n{stdout}"
+  );
+  let (code, stdout, _) = run(&["implements", "external.stuff.Handle", &rs]);
+  assert_eq!(code, Some(0), "the aliased qualifier's real target");
+  assert!(
+    stdout.contains("struct Child"),
+    "the aliased qualifier's real target lost its implementor:\n{stdout}"
+  );
+  let (code, _, _) = run(&["implements", "other.stuff.Handle", &rs]);
+  assert_eq!(
+    code,
+    Some(2),
+    "an unrelated qualifier was answered for by the alias"
   );
 }
 
@@ -1246,7 +1266,7 @@ fn deferred_languages_preserve_bare_name_matches() {
     ("::CppBase", "CppChild"),
     ("IHandler", "CsChild"),
     ("Control", "Control"),
-    ("Display", "F"),
+    ("std.fmt.Display", "F"),
     ("RsBase", "RsChild"),
   ] {
     let (code, stdout, stderr) = run(&["implements", target, root]);
@@ -1372,5 +1392,106 @@ fn python_conditional_reexports_and_dot_root_resolve_and_dynamic_reexports_note_
     code,
     Some(0),
     "TYPE_CHECKING import reported as a cycle:\n{stdout}\n{stderr}"
+  );
+}
+
+#[test]
+fn wrapped_and_visibility_qualified_rust_imports_bind_their_aliases() {
+  let dir = format!("{}/rust", fixture("rename"));
+  let (code, stdout, _) = run(&["implements", "Base", &dir]);
+  assert_eq!(code, Some(0));
+  assert!(
+    stdout.contains("Child"),
+    "`pub use … as …` was skipped:\n{stdout}"
+  );
+  assert!(
+    stdout.contains("Wrap"),
+    "a rename wrapped onto its own line was skipped:\n{stdout}"
+  );
+}
+
+#[test]
+fn a_rename_reaches_only_its_own_scope() {
+  let dir = format!("{}/rust", fixture("scope"));
+  let (code, stdout, _) = run(&["implements", "Target", &dir]);
+  assert_eq!(code, Some(0), "rust");
+  assert!(
+    stdout.contains("AChild"),
+    "rust: the rename did not reach its own scope:\n{stdout}"
+  );
+  assert!(
+    !stdout.contains("BChild"),
+    "rust: the rename leaked into a sibling scope:\n{stdout}"
+  );
+  let (_, stdout, _) = run(&["implements", "Alias", &dir]);
+  assert!(stdout.contains("BChild"), "{stdout}");
+}
+
+#[test]
+fn every_import_lookup_is_scoped() {
+  let dir = format!("{}/rust_qualifier", fixture("scope"));
+  let (_, stdout, _) = run(&["implements", "one.Base", &dir]);
+  assert!(
+    stdout.contains("AChild") && !stdout.contains("BChild"),
+    "a sibling module's alias expanded this qualifier:\n{stdout}"
+  );
+  let (_, stdout, _) = run(&["implements", "two.Base", &dir]);
+  assert!(
+    stdout.contains("BChild") && !stdout.contains("AChild"),
+    "a sibling module's alias expanded this qualifier:\n{stdout}"
+  );
+
+  // The out-of-walk path asks the same question.
+  let (_, stdout, _) = run(&[
+    "implements",
+    "external.Target",
+    &format!("{}/rust", fixture("scope")),
+  ]);
+  assert!(
+    stdout.contains("AOutside") && !stdout.contains("BChild"),
+    "an out-of-walk rename was taken outside its scope:\n{stdout}"
+  );
+}
+
+#[test]
+fn rust_modules_of_one_name_in_two_files_are_two_types() {
+  let dir = format!("{}/rust_same_mod", fixture("scope"));
+  let (code, stdout, stderr) = run(&["implements", "Twice", &dir]);
+  assert_eq!(code, Some(0), "{stderr}");
+  assert!(
+    stderr.contains("'Twice' is declared in 2 places"),
+    "implements Twice over {dir} counted the two traits as one target:\n{stderr}"
+  );
+  assert!(
+    stderr.contains("Z -> 'Twice' could be"),
+    "implements Twice over {dir} resolved a reference the two traits share:\n{stdout}\n{stderr}"
+  );
+  assert!(
+    stdout.contains("struct Z") && stdout.contains("(Ambiguous)"),
+    "implements Twice over {dir} omitted ambiguous match Z:\n{stdout}\n{stderr}"
+  );
+}
+
+#[test]
+fn the_inner_binding_of_a_name_shadows_the_outer_one() {
+  let rs = format!("{}/rust_shadow", fixture("scope"));
+  let subtypes = |target: &str| -> Vec<String> {
+    let (code, stdout, stderr) = run(&["implements", target, &rs]);
+    assert_eq!(code, Some(0), "{target}: {stderr}");
+    let mut out: Vec<String> = stdout
+      .lines()
+      .skip(1)
+      .filter_map(|l| l.split_whitespace().nth(2).map(str::to_string))
+      .collect();
+    out.sort();
+    out
+  };
+  assert_eq!(subtypes("other.Root"), ["Child"]);
+  assert_eq!(subtypes("api.Root"), ["Plain"]);
+  assert_eq!(subtypes("other.Widget"), Vec::<String>::new());
+  let (_, _, stderr) = run(&["implements", "Root", &rs]);
+  assert!(
+    !stderr.contains("could be"),
+    "a shadowed binding was reported as ambiguous:\n{stderr}"
   );
 }

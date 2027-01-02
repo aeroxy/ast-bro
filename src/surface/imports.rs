@@ -33,6 +33,7 @@ pub struct UseItem {
   pub alias: Option<String>,
   pub kind: UseSegmentKind,
   pub line: usize,
+  pub start_byte: usize,
   pub statement: String,
   /// The inline modules (`mod a { … }`) the `use` sits in, outermost
   /// first. Empty at the top of the file.
@@ -48,6 +49,7 @@ pub struct ModRef {
   pub is_external_file: bool,
   #[allow(dead_code)]
   pub line: usize,
+  pub start_byte: usize,
   /// `#[path = "..."]` override, if present on the immediately-preceding
   /// attribute. `None` means standard resolution rules apply.
   pub path_attr: Option<String>,
@@ -60,6 +62,9 @@ pub struct ModRef {
 pub struct RustImports {
   pub uses: Vec<UseItem>,
   pub mods: Vec<ModRef>,
+  /// Inline module paths (empty for the file root) that contain at least one
+  /// item-position `macro_invocation` (e.g. `cfg_io! { pub mod io; }`).
+  pub macro_scopes: Vec<Vec<String>>,
 }
 
 pub fn extract_rust_imports(src: &str) -> RustImports {
@@ -67,13 +72,17 @@ pub fn extract_rust_imports(src: &str) -> RustImports {
   let Some(ast) = crate::parse::ast_grep(lang, src) else {
     return RustImports::default();
   };
-  let root = ast.root();
+  rust_imports_from_tree(&ast.root(), src)
+}
+
+pub(crate) fn rust_imports_from_tree<D: Doc>(root: &Node<'_, D>, src: &str) -> RustImports {
   let mut out = RustImports::default();
-  _walk_rust(&root, src, &[], &mut out);
+  _walk_rust(root, src, &[], &mut out);
   out
 }
 
 fn _walk_rust<'a, D: Doc>(node: &Node<'a, D>, src: &str, inline: &[String], out: &mut RustImports) {
+  let mut saw_macro = false;
   for child in node.children() {
     if !child.is_named() {
       continue;
@@ -98,6 +107,9 @@ fn _walk_rust<'a, D: Doc>(node: &Node<'a, D>, src: &str, inline: &[String], out:
         inner.push(name.text().into_owned());
         _walk_rust(&body, src, &inner, out);
       }
+    } else if kind == "macro_invocation" && !saw_macro {
+      saw_macro = true;
+      out.macro_scopes.push(inline.to_vec());
     }
   }
 }
@@ -168,6 +180,7 @@ fn _flatten_use_tree<'a, D: Doc>(
         alias: None,
         kind: UseSegmentKind::Glob,
         line,
+        start_byte: node.range().start,
         statement: stmt.to_string(),
         inline: Vec::new(),
       });
@@ -189,6 +202,7 @@ fn _flatten_use_tree<'a, D: Doc>(
         alias,
         kind: UseSegmentKind::Item,
         line,
+        start_byte: node.range().start,
         statement: stmt.to_string(),
         inline: Vec::new(),
       });
@@ -206,6 +220,7 @@ fn _flatten_use_tree<'a, D: Doc>(
         alias: None,
         kind: UseSegmentKind::Item,
         line,
+        start_byte: node.range().start,
         statement: stmt.to_string(),
         inline: Vec::new(),
       });
@@ -226,6 +241,7 @@ fn _consume_mod<'a, D: Doc>(node: &Node<'a, D>, src: &str, out: &mut RustImports
     name,
     is_external_file,
     line: node.start_pos().line() + 1,
+    start_byte: node.range().start,
     path_attr,
     inline: Vec::new(),
   });

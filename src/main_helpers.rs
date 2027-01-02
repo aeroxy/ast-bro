@@ -196,11 +196,14 @@ fn parse_source_for(path: &Path, source: String, purpose: ParseFor) -> Option<Pa
     SupportLang::Elixir => ElixirAdapter.parse(path, source.as_bytes(), root),
     _ => return None,
   };
-  // Another Java file can supply a static member type, and a Python module
-  // (such as `__init__.py`) can re-export a class without declaring a base.
+  // Another Java file can supply a static member type, and a Python or Rust
+  // module (such as `__init__.py`, `mod.rs`, or `lib.rs`) can re-export a
+  // type or hold macro-declared modules without declaring a base itself.
   if purpose == ParseFor::Hierarchy
-    && (matches!(lang, SupportLang::Java | SupportLang::Python)
-      || has_base_reference(&result.declarations))
+    && (matches!(
+      lang,
+      SupportLang::Java | SupportLang::Python | SupportLang::Rust
+    ) || has_base_reference(&result.declarations))
   {
     result.hierarchy_imports = crate::deps::extract::hierarchy_imports(lang, &ast.root(), &source);
   }

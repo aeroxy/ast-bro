@@ -90,6 +90,16 @@ fn python_qualified_reference_ignores_the_bare_import() {
 }
 
 #[test]
+fn rust_crate_path_ignores_the_bare_import() {
+  let dir = project(&[(
+    "lib.rs",
+    "mod a { pub trait Base {} }\nmod b { pub trait Base {} }\nuse crate::a::Base;\nstruct Plain;\nimpl Base for Plain {}\nstruct Qualified;\nimpl crate::b::Base for Qualified {}",
+  )]);
+  assert_children(dir.path(), "a.Base", &["Plain"]);
+  assert_children(dir.path(), "b.Base", &["Qualified"]);
+}
+
+#[test]
 fn absolute_module_import_prefers_its_own_source_root() {
   let dir = project(&[
     (
