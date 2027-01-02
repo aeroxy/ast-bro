@@ -102,7 +102,12 @@ fn _document<'a, D: Doc>(decl: &mut Declaration, node: &Node<'a, D>, src: &[u8])
   ];
   let is_doc = |text: &str| {
     let words = text.trim_start_matches('#').trim_start();
-    !DIRECTIVES.iter().any(|d| words.starts_with(d))
+    // `# :nodoc:`
+    let of_rdoc = words
+      .strip_prefix(':')
+      .and_then(|rest| rest.split_once(':'));
+    let is_of_rdoc = of_rdoc.is_some_and(|(word, _)| !word.is_empty() && !word.contains(' '));
+    !is_of_rdoc && !DIRECTIVES.iter().any(|d| words.starts_with(d))
   };
   document(decl, &at, src, is_doc);
 }
