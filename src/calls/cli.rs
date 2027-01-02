@@ -566,7 +566,9 @@ pub(crate) fn collect_type_callers(calls: &CallGraph, type_qn: &Qn) -> TypeCalle
         }
         continue;
       }
-      if !same_type_space(&e.source, type_qn) {
+      // `new Tax()` of a parameter `Tax` names no type.
+      let is_value = e.receiver_scope == crate::core::ReceiverScope::Own;
+      if is_value || !same_type_space(&e.source, type_qn) {
         continue;
       }
       // An unresolved Go literal was already looked up in its package: it

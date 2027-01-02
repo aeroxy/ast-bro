@@ -364,6 +364,10 @@ pub fn unattributed_callers(graph: &CallGraph, deps: &DepGraph, targets: &[Qn]) 
       let CallTarget::Bare(name) = &e.target else {
         continue;
       };
+      // A call of a value, whatever its name.
+      if e.receiver_scope == crate::core::ReceiverScope::Own {
+        continue;
+      }
       let lang = crate::deps::resolver::Lang::from_path(&e.file);
       // A Go literal is no call of a function: unresolved, it names one of
       // its candidate types, whose constructions list it, or no project

@@ -1,4 +1,4 @@
-use crate::core::ParseResult;
+use crate::core::{CallKind, CallSite, ParseResult, ReceiverScope};
 use ast_grep_core::{Doc, Node};
 use std::path::Path;
 
@@ -52,8 +52,8 @@ pub fn walk_preorder<'r, D: Doc>(root: &Node<'r, D>, mut visit: impl FnMut(&Node
 #[derive(Default)]
 pub struct ReceiverTypes {
   outer: std::collections::HashMap<String, Option<String>>,
-  /// Names a closure binds: name, type, first and last line.
-  scoped: Vec<(String, Option<String>, u32, u32)>,
+  /// What closures bind, by name: type, first and last line.
+  scoped: std::collections::HashMap<String, Vec<(Option<String>, u32, u32)>>,
 }
 
 impl ReceiverTypes {
@@ -79,41 +79,23 @@ impl ReceiverTypes {
   pub fn bind_in<D: Doc>(&mut self, node: &Node<'_, D>, name: &str, ty: Option<String>) {
     let first = node.start_pos().line() as u32 + 1;
     let last = node.end_pos().line() as u32 + 1;
-    self.scoped.push((name.to_string(), ty, first, last));
+    let all = self.scoped.entry(name.to_string()).or_default();
+    all.push((ty, first, last));
   }
 
-  /// Forget the types a function declares in its own body (a class
-  /// written in a test): the call graph does not hold them, so a receiver
-  /// of one would read as a type outside the project.
-  pub fn forget(&mut self, local_types: &[String]) {
-    for ty in self.outer.values_mut() {
-      if ty.as_ref().is_some_and(|t| local_types.contains(t)) {
-        *ty = None;
-      }
-    }
-    for (_, ty, ..) in &mut self.scoped {
-      if ty.as_ref().is_some_and(|t| local_types.contains(t)) {
-        *ty = None;
-      }
-    }
-  }
-
-  /// [`Self::forget`] for each type whose first name (`mod` of
-  /// `mod.Foo`) is one of `names`.
+  /// Forget each type whose first name (`mod` of `mod.Foo`) is one of `names`:
+  /// what a function declares in its own body (a class written in a test). The
+  /// call graph does not hold it, so a receiver of one would read as a type
+  /// outside the project.
   pub fn forget_heads(&mut self, names: &[String]) {
-    let types: Vec<String> = self
-      .outer
-      .values()
-      .chain(self.scoped.iter().map(|(_, t, ..)| t))
-      .flatten()
-      .filter(|t| {
-        names
-          .iter()
-          .any(|n| t.split('.').next() == Some(n.as_str()))
-      })
-      .cloned()
-      .collect();
-    self.forget(&types);
+    let names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    let is_one = |t: &str| names.contains(t.split('.').next().unwrap_or(t));
+    let scoped = self.scoped.values_mut().flatten().map(|(ty, ..)| ty);
+    for ty in self.outer.values_mut().chain(scoped) {
+      if ty.as_deref().is_some_and(is_one) {
+        *ty = None;
+      }
+    }
   }
 
   /// The names bound in the function's own scope.
@@ -124,9 +106,7 @@ impl ReceiverTypes {
   /// The names bound in the function's own scope and in its closures (a
   /// callback's parameters).
   pub fn all_names(&self) -> impl Iterator<Item = &str> {
-    self
-      .names()
-      .chain(self.scoped.iter().map(|(n, ..)| n.as_str()))
+    self.names().chain(self.scoped.keys().map(String::as_str))
   }
 
   /// The type of `name` in the function's own scope, when exactly one
@@ -138,16 +118,14 @@ impl ReceiverTypes {
   /// The type of `name` on `line`: a closure's binding where one covers
   /// the line, else the function's.
   fn get_at(&self, name: &str, line: u32) -> Option<&str> {
-    let mut covering = self
-      .scoped
-      .iter()
-      .filter(|(n, _, first, last)| n == name && (*first..=*last).contains(&line));
+    let scoped = self.scoped.get(name).into_iter().flatten();
+    let mut covering = scoped.filter(|(_, first, last)| (*first..=*last).contains(&line));
     match covering.next() {
       None => self.get(name),
-      Some((_, ty, ..)) => {
+      Some((ty, ..)) => {
         let ty = ty.as_deref()?;
         covering
-          .all(|(_, t, ..)| t.as_deref() == Some(ty))
+          .all(|(t, ..)| t.as_deref() == Some(ty))
           .then_some(ty)
       }
     }
@@ -155,11 +133,8 @@ impl ReceiverTypes {
 
   /// Whether the function binds `name` on `line`, with a type or not.
   fn binds_at(&self, name: &str, line: u32) -> bool {
-    self.outer.contains_key(name)
-      || self
-        .scoped
-        .iter()
-        .any(|(n, _, first, last)| n == name && (*first..=*last).contains(&line))
+    let mut scoped = self.scoped.get(name).into_iter().flatten();
+    self.outer.contains_key(name) || scoped.any(|(_, first, last)| (*first..=*last).contains(&line))
   }
 
   /// Fill `receiver_type` of each call whose receiver is a name with a
@@ -167,7 +142,7 @@ impl ReceiverTypes {
   /// the function binds, or whose callee is when it has no receiver. A path
   /// (`json::parse()`, `T::parse()`) is no value, whatever a local is
   /// called, so it takes no type. The `self` of `self::parse()` is a module.
-  pub fn fill<'c>(&self, calls: impl IntoIterator<Item = &'c mut crate::core::CallSite>) {
+  pub fn fill<'c>(&self, calls: impl IntoIterator<Item = &'c mut CallSite>) {
     for cs in calls {
       let head = cs.receiver.as_deref().unwrap_or(&cs.name);
       let is_module = cs.through_path && head == "self";
@@ -183,17 +158,129 @@ impl ReceiverTypes {
   }
 }
 
+/// What a name stands for where a call uses it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+  /// A value, whatever function of the project has its name.
+  Value,
+  /// A function or a class that is declared around the call, which the graph does not
+  /// hold.
+  Inner,
+  /// A declaration of the file or what an import gave, which the resolver looks up.
+  Open,
+  /// A whole module that an import gave, which the resolver looks up, and its parts too.
+  Module,
+}
+
+/// What the top of a file binds.
+pub type FileNames = std::rc::Rc<std::collections::HashMap<String, Bound>>;
+
+/// What the code around a call binds itself, by name: where each binding holds, the
+/// innermost last. Asked in the order of the source.
+#[derive(Default)]
+pub struct OwnNames {
+  file: FileNames,
+  bound: std::collections::HashMap<String, Vec<(Bytes, Bound)>>,
+  /// The functions around, the innermost last.
+  functions: Vec<Bytes>,
+}
+
+type Bytes = std::ops::Range<usize>;
+
+impl OwnNames {
+  pub fn of_file(file: FileNames) -> Self {
+    OwnNames {
+      file,
+      ..Self::default()
+    }
+  }
+
+  /// Notes that `name` is bound in the bytes `holds`.
+  pub fn bind(&mut self, name: &str, holds: Bytes, bound: Bound) {
+    let all = self.bound.entry(name.to_string()).or_default();
+    all.push((holds, bound));
+  }
+
+  /// Notes that an assignment at the byte `at` gives another value to `name`, where
+  /// anything here binds it.
+  pub fn assign(&mut self, name: &str, at: usize, bound: Bound) {
+    if self.at(name, at).is_none() {
+      return;
+    }
+    match self.bound.get_mut(name).and_then(|all| all.last_mut()) {
+      Some((_, last)) => *last = bound,
+      None => self.bind(name, 0..usize::MAX, bound),
+    }
+  }
+
+  /// Notes that a function has the bytes `holds`.
+  pub fn enter_function(&mut self, holds: Bytes) {
+    self.functions.push(holds);
+  }
+
+  /// The innermost function around the byte `at`, or everything.
+  pub fn function_at(&mut self, at: usize) -> Bytes {
+    while self.functions.last().is_some_and(|f| f.end <= at) {
+      self.functions.pop();
+    }
+    self.functions.last().cloned().unwrap_or(0..usize::MAX)
+  }
+
+  /// What `name` stands for at the byte `at`, if anything here binds it.
+  pub fn at(&mut self, name: &str, at: usize) -> Option<Bound> {
+    let here = self.bound.get_mut(name).and_then(|all| {
+      while all.last().is_some_and(|(holds, _)| holds.end <= at) {
+        all.pop();
+      }
+      all.last().map(|(_, bound)| *bound)
+    });
+    here.or_else(|| self.file.get(name).copied())
+  }
+
+  /// The call `cs`, which starts at the byte `at`, with [`ReceiverScope::Own`] where it
+  /// calls a value of these, and `None` where it calls a function or a class that the
+  /// graph does not hold.
+  pub fn mark(&mut self, mut cs: CallSite, at: usize) -> Option<CallSite> {
+    let bound = match cs.receiver {
+      None => self.at(&cs.name, at),
+      Some(_) => None,
+    };
+    if bound == Some(Bound::Value) {
+      cs.receiver_scope = ReceiverScope::Own;
+    }
+    (bound != Some(Bound::Inner)).then_some(cs)
+  }
+
+  /// What holds in all of the bytes `file`, for [`OwnNames::of_file`].
+  pub fn into_file(self, file: Bytes) -> FileNames {
+    let holds_all =
+      |(holds, _): &&(Bytes, Bound)| holds.start <= file.start && file.end <= holds.end;
+    let last = |(name, all): (String, Vec<(Bytes, Bound)>)| {
+      let bound = all.iter().rev().find(holds_all)?.1;
+      Some((name, bound))
+    };
+    std::rc::Rc::new(self.bound.into_iter().filter_map(last).collect())
+  }
+}
+
+/// Notes the calls of what the function around them is `given`, its parameters by name
+/// ([`ReceiverScope::Own`]).
+pub fn mark_given(calls: &mut [CallSite], given: &std::collections::HashSet<String>) {
+  for cs in calls {
+    if cs.receiver.is_none() && cs.kind == CallKind::Call && given.contains(&cs.name) {
+      cs.receiver_scope = ReceiverScope::Own;
+    }
+  }
+}
+
 /// Notes on each call whether the function itself binds the first name of it
 /// (`CallSite::receiver_local`): `Tax` of `Tax(1)`, `config` of
 /// `config.Item()`. `bound` are the names it binds, with `*` for a star import.
-pub fn mark_own_names(
-  calls: &mut [crate::core::CallSite],
-  bound: &std::collections::HashSet<String>,
-) {
+pub fn mark_own_names(calls: &mut [CallSite], bound: &std::collections::HashSet<String>) {
   for cs in calls {
     cs.receiver_local |= bound.contains(cs.first_name());
     if bound.contains("*") {
-      cs.receiver_scope = crate::core::ReceiverScope::Implicit;
+      cs.receiver_scope = ReceiverScope::Implicit;
     }
   }
 }

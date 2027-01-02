@@ -403,6 +403,22 @@ pub fn run_with_table(
         continue;
       }
 
+      // `cb()` in `function f(cb)` calls what `f` was given, and no function that is
+      // called `cb` too (#166). The update leaves it alone.
+      if raw.receiver_scope == ReceiverScope::Own {
+        let target = CallTarget::Bare(raw.bare_name.clone());
+        let file = rel_path(root, &fp.file);
+        let edge = raw_to_edge(
+          raw,
+          target,
+          Confidence::Ambiguous,
+          file,
+          Candidates::default(),
+        );
+        forward.entry(edge.source.clone()).or_default().push(edge);
+        continue;
+      }
+
       // A Go literal names a type, by package; see `calls::go`.
       if crate::calls::go::is_literal(lang, raw.kind) {
         let (target, confidence, candidates) = crate::calls::go::resolve_literal(

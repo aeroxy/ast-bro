@@ -23,7 +23,7 @@ use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Qn};
 use crate::changes::compare::Part;
 use crate::changes::range::Side;
 use crate::changes::{Change, ChangeSet, Section, Status};
-use crate::core::DeclarationKind;
+use crate::core::{DeclarationKind, ReceiverScope};
 use crate::git::Repo;
 use crate::graph_cache::UnifiedGraph;
 
@@ -631,8 +631,10 @@ impl<'g> UnresolvedByName<'g> {
     let mut by_name: HashMap<String, Vec<&CallEdge>> = HashMap::new();
     let mut by_receiver: HashMap<String, Vec<&CallEdge>> = HashMap::new();
     let mut outside: HashMap<String, Vec<&CallEdge>> = HashMap::new();
+    // A call of a value, such as a parameter, names no declaration.
+    let is_named = |e: &&CallEdge| e.receiver_scope != ReceiverScope::Own;
     for edges in calls.forward.values() {
-      for e in edges {
+      for e in edges.iter().filter(is_named) {
         // An external target is resolved, to another package: it does not
         // name a project declaration, whatever its last segment says.
         match &e.target {

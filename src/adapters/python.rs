@@ -1,4 +1,4 @@
-use super::base::{collapse_ws, field_text, LanguageAdapter};
+use super::base::{collapse_ws, field_text, Bound, FileNames, LanguageAdapter};
 use crate::core::{
   CallKind, CallSite, Declaration, DeclarationKind, ImportBinding, LocalClass, ParseResult,
   ReceiverScope,
@@ -17,8 +17,11 @@ impl LanguageAdapter for PythonAdapter {
   fn parse<'a, D: Doc>(&self, path: &Path, source: &[u8], root: Node<'a, D>) -> ParseResult {
     let mut decls = Vec::new();
     CLASS_ATTRS.with(|c| c.borrow_mut().clear());
+    let names = _py_names(&root, &HashMap::new(), Bound::Open);
+    FILE_NAMES.with(|c| c.replace(FileNames::new(names)));
     _walk_module(&root, source, &mut decls);
     CLASS_ATTRS.with(|c| c.borrow_mut().clear());
+    FILE_NAMES.with(|c| c.take());
     let mut imports = Vec::new();
     _walk_imports(&root, source, &mut imports);
     let local_classes = _local_classes(&root, source);
@@ -441,8 +444,7 @@ fn _function_to_decl<'a, D: Doc>(
   let range = node.range();
   let mut calls = Vec::new();
   if let Some(b) = body.as_ref() {
-    _walk_calls_in_body(b, src, &mut calls);
-    _receiver_types(node, b).fill(&mut calls);
+    calls = _calls_of(node, b, src);
     // `cls(..)` builds the class around the method, as `new` does elsewhere.
     if _py_takes_its_class(node) {
       let own = |c: &&mut CallSite| c.receiver.is_none() && c.name == "cls" && !c.receiver_local;
@@ -730,7 +732,7 @@ fn _receiver_types_with<'a, D: Doc>(
           _py_bind_target(&mut out, &left, ty);
         }
       }
-      "augmented_assignment" | "for_statement" | "for_in_clause" => {
+      "augmented_assignment" | "for_statement" => {
         if let Some(left) = n.field("left") {
           _py_bind_target(&mut out, &left, None);
         }
@@ -796,6 +798,149 @@ fn _receiver_types_with<'a, D: Doc>(
     }
   }
   out.forget_heads(&local_classes);
+  out
+}
+
+/// The calls in the `body` of the function `func`. A comprehension in it has names of its
+/// own, which hide the function's there.
+fn _calls_of<'a, D: Doc>(func: &Node<'a, D>, body: &Node<'a, D>, src: &[u8]) -> Vec<CallSite> {
+  let (mut calls, mut own) = (Vec::new(), Vec::new());
+  let mut parts = vec![(body.clone(), HashSet::new())];
+  while let Some((part, given)) = parts.pop() {
+    let (found, scopes) = _walk_calls_in_body(&part, src);
+    for scope in scopes {
+      parts.extend(_py_scope_parts(&scope, &given));
+    }
+    for mut cs in found {
+      if !given.contains(cs.first_name()) {
+        calls.push(cs);
+        continue;
+      }
+      cs.receiver_local = true;
+      if cs.receiver.is_none() {
+        cs.receiver_scope = ReceiverScope::Own;
+      }
+      own.push(cs);
+    }
+  }
+  _receiver_types(func, body).fill(&mut calls);
+  _mark_own_names(body, &mut calls);
+  calls.append(&mut own);
+  calls
+}
+
+/// The parts of the comprehension `scope`, each with the names that the scopes around it
+/// bind, `given` the ones around `scope`. Its first iterable is read outside of it: `[total
+/// for total in total()]`.
+fn _py_scope_parts<'a, D: Doc>(
+  scope: &Node<'a, D>,
+  given: &HashSet<String>,
+) -> Vec<(Node<'a, D>, HashSet<String>)> {
+  let mut within = given.clone();
+  let clauses = scope.children().filter(|c| c.kind() == "for_in_clause");
+  for target in clauses.filter_map(|c| c.field("left")) {
+    _py_target_names(&target, &mut |name| {
+      within.insert(name.to_string());
+    });
+  }
+  let mut is_first = true;
+  let parts = scope.children().filter(|c| c.is_named());
+  let with_names = parts.filter_map(|part| match part.kind() == "for_in_clause" {
+    true if std::mem::take(&mut is_first) => Some((part.field("right")?, given.clone())),
+    true => Some((part.field("right")?, within.clone())),
+    false => Some((part, within.clone())),
+  });
+  with_names.collect()
+}
+
+/// Notes the calls of a value that the function around them binds, in its `body`, or the
+/// file ([`ReceiverScope::Own`]), and leaves out those of a function or a class that the
+/// function declares, which the graph does not hold.
+fn _mark_own_names<'a, D: Doc>(body: &Node<'a, D>, calls: &mut Vec<CallSite>) {
+  let file = FILE_NAMES.with(|c| c.borrow().clone());
+  let has_own = calls
+    .iter()
+    .any(|c| c.receiver.is_none() && c.receiver_local);
+  let own = match has_own {
+    true => _py_names(body, &file, Bound::Inner),
+    false => HashMap::new(),
+  };
+  calls.retain_mut(|c| {
+    let of_file = file.get(&c.name).copied();
+    let bound = match (own.get(&c.name), &c.receiver) {
+      (_, Some(_)) => None,
+      (Some(bound), None) => Some(*bound),
+      // A parameter, which no statement binds.
+      (None, None) if c.receiver_local => Some(Bound::Value),
+      (None, None) => of_file,
+    };
+    if bound == Some(Bound::Value) {
+      c.receiver_scope = ReceiverScope::Own;
+    }
+    bound != Some(Bound::Inner)
+  });
+}
+
+/// What the statements of `scope`, in a file that binds `file`, give each name, where a
+/// function or a class is `declared`. Whatever an import binds as well is the project's or
+/// another one's, and a star import may bind any. At the top of a file, the graph holds no
+/// function and no class that stands in a block (#332).
+fn _py_names<'a, D: Doc>(
+  scope: &Node<'a, D>,
+  file: &HashMap<String, Bound>,
+  declared: Bound,
+) -> HashMap<String, Bound> {
+  let (mut out, mut values, mut has_star) = (HashMap::new(), Vec::new(), false);
+  _bound_names(scope, &mut |name, by| {
+    let wrappers = ["decorated_definition", "expression_statement", "assignment"];
+    let holder = by.ancestors().find(|a| !wrappers.contains(&&*a.kind()));
+    let is_at_top = holder.is_some_and(|h| h.kind() == "module");
+    let bound = match by.kind().as_ref() {
+      "function_definition" | "class_definition" if declared != Bound::Open || is_at_top => {
+        declared
+      }
+      kind if kind.starts_with("import") => {
+        // It may bind any name that has its value above it, or in a block.
+        if name == "*" {
+          has_star = true;
+          values.clear();
+        }
+        Bound::Open
+      }
+      _ if has_star && !is_at_top => return,
+      _ => return values.push((name.to_string(), by.field("right"))),
+    };
+    if out.get(name) != Some(&Bound::Open) {
+      out.insert(name.to_string(), bound);
+    }
+  });
+  for (name, value) in values {
+    // `total = cart.total` after `import cart` gives the name as the import does.
+    let path = value.map(|v| v.text().to_string()).unwrap_or_default();
+    let (head, last) = (path.split('.').next(), path.rsplit('.').next());
+    let head = head.and_then(|h| out.get(h).or_else(|| file.get(h)));
+    let is_part = head == Some(&Bound::Open) && last == Some(name.as_str());
+    let bound = out.entry(name).or_insert(Bound::Value);
+    if is_part {
+      *bound = Bound::Open;
+    }
+  }
+  // `global total` makes the name the file's, unless an import here gives it.
+  crate::adapters::base::walk_preorder(scope, |n| {
+    if matches!(n.kind().as_ref(), "global_statement" | "nonlocal_statement") {
+      for name in n.children().filter(|c| c.kind() == "identifier") {
+        let bound = file.get(&*name.text()).copied().unwrap_or(Bound::Open);
+        let here = out.entry(name.text().to_string()).or_insert(bound);
+        if *here != Bound::Open {
+          *here = bound;
+        }
+      }
+    }
+    !matches!(
+      n.kind().as_ref(),
+      "function_definition" | "class_definition" | "lambda"
+    )
+  });
   out
 }
 
@@ -1077,6 +1222,8 @@ thread_local! {
   /// method was quadratic in its size. `parse` empties it before and
   /// after each file.
   static CLASS_ATTRS: std::cell::RefCell<ClassAttrs> = std::cell::RefCell::default();
+  /// What the top of the file being parsed binds ([`_py_names`]).
+  static FILE_NAMES: std::cell::RefCell<FileNames> = std::cell::RefCell::default();
   /// How many classes [`_class_attribute_types`] walked, which a test reads.
   #[cfg(test)]
   static CLASS_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1323,24 +1470,30 @@ fn _py_type_name<'a, D: Doc>(ty: &Node<'a, D>) -> Option<String> {
   }
 }
 
-fn _walk_calls_in_body<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<CallSite>) {
+/// The calls in `node`, and the comprehensions in it, whose calls are not among them.
+fn _walk_calls_in_body<'a, D: Doc>(
+  node: &Node<'a, D>,
+  src: &[u8],
+) -> (Vec<CallSite>, Vec<Node<'a, D>>) {
+  let (mut out, mut scopes) = (Vec::new(), Vec::new());
   crate::adapters::base::walk_preorder(node, |node| {
-    let kind = node.kind();
-    let kind: &str = kind.as_ref();
-    if matches!(
-      kind,
-      "function_definition" | "class_definition" | "lambda" | "decorated_definition"
-    ) {
-      return false;
-    }
-
-    if kind == "call" {
-      if let Some(cs) = _call_site_from_call(node, src) {
-        out.push(cs);
+    match node.kind().as_ref() {
+      "function_definition" | "class_definition" | "lambda" | "decorated_definition" => {
+        return false
       }
+      "list_comprehension"
+      | "set_comprehension"
+      | "dictionary_comprehension"
+      | "generator_expression" => {
+        scopes.push(node.clone());
+        return false;
+      }
+      "call" => out.extend(_call_site_from_call(node, src)),
+      _ => {}
     }
     true
   });
+  (out, scopes)
 }
 
 fn _call_site_from_call<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<CallSite> {

@@ -229,14 +229,14 @@ fn calls_that_may_build_a_class_are_listed_apart() {
     "other.py",
     "from vendor import Tax\n\n\ndef theirs():\n    return Tax(1)\n",
   );
-  // `given`, `held` and `brought` may build it. `theirs` cannot: its import
-  // names another package's.
+  // `brought` may build it. `theirs` cannot: its import names another package's.
+  // `given` and `held` call a value of their own.
   let out = ok(&r, &["callers", "Tax", "."]);
   assert!(
-    out.contains("## 3 unresolved call site(s) naming 'Tax'"),
+    out.contains("## 1 unresolved call site(s) naming 'Tax'"),
     "{out}"
   );
-  assert!(!out.contains("theirs"), "{out}");
+  assert!(out.contains("in m.py::brought"), "{out}");
   // Also for a class nothing is known to build.
   r.write("lone.py", "class Lone:\n    pass\n");
   r.write(
