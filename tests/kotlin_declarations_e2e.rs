@@ -458,7 +458,7 @@ fn a_head_ends_where_a_statement_does() {
   let text = "\
 import kotlin.io.println
 /** Own doc. */
-@Of<Int>(\"a b\") internal
+@`Of`<(Int) -> Unit>(\"a b\") internal
 data object Own {
   val a = 1
 }
@@ -486,7 +486,7 @@ fun make() = 1
   let outline = map(&r, &["map", "one.kt"]);
   for line in [
     "/** Own doc. */",
-    "@Of<Int>(\"a b\") internal data object Own  L3-6",
+    "@`Of`<(Int) -> Unit>(\"a b\") internal data object Own  L3-6",
     "@[A B(\"a b\")] private data object List  L8-13",
     "@Dsl internal abstract class Config  L15-24",
     "    private val dot = value  L17-18",

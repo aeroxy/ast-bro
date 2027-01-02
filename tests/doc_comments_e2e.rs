@@ -110,7 +110,7 @@ class Cart
   MIN = 1
   # :nodoc:
   def skip; end
-  # :name is how it is called.
+  # :name::first is how it is called.
   def call(name); end
   def most; end
   # The name.
@@ -122,7 +122,7 @@ end
     &[
       ("Cart", &["# A cart."]),
       ("total", &["# The total,", "# with tax."]),
-      ("call", &["# :name is how it is called."]),
+      ("call", &["# :name::first is how it is called."]),
       (":name", &["# The name."]),
       ("hide", &["# Hidden."]),
     ],

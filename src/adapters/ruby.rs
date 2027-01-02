@@ -108,7 +108,9 @@ fn _document<'a, D: Doc>(decl: &mut Declaration, node: &Node<'a, D>, src: &[u8])
     let of_rdoc = words
       .strip_prefix(':')
       .and_then(|rest| rest.split_once(':'));
-    let is_of_rdoc = of_rdoc.is_some_and(|(word, _)| !word.is_empty() && !word.contains(' '));
+    let is_of_rdoc = of_rdoc.is_some_and(|(word, behind)| {
+      !word.is_empty() && !word.contains(' ') && !behind.starts_with(':')
+    });
     !is_of_rdoc && !DIRECTIVES.iter().any(|d| words.starts_with(d))
   };
   document(decl, &at, src, is_doc);

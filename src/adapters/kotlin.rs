@@ -1107,7 +1107,10 @@ fn _strip_leading_annotations(text: &str) -> String {
 /// `@Of<Int>("x")`, `@[A B]`.
 fn _past_annotation(s: &str) -> Option<&str> {
   let s = s.strip_prefix('@')?;
-  let past_name = |s: &str| s.trim_start_matches(|c| _is_word(c) || c == '.').len();
+  let past_name = |s: &str| {
+    let is_of_name = |c| _is_word(c) || matches!(c, '.' | '`');
+    s.trim_start_matches(is_of_name).len()
+  };
   let mut rest = &s[s.len() - past_name(s)..];
   if let Some(behind) = rest.strip_prefix(':') {
     rest = &behind[behind.len() - past_name(behind)..];
@@ -1135,6 +1138,8 @@ fn _past_brackets(s: &str, open: u8, close: u8) -> &str {
           continue;
         }
       }
+      // The arrow of `@Of<(Int) -> Unit>` closes nothing.
+      b'-' if bytes.get(i + 1) == Some(&b'>') => i += 1,
       b if b == open => depth += 1,
       b if b == close => depth -= 1,
       _ => {}
