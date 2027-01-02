@@ -513,6 +513,8 @@ pub fn brief(repo: &Repo, cs: ChangeSet, depth: usize) -> Result<Brief, String> 
         .hits
         .iter()
         .filter(|h| marks.is_test(&h.edge.file, &h.edge.source))
+        // One that calls itself is not reached by that (#190).
+        .filter(|h| h.edge.source != target)
         // The full name, file included: two files' `tests::parses` are two
         // tests.
         .map(|h| h.edge.source.as_str().to_string())

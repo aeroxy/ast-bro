@@ -4,7 +4,7 @@
 //! symmetric. Both directions traverse over `CallEdge`s.
 
 use crate::calls::cli_helpers::is_function;
-use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Qn};
+use crate::calls::graph::{CallEdge, CallGraph, CallTarget, Confidence, Qn};
 use crate::deps::DepGraph;
 use crate::UNLIMITED;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -12,7 +12,34 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[derive(Debug, Clone)]
 pub struct CallHit {
   pub depth: usize,
+  /// The first of the calls that this row stands for.
   pub edge: CallEdge,
+  /// The line of each of them, in order.
+  pub lines: Vec<u32>,
+}
+
+impl CallHit {
+  pub fn new(depth: usize, edge: CallEdge) -> Self {
+    let lines = vec![edge.line];
+    CallHit { depth, edge, lines }
+  }
+
+  /// Adds another call of the same target, by the same function and as sure.
+  fn add_line(&mut self, line: u32) {
+    if let Err(at) = self.lines.binary_search(&line) {
+      self.lines.insert(at, line);
+      self.edge.line = self.lines[0];
+    }
+  }
+
+  /// Adds the calls that `other` stands for, by the same function. The row is as sure as the
+  /// surest of them.
+  pub fn merge(&mut self, mut other: CallHit) {
+    if other.edge.confidence < self.edge.confidence {
+      std::mem::swap(self, &mut other);
+    }
+    other.lines.iter().for_each(|line| self.add_line(*line));
+  }
 }
 
 /// A traversal plus the fact an agent can't otherwise see: whether the
@@ -119,6 +146,7 @@ pub fn callees_info(
     start,
     max_depth,
     UNLIMITED,
+    false,
     |qn| {
       edges_at(qn)
         .into_iter()
@@ -166,7 +194,8 @@ pub fn callers<F: Fn(&CallEdge) -> bool>(
   callers_info(graph, start, max_depth, limit, predicate).hits
 }
 
-/// `callers` + frontier reporting.
+/// `callers` + frontier reporting. A function that calls `start` has a row with every line
+/// on which it does, and another one for calls that are less sure.
 pub fn callers_info<F: Fn(&CallEdge) -> bool>(
   graph: &CallGraph,
   start: &Qn,
@@ -174,18 +203,31 @@ pub fn callers_info<F: Fn(&CallEdge) -> bool>(
   limit: usize,
   predicate: F,
 ) -> TraversalInfo {
-  bfs(
+  let mut info = bfs(
     start,
     max_depth,
     limit,
+    true,
     |qn| {
       graph
         .callers_of(qn)
         .map(|e| (Some(e.source.clone()), e.clone()))
         .collect()
     },
-    predicate,
-  )
+    &predicate,
+  );
+  // A function that calls itself is one of its callers (#190). Where that is not
+  // sure, it mostly hands the call on to another object: `self.sock.close()` in
+  // `close` (#168).
+  let own = graph.callers_of(start).filter(|e| e.source == *start);
+  let own = own.filter(|e| e.confidence == Confidence::Exact && predicate(e));
+  let recursion = own.fold(None, |row: Option<CallHit>, e| {
+    let mut row = row.unwrap_or_else(|| CallHit::new(1, e.clone()));
+    row.add_line(e.line);
+    Some(row)
+  });
+  info.hits.splice(0..0, recursion);
+  info
 }
 
 /// Multi-source reverse BFS: one pass over the graph for a batch of
@@ -247,10 +289,7 @@ pub fn callers_multi<F: Fn(&CallEdge) -> bool>(
         // be reported when a later qualifying edge points at it.
         if predicate(e) && !reported.contains(&next) {
           reported.insert(next.clone());
-          out.push(CallHit {
-            depth: depth + 1,
-            edge: e.clone(),
-          });
+          out.push(CallHit::new(depth + 1, e.clone()));
         }
         if first_visit {
           pending.entry(depth + 1).or_default().push(next);
@@ -500,7 +539,16 @@ fn out_edges(graph: &CallGraph, qn: &Qn) -> Vec<CallEdge> {
   edges
 }
 
-fn bfs<F, P>(start: &Qn, max_depth: usize, limit: usize, edges_at: F, predicate: P) -> TraversalInfo
+/// The nodes that `start` leads to, each once, at the first edge to it. With `every_line`
+/// it has one row for all its calls that are as sure.
+fn bfs<F, P>(
+  start: &Qn,
+  max_depth: usize,
+  limit: usize,
+  every_line: bool,
+  edges_at: F,
+  predicate: P,
+) -> TraversalInfo
 where
   F: Fn(&Qn) -> Vec<(Option<Qn>, CallEdge)>,
   P: Fn(&CallEdge) -> bool,
@@ -528,6 +576,9 @@ where
   q.push_back((start.clone(), 0));
   seen.insert(start.clone());
   reported.insert(start.clone());
+  // The rows of each function found at one depth, one for all its calls that
+  // are as sure (`every_line`).
+  let (mut rows, mut rows_at): (HashMap<Qn, Vec<usize>>, usize) = (HashMap::new(), 0);
   while let Some((cur, depth)) = q.pop_front() {
     if depth >= max_depth {
       // The walk stopped here, not the graph: distinguish "ends at
@@ -552,14 +603,15 @@ where
       }
       continue;
     }
+    if rows_at != depth {
+      rows.clear();
+      rows_at = depth;
+    }
     for (next, edge) in edges_at(&cur) {
       let Some(next) = next else {
         // Emit-only edge (external/bare callee) — nothing to expand.
         if predicate(&edge) && reported_ext.insert(edge.target.name_or_raw()) {
-          out.push(CallHit {
-            depth: depth + 1,
-            edge,
-          });
+          out.push(CallHit::new(depth + 1, edge));
           if out.len() >= limit {
             return TraversalInfo {
               hits: out,
@@ -570,12 +622,15 @@ where
         continue;
       };
       let first_visit = seen.insert(next.clone());
-      if predicate(&edge) && !reported.contains(&next) {
-        reported.insert(next.clone());
-        out.push(CallHit {
-          depth: depth + 1,
-          edge,
-        });
+      let here = rows.entry(next.clone()).or_default();
+      let as_sure = |row: &&usize| every_line && out[**row].edge.confidence == edge.confidence;
+      if !predicate(&edge) {
+        // It is walked, and not reported.
+      } else if let Some(row) = here.iter().find(as_sure) {
+        out[*row].add_line(edge.line);
+      } else if reported.insert(next.clone()) || every_line && !here.is_empty() {
+        here.push(out.len());
+        out.push(CallHit::new(depth + 1, edge));
         if out.len() >= limit {
           return TraversalInfo {
             hits: out,

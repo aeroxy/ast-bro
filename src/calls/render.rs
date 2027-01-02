@@ -618,13 +618,14 @@ pub fn render_callees_text(
   out
 }
 
+/// One row of `callers`, with every line that calls the target (#190).
 fn format_caller_line(h: &CallHit) -> String {
   let e = &h.edge;
   let depth = format!("depth={}", h.depth).dimmed().to_string();
   format!(
     "{}{} {} {}  {}",
     colorize_file(&file_str(&e.file)),
-    colorize_line(e.line),
+    colorize_lines(&h.lines),
     depth,
     colorize_qn(&e.source),
     colorize_confidence(e.confidence),
@@ -650,7 +651,27 @@ fn colorize_file(p: &str) -> String {
 }
 
 fn colorize_line(line: u32) -> String {
-  format!(":{:<5}", line).truecolor(150, 150, 150).to_string()
+  colorize_lines(&[line])
+}
+
+fn colorize_lines(lines: &[u32]) -> String {
+  format!(":{:<5}", lines_text(lines))
+    .truecolor(150, 150, 150)
+    .to_string()
+}
+
+/// `10, 11` of the lines 10 and 11.
+pub(crate) fn lines_text(lines: &[u32]) -> String {
+  let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
+  lines.join(", ")
+}
+
+/// The `lines` of a JSON row: none where its `line` says it all.
+pub(crate) fn json_lines(h: &CallHit) -> Vec<u32> {
+  match h.lines.len() {
+    1 => Vec::new(),
+    _ => h.lines.clone(),
+  }
 }
 
 /// `path/to/file::Mod::method` → file dimmed, terminal name yellow,
@@ -694,6 +715,9 @@ struct JsonCaller<'a> {
   kind: &'static str,
   file: String,
   line: u32,
+  /// Every line that calls the target, when there are several (#190).
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  lines: Vec<u32>,
   depth: usize,
   /// The matched definition this row belongs to, set when the target
   /// matched more than one symbol (#192).
@@ -808,6 +832,7 @@ pub fn render_callers_json(
         kind: h.edge.kind.as_str(),
         file: file_str(&h.edge.file),
         line: h.edge.line,
+        lines: json_lines(h),
         depth: h.depth,
         definition: several.then(|| g.qn.as_str()),
         confidence: h.edge.confidence.as_str(),

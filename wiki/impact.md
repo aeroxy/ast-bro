@@ -68,7 +68,8 @@ single-line target header instead of a noisy report.
 ```
 
 JSON schema is `ast-bro.impact.v1`. The envelope carries per-section entry arrays
-with `qn`, `file`, `line`, `kind`, `confidence`, and optional `depth`. The report
+with `qn`, `file`, `line`, `kind`, `confidence`, and optional `depth`, and `lines`
+where a caller calls on several (`line` is the first of them). The report
 also surfaces `transitive_count` and `test_count` for downstream filters.
 
 Each report carries `frontier_truncated` beside those counts: true when

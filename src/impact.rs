@@ -7,7 +7,7 @@
 //! calls/imports it), `Tests` (affected tests only), `All` (default — all
 //! three sections plus transitive depth grouping).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use colored::Colorize;
@@ -72,6 +72,9 @@ pub struct ImpactEntry {
   pub qn: String,
   pub file: String,
   pub line: u32,
+  /// Every line that calls the target, when there are several (#190).
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub lines: Vec<u32>,
   pub kind: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub confidence: Option<String>,
@@ -143,6 +146,46 @@ pub fn run_impact(target: &str, path: &Path, opts: &ImpactOptions, rebuild: bool
     print!("{}", render_text(&reports, reports.len()));
   }
   0
+}
+
+/// What `source`, which calls something or extends a type, is: a `function`, a
+/// `property`, a `class`.
+fn source_kind(calls: &CallGraph, source: &Qn) -> String {
+  let callable = calls.callable_meta.get(source).map(|m| &m.kind);
+  let kind = callable.or_else(|| calls.types.get(source).map(|t| &t.kind));
+  kind.cloned().unwrap_or_else(|| "function".into())
+}
+
+/// The rows `hits` with one for each function, and none for `target` itself.
+fn one_each(hits: Vec<CallHit>, target: &Qn) -> Vec<CallHit> {
+  let mut rows: Vec<CallHit> = Vec::new();
+  let mut of: HashMap<Qn, usize> = HashMap::new();
+  for h in hits.into_iter().filter(|h| h.edge.source != *target) {
+    match of.get(&h.edge.source) {
+      Some(at) => rows[*at].merge(h),
+      None => {
+        of.insert(h.edge.source.clone(), rows.len());
+        rows.push(h);
+      }
+    }
+  }
+  rows
+}
+
+/// The caller `h` as an entry.
+fn entry_of(h: &CallHit, depth: Option<usize>, calls: &CallGraph) -> ImpactEntry {
+  // A function can share the name of a type that extends another one.
+  let of_type = h.edge.kind == crate::calls::graph::CallKindCompat::Implement;
+  let of_type = calls.types.get(&h.edge.source).filter(|_| of_type);
+  ImpactEntry {
+    qn: h.edge.source.as_str().to_string(),
+    file: h.edge.file.display().to_string(),
+    line: h.edge.line,
+    lines: crate::calls::render::json_lines(h),
+    kind: of_type.map_or_else(|| source_kind(calls, &h.edge.source), |t| t.kind.clone()),
+    confidence: Some(h.edge.confidence.as_str().to_string()),
+    depth,
+  }
 }
 
 fn compute_impact(
@@ -234,8 +277,7 @@ fn compute_impact(
     })
   };
   report.frontier_truncated |= walk.frontier_truncated;
-  let all_callers = walk.hits;
-  for h in &all_callers {
+  for h in &one_each(walk.hits, &c.qn) {
     let is_test = marks.is_test(&h.edge.file, &h.edge.source);
     if is_test && !opts.exclude_tests {
       test_calls.push(h.clone());
@@ -247,26 +289,7 @@ fn compute_impact(
       if opts.tests && !is_test {
         continue;
       }
-      let entry = ImpactEntry {
-        qn: h.edge.source.as_str().to_string(),
-        file: h.edge.file.display().to_string(),
-        line: h.edge.line,
-        kind: if h.edge.kind == crate::calls::graph::CallKindCompat::Implement {
-          calls
-            .types
-            .get(&h.edge.source)
-            .map(|m| m.kind.clone())
-            .unwrap_or_else(|| "type".into())
-        } else {
-          calls
-            .callable_meta
-            .get(&h.edge.source)
-            .map(|m| m.kind.clone())
-            .unwrap_or_else(|| "function".into())
-        },
-        confidence: Some(h.edge.confidence.as_str().to_string()),
-        depth: Some(h.depth),
-      };
+      let entry = entry_of(h, Some(h.depth), calls);
       transitive
         .entry(h.depth)
         .or_insert_with(Vec::new)
@@ -303,9 +326,9 @@ fn compute_impact(
         return;
       }
       if is_test {
-        test_calls.push(CallHit {
+        test_calls.push(CallHit::new(
           depth,
-          edge: CallEdge {
+          CallEdge {
             source: source.clone(),
             target: CallTarget::Resolved(c.qn.clone()),
             kind: crate::calls::graph::CallKindCompat::Construct,
@@ -329,17 +352,14 @@ fn compute_impact(
             ruled_out_by_type: false,
             receiver_local: false,
           },
-        });
+        ));
       }
       transitive.entry(depth).or_default().push(ImpactEntry {
         qn: source.as_str().to_string(),
         file: file.display().to_string(),
         line,
-        kind: calls
-          .callable_meta
-          .get(source)
-          .map(|m| m.kind.clone())
-          .unwrap_or_else(|| "function".into()),
+        lines: Vec::new(),
+        kind: source_kind(calls, source),
         confidence: Some(confidence.as_str().to_string()),
         depth: Some(depth),
       });
@@ -398,10 +418,7 @@ fn compute_impact(
       let ambiguous_hidden =
         !opts.include_ambiguous && matches!(e.confidence, Confidence::Ambiguous);
       if fresh && is_test && !opts.exclude_tests && !ambiguous_hidden {
-        test_calls.push(CallHit {
-          depth: 1,
-          edge: e.clone(),
-        });
+        test_calls.push(CallHit::new(1, e.clone()));
       }
       // Callers of the constructors are depth-2+ dependents — seeded
       // into the shared walk below, which at --depth 1 only checks
@@ -425,9 +442,9 @@ fn compute_impact(
         // never repeated as transitive entries.
         seen_transitive.insert(qn.clone());
         if marks.is_test(&file, qn) && !opts.exclude_tests {
-          test_calls.push(CallHit {
-            depth: 1,
-            edge: CallEdge {
+          test_calls.push(CallHit::new(
+            1,
+            CallEdge {
               source: qn.clone(),
               target: CallTarget::Resolved(c.qn.clone()),
               kind: crate::calls::graph::CallKindCompat::Implement,
@@ -451,7 +468,7 @@ fn compute_impact(
               ruled_out_by_type: false,
               receiver_local: false,
             },
-          });
+          ));
         }
         // Whoever constructs an implementor depends on the base type
         // at depth 2; callers of those constructors at depth 3+.
@@ -560,29 +577,7 @@ fn compute_impact(
         test_calls
           .iter()
           .take(opts.limit)
-          .map(|h| ImpactEntry {
-            qn: h.edge.source.as_str().to_string(),
-            file: h.edge.file.display().to_string(),
-            line: h.edge.line,
-            // Implementor test entries carry a type qn (not in
-            // callable_meta), so resolve their kind from the type
-            // table — same as the transitive section above.
-            kind: if h.edge.kind == crate::calls::graph::CallKindCompat::Implement {
-              calls
-                .types
-                .get(&h.edge.source)
-                .map(|m| m.kind.clone())
-                .unwrap_or_else(|| "type".into())
-            } else {
-              calls
-                .callable_meta
-                .get(&h.edge.source)
-                .map(|m| m.kind.clone())
-                .unwrap_or_else(|| "function".into())
-            },
-            confidence: Some(h.edge.confidence.as_str().to_string()),
-            depth: Some(h.depth),
-          })
+          .map(|h| entry_of(h, Some(h.depth), calls))
           .collect(),
       )
     };
@@ -683,6 +678,7 @@ fn build_callees_section(
         qn,
         file: file.display().to_string(),
         line,
+        lines: Vec::new(),
         kind: e.kind.as_str().to_string(),
         confidence: Some(e.confidence.as_str().to_string()),
         depth: None,
@@ -726,9 +722,9 @@ fn build_callers_section(
     if let Some(impls) = calls.implementors_of(&c.qn) {
       for qn in impls {
         if let Some(meta) = calls.types.get(qn) {
-          hits.push(CallHit {
-            depth: 1,
-            edge: CallEdge {
+          hits.push(CallHit::new(
+            1,
+            CallEdge {
               source: qn.clone(),
               target: CallTarget::Resolved(c.qn.clone()),
               kind: crate::calls::graph::CallKindCompat::Implement,
@@ -752,7 +748,7 @@ fn build_callers_section(
               ruled_out_by_type: false,
               receiver_local: false,
             },
-          });
+          ));
         }
       }
     }
@@ -760,13 +756,13 @@ fn build_callers_section(
     // lookup below skips the ones that resolve to the type qn.
     let group = collect_type_callers(calls, &c.qn);
     for e in group.constructions {
-      hits.push(CallHit { depth: 1, edge: e });
+      hits.push(CallHit::new(1, e));
     }
   }
   // Walk unbounded so the section can report the true total; `--limit`
   // trims the display below (issue #32). Filter inside the traversal so
   // dropped edges don't distort the count.
-  hits.extend(traverse::callers(calls, &c.qn, 1, UNLIMITED, |e| {
+  let callers = traverse::callers(calls, &c.qn, 1, UNLIMITED, |e| {
     if constructs_type(c, e) {
       return false;
     }
@@ -774,7 +770,8 @@ fn build_callers_section(
       return false;
     }
     keeps(opts, || marks.is_test(&e.file, &e.source))
-  }));
+  });
+  hits.extend(one_each(callers, &c.qn));
   if !opts.include_ambiguous {
     hits.retain(|h| !matches!(h.edge.confidence, Confidence::Ambiguous));
   }
@@ -797,29 +794,7 @@ fn build_callers_section(
     title: format!("{} ({}{})", label, total, limit_suffix(total, hits.len())),
     total,
     truncated,
-    entries: hits
-      .into_iter()
-      .map(|h| ImpactEntry {
-        qn: h.edge.source.as_str().to_string(),
-        file: h.edge.file.display().to_string(),
-        line: h.edge.line,
-        kind: if h.edge.kind == crate::calls::graph::CallKindCompat::Implement {
-          calls
-            .types
-            .get(&h.edge.source)
-            .map(|m| m.kind.clone())
-            .unwrap_or_else(|| "type".into())
-        } else {
-          calls
-            .callable_meta
-            .get(&h.edge.source)
-            .map(|m| m.kind.clone())
-            .unwrap_or_else(|| "function".into())
-        },
-        confidence: Some(h.edge.confidence.as_str().to_string()),
-        depth: None,
-      })
-      .collect(),
+    entries: hits.iter().map(|h| entry_of(h, None, calls)).collect(),
   }
 }
 
@@ -859,6 +834,7 @@ fn build_file_deps_section(
           qn: rel.clone(),
           file: rel,
           line: h.line,
+          lines: Vec::new(),
           kind: format!("{:?}", h.kind).to_lowercase(),
           confidence: None,
           depth: None,
@@ -904,6 +880,7 @@ fn build_file_reverse_deps_section(
           qn: rel.clone(),
           file: rel,
           line: h.line,
+          lines: Vec::new(),
           kind: format!("{:?}", h.kind).to_lowercase(),
           confidence: None,
           depth: None,

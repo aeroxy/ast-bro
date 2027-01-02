@@ -574,7 +574,7 @@ int work(int n) { return n; }
   }
   assert!(!map.contains("for_each"), "{map}");
   let callers = ok(r.run(&["callers", "work", "."]));
-  for (line, caller) in [(4, "poll"), (14, "start"), (18, "stop")] {
+  for (line, caller) in [("4, 7", "poll"), ("14", "start"), ("18", "stop")] {
     let row = format!("timer.c:{line} ");
     let row = callers.lines().find(|l| l.starts_with(&row));
     let is_its = row.is_some_and(|row| row.contains(&format!("timer.c::{caller} ")));
