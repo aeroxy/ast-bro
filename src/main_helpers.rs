@@ -126,10 +126,15 @@ pub(crate) fn parse_map_file(path: &Path) -> Option<ParseResult> {
   parse_file_for(path, ParseFor::MapV1)
 }
 
+pub(crate) fn parse_hierarchy_file(path: &Path) -> Option<ParseResult> {
+  parse_file_for(path, ParseFor::Hierarchy)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParseFor {
   Navigation,
   MapV1,
+  Hierarchy,
 }
 
 fn parse_file_for(path: &Path, purpose: ParseFor) -> Option<ParseResult> {
@@ -185,12 +190,20 @@ fn parse_source_for(path: &Path, source: String, purpose: ParseFor) -> Option<Pa
     SupportLang::Ruby => RubyAdapter.parse(path, source.as_bytes(), root),
     SupportLang::Php => match purpose {
       ParseFor::MapV1 => PhpAdapter::MapV1,
-      ParseFor::Navigation => PhpAdapter::Scoped,
+      _ => PhpAdapter::Scoped,
     }
     .parse(path, source.as_bytes(), root),
     SupportLang::Elixir => ElixirAdapter.parse(path, source.as_bytes(), root),
     _ => return None,
   };
+  // Another Java file can supply a static member type, and a Python module
+  // (such as `__init__.py`) can re-export a class without declaring a base.
+  if purpose == ParseFor::Hierarchy
+    && (matches!(lang, SupportLang::Java | SupportLang::Python)
+      || has_base_reference(&result.declarations))
+  {
+    result.hierarchy_imports = crate::deps::extract::hierarchy_imports(lang, &ast.root(), &source);
+  }
   result.error_count = crate::adapters::base::count_parse_errors(ast.root().get_inner_node());
   if result.error_count > 0 && matches!(lang, SupportLang::C | SupportLang::Cpp) {
     let guards = crate::adapters::cpp::guard_errors(&ast.root());
@@ -202,4 +215,32 @@ fn parse_source_for(path: &Path, source: String, purpose: ParseFor) -> Option<Pa
   crate::core::populate_markers(&mut result.declarations, result.language);
   crate::core::normalize_doc_line_endings(&mut result.declarations);
   Some(result)
+}
+
+fn has_base_reference(declarations: &[crate::core::Declaration]) -> bool {
+  declarations
+    .iter()
+    .any(|decl| !decl.bases.is_empty() || has_base_reference(&decl.children))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::deps::extract::HierarchyImports;
+  use crate::deps::resolver::build::Lang;
+
+  #[test]
+  fn hierarchy_captures_python_imports_from_an_explicit_shebang() {
+    let source = "#!/usr/bin/env python3\nfrom dep import Base\nclass Child(Base): pass\n";
+    let result = parse_source_for(Path::new("script"), source.to_string(), ParseFor::Hierarchy)
+      .expect("shebang script should parse");
+    let HierarchyImports::Plain { lang, bindings } = result.hierarchy_imports else {
+      panic!(
+        "expected Python bindings, got {:?}",
+        result.hierarchy_imports
+      );
+    };
+    assert_eq!(lang, Lang::Python);
+    assert_eq!(bindings[0].spec, "dep/Base");
+  }
 }
