@@ -439,7 +439,7 @@ fn build_context(
       }
     }
 
-    let (callers, is_cut) = callers_within(calls, &c.qn, 1, 50);
+    let (callers, is_cut) = callers_within(calls, &c.qn, 1, 50, &seen_qns);
     truncated |= is_cut;
     for h in &callers {
       if used >= budget_tokens {
@@ -521,7 +521,7 @@ fn build_context(
       }
     }
 
-    let (callers, is_cut) = callers_within(calls, &c.qn, 2, 50);
+    let (callers, is_cut) = callers_within(calls, &c.qn, 2, 50, &seen_qns);
     truncated |= is_cut;
     for h in &callers {
       if used >= budget_tokens {
@@ -723,7 +723,7 @@ fn build_context(
         truncated = true;
         break;
       }
-      let (callers, is_cut) = callers_within(calls, called, 1, most);
+      let (callers, is_cut) = callers_within(calls, called, 1, most, &seen_qns);
       truncated |= is_cut;
       for h in &callers {
         if !seen_qns.insert(h.edge.source.as_str().to_string()) {
@@ -846,15 +846,16 @@ fn resolve_qn_source(
 }
 
 /// The calls that reach `qn` in up to `depth` steps, `most` at the most, and whether
-/// there are more. Ambiguous ones do not count.
+/// there are more. Ambiguous ones do not count, nor those of what is `shown` already.
 fn callers_within(
   calls: &CallGraph,
   qn: &Qn,
   depth: usize,
   most: usize,
+  shown: &std::collections::HashSet<String>,
 ) -> (Vec<traverse::CallHit>, bool) {
   let mut callers = traverse::callers(calls, qn, depth, most + 1, |e| {
-    !matches!(e.confidence, Confidence::Ambiguous)
+    !matches!(e.confidence, Confidence::Ambiguous) && !shown.contains(e.source.as_str())
   });
   let is_cut = callers.len() > most;
   callers.truncate(most);
