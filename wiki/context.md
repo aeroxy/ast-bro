@@ -21,14 +21,15 @@ is reshaped to fit the use case:
 - The type definition (full body if it fits).
 - Implementors (full bodies while budget permits — labelled `implementor (body)`).
 - Methods of the type (full bodies — labelled `method (body)`).
-- Dependents — callers of any of the type's methods (signatures — `dependent (signature)`).
+- Dependents — the functions that build the type, then callers of any of its methods (signatures — `dependent (signature)`).
 
 Budget allocation degrades gracefully: once the budget runs out, remaining
-entries are silently truncated and the report flags `truncated: true`. If even
-the target's body won't fit, it is replaced by its signature and the report
-flags `target_omitted: true`. If the target can't be resolved to source (e.g.
-external trait), the report carries `body_unavailable: true` and the best
-available fallback.
+entries are left out and the report flags `truncated: true`. So it does when a list
+of callers is cut: at 50 for a function and for what builds a type, and at 20 for
+each method of a type. If even the target's body won't fit, it is replaced by its
+signature and the report flags `target_omitted: true`. If the target can't be
+resolved to source (e.g. external trait), the report carries
+`body_unavailable: true` and the best available fallback.
 
 ## CLI surface
 
@@ -75,7 +76,7 @@ Budget-exhausted runs print two advisory lines at the top:
 
 ```text
 # note: target body omitted to fit budget (show only signature)
-# warning: budget exhausted before all transitive context was included
+# warning: some context was left out: the budget or a limit on callers was reached
 ```
 
 JSON mode returns `ast-bro.context.v1` wrapped as `{"schema": "...", "report": {...}}`
@@ -100,12 +101,12 @@ instead of suggesting a suffix that cannot help:
 # note: 'Job' matched 2 symbols; showing 'Job.kt::app::Job' (callable). A type shares that qualified name, so no suffix picks it: pass --kind type to see it.
 ```
 
-A match that stands for a type (`cli_helpers::stands_for_type`, a class
-reached through its `new Foo()` edges) is that type, so a plain class is one
-definition: no note, no `candidates`. Its default report follows the
-constructions; `--kind type` walks the type (implementors, methods). A
-`--kind` that leaves no match exits 2 with a `symbol_not_found` error naming
-the kind the target does have.
+A class reached through its `new Foo()` or `Foo()` edges matches as a function
+too. That match stands for the type (`cli_helpers::stands_for_type`) and is
+left out (`without_function_sides`), so a plain class is one definition, with
+no note and no `candidates`, and its report walks the type, whether something
+constructs it or not. A `--kind` that leaves no match exits 2 with a
+`symbol_not_found` error naming the kind the target does have.
 
 ## Internals (src/context.rs)
 
@@ -116,7 +117,7 @@ the kind the target does have.
    when parse fails).
 2. Walks four buckets in priority order:
    - For **callables**: target body → direct callees → direct callers → transitive callees (depth 2) → transitive callers (depth 2).
-   - For **types**: type body → implementors → methods (any callable whose qn is `<type_qn>::*`) → callers of each method.
+   - For **types**: type body → implementors → methods (any callable whose qn is `<type_qn>::*`) → functions that build the type → callers of each method.
 3. Each entry is budget-checked before being pushed — body is added if it
    fits, otherwise the signature is tried, otherwise the bucket is skipped
    and `truncated` is set.

@@ -15,7 +15,10 @@ use colored::Colorize;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::calls::cli_helpers::{resolve_target_full, stands_for_type, ResolvedTarget, SymbolKind};
+use crate::calls::cli_helpers::{
+  is_function, resolve_target_full, stands_for_type, without_function_sides, ResolvedTarget,
+  SymbolKind,
+};
 use crate::calls::graph::{CallGraph, CallTarget, Confidence, Qn};
 use crate::calls::traverse;
 use crate::graph_cache;
@@ -85,46 +88,28 @@ fn kind_of(calls: &CallGraph, c: &ResolvedTarget) -> TargetKind {
   }
 }
 
-/// The matches `--kind` keeps, in resolution order. Under `--kind type` a
-/// type's own match goes ahead of the match standing for it, so the report
-/// walks the type (implementors, methods) rather than its constructions.
+/// The definitions `--kind` keeps, in resolution order. A class that is
+/// constructed is one, whose report walks the type (implementors, methods,
+/// dependents).
 fn select(
   calls: &CallGraph,
   candidates: Vec<ResolvedTarget>,
   kind: Option<TargetKind>,
 ) -> Vec<ResolvedTarget> {
-  let Some(kind) = kind else {
-    return candidates;
-  };
-  let mut kept: Vec<ResolvedTarget> = candidates
-    .into_iter()
-    .filter(|c| kind_of(calls, c) == kind)
-    .collect();
-  if kind == TargetKind::Type {
-    kept.sort_by(|a, b| {
-      a.qn
-        .as_str()
-        .cmp(b.qn.as_str())
-        .then((a.kind != SymbolKind::Type).cmp(&(b.kind != SymbolKind::Type)))
-    });
-  }
+  let mut kept = without_function_sides(calls, candidates);
+  kept.retain(|c| kind.is_none_or(|k| kind_of(calls, c) == k));
   kept
 }
 
-/// The distinct definitions among the matches, in order, the reported one
-/// first: a type and the match standing for it are one.
+/// What the note and the JSON say of the matches, the reported one first.
 fn definitions<'a>(
   calls: &CallGraph,
   candidates: &'a [ResolvedTarget],
 ) -> Vec<(&'a Qn, TargetKind)> {
-  let mut out: Vec<(&'a Qn, TargetKind)> = Vec::new();
-  for c in candidates {
-    let kind = kind_of(calls, c);
-    if !out.iter().any(|(qn, k)| **qn == c.qn && *k == kind) {
-      out.push((&c.qn, kind));
-    }
-  }
-  out
+  candidates
+    .iter()
+    .map(|c| (&c.qn, kind_of(calls, c)))
+    .collect()
 }
 
 /// `--kind` left nothing: say what the name does match.
@@ -454,12 +439,9 @@ fn build_context(
       }
     }
 
-    // Ambiguous edges are filtered inside the traversal so they don't
-    // consume the result limit.
-    let direct_callers = traverse::callers(calls, &c.qn, 1, 50, |e| {
-      !matches!(e.confidence, Confidence::Ambiguous)
-    });
-    for h in &direct_callers {
+    let (callers, is_cut) = callers_within(calls, &c.qn, 1, 50);
+    truncated |= is_cut;
+    for h in &callers {
       if used >= budget_tokens {
         truncated = true;
         break;
@@ -516,16 +498,19 @@ fn build_context(
       let sig_tok = estimate_tokens(sig.len());
       if sig_tok <= budget_tokens.saturating_sub(used) {
         used += sig_tok;
-        let meta = calls.callable_meta.get(qn);
+        // A callee can be a type, which the call builds.
+        let callable = calls.callable_meta.get(qn);
+        let meta = callable.map(|m| (&m.file, m.line, &m.kind));
+        let meta = meta.or_else(|| calls.types.get(qn).map(|m| (&m.file, m.line, &m.kind)));
         let (decl_file, decl_line) = meta
-          .map(|m| (m.file.display().to_string(), m.line))
+          .map(|(file, line, _)| (file.display().to_string(), line))
           .unwrap_or_else(|| (h.edge.file.display().to_string(), h.edge.line));
         entries.push(ContextEntry {
           label: "transitive dependency (signature)".into(),
           qn: qn.as_str().to_string(),
           file: decl_file,
           line: decl_line,
-          kind: meta.map(|m| m.kind.clone()),
+          kind: meta.map(|(_, _, kind)| kind.clone()),
           body: None,
           signature: Some(sig),
           tokens: sig_tok,
@@ -536,10 +521,9 @@ fn build_context(
       }
     }
 
-    let trans_callers = traverse::callers(calls, &c.qn, 2, 50, |e| {
-      !matches!(e.confidence, Confidence::Ambiguous)
-    });
-    for h in &trans_callers {
+    let (callers, is_cut) = callers_within(calls, &c.qn, 2, 50);
+    truncated |= is_cut;
+    for h in &callers {
       if used >= budget_tokens {
         truncated = true;
         break;
@@ -578,8 +562,8 @@ fn build_context(
       }
     }
   } else {
-    // Type target: show the type definition, its implementors, and callers
-    // of its methods / constructors.
+    // Type target: show the type definition, its implementors, the functions
+    // that build it, and callers of its methods / constructors.
     let (body_text, sig_text, file_rel, line, _) =
       resolve_qn_source(&c.qn, SymbolKind::Type, calls, root, &mut parse_cache);
     // resolve_qn_source falls back to "function" when metadata is absent;
@@ -729,16 +713,19 @@ fn build_context(
       }
     }
 
-    // Callers of each method — direct dependents of the type.
-    for method_qn in &method_qns {
+    // The functions that build the type and the callers of each method:
+    // its direct dependents. A construction targets the type's own qn, unless
+    // that is a function's too.
+    let built = (!is_function(calls, &c.qn)).then_some((&c.qn, 50));
+    let methods = method_qns.iter().map(|qn| (qn, 20));
+    for (called, most) in built.into_iter().chain(methods) {
       if used >= budget_tokens {
         truncated = true;
         break;
       }
-      let method_callers = traverse::callers(calls, method_qn, 1, 20, |e| {
-        !matches!(e.confidence, Confidence::Ambiguous)
-      });
-      for h in &method_callers {
+      let (callers, is_cut) = callers_within(calls, called, 1, most);
+      truncated |= is_cut;
+      for h in &callers {
         if !seen_qns.insert(h.edge.source.as_str().to_string()) {
           continue;
         }
@@ -858,6 +845,22 @@ fn resolve_qn_source(
   (None, None, rel, line, kind)
 }
 
+/// The calls that reach `qn` in up to `depth` steps, `most` at the most, and whether
+/// there are more. Ambiguous ones do not count.
+fn callers_within(
+  calls: &CallGraph,
+  qn: &Qn,
+  depth: usize,
+  most: usize,
+) -> (Vec<traverse::CallHit>, bool) {
+  let mut callers = traverse::callers(calls, qn, depth, most + 1, |e| {
+    !matches!(e.confidence, Confidence::Ambiguous)
+  });
+  let is_cut = callers.len() > most;
+  callers.truncate(most);
+  (callers, is_cut)
+}
+
 fn signature_from_meta(
   calls: &CallGraph,
   qn: &crate::calls::graph::Qn,
@@ -910,7 +913,7 @@ fn render_text(report: &ContextReport) -> String {
   if report.truncated {
     out.push_str(&format!(
       "{}\n",
-      "# warning: budget exhausted before all transitive context was included".dimmed()
+      "# warning: some context was left out: the budget or a limit on callers was reached".dimmed()
     ));
   }
   let mut last_label = String::new();
