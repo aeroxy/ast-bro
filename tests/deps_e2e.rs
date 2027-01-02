@@ -204,6 +204,59 @@ fn java_fqn_resolves_via_package_index() {
   );
 }
 
+// ---- Kotlin and Scala ----
+
+/// A doc comment between an import and the declaration it documents is
+/// folded into the grammar's `import_header` node. The extractor used to
+/// take the header's raw text as the import path, so the edge pointed at
+/// `org.example.api.Widget\n\n/** … */` and resolved to nothing — every
+/// Kotlin file whose last import is followed by a comment lost that edge.
+#[test]
+fn kotlin_import_survives_a_following_comment() {
+  let s = run_ok(&[
+    "deps",
+    "tests/fixtures/deps/kotlin_comment_after_import/app/Main.kt",
+    "--rebuild",
+  ]);
+  assert!(s.contains("Widget.kt"), "expected the import edge:\n{s}");
+}
+
+#[test]
+fn a_scala_import_has_a_path_to_each_comma() {
+  let dir = tempfile::tempdir().unwrap();
+  let write = |path: &str, body: &str| {
+    let path = dir.path().join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+  };
+  std::fs::create_dir(dir.path().join(".git")).unwrap();
+  for name in ["A", "B", "C"] {
+    write(
+      &format!("lib/{name}.scala"),
+      &format!("package lib\n\nclass {name}\n"),
+    );
+  }
+  for (import, files) in [
+    ("lib.A, lib.B", "A B"),
+    ("lib.{A, B => X}, lib.C", "A B C"),
+    ("lib.{A => _, B}", "A B"),
+    ("lib.B as X", "B"),
+    ("lib.{A as X, C}", "A C"),
+  ] {
+    write(
+      "app/Main.scala",
+      &format!("package app\n\nimport {import}\n\nclass Main\n"),
+    );
+    let (code, out, err) = run_in(dir.path(), &["deps", "app/Main.scala"]);
+    assert_eq!(code, 0, "{import}: {err}");
+    let found: Vec<&str> = ["A", "B", "C"]
+      .into_iter()
+      .filter(|name| out.contains(&format!("lib/{name}.scala")))
+      .collect();
+    assert_eq!(found.join(" "), files, "{import}:\n{out}");
+  }
+}
+
 // ---- Go ----
 
 #[test]
