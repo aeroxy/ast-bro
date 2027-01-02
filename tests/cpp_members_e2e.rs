@@ -467,6 +467,21 @@ fn a_comment_in_a_macro_hides_nothing() {
   assert!(!map.contains("parse error"), "{map}");
 }
 
+/// In C++ a `;` behind an empty body makes a variable of the function (#372).
+#[test]
+fn an_empty_function_with_a_stray_end_is_listed() {
+  let r = Repo::new();
+  r.write(
+    "env.cpp",
+    "void reset() {};\nvoid Env::stop() const {};\nvoid (*hook)() {};\nauto f = []() {};\n",
+  );
+  let map = ok(r.run(&["map", "env.cpp"]));
+  for entry in ["void reset()  L1", "void Env::stop() const  L2"] {
+    assert!(map.lines().any(|line| line == entry), "{entry}: {map}");
+  }
+  assert!(!map.contains("hook") && !map.contains("  L4"), "{map}");
+}
+
 /// A name in capitals is a function's own where the parentheses behind it hold
 /// parameters, and no macro's.
 #[test]

@@ -6,8 +6,8 @@ use std::ops::Range;
 /// `source` with such macros blanked to spaces of their own length ([`Tokens::exports`],
 /// [`Tokens::prefixes`], [`Tokens::annotations`], [`Tokens::between`]), and what else
 /// can cost the parser more than itself ([`ANNOTATIONS`], [`is_sal`], [`Tokens::casts`],
-/// [`Tokens::guards`], [`Tokens::initializers`], [`Tokens::titles`], the comments in macros,
-/// [`cplusplus_lines`] in a C file,
+/// [`Tokens::guards`], [`Tokens::initializers`], [`Tokens::titles`],
+/// [`Tokens::stray_ends`], the comments in macros, [`cplusplus_lines`] in a C file,
 /// `is_c`), or `None` when it holds none.
 /// Every offset and line stays where it was, so the source that is shown of a declaration
 /// is the file's own. Its signature lacks the macros. Comments and string literals are
@@ -29,6 +29,7 @@ pub(crate) fn blank_macros(source: &str, is_c: bool) -> Option<String> {
   macros.extend(tokens.guards());
   macros.extend(tokens.initializers());
   macros.extend(tokens.titles());
+  macros.extend(tokens.stray_ends());
   macros.extend(tokens.unknown);
   if macros.is_empty() {
     return as_c;
@@ -740,6 +741,58 @@ impl<'s> Tokens<'s> {
     (1..self.all.len() - 1).filter_map(title).collect()
   }
 
+  /// The `;` behind a function with an empty body, `void stop() {};`. With it, C++ has a
+  /// variable there (#372).
+  fn stray_ends(&self) -> Vec<Range<usize>> {
+    let is_stray = |i: &usize| {
+      let is_end = self.text(i - 2) == "{" && self.text(i - 1) == "}" && self.text(*i) == ";";
+      let behind = self.text(i - 3);
+      let may_be = is_end && (behind == ")" || QUALIFIERS.contains(&behind));
+      let is_there = self.scopes[*i] == Scope::File && self.is_code(*i);
+      may_be && is_there && self.is_function_head(i - 2)
+    };
+    let found = (4..self.all.len().saturating_sub(1)).filter(is_stray);
+    found.map(|i| self.all[i].clone()).collect()
+  }
+
+  /// Whether what stands before the `{` at the token `open` can be a function's, its
+  /// parentheses aside: no `auto f = []() {}`, `void (*hook)() {}`, `int n GUARDED_BY(mu) {}`
+  /// or `struct A : decltype(b(0)) {}`.
+  fn is_function_head(&self, open: usize) -> bool {
+    let (mut at, mut has_parameters) = (open, false);
+    for _ in 0..MAX_ANGLES {
+      at -= 1;
+      match self.text(at) {
+        "" | ";" | "{" | "}" => return has_parameters,
+        "=" => return false,
+        "class" | "struct" | "union" if !matches!(self.text(at - 1), "<" | ",") => return false,
+        ")" => {
+          let Some(first) = self.other[at] else {
+            return false;
+          };
+          // `void (Env::*hook)()`
+          let is_pointer = self.text(at + 1) == "(" && (first..at).any(|n| self.text(n) == "*");
+          let word = self.text(first - 1);
+          if is_pointer || word.ends_with("GUARDED_BY") {
+            return false;
+          }
+          // `int n __attribute__((aligned(16))) {};`, `int n ALIGNED(16) {};` and
+          // `int all[8] ALIGNED(16) {};`, but not `[[nodiscard]] INIT() {}`
+          let is_name_end = first > 3
+            && match self.text(first - 2) {
+              "]" => self.text(first - 3) != "]",
+              _ => self.is_type_end(first - 3),
+            };
+          let is_behind_a_name = is_macro(word) && is_name_end;
+          has_parameters |= !ATTRIBUTES.contains(&word) && !is_behind_a_name;
+          at = first;
+        }
+        _ => {}
+      }
+    }
+    false
+  }
+
   /// Whether the `&` at the token `i` is that of `void stop() &` or `&&`, and no type's.
   fn is_ref_qualifier(&self, i: usize) -> bool {
     let first = if self.text(i - 1) == "&" { i - 1 } else { i };
@@ -1425,6 +1478,12 @@ mod tests {
     check("void g(int x = get(a)(b));\nint y = get(a)(b);\nvoid h() {\n  function<unsigned(int)> f;\n}\n");
     // A method that returns a struct is no class, and a bracket in a text closes none.
     check("struct S {\n  struct FOO MAKE(HANDLE) const { DO_WORK(3); }\n  struct FOO EMPTY() const { DO_WORK(3); }\n  struct FOO RUN(Config) override { DO_WORK(3); }\n};\nclass `API` [[deprecated(\"use [foo\")]] Env {\n  int a;\n};\nclass `API` NS::Env {\n  int a;\n};\nint init(int a), CLOSE(int b);\nFoo a, BAR(x);\n");
+    check("void reset() {}`;`\nvoid Env::stop() const {}`;`\nauto f = []() {};\nvoid (*hook)() {};\nFoo x{};\nclass A {};\n");
+    check("static inline void f(struct s *p, int n = 3, void (*g)(int)) {}`;`\nvoid (*hook)(struct s *) {};\nint n `GUARDED_BY(mu)`{};\n");
+    check("void (Env::*hook)() {};\nvoid (CALLBACK *cb)(int) {};\nint `(`max`)`(int a) {}`;`\nstatic_assert(true, \"void f() {};\");\n");
+    check("template <class T, class U> void reset(T) {}`;`\ntemplate <class T> struct A : decltype(b<T>(0)) {};\n");
+    check("int n __attribute__((aligned(16))) {};\nint m `ALIGNED(16)` {};\nint final {};\nvoid f() __attribute__((cold)) {}`;`\nvoid INIT() {}`;`\n");
+    check("static int all[8] `ALIGNED(16)` {};\n[[noreturn]] void STOP() {}`;`\n");
     // What is no statement of its own.
     check("const char *version = \"v\" STR(VERSION);\nint f() {}\nstatic DEFINE_MUTEX(lock);\nint g() {}\nextern \"C\" DECLARE(h);\ntypedef FUNC(h);\nint h() {}\n");
     check("struct Ring {\n  int a;\n} ALIGNED(64);\nstruct Last {\n  int a;\n}\nALIGNED(64);\nint i() {}\n`REGISTER(i);`\nint j() {}\n");
