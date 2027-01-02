@@ -945,7 +945,8 @@ fn _native_kind(d: &Declaration, lang: &str) -> Option<String> {
         Some("case object".to_string())
       } else if starts_with_kw("object") {
         Some("object".to_string())
-      } else if starts_with_kw("trait") {
+      } else if d.kind == DeclarationKind::Interface {
+        // `sealed trait` too.
         Some("trait".to_string())
       } else {
         None

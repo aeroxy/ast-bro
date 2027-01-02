@@ -189,6 +189,13 @@ fn an_override_comes_before_what_it_overrides() {
       "D.scala::B::load (Exact)",
     ),
     (
+      "D.scala",
+      "trait A { def load() = 1 }\nclass B extends A { override def load() = 2 }\n\
+       sealed trait C extends A { override def load() = 3 }\n\
+       class D extends B with C { def go() = load() }\n",
+      "D.scala::C::load (Exact)",
+    ),
+    (
       "D.java",
       "interface A { default void load() {} }\ninterface B extends A {}\n\
        interface C extends A { default void load() {} }\n\
