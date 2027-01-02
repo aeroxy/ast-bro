@@ -480,6 +480,10 @@ pub fn apply_delta_to_calls(
           )
         });
         e.candidates.clear();
+        // It was a variable of the module (`Imported::Value`).
+        if e.receiver_scope == ReceiverScope::Own {
+          e.receiver_scope = ReceiverScope::None;
+        }
         (e.target, e.confidence) = match resolved.clone() {
           resolve::Imported::Declared(target) => (
             CallTarget::Resolved(target),
@@ -496,6 +500,13 @@ pub fn apply_delta_to_calls(
             CallTarget::Bare(binding.local.clone()),
             crate::calls::graph::Confidence::Ambiguous,
           ),
+          resolve::Imported::Value => {
+            e.receiver_scope = ReceiverScope::Own;
+            (
+              CallTarget::Bare(binding.local.clone()),
+              crate::calls::graph::Confidence::Ambiguous,
+            )
+          }
         };
         continue;
       }

@@ -272,16 +272,67 @@ fn _walk_module<'a, D: Doc>(node: &Node<'a, D>, src: &[u8], out: &mut Vec<Declar
 }
 
 fn _walk_class_body<'a, D: Doc>(block: &Node<'a, D>, src: &[u8]) -> Vec<Declaration> {
-  let mut children = Vec::new();
+  let mut children: Vec<Declaration> = Vec::new();
+  // Whether each name that the class has bound so far is a method.
+  let mut names = HashMap::new();
   for c in block.children() {
     if !c.is_named() {
       continue;
     }
-    if let Some(decl) = _node_to_decl(&c, src, true) {
-      children.push(decl);
+    let Some(mut decl) = _node_to_decl(&c, src, true) else {
+      continue;
+    };
+    let is_field = decl.kind == DeclarationKind::Field;
+    if is_field {
+      _call_the_class(&c, src, &names, &mut decl.calls);
     }
+    // `make: Maker` alone binds nothing.
+    if !is_field || c.children().any(|a| a.field("right").is_some()) {
+      let is_method = decl.kind == DeclarationKind::Method;
+      names.insert(decl.name.clone(), is_method);
+    }
+    children.push(decl);
   }
   children
+}
+
+/// `at = _make()` in the body of a class calls the `_make` above it, one of its `names`: a
+/// method, which others reach through the class, or a value or a class, which hides the
+/// file's `_make`.
+/// A comprehension in the field sees none of them ([`_py_outside`]).
+fn _call_the_class<'a, D: Doc>(
+  field: &Node<'a, D>,
+  src: &[u8],
+  names: &HashMap<String, bool>,
+  calls: &mut [CallSite],
+) {
+  let is_one = |c: &CallSite| c.receiver.is_none() && names.contains_key(&c.name);
+  if !calls.iter().any(is_one) {
+    return;
+  }
+  // How many of a line's calls see them.
+  let mut here: HashMap<(String, u32), usize> = HashMap::new();
+  let mut parts = vec![field.clone()];
+  while let Some(part) = parts.pop() {
+    let (found, scopes) = _walk_calls_in_body(&part, src);
+    parts.extend(scopes.iter().filter_map(_py_outside));
+    for c in found.into_iter().filter(is_one) {
+      *here.entry((c.name, c.line)).or_default() += 1;
+    }
+  }
+  for c in calls.iter_mut().filter(|c| is_one(c) && !c.receiver_local) {
+    let left = here.get_mut(&(c.name.clone(), c.line));
+    let Some(left) = left.filter(|left| **left > 0) else {
+      continue;
+    };
+    *left -= 1;
+    if names[&c.name] {
+      c.receiver = Some("cls".to_string());
+      c.receiver_scope = ReceiverScope::None;
+    } else {
+      c.receiver_scope = ReceiverScope::Own;
+    }
+  }
 }
 
 fn _node_to_decl<'a, D: Doc>(
@@ -481,7 +532,7 @@ fn _function_to_decl<'a, D: Doc>(
   }
 }
 
-fn _assignment_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<Declaration> {
+fn _assignment_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
   let left = node.field("left")?;
   if left.kind() != "identifier" {
     return None;
@@ -497,6 +548,10 @@ fn _assignment_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<De
   } else {
     name.clone()
   };
+
+  // The value runs with the module or the class body around it (#287).
+  let value = node.field("right");
+  let calls = value.map_or_else(Vec::new, |v| _calls_of(&v, &v, src, false));
 
   let range = node.range();
   Some(Declaration {
@@ -518,7 +573,7 @@ fn _assignment_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Option<De
     modifiers: Vec::new(),
     deprecated: false,
     children: Vec::new(),
-    calls: Vec::new(),
+    calls,
   })
 }
 
@@ -838,9 +893,17 @@ fn _calls_of<'a, D: Doc>(
   calls
 }
 
-/// The parts of the comprehension `scope`, each with the names that the scopes around it
-/// bind, `given` the ones around `scope`. Its first iterable is read outside of it: `[total
+/// What the comprehension `scope` has that is read outside of it, its first iterable: `[total
 /// for total in total()]`.
+fn _py_outside<'a, D: Doc>(scope: &Node<'a, D>) -> Option<Node<'a, D>> {
+  scope.children().find_map(|c| match c.kind().as_ref() {
+    "for_in_clause" => c.field("right"),
+    _ => None,
+  })
+}
+
+/// The parts of the comprehension `scope`, each with the names that the scopes
+/// around it bind, `given` the ones around `scope`.
 fn _py_scope_parts<'a, D: Doc>(
   scope: &Node<'a, D>,
   given: &HashSet<String>,
@@ -852,12 +915,15 @@ fn _py_scope_parts<'a, D: Doc>(
       within.insert(name.to_string());
     });
   }
-  let mut is_first = true;
+  let outside = _py_outside(scope).map(|o| o.range());
   let parts = scope.children().filter(|c| c.is_named());
-  let with_names = parts.filter_map(|part| match part.kind() == "for_in_clause" {
-    true if std::mem::take(&mut is_first) => Some((part.field("right")?, given.clone())),
-    true => Some((part.field("right")?, within.clone())),
-    false => Some((part, within.clone())),
+  let parts = parts.filter_map(|c| match c.kind() == "for_in_clause" {
+    true => c.field("right"),
+    false => Some(c),
+  });
+  let with_names = parts.map(|part| match outside.as_ref() == Some(&part.range()) {
+    true => (part, given.clone()),
+    false => (part, within.clone()),
   });
   with_names.collect()
 }

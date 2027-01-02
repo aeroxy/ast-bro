@@ -16,8 +16,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::calls::cli_helpers::{
-  is_function, resolve_target_full, stands_for_type, without_function_sides, ResolvedTarget,
-  SymbolKind,
+  is_function, is_member, resolve_target_full, stands_for_type, without_function_sides,
+  ResolvedTarget, SymbolKind,
 };
 use crate::calls::graph::{CallGraph, CallTarget, Confidence, Qn};
 use crate::calls::traverse;
@@ -79,9 +79,10 @@ impl TargetKind {
 
 /// A match's kind as `--kind` and the JSON name it. A callable match that
 /// stands for a type — a constructed class reached through its `new Foo()`
-/// edges — is that type, not a second definition.
+/// edges — is that type, not a second definition. A variable of its name is one.
 fn kind_of(calls: &CallGraph, c: &ResolvedTarget) -> TargetKind {
-  if c.kind == SymbolKind::Type || stands_for_type(calls, &c.qn) {
+  let is_type = || stands_for_type(calls, &c.qn) && !is_member(calls, &c.qn);
+  if c.kind == SymbolKind::Type || is_type() {
     TargetKind::Type
   } else {
     TargetKind::Callable
@@ -90,13 +91,17 @@ fn kind_of(calls: &CallGraph, c: &ResolvedTarget) -> TargetKind {
 
 /// The definitions `--kind` keeps, in resolution order. A class that is
 /// constructed is one, whose report walks the type (implementors, methods,
-/// dependents).
+/// dependents). It comes before a variable of its name, `const Box = make()`
+/// beside `interface Box`, which takes `--kind callable`.
 fn select(
   calls: &CallGraph,
   candidates: Vec<ResolvedTarget>,
   kind: Option<TargetKind>,
 ) -> Vec<ResolvedTarget> {
-  let mut kept = without_function_sides(calls, candidates);
+  let mut kept = match kind {
+    Some(TargetKind::Callable) => candidates,
+    _ => without_function_sides(calls, candidates),
+  };
   kept.retain(|c| kind.is_none_or(|k| kind_of(calls, c) == k));
   kept
 }

@@ -232,7 +232,13 @@ fn _node_to_decl<'a, D: Doc>(
             decl.attrs = new_attrs;
           }
 
-          decl.signature = _signature_from_range(node, src, &effective);
+          decl.signature = match effective.kind().as_ref() {
+            "lexical_declaration" | "variable_declaration" => {
+              let export = &src[node.range().start..effective.range().start];
+              collapse_ws(&(String::from_utf8_lossy(export) + &*decl.signature))
+            }
+            _ => _signature_from_range(node, src, &effective),
+          };
           return Some(decl);
         }
       }
@@ -263,7 +269,8 @@ fn _node_to_decl<'a, D: Doc>(
   if kind == "method_definition" {
     return _method_to_decl(node, src);
   }
-  if kind == "public_field_definition" {
+  // JavaScript's has no `public_`.
+  if kind == "public_field_definition" || kind == "field_definition" {
     return _class_field_to_decl(node, src);
   }
 
@@ -608,18 +615,59 @@ fn _method_signature_to_decl<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> Opt
   })
 }
 
-/// Whether the value of a variable or a field is a function.
-fn _is_function(kind: &str) -> bool {
-  matches!(kind, "arrow_function" | "function_expression" | "function")
+/// The function that the `value` of a variable or a field is, and its body, past parentheses
+/// and a cast: `(() => 1) as Handler`.
+fn _ts_function<'a, D: Doc>(value: &Node<'a, D>) -> Option<(Node<'a, D>, Node<'a, D>)> {
+  let bare = _ts_bare(value, false);
+  let is_one = matches!(
+    bare.kind().as_ref(),
+    "arrow_function" | "function_expression" | "function" | "generator_function"
+  );
+  let body = bare.field("body").filter(|_| is_one)?;
+  Some((bare, body))
 }
 
+/// What stands from `start` to the body of the `function` that `value` is: `run = (at) =>`.
+fn _ts_function_head<'a, D: Doc>(
+  start: usize,
+  value: &Node<'a, D>,
+  (function, body): &(Node<'a, D>, Node<'a, D>),
+  src: &[u8],
+) -> String {
+  let parts = [
+    start..value.range().start,
+    function.range().start..body.range().start,
+  ];
+  let text = parts.map(|part| String::from_utf8_lossy(&src[part]).into_owned());
+  collapse_ws(&text.concat())
+    .trim_end_matches('{')
+    .trim()
+    .to_string()
+}
+
+/// A field of a class. One that holds a function is a method: `run = () => { … }`.
 fn _class_field_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declaration> {
-  let name = field_text(node, "name")?;
-  let mut sig = collapse_ws(&node.text());
-  if let Some(idx) = sig.find(" = ") {
-    sig = sig[..idx].to_string();
-  }
-  sig = sig.trim_end_matches(';').to_string();
+  // JavaScript has the name as `property`.
+  let name = field_text(node, "name").or_else(|| field_text(node, "property"))?;
+  let value = node.field("value");
+  let function = value.as_ref().and_then(_ts_function);
+  let decorators = node.children().filter(|c| c.kind() == "decorator");
+  let start = decorators
+    .last()
+    .map_or(node.range().start, |d| d.range().end);
+  let signature = match (&value, &function) {
+    (Some(value), Some(function)) => _ts_function_head(start, value, function, src),
+    _ => {
+      let text = collapse_ws(&String::from_utf8_lossy(&src[start..node.range().end]));
+      let end = text.find(" = ").unwrap_or(text.len());
+      text[..end].trim_end_matches(';').to_string()
+    }
+  };
+  let calls = match (&value, &function) {
+    (_, Some((function, body))) => _calls_of(function, body, src),
+    (Some(value), None) => _calls_of(value, value, src),
+    _ => Vec::new(),
+  };
 
   let mut visibility = _visibility_from_modifiers(node, src);
   if visibility.is_empty() {
@@ -631,9 +679,12 @@ fn _class_field_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<De
 
   let range = node.range();
   Some(Declaration {
-    kind: DeclarationKind::Field,
+    kind: match function {
+      Some(_) => DeclarationKind::Method,
+      None => DeclarationKind::Field,
+    },
     name,
-    signature: sig,
+    signature,
     bases: Vec::new(),
     attrs: _decorators(node, src),
     docs: _collect_docs(node),
@@ -649,7 +700,7 @@ fn _class_field_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<De
     modifiers: Vec::new(),
     deprecated: false,
     children: Vec::new(),
-    calls: Vec::new(),
+    calls,
   })
 }
 
@@ -696,22 +747,9 @@ fn _lexical_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declar
   let value = d.field("value");
 
   if let Some(v) = &value {
-    if matches!(
-      v.kind().as_ref(),
-      "arrow_function" | "function_expression" | "function"
-    ) {
-      let body = v.field("body");
-      let end = body
-        .as_ref()
-        .map(|b| b.range().start)
-        .unwrap_or(v.range().end);
-      let text = String::from_utf8_lossy(&src[node.range().start..end]).to_string();
-      let sig = collapse_ws(&text).trim_end_matches('{').trim().to_string();
-
-      let mut calls = Vec::new();
-      if let Some(body) = &body {
-        calls = _calls_of(v, body, src);
-      }
+    if let Some(function) = _ts_function(v) {
+      let sig = _ts_function_head(node.range().start, v, &function, src);
+      let calls = _calls_of(&function.0, &function.1, src);
 
       let range = node.range();
       return Some(Declaration {
@@ -759,7 +797,7 @@ fn _lexical_to_decl<'a, D: Doc>(node: &Node<'a, D>, src: &[u8]) -> Option<Declar
     modifiers: Vec::new(),
     deprecated: false,
     children: Vec::new(),
-    calls: Vec::new(),
+    calls: _calls_of(node, node, src),
   })
 }
 
@@ -945,12 +983,12 @@ fn _visibility_from_modifiers<'a, D: Doc>(node: &Node<'a, D>, _src: &[u8]) -> St
       }
     }
   }
-  if let Some(name_node) = node.field("name") {
-    if name_node.kind() == "private_property_identifier" {
-      return "private".to_string();
-    }
+  // JavaScript has the name of a field as `property`.
+  let name = node.field("name").or_else(|| node.field("property"));
+  match name.is_some_and(|n| n.kind() == "private_property_identifier") {
+    true => "private".to_string(),
+    false => String::new(),
   }
-  String::new()
 }
 
 fn _visibility_for_name(name: &str) -> String {
@@ -1871,7 +1909,7 @@ fn _ts_declared<'a, D: Doc>(
     };
     let alone = (name.kind() == "identifier").then(|| name.text());
     let bound = match &value {
-      Some(v) if alone.is_some() && _is_function(&v.kind()) => declared,
+      Some(v) if alone.is_some() && _ts_function(v).is_some() => declared,
       Some(v) => _ts_given(own, v, alone.as_deref(), declared == Bound::Open),
       None if is_elsewhere => Bound::Open,
       None => Bound::Value,
@@ -2039,12 +2077,12 @@ fn _walk_calls_in_body<'a, D: Doc>(
     // (`.map(x => f(x))`) show up in the call graph. Anonymous closures are
     // never extracted as separate declarations, so there is no double-count.
     //
-    // `arrow_function`, `function_expression`, and `function` (the legacy
-    // grammar name for a function expression) are intentionally NOT in this
-    // list — see _walk_calls_in_body's callers, which pass a body node, so the
-    // root of a walk is never one of these for its own declaration. They are
-    // also what `_lexical_to_decl` treats as expression-like initializers, so
-    // the two sites must agree on the set.
+    // `arrow_function`, `function_expression`, `generator_function` and
+    // `function` (the legacy grammar name for a function expression) are
+    // intentionally NOT in this list — see _walk_calls_in_body's callers,
+    // which pass a body node, so the root of a walk is never one of these for
+    // its own declaration. They are also what `_ts_function` takes for a value
+    // that declares a function, so the two sites must agree on the set.
     if matches!(
       kind,
       "function_declaration"

@@ -185,7 +185,9 @@ impl Reexports<'_> {
       return Held::Nothing;
     }
     let qn = Qn::new(format!("{}::{name}", file_rel(self.root, module)));
-    let function = self.callable_meta.get(&qn).map(|f| f.line);
+    // Not a variable, which is there as the caller of what its value calls.
+    let function = self.callable_meta.get(&qn).filter(|f| f.kind != "field");
+    let function = function.map(|f| f.line);
     let class = self.types.meta(&qn).map(|t| t.line);
     let (line, own) = match class > function {
       true => (class, Held::Type(qn)),
@@ -1284,7 +1286,7 @@ impl<'l, 'a> Place<'l, 'a> {
   fn is_value(&self, name: &str, want: Want, is: impl Fn(&Qn) -> bool) -> bool {
     let mut values = self.tables.values(name).iter();
     let meant = |(qn, takes_calls, private): &&(Qn, bool, bool)| {
-      let is_seen = qn.file() == self.file || !private;
+      let is_seen = can_reach(Some(Lang::Kotlin), qn) && (qn.file() == self.file || !private);
       *takes_calls == want.is_called() && is_seen && is(qn) && !self.lookup.is_hidden(qn)
     };
     self.functions.is_some() && values.any(meant)

@@ -795,6 +795,20 @@ pub fn run_with_table(
             // may add it, and only the binding finds it then: the caller
             // is not extracted again.
             Imported::Outside => raw.import = Some(Box::new(binding.clone())),
+            Imported::Value => {
+              raw.import = Some(Box::new(binding.clone()));
+              raw.receiver_scope = ReceiverScope::Own;
+              let target = CallTarget::Bare(raw.bare_name.clone());
+              let edge = raw_to_edge(
+                raw,
+                target,
+                Confidence::Ambiguous,
+                rel_path(root, &fp.file),
+                Candidates::default(),
+              );
+              forward.entry(edge.source.clone()).or_default().push(edge);
+              continue;
+            }
           }
         }
       }
@@ -2182,6 +2196,9 @@ pub(crate) enum Imported {
   Undeclared(String),
   /// The module is not a project file, or the language has no resolver.
   Outside,
+  /// The module is a project file that exports a variable of the name. Whatever
+  /// function it holds, it is none of that name in another file.
+  Value,
 }
 
 /// Whether a call is on an object for the object-receiver rule: its stored
@@ -2304,7 +2321,7 @@ pub(crate) fn resolve_via_imports(
       let declared = parent.and_then(|parent| declared_in(&parent));
       if let Some(qn) = declared {
         let held = reexports.and_then(|r| r.of_binding(binding, lang, from_file, kind));
-        let function = callable_meta.contains_key(&qn).then_some(qn);
+        let function = Some(qn).filter(|qn| is_function(&qn));
         return held.or(function).map_or_else(
           || Imported::Undeclared(name.to_string()),
           Imported::Declared,
@@ -2377,10 +2394,19 @@ pub(crate) fn resolve_via_imports(
   };
   // A module that passes the type on is followed to where it is declared. In
   // Python the import is of the module itself here, and no class in it is meant.
-  let declared =
-    declared_in(&target_file).filter(|qn| lang != Lang::Python || callable_meta.contains_key(qn));
+  let declared = declared_in(&target_file).filter(|qn| lang != Lang::Python || is_function(&qn));
+  let is_script = matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript);
+  let is_value = || {
+    let held = format!("{}::{name}", file_rel(root, &target_file));
+    let values = reexports.map_or(&[][..], |r| r.types.values(name));
+    is_script && values.iter().any(|(qn, ..)| qn.as_str() == held)
+  };
+  // `const Box = make()` beside `interface Box`.
+  let is_called = |qn: &Qn| is_function(&qn) || kind != CallKindCompat::Call || !is_value();
+  let declared = declared.filter(is_called);
   match declared.or_else(|| reexports?.of_binding(binding, lang, from_file, kind)) {
     Some(qn) => Imported::Declared(qn),
+    None if is_value() => Imported::Value,
     None => Imported::Undeclared(name.to_string()),
   }
 }
@@ -2653,10 +2679,10 @@ pub(crate) fn module_call(
     }
     ModuleRef::Binding(binding) => {
       let spec = binding_module(binding, lang);
+      let is_function = |qn: &Qn| callable_meta.get(qn).is_some_and(|m| m.kind == "function");
       let top = |file: &Path, name: &str| {
         let qn = Qn::new(format!("{}::{name}", file_rel(root, file)));
-        let function = callable_meta.get(&qn).is_some_and(|m| m.kind == "function");
-        (function || is_type(&qn)).then_some(qn)
+        (is_function(&qn) || is_type(&qn)).then_some(qn)
       };
       ctx.is_require = binding.require;
       let file = match binding.imported.as_deref() {
@@ -2697,7 +2723,6 @@ pub(crate) fn module_call(
         return top(&file, name);
       }
       // A class only where nothing below binds its name again.
-      let is_function = |qn: &Qn| callable_meta.contains_key(qn);
       let class = lookup.in_python_module(&file, name);
       class.or_else(|| top(&file, name).filter(is_function))
     }

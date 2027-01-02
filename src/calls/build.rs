@@ -655,6 +655,13 @@ fn walk(
         .values
         .extend(takes.map(|(_, call)| (qn.clone(), *call, private)));
     }
+    let is_variable = language == "typescript" && d.kind == DeclarationKind::Field && !ts_alias;
+    // `export const render = dom.render` is that function.
+    let is_another = || d.signature.ends_with(&format!(".{}", d.name));
+    if is_variable && parents.is_empty() && !is_another() {
+      let qn = qn_from(rel_file, &next_parents);
+      marks.values.push((qn, true, false));
+    }
     let named =
       (is_callable(d) || is_type(d) || d.kind == DeclarationKind::Namespace || !d.calls.is_empty())
         && !d.name.is_empty();
